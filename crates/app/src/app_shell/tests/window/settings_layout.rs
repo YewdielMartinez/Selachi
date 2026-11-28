@@ -14,7 +14,7 @@ use ui_kit::layout_probe;
 use ui_settings::layout_checks::{check, measure};
 use ui_settings::{AgentsTab, Section};
 
-const PANES: [f32; 4] = [520.0, 700.0, 900.0, 1200.0];
+const PANES: [f32; 7] = [520.0, 700.0, 900.0, 1000.0, 1100.0, 1200.0, 1300.0];
 
 #[derive(Clone, Copy, Debug)]
 enum Screen {
@@ -87,14 +87,14 @@ fn run(cx: &mut TestAppContext, invalid: bool) {
         add_tab(&rig, vcx, "uno", None);
         open(&rig, vcx, screen, invalid && matches!(screen, Screen::Section(Section::Agents)));
         for (pane, window) in PANES.into_iter().zip(windows.iter().copied()) {
-            let (boxes, texts) = measure(vcx, window);
+            let (boxes, texts, settled) = measure(vcx, window);
             let got = vcx.update(|_, cx| rig.shell.read(cx).main_pane_width());
             assert!(
                 (got - pane).abs() < 8.0,
                 "window {window} gave a {got} px pane, wanted {pane}"
             );
             let label = format!("{screen:?} (pane {pane})");
-            check(&label, window, &boxes, &texts, &mut bad);
+            check(&label, window, &boxes, &texts, settled, &mut bad);
         }
         let _ = layout_probe::take();
     }

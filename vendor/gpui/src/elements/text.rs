@@ -405,15 +405,18 @@ impl Shaping {
 }
 
 impl TextLayoutInner {
-    /// Width of the widest unbreakable word of the text, cached across frames (the text element
-    /// is rebuilt every frame and taffy asks for this on every layout).
-    fn min_content_width(&self, window: &mut Window, cx: &mut App) -> Pixels {
+    /// Min-content size of the text: the width of its widest unbreakable word and the height it
+    /// has when wrapped at that width, cached across frames (the text element is rebuilt every
+    /// frame and taffy asks for this on every layout). The height matters: taffy reuses a measure
+    /// whose width equals the width it later asks for, so a one-row height here would become the
+    /// final height of a text that wraps into several rows.
+    fn min_content_size(&self, window: &mut Window, cx: &mut App) -> Size<Pixels> {
         let key = min_content::key(&self.shaping.text, self.shaping.font_size, &self.shaping.runs);
-        if let Some(w) = min_content::get(key) {
-            return w;
+        if let Some(size) = min_content::get(key) {
+            return size;
         }
         let Some(shaped) = self.shaping.shape(None, None, self.line_height, window, cx) else {
-            return Pixels::ZERO;
+            return Size::default();
         };
         let width = shaped
             .lines
@@ -421,8 +424,13 @@ impl TextLayoutInner {
             .map(|l| min_content::widest_word(&l.text, &l.unwrapped_layout))
             .fold(Pixels::ZERO, Pixels::max)
             .ceil();
-        min_content::put(key, width);
-        width
+        let height = self
+            .shaping
+            .shape(Some(width), None, self.line_height, window, cx)
+            .map_or(self.line_height, |wrapped| wrapped.size.height);
+        let size = Size { width, height };
+        min_content::put(key, size);
+        size
     }
 
     fn store(&mut self, key: ShapeKey, shaped: Shaped) {
@@ -584,11 +592,7 @@ impl TextLayout {
                     && known_dimensions.width.is_none()
                     && matches!(available_space.width, crate::AvailableSpace::MinContent)
                 {
-                    let width = inner.min_content_width(window, cx);
-                    return Size {
-                        width,
-                        height: inner.line_height,
-                    };
+                    return inner.min_content_size(window, cx);
                 }
                 let wrap_width = if inner.shaping.wraps {
                     known_dimensions.width.or(match available_space.width {
@@ -1141,7 +1145,7 @@ impl IntoElement for InteractiveText {
 
 /// Min-content width of wrapping text: the widest run of characters the line wrapper cannot break.
 pub(crate) mod min_content {
-    use crate::{LineLayout, Pixels, TextRun, text_system::LineWrapper};
+    use crate::{LineLayout, Pixels, Size, TextRun, text_system::LineWrapper};
     use std::{
         cell::RefCell,
         collections::HashMap,
@@ -1153,7 +1157,7 @@ pub(crate) mod min_content {
     const CACHE_LIMIT: usize = 4096;
 
     thread_local! {
-        static CACHE: RefCell<HashMap<u64, Pixels>> = RefCell::new(HashMap::new());
+        static CACHE: RefCell<HashMap<u64, Size<Pixels>>> = RefCell::new(HashMap::new());
     }
 
     /// Key of a text with its style: text, font size and the fonts / lengths of its runs.
@@ -1168,17 +1172,17 @@ pub(crate) mod min_content {
         h.finish()
     }
 
-    pub(crate) fn get(key: u64) -> Option<Pixels> {
+    pub(crate) fn get(key: u64) -> Option<Size<Pixels>> {
         CACHE.with(|c| c.borrow().get(&key).copied())
     }
 
-    pub(crate) fn put(key: u64, width: Pixels) {
+    pub(crate) fn put(key: u64, size: Size<Pixels>) {
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.len() >= CACHE_LIMIT {
                 c.clear();
             }
-            c.insert(key, width);
+            c.insert(key, size);
         });
     }
 

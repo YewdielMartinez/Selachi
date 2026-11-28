@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 
-pub const TOOL_NAMES: [&str; 8] = [
+pub const TOOL_NAMES: [&str; 12] = [
     "list_agents",
     "list_profiles",
     "run_agent",
@@ -14,6 +14,10 @@ pub const TOOL_NAMES: [&str; 8] = [
     "cancel_agent",
     "get_diff",
     "apply_changes",
+    "list_teams",
+    "run_team",
+    "team_status",
+    "cancel_team",
 ];
 
 fn run_id_prop() -> Value {
@@ -207,6 +211,84 @@ pub fn tools() -> Vec<Value> {
              ES: devuelve la vista previa; nunca aplica sin que el usuario confirme en Selachi o en la terminal.",
             json!({"type": "object", "properties": {"run_id": run_id_prop()}, "required": ["run_id"], "additionalProperties": false}),
             json!({"title": "Apply a run's changes (needs user confirmation)", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}),
+        ),
+        tool(
+            "list_teams",
+            "List teams of specialised agents",
+            "List the agent teams you can pass as `team` to run_team: name, description, mode (broadcast = the same task to every role in parallel; review = one role changes the code and the others review its diff; synthesis = the reports are merged), the roles of each (visible name, focus, `when` globs, agent or profile, permission as written and effective_permission for YOU) and where it comes from (global or project). A role never has more permission than you. \
+             ES: lista los equipos de agentes especializados disponibles para run_team.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "cwd": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Absolute path of the project, to include its .selachi/teams. Optional (default: the global teams only). ES: ruta del proyecto, para incluir sus equipos."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            json!({"title": "List teams of specialised agents", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
+        ),
+        tool(
+            "run_team",
+            "Send a task to a team of specialised agents",
+            "Send ONE self-contained task to every role of a team (see list_teams); each role works from its own point of view as an ordinary delegated run (limits as run_agent: never more permission than you, editing roles in their own worktree, secrets redacted, approvals go to the Selachi window grouped by team). Modes: broadcast (all roles in parallel), review (the executor role changes the code, then the reviewers get its diff), synthesis (the reports are merged by a role, or returned to you to merge). Roles whose `when` globs match none of the touched files are skipped. Blocks until the team ends unless async is true; then poll team_status. Returns a report per role (state, summary, files_changed, tokens) and the synthesis. The task must NOT contain secrets. \
+             ES: envía una tarea a cada rol de un equipo; devuelve el informe de cada rol y la síntesis.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "team": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Name of a team from list_teams. ES: nombre de un equipo (ver list_teams)."
+                    },
+                    "task": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Self-contained task description (no secrets). ES: la tarea, completa y sin secretos."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Absolute path of the project directory the team works in. ES: ruta absoluta del proyecto."
+                    },
+                    "files": {
+                        "type": "array",
+                        "description": "Project-relative files the task is about; roles whose `when` matches none of them are skipped. Default: the uncommitted changes of the project. ES: archivos de la tarea, para decidir qué roles participan."
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "description": "Run every role whatever its `when` says. Default false. ES: ejecutar todos los roles sin mirar `when`."
+                    },
+                    "budget_tokens": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Billable tokens the whole team may use (it can only lower the team's own budget). ES: presupuesto de tokens del equipo."
+                    },
+                    "async": {
+                        "type": "boolean",
+                        "description": "Return immediately with the team_run_id and poll with team_status. Default false (blocks). ES: devolver al instante y consultar después."
+                    }
+                },
+                "required": ["team", "task", "cwd"],
+                "additionalProperties": false
+            }),
+            json!({"title": "Send a task to a team of specialised agents", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}),
+        ),
+        tool(
+            "team_status",
+            "Status and reports of a team run",
+            "Status of a team run: running | done | partial | error | cancelled, and for each role its state (pending, running, done, error, cancelled, timed_out, budget_exceeded, refused, skipped with the reason), run_id, report (summary), files_changed and tokens; plus the synthesis once there is one. While it runs the finished roles already have their report. ES: estado y informes de una ejecución de equipo.",
+            json!({"type": "object", "properties": {"team_run_id": {"type": "string", "minLength": 1, "description": "Id returned by run_team. ES: id de la ejecución del equipo."}}, "required": ["team_run_id"], "additionalProperties": false}),
+            json!({"title": "Status and reports of a team run", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
+        ),
+        tool(
+            "cancel_team",
+            "Cancel a team run",
+            "Cancel a running team: every running role is stopped and no other role starts. ES: cancela un equipo en curso, con todos sus roles.",
+            json!({"type": "object", "properties": {"team_run_id": {"type": "string", "minLength": 1, "description": "Id returned by run_team. ES: id de la ejecución del equipo."}}, "required": ["team_run_id"], "additionalProperties": false}),
+            json!({"title": "Cancel a team run", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}),
         ),
     ]
 }

@@ -772,10 +772,15 @@ impl Harness {
                 ));
             }
         }
-        let allowed_commands: Vec<String> = profile
+        let mut allowed_commands: Vec<String> = profile
             .as_ref()
             .map(|p| p.allowed_commands.clone())
             .unwrap_or_default();
+        for c in &req.allowed_commands {
+            if !allowed_commands.contains(c) {
+                allowed_commands.push(c.clone());
+            }
+        }
         if approvals == ApprovalMode::Allowlist && allowed_commands.is_empty() {
             notes.push(
                 "approvals = allowlist but there are no allowed_commands (they come from a profile): every request will be asked"

@@ -77,6 +77,8 @@ pub fn run_of_record(rec: &RunRecord, now_ms: i64) -> Option<DelegationRun> {
         cost_usd: cost,
         tokens,
         summary,
+        task: ui_agentmap::meaningful_sentence(&rec.prompt)
+            .or_else(|| rec.profile.clone().filter(|p| !p.trim().is_empty())),
     })
 }
 
@@ -377,9 +379,17 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let lineage = self.compute_lineage(cx);
-        let rows = lineage.children.get(&parent).map(Vec::as_slice).unwrap_or(&[]);
+        let rows = lineage
+            .children
+            .get(&parent)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let running = rows.iter().any(|r| r.thread == thread && r.running);
-        let finished: Vec<i64> = rows.iter().filter(|r| r.finished).map(|r| r.thread).collect();
+        let finished: Vec<i64> = rows
+            .iter()
+            .filter(|r| r.finished)
+            .map(|r| r.thread)
+            .collect();
         let items = super::projects::child_items(thread, running, finished);
         self.open_menu(items, Some(at), window, cx);
     }
@@ -522,7 +532,7 @@ fn push_child(
     out.push(ChildRow {
         thread: child.id.0,
         tab: tab_of.get(&child.id).copied(),
-        title: SharedString::from(child.display_title().to_string()),
+        title: SharedString::from(ui_chat::task_title_of(child, run)),
         agent: chat_core::agent_label(&child.agent),
         status,
         subtitle: SharedString::from(subtitle),
@@ -627,6 +637,28 @@ mod tests {
         assert!(terminal_children(&threads, "99").is_empty());
         // ids are the tab's entity id as text, never a prefix match
         assert!(terminal_children(&threads, "7").is_empty());
+    }
+
+    #[test]
+    fn the_run_carries_a_short_task_title_from_the_prompt_or_the_profile() {
+        let mut rec = record(RunStatus::Done, Some(2_000));
+        rec.prompt = "Repo: C:/x
+HARD RULES
+- a
+
+Revisa la migración. Cita líneas."
+            .into();
+        let r = run_of_record(&rec, 5_000).unwrap();
+        assert_eq!(r.task.as_deref(), Some("Revisa la migración"));
+        // only boilerplate: the profile names it
+        rec.prompt = "Repo: C:/x".into();
+        rec.profile = Some("Revisor".into());
+        assert_eq!(
+            run_of_record(&rec, 5_000).unwrap().task.as_deref(),
+            Some("Revisor")
+        );
+        rec.profile = None;
+        assert_eq!(run_of_record(&rec, 5_000).unwrap().task, None);
     }
 
     #[test]

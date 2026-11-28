@@ -1,6 +1,8 @@
 //! The simple sections: General, Appearance, Git, Processes and About.
 
-use gpui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui::{
+    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px,
+};
 use store::Density;
 use store::config::AutoStop;
 use theme::{Rgba, rgb};
@@ -319,21 +321,26 @@ impl SettingsView {
                 format!("{} %", layout.sidebar_translucency),
             ));
 
+        // Note on the left (takes what is left and wraps), the two actions on the right; under
+        // the note when the page is narrow. No flex-wrap: a wrapping text next to a wrapping row
+        // is how a note ended up as a column of words.
         let layout_note = div()
             .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(note(
-                &t,
-                "El preset, las pestañas, la barra lateral, el panel derecho y las divisiones están en Diseño.",
-            ))
+            .w_full()
+            .min_w_0()
+            .when(narrow, |d| d.flex_col().items_start().gap(px(10.0)))
+            .when(!narrow, |d| d.flex_row().items_center().gap(px(12.0)))
+            .child(
+                div().flex_1().min_w_0().child(note(
+                    &t,
+                    "El preset, las pestañas, la barra lateral, el panel derecho y las divisiones están en Diseño.",
+                )),
+            )
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_none()
                     .gap(px(8.0))
                     .child(Button::tonal("open-design", &t, "Más opciones de layout").on_click(cx.listener(
                         |s, _, _, cx| s.set_section(Section::Design, cx),
@@ -536,6 +543,10 @@ impl SettingsView {
         let path_text = |p: &std::path::Path| {
             div()
                 .max_w(px(460.0))
+                // a path is one line: it is cut with an ellipsis, never stacked in rows
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(ty.ui_size_sm))
                 .font_family(t.typography.mono_family)
                 .text_color(c.muted)

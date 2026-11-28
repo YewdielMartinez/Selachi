@@ -258,6 +258,8 @@ pub struct SettingsView {
     pub(crate) capture: Option<Capture>,
     pub(crate) capture_sub: Option<Subscription>,
     pub(crate) width_hint: Option<f32>,
+    /// Rows put their control under the text (set while rendering; `input` needs it).
+    pub(crate) rows_stacked: bool,
     /// `selachi-agent.exe` for the register buttons.
     pub(crate) agent_exe: Option<PathBuf>,
     pub(crate) runner: Arc<dyn CommandRunner>,
@@ -372,6 +374,7 @@ impl SettingsView {
             capture: None,
             capture_sub: None,
             width_hint: None,
+            rows_stacked: false,
             agent_exe: options.agent_exe,
             runner: options.runner.unwrap_or_else(|| Arc::new(SystemRunner)),
             register: None,

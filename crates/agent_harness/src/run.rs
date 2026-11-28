@@ -76,6 +76,9 @@ pub struct RunRequest {
     /// automatic follow-up, and is an error when it is still unfinished, never `done`.
     /// `None` = the profile's setting, else `true`. `Some(false)` can only be asked on purpose.
     pub wait_for_background: Option<bool>,
+    /// Shell command globs approved on their own with `approvals = allowlist`, on top of the
+    /// profile's `allowed_commands` (a team role brings its own).
+    pub allowed_commands: Vec<String>,
 }
 
 impl RunRequest {
@@ -98,6 +101,7 @@ impl RunRequest {
             budget_tokens: None,
             approvals: None,
             wait_for_background: None,
+            allowed_commands: Vec::new(),
         }
     }
 }

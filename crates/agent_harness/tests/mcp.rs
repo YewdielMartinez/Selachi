@@ -227,7 +227,11 @@ fn legacy_handshake_and_tool_list() {
             "agent_result",
             "cancel_agent",
             "get_diff",
-            "apply_changes"
+            "apply_changes",
+            "list_teams",
+            "run_team",
+            "team_status",
+            "cancel_team"
         ]
     );
     for t in tools {
@@ -1282,4 +1286,310 @@ fn run_agent_with_a_profile() {
         .to_string();
     let st = wait_status(&mut m, &id, "done");
     assert_eq!(st["agent"], "codex");
+}
+
+// ---------------------------------------------------------------------------
+// Teams (ola 11)
+// ---------------------------------------------------------------------------
+
+fn write_role(dir: &Path, name: &str, extra: &str) {
+    let d = dir.join("teams").join("roles");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join(format!("{name}.toml")),
+        format!(
+            "name = \"{name}\"\nrole = \"{}\"\nfocus = \"mira {name}\"\nagent = \"codex\"\n{extra}",
+            name.to_uppercase()
+        ),
+    )
+    .unwrap();
+}
+
+fn write_team(dir: &Path, name: &str, body: &str) {
+    let d = dir.join("teams");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join(format!("{name}.toml")),
+        format!("name = \"{name}\"\n{body}"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn teams_are_listed_with_the_callers_effective_permissions_and_a_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "proj");
+    let data = data_dir(&dir);
+    write_role(&data, "tester", "");
+    write_role(&data, "backend", "permission = \"accept-edits\"\n");
+    write_team(
+        &data,
+        "duo",
+        "description = \"dos\"\nmode = \"review\"\nroles = [\"backend\", \"tester\"]\nexecutor = \"backend\"\n",
+    );
+    write_team(&data, "ghost", "roles = [\"nobody\"]\n");
+    let mut m = Mcp::start(&data, Opts::default());
+    m.initialize();
+    let tools = m.rpc("tools/list", json!({}));
+    let list = tools["result"]["tools"].as_array().unwrap();
+    let rt = list.iter().find(|t| t["name"] == "run_team").unwrap();
+    assert_eq!(rt["inputSchema"]["required"], json!(["team", "task", "cwd"]));
+    assert_eq!(rt["inputSchema"]["properties"]["files"]["type"], "array");
+    assert_eq!(
+        list.iter().find(|t| t["name"] == "list_teams").unwrap()["annotations"]["readOnlyHint"],
+        true
+    );
+
+    let r = m.call("list_teams", json!({}));
+    assert!(!is_err(&r), "{r}");
+    let s = &r["structuredContent"];
+    let duo = s["teams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "duo")
+        .unwrap();
+    assert_eq!(
+        (duo["mode"].clone(), duo["usable"].clone()),
+        (json!("review"), json!(true))
+    );
+    let backend = duo["role_details"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "backend")
+        .unwrap();
+    assert_eq!(backend["permission"], "accept-edits");
+    assert_eq!(
+        backend["effective_permission"], "read-only",
+        "this caller may only read"
+    );
+    let ghost = s["teams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ghost")
+        .unwrap();
+    assert_eq!(ghost["usable"], false);
+    assert!(!s["errors"].as_array().unwrap().is_empty());
+    assert!(
+        text_of(&r).contains("duo [global, review]"),
+        "{}",
+        text_of(&r)
+    );
+    // an unknown team and a missing argument are tool errors that say what to change
+    let e = m.call("run_team", json!({"team": "nope", "task": "x", "cwd": repo}));
+    assert!(
+        is_err(&e) && text_of(&e).contains("no team named `nope`"),
+        "{e}"
+    );
+    let e = m.call("run_team", json!({"team": "duo", "task": "x"}));
+    assert!(
+        is_err(&e) && text_of(&e).contains("`cwd` is required"),
+        "{e}"
+    );
+    let e = m.call("team_status", json!({"team_run_id": "999"}));
+    assert!(
+        is_err(&e) && text_of(&e).contains("no team run 999"),
+        "{e}"
+    );
+}
+
+#[test]
+fn run_team_sends_the_task_to_each_role_and_returns_every_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "proj");
+    let data = data_dir(&dir);
+    write_role(&data, "tester", "");
+    write_role(&data, "seg", "");
+    write_role(&data, "front", "when = [\"**/*.tsx\"]\n");
+    write_team(
+        &data,
+        "trio",
+        "roles = [\"tester\", \"seg\", \"front\"]\nmax_concurrent = 2\n",
+    );
+    let mut m = Mcp::start(
+        &data,
+        Opts {
+            script: Some(json!({"reply": "todo bien", "usage": [10, 20]})),
+            ..Opts::default()
+        },
+    );
+    let r = m.call(
+        "run_team",
+        json!({"team": "trio", "task": "revisa el modulo de login", "cwd": repo}),
+    );
+    assert!(!is_err(&r), "{r}");
+    let s = &r["structuredContent"];
+    assert_eq!(
+        (s["status"].clone(), s["mode"].clone()),
+        (json!("done"), json!("broadcast"))
+    );
+    let entries = s["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    let by = |n: &str| entries.iter().find(|e| e["role"] == n).unwrap();
+    for n in ["tester", "seg"] {
+        assert_eq!(by(n)["state"], "done", "{n}: {s}");
+        assert_eq!(by(n)["summary"], "todo bien");
+        assert!(by(n)["run_id"].is_string());
+    }
+    // `when` skipped the frontend role: no .tsx file is touched in the project
+    assert_eq!(by("front")["state"], "skipped");
+    // every role was an ordinary run whose exact prompt carries its role and the task
+    let reg = Registry::new(&data);
+    let rid = by("tester")["run_id"].as_str().unwrap();
+    let rec = reg.load(rid).unwrap();
+    let fp = rec.final_prompt.unwrap();
+    assert!(
+        fp.contains("Eres «TESTER»")
+            && fp.contains("mira tester")
+            && fp.contains("revisa el modulo de login"),
+        "{fp}"
+    );
+    assert_eq!(rec.permission, "read-only");
+    // the team record is in the registry and `team_status` returns the same
+    let st = m.call("team_status", json!({"team_run_id": s["team_run_id"]}));
+    assert!(!is_err(&st));
+    assert_eq!(st["structuredContent"]["status"], "done");
+    assert!(
+        text_of(&st).contains("== TESTER [role] · done"),
+        "{}",
+        text_of(&st)
+    );
+    assert_eq!(reg.list_teams().len(), 1);
+    // `all` runs the skipped role too
+    let r = m.call(
+        "run_team",
+        json!({"team": "trio", "task": "x", "cwd": repo, "all": true}),
+    );
+    assert!(
+        r["structuredContent"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["state"] == "done"),
+        "{r}"
+    );
+}
+
+#[test]
+fn review_team_gives_the_reviewers_the_diff_of_the_executor() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "proj");
+    let data = data_dir(&dir);
+    write_role(&data, "backend", "permission = \"accept-edits\"\n");
+    write_role(&data, "tester", "");
+    write_team(
+        &data,
+        "rev",
+        "mode = \"review\"\nroles = [\"backend\", \"tester\"]\nexecutor = \"backend\"\n",
+    );
+    let mut m = Mcp::start(
+        &data,
+        Opts {
+            env: accept_edits_env(),
+            script: Some(json!({"reply": "hecho", "write": {"nuevo.txt": "alpha\nbeta\n"}})),
+        },
+    );
+    let r = m.call(
+        "run_team",
+        json!({"team": "rev", "task": "agrega nuevo.txt", "cwd": repo}),
+    );
+    assert!(!is_err(&r), "{r}");
+    let entries = r["structuredContent"]["entries"].as_array().unwrap().clone();
+    let exec = entries.iter().find(|e| e["role"] == "backend").unwrap();
+    assert_eq!(
+        (exec["phase"].clone(), exec["state"].clone()),
+        (json!("executor"), json!("done")),
+        "{r}"
+    );
+    assert_eq!(exec["files_changed"], json!(["nuevo.txt"]));
+    assert!(
+        exec["worktree_path"].is_string(),
+        "an editing role works in its own worktree"
+    );
+    let rev = entries.iter().find(|e| e["role"] == "tester").unwrap();
+    assert_eq!(rev["state"], "done", "{r}");
+    let reg = Registry::new(&data);
+    let fp = reg
+        .load(rev["run_id"].as_str().unwrap())
+        .unwrap()
+        .final_prompt
+        .unwrap();
+    assert!(
+        fp.contains("+alpha") && fp.contains("hecho por «BACKEND»") && fp.contains("```diff"),
+        "{fp}"
+    );
+    // the executor's own prompt has no diff, and the reviewer is read-only without a worktree
+    let efp = reg
+        .load(exec["run_id"].as_str().unwrap())
+        .unwrap()
+        .final_prompt
+        .unwrap();
+    assert!(!efp.contains("```diff"));
+    assert!(rev["worktree_path"].is_null());
+}
+
+#[test]
+fn cancelling_a_team_cancels_every_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "proj");
+    let data = data_dir(&dir);
+    write_role(&data, "a", "");
+    write_role(&data, "b", "");
+    write_team(&data, "pair", "roles = [\"a\", \"b\"]\n");
+    let mut m = Mcp::start(
+        &data,
+        Opts {
+            script: Some(json!({"hang": true})),
+            ..Opts::default()
+        },
+    );
+    let r = m.call(
+        "run_team",
+        json!({"team": "pair", "task": "x", "cwd": repo, "async": true}),
+    );
+    assert!(!is_err(&r), "{r}");
+    assert_eq!(r["structuredContent"]["async"], true);
+    let id = r["structuredContent"]["team_run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // both roles are running
+    let end = Instant::now() + WAIT;
+    loop {
+        let st = m.call("team_status", json!({"team_run_id": id}));
+        let ents = st["structuredContent"]["entries"]
+            .as_array()
+            .unwrap()
+            .clone();
+        if ents
+            .iter()
+            .all(|e| e["state"] == "running" && e["run_id"].is_string())
+        {
+            break;
+        }
+        assert!(Instant::now() < end, "the roles never started: {st}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let c = m.call("cancel_team", json!({"team_run_id": id}));
+    assert!(!is_err(&c), "{c}");
+    let end = Instant::now() + WAIT;
+    let fin = loop {
+        let st = m.call("team_status", json!({"team_run_id": id}));
+        if st["structuredContent"]["status"] != "running" {
+            break st["structuredContent"].clone();
+        }
+        assert!(Instant::now() < end, "the team never ended: {st}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(fin["status"], "cancelled", "{fin}");
+    for e in fin["entries"].as_array().unwrap() {
+        assert_eq!(e["state"], "cancelled", "{fin}");
+        // the role runs themselves were cancelled, not abandoned
+        let st = wait_status(&mut m, e["run_id"].as_str().unwrap(), "cancelled");
+        assert_eq!(st["status"], "cancelled");
+    }
+    let again = m.call("cancel_team", json!({"team_run_id": id}));
+    assert_eq!(again["structuredContent"]["outcome"], "already_finished");
 }

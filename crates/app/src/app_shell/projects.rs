@@ -152,25 +152,6 @@ pub(super) fn child_items(thread: i64, running: bool, finished: Vec<i64>) -> Vec
     items
 }
 
-#[cfg(test)]
-mod child_menu_tests {
-    use super::*;
-
-    #[test]
-    fn the_menu_of_a_subagent_offers_cancel_only_while_it_runs_and_archive_when_something_ended() {
-        let running = child_items(5, true, vec![]);
-        let titles: Vec<&str> = running.iter().map(|i| i.title).collect();
-        assert_eq!(titles, vec!["Abrir hilo", "Ver en el mapa", "Cancelar"]);
-        let done = child_items(6, false, vec![6, 7]);
-        let titles: Vec<&str> = done.iter().map(|i| i.title).collect();
-        assert_eq!(titles, vec!["Abrir hilo", "Ver en el mapa", "Archivar terminados"]);
-        assert_eq!(done[2].action, MenuAction::ArchiveFinished(vec![6, 7]));
-        // every entry has its own key
-        let keys: std::collections::HashSet<char> = done.iter().map(|i| i.key).collect();
-        assert_eq!(keys.len(), done.len());
-    }
-}
-
 /// The "crear proyecto nuevo" form.
 pub(super) struct CreateDialog {
     pub name: Entity<TextField>,
@@ -1197,5 +1178,24 @@ impl AppShell {
         }
         self.refresh(cx);
         true
+    }
+}
+
+#[cfg(test)]
+mod child_menu_tests {
+    use super::*;
+
+    #[test]
+    fn the_menu_of_a_subagent_offers_cancel_only_while_it_runs_and_archive_when_something_ended() {
+        let running = child_items(5, true, vec![]);
+        let titles: Vec<&str> = running.iter().map(|i| i.title).collect();
+        assert_eq!(titles, vec!["Abrir hilo", "Ver en el mapa", "Cancelar"]);
+        let done = child_items(6, false, vec![6, 7]);
+        let titles: Vec<&str> = done.iter().map(|i| i.title).collect();
+        assert_eq!(titles, vec!["Abrir hilo", "Ver en el mapa", "Archivar terminados"]);
+        assert_eq!(done[2].action, MenuAction::ArchiveFinished(vec![6, 7]));
+        // every entry has its own key
+        let keys: std::collections::HashSet<char> = done.iter().map(|i| i.key).collect();
+        assert_eq!(keys.len(), done.len());
     }
 }

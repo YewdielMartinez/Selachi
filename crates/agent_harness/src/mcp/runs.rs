@@ -56,6 +56,8 @@ pub struct Spec {
     pub budget_tokens: Option<u64>,
     /// `approvals`: can only lower the configured approval mode.
     pub approvals: Option<crate::approval_policy::ApprovalMode>,
+    /// `--allow-command` globs (approved on their own with `approvals = allowlist`).
+    pub allowed_commands: Vec<String>,
     pub background: bool,
 }
 
@@ -109,6 +111,9 @@ pub fn child_args(spec: &Spec) -> Vec<String> {
     if let Some(m) = spec.approvals {
         a.push(format!("--approvals={m}"));
     }
+    for c in &spec.allowed_commands {
+        a.push(format!("--allow-command={c}"));
+    }
     match &spec.agent {
         // with a profile the agent is a flag too, so the prompt marker is the only positional
         Some(agent) if spec.profile.is_some() => {
@@ -128,6 +133,17 @@ pub fn child_args(spec: &Spec) -> Vec<String> {
 
 /// Run (or start) the delegation. Blocks until the run ends unless `spec.background`.
 pub fn start(spec: &Spec, state: &CallState, registry: &Registry) -> Result<Started, String> {
+    start_with(spec, state, registry, &|_| {})
+}
+
+/// [`start`] that also tells `on_run_id` the run id as soon as the run exists (a team coordinator
+/// records it so the map and the cancel marker can find the run while it is still going).
+pub fn start_with(
+    spec: &Spec,
+    state: &CallState,
+    registry: &Registry,
+    on_run_id: &dyn Fn(&str),
+) -> Result<Started, String> {
     let exe = agent_exe()?;
     let mut cmd = Command::new(&exe);
     cmd.args(child_args(spec))
@@ -192,6 +208,9 @@ pub fn start(spec: &Spec, state: &CallState, registry: &Registry) -> Result<Star
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
+            if let Some(id) = &announced_run {
+                on_run_id(id);
+            }
         }
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -279,6 +298,7 @@ mod tests {
             timeout_s: Some(30),
             budget_tokens: Some(1000),
             approvals: None,
+            allowed_commands: Vec::new(),
             background: false,
         };
         let a = child_args(&spec);
@@ -316,6 +336,7 @@ mod tests {
             timeout_s: None,
             budget_tokens: None,
             approvals: None,
+            allowed_commands: Vec::new(),
             background: false,
         };
         let a = child_args(&spec);

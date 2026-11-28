@@ -498,7 +498,10 @@ fn words(text: &str) -> Vec<String> {
 /// The break opportunities are the line wrapper's: spaces, and non-word characters.
 #[test]
 fn min_content_segments_follow_the_line_wrapper() {
-    assert_eq!(words("Escribe un número entero"), ["Escribe ", "un ", "número ", "entero"]);
+    assert_eq!(
+        words("Escribe un número entero"),
+        ["Escribe ", "un ", "número ", "entero"]
+    );
     assert_eq!(words("Próximamente"), ["Próximamente"]);
     assert_eq!(words("  ab cd"), ["  ab ", "cd"]);
     assert_eq!(words("pre-commit a_b.c"), ["pre-commit ", "a_b.c"]);
@@ -540,7 +543,10 @@ fn error_text_under_a_narrow_field_wraps_between_words(cx: &mut gpui::TestAppCon
     let r = rows(&t);
     assert!(r.len() > 1 && r.len() <= 4, "{r:?}");
     for row in &r {
-        assert!(row.trim().chars().count() >= 2, "a column of letters: {r:?}");
+        assert!(
+            row.trim().chars().count() >= 2,
+            "a column of letters: {r:?}"
+        );
     }
     assert!(gpui::text_probe::take().iter().all(|p| !p.broke_a_word));
     assert_inside(&t, "error");

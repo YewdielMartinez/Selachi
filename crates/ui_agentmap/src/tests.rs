@@ -1594,11 +1594,21 @@ fn graph_card_lines_do_not_overlap(cx: &mut TestAppContext) {
             assert_eq!(t.rows, 1, "{id}: `{}` wrapped", t.text);
         }
         for w in lines.windows(2) {
-            let same_row = (f32::from(w[0].bounds.top()) - f32::from(w[1].bounds.top())).abs() < 4.0;
+            let same_row =
+                (f32::from(w[0].bounds.top()) - f32::from(w[1].bounds.top())).abs() < 4.0;
             if same_row {
                 // the chip and the metrics share a row: side by side, never over each other
-                let (l, r) = if w[0].bounds.left() <= w[1].bounds.left() { (w[0], w[1]) } else { (w[1], w[0]) };
-                assert!(l.bounds.right() <= r.bounds.left() + gpui::px(0.5), "{id}: `{}` overlaps `{}`", l.text, r.text);
+                let (l, r) = if w[0].bounds.left() <= w[1].bounds.left() {
+                    (w[0], w[1])
+                } else {
+                    (w[1], w[0])
+                };
+                assert!(
+                    l.bounds.right() <= r.bounds.left() + gpui::px(0.5),
+                    "{id}: `{}` overlaps `{}`",
+                    l.text,
+                    r.text
+                );
             } else {
                 assert!(
                     w[0].bounds.bottom() <= w[1].bounds.top() + gpui::px(0.5),
@@ -1681,7 +1691,9 @@ fn folds_filters_and_groups_are_remembered_and_applied(cx: &mut TestAppContext) 
     assert!(listed(&view, vcx, 2));
 
     // fold the orchestrator: its delegations leave the list, and the choice is announced
-    view.update(vcx, |v, cx| v.toggle_node(&NodeKey::Thread(ThreadId(1)), cx));
+    view.update(vcx, |v, cx| {
+        v.toggle_node(&NodeKey::Thread(ThreadId(1)), cx)
+    });
     vcx.run_until_parked();
     vcx.update(|w, _| w.refresh());
     vcx.run_until_parked();
@@ -1740,10 +1752,7 @@ fn folds_filters_and_groups_are_remembered_and_applied(cx: &mut TestAppContext) 
     vcx.run_until_parked();
     assert!(testing::bounds_of(vcx, "agentmap-group-g:agent:codex").is_some());
     testing::click_id(vcx, "agentmap-group-g:agent:codex");
-    assert!(
-        !listed(&v2, vcx, 2),
-        "folded group"
-    );
+    assert!(!listed(&v2, vcx, 2), "folded group");
     assert!(listed(&v2, vcx, 3));
 }
 

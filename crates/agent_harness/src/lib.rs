@@ -68,6 +68,7 @@ pub mod profiles;
 pub mod registry;
 pub mod run;
 pub mod slots;
+pub mod teams;
 pub mod turns;
 pub mod usage;
 
@@ -86,5 +87,6 @@ pub use output::{DiffStat, RunResult, RunStatus, UsageOut};
 pub use policy::{Caller, DelegationConfig, Permission, Policy, Refusal, RefusalCode};
 pub use profiles::{Library, Profile, ProfileError};
 pub use registry::{Registry, RunLimits, RunRecord};
+pub use teams::{Mode, ResolvedTeam, Role, Team, TeamLibrary, TeamRecord, TeamStatus};
 pub use run::{Harness, HarnessBuilder, RunRequest};
 pub use usage::{AgentsSvcProbe, LimitRow, UsageProbe};

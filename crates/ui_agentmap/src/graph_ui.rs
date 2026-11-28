@@ -19,9 +19,11 @@ use crate::fmt;
 use crate::organize::{
     Dir, LaneRow, Scope, keep_flags, nav_target, node_collapse_id, timeline_lanes,
 };
-use crate::parts::{external_badge, lead_mark, metrics, model_chip, node_status_color, status_dot, status_mark};
+use crate::parts::{
+    external_badge, lead_mark, metrics, model_chip, node_status_color, status_dot, status_mark,
+};
 use crate::toolbar::pill_toggle;
-use crate::tree::{Forest, GraphLayout, MapNode, NodeKey, graph_layout_of};
+use crate::tree::{GraphLayout, MapNode, NodeKey, graph_layout_of};
 use crate::tree_ui::{group_row, node_element_id, node_id_string};
 use crate::view::{AgentMapView, GraphDrag, Shown};
 
@@ -135,7 +137,7 @@ fn node_card(
         .overflow_hidden()
         .text_ellipsis()
         .whitespace_nowrap()
-        .text_size(px(ty.ui_size_md))
+        .text_size(px(ty.ui_size_md * zoom.clamp(0.72, 1.0)))
         .line_height(px(TITLE_H))
         .font_weight(if n.is_root() {
             FontWeight::MEDIUM
@@ -242,7 +244,11 @@ impl AgentMapView {
                 cx.notify();
             }
             "+" | "=" | "-" | "_" => {
-                let factor = if matches!(key, "+" | "=") { 1.2 } else { 1.0 / 1.2 };
+                let factor = if matches!(key, "+" | "=") {
+                    1.2
+                } else {
+                    1.0 / 1.2
+                };
                 self.cam = camera::zoom_at(
                     self.cam,
                     factor,
@@ -328,8 +334,11 @@ impl AgentMapView {
         // Pointer events: drag pans, the wheel zooms around the pointer.
         {
             let (drag, this, focus) = (self.g_drag.clone(), this.clone(), self.graph_focus.clone());
-            let (origin, g_view, g_content) =
-                (self.g_origin.clone(), self.g_view.clone(), self.g_content.clone());
+            let (origin, g_view, g_content) = (
+                self.g_origin.clone(),
+                self.g_view.clone(),
+                self.g_content.clone(),
+            );
             let this_wheel = this.clone();
             surface = surface
                 .on_mouse_down(MouseButton::Left, {
@@ -360,10 +369,9 @@ impl AgentMapView {
                     });
                     cx.stop_propagation();
                 });
-            let this_key = this.clone();
             surface = surface.on_key_down(move |e, _, cx| {
                 let key = e.keystroke.key.clone();
-                if this_key.update(cx, |v, cx| v.graph_key(&key, cx)) {
+                if this.update(cx, |v, cx| v.graph_key(&key, cx)) {
                     cx.stop_propagation();
                 }
             });
@@ -396,10 +404,7 @@ impl AgentMapView {
         surface = surface.child(
             canvas(
                 move |bounds: Bounds<gpui::Pixels>, window, _| {
-                    let size = (
-                        f32::from(bounds.size.width),
-                        f32::from(bounds.size.height),
-                    );
+                    let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                     g_origin.set((f32::from(bounds.origin.x), f32::from(bounds.origin.y)));
                     let before = g_view.get();
                     g_view.set(size);
@@ -444,10 +449,7 @@ impl AgentMapView {
                     // Drag: the window sees the pointer even over a card.
                     let (d, t) = (drag.clone(), this_drag.clone());
                     let content = g_content.get();
-                    let view = (
-                        f32::from(bounds.size.width),
-                        f32::from(bounds.size.height),
-                    );
+                    let view = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                     window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
                         let Some(mut st) = d.get() else { return };
                         if phase != DispatchPhase::Capture {
@@ -478,8 +480,7 @@ impl AgentMapView {
                             cx.notify();
                         });
                     });
-                    let d = drag.clone();
-                    window.on_mouse_event(move |_: &MouseUpEvent, _, _, _| d.set(None));
+                    window.on_mouse_event(move |_: &MouseUpEvent, _, _, _| drag.set(None));
                 },
             )
             .absolute()
@@ -507,7 +508,6 @@ impl AgentMapView {
 
         // Zoom readout, «Ajustar» and the hint.
         let fit_btn = {
-            let this = this.clone();
             pill_toggle("agentmap-fit", &theme, "Ajustar", cam.fit, move |_, cx| {
                 this.update(cx, |v, cx| {
                     v.cam = Cam::default();
@@ -728,12 +728,3 @@ impl AgentMapView {
             .into_any_element()
     }
 }
-
-/// Used by the tests: the graph's content size for a layout.
-#[cfg(test)]
-pub(crate) fn content_size_of(layout: &GraphLayout) -> (f32, f32) {
-    content_size(layout)
-}
-
-#[allow(dead_code)]
-fn _forest_marker(_: &Forest) {}

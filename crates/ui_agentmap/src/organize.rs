@@ -115,13 +115,7 @@ pub fn keep_flags(forest: &Forest, roots: &[usize], q: &Query<'_>) -> Option<Vec
     if !q.is_active() {
         return None;
     }
-    fn mark(
-        forest: &Forest,
-        n: usize,
-        depth: usize,
-        q: &Query<'_>,
-        keep: &mut [bool],
-    ) -> bool {
+    fn mark(forest: &Forest, n: usize, depth: usize, q: &Query<'_>, keep: &mut [bool]) -> bool {
         let node = &forest.nodes[n];
         let mut any = false;
         if depth < MAX_DEPTH {
@@ -144,7 +138,9 @@ fn sort_nodes(forest: &Forest, v: &mut [usize], sort: SortBy, now_ms: i64) {
     let n = |i: usize| &forest.nodes[i];
     match sort {
         SortBy::Start => v.sort_by_key(|i| (n(*i).started_ms.unwrap_or(i64::MAX), *i)),
-        SortBy::Recent => v.sort_by_key(|i| (std::cmp::Reverse(n(*i).started_ms.unwrap_or(i64::MIN)), *i)),
+        SortBy::Recent => {
+            v.sort_by_key(|i| (std::cmp::Reverse(n(*i).started_ms.unwrap_or(i64::MIN)), *i))
+        }
         SortBy::Duration => v.sort_by_key(|i| {
             (
                 std::cmp::Reverse(n(*i).duration_ms(now_ms).unwrap_or(-1)),
@@ -346,10 +342,8 @@ fn group_nodes(
             .2
             .push(*n);
     }
-    let mut groups: Vec<(String, String, u8, Vec<usize>)> = map
-        .into_iter()
-        .map(|(k, (l, o, v))| (k, l, o, v))
-        .collect();
+    let mut groups: Vec<(String, String, u8, Vec<usize>)> =
+        map.into_iter().map(|(k, (l, o, v))| (k, l, o, v)).collect();
     let active = |v: &[usize]| {
         v.iter()
             .filter(|n| forest.nodes[**n].status.is_active())
@@ -482,7 +476,8 @@ pub fn timeline_lanes(
         .filter(|n| bar_of.contains_key(n))
         .collect();
     let mut rows = Vec::new();
-    for (key, label, members) in group_nodes(forest, &with_bar, GroupBy::Agent, prefs.sort, q.now_ms)
+    for (key, label, members) in
+        group_nodes(forest, &with_bar, GroupBy::Agent, prefs.sort, q.now_ms)
     {
         let id = group_collapse_id("lane", &key);
         let collapsed = prefs.is_collapsed(&id);
@@ -570,7 +565,13 @@ mod tests {
     use crate::registry::RunInfo;
     use crate::tree::{ForestInput, build_forest};
 
-    fn thread(id: i64, title: &str, agent: AgentKind, parent: Option<i64>, project: &str) -> ThreadRecord {
+    fn thread(
+        id: i64,
+        title: &str,
+        agent: AgentKind,
+        parent: Option<i64>,
+        project: &str,
+    ) -> ThreadRecord {
         ThreadRecord {
             id: ThreadId(id),
             title: title.into(),
@@ -618,18 +619,55 @@ mod tests {
         let threads = vec![
             thread(1, "Orquestador", AgentKind::ClaudeCode, None, "C:/p1"),
             thread(2, "t2", AgentKind::Codex, Some(1), "C:/p1"),
-            thread(3, "t3", AgentKind::Acp { command: "agy acp".into() }, Some(1), "C:/p1"),
-            thread(4, "t4", AgentKind::Acp { command: "agy acp".into() }, Some(1), "C:/p2"),
+            thread(
+                3,
+                "t3",
+                AgentKind::Acp {
+                    command: "agy acp".into(),
+                },
+                Some(1),
+                "C:/p1",
+            ),
+            thread(
+                4,
+                "t4",
+                AgentKind::Acp {
+                    command: "agy acp".into(),
+                },
+                Some(1),
+                "C:/p2",
+            ),
             thread(5, "t5", AgentKind::Codex, Some(1), "C:/p2"),
             thread(6, "Otro orquestador", AgentKind::ClaudeCode, None, "C:/p3"),
             thread(7, "t7", AgentKind::ClaudeCode, Some(6), "C:/p3"),
         ];
         let runs = vec![
-            run(2, "codex", "done", 10_000, Some(70_000), "Revisa los tests de auth"),
+            run(
+                2,
+                "codex",
+                "done",
+                10_000,
+                Some(70_000),
+                "Revisa los tests de auth",
+            ),
             run(3, "agy", "running", 20_000, None, "Documenta los endpoints"),
             run(4, "agy", "error", 30_000, Some(35_000), "Corrige el lint"),
-            run(5, "codex", "cancelled", 40_000, Some(41_000), "Prueba con Playwright"),
-            run(7, "claude", "done", 50_000, Some(60_000), "Revisa la migración"),
+            run(
+                5,
+                "codex",
+                "cancelled",
+                40_000,
+                Some(41_000),
+                "Prueba con Playwright",
+            ),
+            run(
+                7,
+                "claude",
+                "done",
+                50_000,
+                Some(60_000),
+                "Revisa la migración",
+            ),
         ];
         let titles = HashMap::new();
         let ext = HashMap::new();
@@ -669,7 +707,12 @@ mod tests {
     fn the_tree_lists_the_root_and_its_delegations_in_start_order() {
         let f = forest();
         let prefs = MapPrefs::default();
-        let rows = list_rows(&f, Scope::Root(root_of(&f, 1)), &prefs, &q(StatusFilter::All, ""));
+        let rows = list_rows(
+            &f,
+            Scope::Root(root_of(&f, 1)),
+            &prefs,
+            &q(StatusFilter::All, ""),
+        );
         assert_eq!(
             titles(&f, &rows),
             vec![
@@ -720,13 +763,20 @@ mod tests {
         let root = Scope::Root(root_of(&f, 1));
         let prefs = MapPrefs::default();
         let rows = list_rows(&f, root, &prefs, &q(StatusFilter::Running, ""));
-        assert_eq!(titles(&f, &rows), vec!["Orquestador", "-Documenta los endpoints"]);
+        assert_eq!(
+            titles(&f, &rows),
+            vec!["Orquestador", "-Documenta los endpoints"]
+        );
         let rows = list_rows(&f, root, &prefs, &q(StatusFilter::Failed, ""));
         assert_eq!(titles(&f, &rows), vec!["Orquestador", "-Corrige el lint"]);
         let rows = list_rows(&f, root, &prefs, &q(StatusFilter::Done, ""));
         assert_eq!(
             titles(&f, &rows),
-            vec!["Orquestador", "-Revisa los tests de auth", "-Prueba con Playwright"]
+            vec![
+                "Orquestador",
+                "-Revisa los tests de auth",
+                "-Prueba con Playwright"
+            ]
         );
         // nothing external here: no rows at all (the view shows «Sin resultados»)
         assert!(list_rows(&f, root, &prefs, &q(StatusFilter::External, "")).is_empty());
@@ -744,8 +794,14 @@ mod tests {
             titles(&f, &rows).into_iter().skip(1).collect()
         };
         assert_eq!(hit("lint"), vec!["-Corrige el lint"]);
-        assert_eq!(hit("ANTIGRAVITY"), vec!["-Documenta los endpoints", "-Corrige el lint"]);
-        assert_eq!(hit("p2"), vec!["-Corrige el lint", "-Prueba con Playwright"]);
+        assert_eq!(
+            hit("ANTIGRAVITY"),
+            vec!["-Documenta los endpoints", "-Corrige el lint"]
+        );
+        assert_eq!(
+            hit("p2"),
+            vec!["-Corrige el lint", "-Prueba con Playwright"]
+        );
         assert_eq!(hit("tests auth"), vec!["-Revisa los tests de auth"]);
         assert!(hit("zzz").is_empty());
         // terms combine with AND
@@ -767,7 +823,11 @@ mod tests {
         // the running one stays whatever its age; 2 ended 30 s ago, 4 65 s ago, 5 59 s ago
         assert_eq!(
             titles(&f, &rows),
-            vec!["Orquestador", "-Revisa los tests de auth", "-Documenta los endpoints"]
+            vec![
+                "Orquestador",
+                "-Revisa los tests de auth",
+                "-Documenta los endpoints"
+            ]
         );
     }
 
@@ -784,20 +844,37 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let rows = list_rows(&f, Scope::Root(r), &prefs, &q(StatusFilter::All, "lint"));
-        assert_eq!(titles(&f, &rows).len(), 2, "a search expands what it matches");
+        assert_eq!(
+            titles(&f, &rows).len(),
+            2,
+            "a search expands what it matches"
+        );
     }
 
     #[test]
     fn all_sessions_stack_the_orchestrators() {
         let f = forest();
-        let rows = list_rows(&f, Scope::All, &MapPrefs::default(), &q(StatusFilter::All, ""));
+        let rows = list_rows(
+            &f,
+            Scope::All,
+            &MapPrefs::default(),
+            &q(StatusFilter::All, ""),
+        );
         let t = titles(&f, &rows);
         assert!(t.contains(&"Orquestador".to_string()));
         assert!(t.contains(&"Otro orquestador".to_string()));
         assert_eq!(t.len(), 7);
         // a filter hides the sessions without a match
-        let rows = list_rows(&f, Scope::All, &MapPrefs::default(), &q(StatusFilter::Running, ""));
-        assert_eq!(titles(&f, &rows), vec!["Orquestador", "-Documenta los endpoints"]);
+        let rows = list_rows(
+            &f,
+            Scope::All,
+            &MapPrefs::default(),
+            &q(StatusFilter::Running, ""),
+        );
+        assert_eq!(
+            titles(&f, &rows),
+            vec!["Orquestador", "-Documenta los endpoints"]
+        );
         assert_eq!(scope_totals(&f, Scope::All).runs, 5);
     }
 
@@ -830,7 +907,12 @@ mod tests {
                 .into_iter()
                 .filter(|t| t.starts_with('['))
                 .collect::<Vec<_>>(),
-            vec!["[En marcha:1]", "[Fallidos:1]", "[Terminados:1]", "[Cancelados:1]"]
+            vec![
+                "[En marcha:1]",
+                "[Fallidos:1]",
+                "[Terminados:1]",
+                "[Cancelados:1]"
+            ]
         );
         prefs.group = GroupBy::Project;
         let rows = list_rows(&f, root, &prefs, &all);
@@ -883,7 +965,10 @@ mod tests {
             })
             .collect();
         assert_eq!(lanes.len(), 2);
-        assert_eq!((lanes[0].label.as_str(), lanes[0].running), ("Antigravity", 1));
+        assert_eq!(
+            (lanes[0].label.as_str(), lanes[0].running),
+            ("Antigravity", 1)
+        );
         assert_eq!(rows.len(), 2 + 4);
         // collapsing a lane keeps the axis but drops its bars
         prefs.toggle_collapsed(&group_collapse_id("lane", "agy"));
@@ -896,26 +981,35 @@ mod tests {
     fn keyboard_navigation_moves_between_parent_children_and_siblings() {
         let f = forest();
         let r = root_of(&f, 1);
-        let layout = crate::tree::graph_layout_of(
-            &f,
-            &[r],
-            &|_| false,
-            None,
-            SortBy::Start,
-            100_000,
-        );
+        let layout =
+            crate::tree::graph_layout_of(&f, &[r], &|_| false, None, SortBy::Start, 100_000);
         let key = |id: i64| NodeKey::Thread(ThreadId(id));
         let id_of = |n: usize| f.nodes[n].key.clone();
         // from the root: right goes to the first child (2), down/up do nothing
-        assert_eq!(nav_target(&f, &layout, Some(&key(1)), Dir::Right).map(id_of), Some(key(2)));
+        assert_eq!(
+            nav_target(&f, &layout, Some(&key(1)), Dir::Right).map(id_of),
+            Some(key(2))
+        );
         assert_eq!(nav_target(&f, &layout, Some(&key(1)), Dir::Down), None);
         // siblings in the column
-        assert_eq!(nav_target(&f, &layout, Some(&key(2)), Dir::Down).map(id_of), Some(key(3)));
-        assert_eq!(nav_target(&f, &layout, Some(&key(3)), Dir::Up).map(id_of), Some(key(2)));
+        assert_eq!(
+            nav_target(&f, &layout, Some(&key(2)), Dir::Down).map(id_of),
+            Some(key(3))
+        );
+        assert_eq!(
+            nav_target(&f, &layout, Some(&key(3)), Dir::Up).map(id_of),
+            Some(key(2))
+        );
         assert_eq!(nav_target(&f, &layout, Some(&key(2)), Dir::Up), None);
         // back to the parent
-        assert_eq!(nav_target(&f, &layout, Some(&key(4)), Dir::Left).map(id_of), Some(key(1)));
+        assert_eq!(
+            nav_target(&f, &layout, Some(&key(4)), Dir::Left).map(id_of),
+            Some(key(1))
+        );
         // from nothing: the first node
-        assert_eq!(nav_target(&f, &layout, None, Dir::Down).map(id_of), Some(key(1)));
+        assert_eq!(
+            nav_target(&f, &layout, None, Dir::Down).map(id_of),
+            Some(key(1))
+        );
     }
 }

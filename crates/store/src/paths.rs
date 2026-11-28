@@ -67,6 +67,23 @@ pub fn project_agent_profiles_dir(project_root: &Path) -> PathBuf {
     project_root.join(".selachi").join("agents")
 }
 
+/// Folder with the global agent teams (`*.toml`) of a data dir: `<data dir>/teams` (ola 11). Their
+/// roles live in `<data dir>/teams/roles`. Not created here.
+pub fn teams_dir_in(dir: &Path) -> PathBuf {
+    dir.join("teams")
+}
+
+/// The global agent teams, `<app data>/Selachi/teams` (not created).
+pub fn teams_dir() -> Result<PathBuf> {
+    Ok(teams_dir_in(&app_data_dir_path()?))
+}
+
+/// The teams that travel with a project, `<project>/.selachi/teams` (not created); they override the
+/// global ones by name.
+pub fn project_teams_dir(project_root: &Path) -> PathBuf {
+    project_root.join(".selachi").join("teams")
+}
+
 /// Normalize a filesystem path into a comparison key: forward slashes, no
 /// verbatim (`\\?\`) prefix, no trailing slash (except a bare root), lowercase
 /// (Windows paths are case-insensitive).

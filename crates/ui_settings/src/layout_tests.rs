@@ -124,8 +124,8 @@ fn run_all(cx: &mut TestAppContext, theme: Theme) {
         let (rig, vcx) = rig(cx, theme);
         open_screen(&rig, vcx, screen);
         for width in WIDTHS {
-            let (boxes, texts) = measure(vcx, width);
-            check(&screen, width, &boxes, &texts, &mut bad);
+            let (boxes, texts, settled) = measure(vcx, width);
+            check(&screen, width, &boxes, &texts, settled, &mut bad);
         }
     }
     bad.sort();

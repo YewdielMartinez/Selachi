@@ -7,6 +7,7 @@
 //!                      [--json] "<prompt>"   ("-" = stdin)
 //! selachi-agent run    --profile <name> [--agent A] [options] "<prompt>"
 //! selachi-agent profiles list|show|dry-run|init|import-claude ...   (see [`crate::profiles::cli`])
+//! selachi-agent team list|show|dry-run|run|init|status|result|cancel ...   (see [`crate::teams::cli`])
 //! selachi-agent status <run_id> [--json]
 //! selachi-agent result <run_id> [--json]
 //! selachi-agent cancel <run_id> [--json]
@@ -29,6 +30,7 @@ use crate::control::CancelOutcome;
 use crate::output::RunStatus;
 use crate::policy::Permission;
 use crate::profiles::cli::{self as profiles_cli, ProfilesCmd};
+use crate::teams::cli::{self as teams_cli, TeamCmd};
 use crate::run::{Harness, RunRequest};
 
 pub const USAGE: &str = "\
@@ -43,6 +45,12 @@ USAGE
   selachi-agent profiles dry-run <name> \"<prompt>\" [run options]   (prints the exact final prompt and the effective limits; runs nothing)
   selachi-agent profiles init    [--project] [--only <name>] [--force] [--dry-run]   (writes the starter profiles)
   selachi-agent profiles import-claude [--project] [--from <dir>] [--force] [--dry-run] [--yes]   (Claude Code subagents -> profiles)
+  selachi-agent team list    [--cwd <dir>] [--json]
+  selachi-agent team show    <team> [--cwd <dir>] [--json]
+  selachi-agent team dry-run <team> \"<task>\" [--files a,b] [--all]   (each role's exact prompt and limits; runs nothing)
+  selachi-agent team run     <team> \"<task>\" [--files a,b] [--all] [--budget-tokens <n>] [--json]   (the task goes to each role of the team)
+  selachi-agent team init    [--project] [--only <name>] [--force] [--dry-run]   (writes starter roles and teams)
+  selachi-agent team status|result|cancel <team_run_id> [--json]
   selachi-agent status <run_id> [--json]
   selachi-agent result <run_id> [--json]
   selachi-agent cancel <run_id> [--json]
@@ -96,6 +104,7 @@ pub enum Command {
     },
     Run(RunArgs),
     Profiles(ProfilesCmd),
+    Team(TeamCmd),
     Status {
         id: String,
         json: bool,
@@ -144,6 +153,8 @@ pub struct RunArgs {
     pub budget_tokens: Option<u64>,
     /// `--approvals`: can only lower the configured mode.
     pub approvals: Option<ApprovalMode>,
+    /// `--allow-command <glob>` (repeatable): shell commands approved on their own with `--approvals allowlist`.
+    pub allowed_commands: Vec<String>,
     pub json: bool,
     /// Hidden: print `SELACHI_RUN_ID=<id>` on stderr as soon as the run exists (used by `mcp`).
     pub announce_run_id: bool,
@@ -198,6 +209,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "--agent",
         "--from",
         "--only",
+        "--allow-command",
+        "--files",
+
     ];
     let mut only_positional = false;
     while let Some(a) = it.next() {
@@ -253,12 +267,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--announce-run-id",
             "--profile",
             "--agent",
+            "--allow-command",
         ],
         "status" | "result" | "cancel" => &["--json"],
         "diff" => &["--stat"],
         "apply" => &["--dry-run", "--yes", "--json"],
         "mcp" => &[],
         "profiles" => &[], // validated per action by `profiles::cli::parse`
+        "team" => &[],     // validated per action by `teams::cli::parse`
         other => {
             return Err(format!(
                 "unknown command `{other}`; see `selachi-agent --help`"
@@ -267,6 +283,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     };
     if sub == "profiles" {
         return profiles_cli::parse(positional, &flags).map(Command::Profiles);
+    }
+    if sub == "team" {
+        return teams_cli::parse(positional, &flags).map(Command::Team);
     }
     if let Some((bad, _)) = flags.iter().find(|(f, _)| !allowed.contains(&f.as_str())) {
         return Err(format!("`{sub}` does not take {bad}"));
@@ -393,6 +412,11 @@ pub(crate) fn build_run_args(
                     .ok_or_else(|| format!("unknown --approvals `{v}` (ask, allowlist, auto)"))
             })
             .transpose()?,
+        allowed_commands: flags
+            .iter()
+            .filter(|(f, _)| f == "--allow-command")
+            .filter_map(|(_, v)| v.clone())
+            .collect(),
         json: has("--json"),
         announce_run_id: has("--announce-run-id"),
     })
@@ -477,6 +501,7 @@ fn execute(cmd: Command) -> Result<i32, String> {
         }
         Command::Mcp => Ok(crate::mcp::run_stdio()),
         Command::Profiles(p) => profiles_cli::execute(p),
+        Command::Team(t) => teams_cli::execute(t),
         Command::Run(a) => {
             let h = run_harness(a.announce_run_id)?;
             warn_config(&h);
@@ -504,6 +529,7 @@ fn execute(cmd: Command) -> Result<i32, String> {
             req.timeout = a.timeout;
             req.budget_tokens = a.budget_tokens;
             req.approvals = a.approvals;
+            req.allowed_commands = a.allowed_commands;
             let result = h.run(req);
             // not println!: when the caller (the MCP server) is gone the run is already saved, and a
             // closed pipe must not turn into a panic

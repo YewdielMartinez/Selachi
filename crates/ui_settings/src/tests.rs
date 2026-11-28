@@ -628,7 +628,8 @@ mod ui {
             "the field is flagged"
         );
         assert!(
-            w.view.read_with(vcx, |v, _| v.errors.contains_key("scrollback")),
+            w.view
+                .read_with(vcx, |v, _| v.errors.contains_key("scrollback")),
             "its row prints the message (the field only paints the border)"
         );
         // A valid value waits for the field to lose focus.

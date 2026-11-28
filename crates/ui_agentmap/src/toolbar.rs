@@ -2,8 +2,8 @@
 //! status chips with their counts and the organization panel (grouping, order, hide old).
 
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 use panel_api::PanelZone;
 use theme::{Radius, Theme};
@@ -12,9 +12,7 @@ use ui_kit::{Button, Icon, IconButton, SegmentedControl, icon};
 use crate::events::AgentMapEvent;
 use crate::fmt;
 use crate::organize::{filter_counts, scope_totals};
-use crate::prefs::{
-    GroupBy, HIDE_OLDER_CHOICES, SortBy, StatusFilter, hide_older_label,
-};
+use crate::prefs::{GroupBy, HIDE_OLDER_CHOICES, SortBy, StatusFilter, hide_older_label};
 use crate::view::{AgentMapView, MAP_ICON, MapMode, Shown};
 
 /// A small pill that toggles (status filters, «Todas las sesiones», fold all).
@@ -121,12 +119,16 @@ impl AgentMapView {
         };
         let place_btn: AnyElement = {
             let this = this.clone();
-            let ev = place_ev.clone();
+            let ev = place_ev;
             if narrow {
                 IconButton::new(
                     "agentmap-place",
                     &t,
-                    if in_tab { Icon::Restore } else { Icon::Maximize },
+                    if in_tab {
+                        Icon::Restore
+                    } else {
+                        Icon::Maximize
+                    },
                 )
                 .tooltip(place_label)
                 .on_click(move |_, _, cx| {
@@ -136,7 +138,11 @@ impl AgentMapView {
                 .into_any_element()
             } else {
                 Button::ghost("agentmap-place", &t, place_label)
-                    .icon(if in_tab { Icon::Restore } else { Icon::Maximize })
+                    .icon(if in_tab {
+                        Icon::Restore
+                    } else {
+                        Icon::Maximize
+                    })
                     .on_click(move |_, _, cx| {
                         let ev = ev.clone();
                         this.update(cx, |v, cx| v.emit_action(ev, cx));
@@ -228,13 +234,16 @@ impl AgentMapView {
                 prefs.filter == f,
                 move |_, cx| {
                     this.update(cx, |v, cx| {
-                        v.model.update(cx, |m, cx| m.update_prefs(|p| p.filter = f, cx))
+                        v.model
+                            .update(cx, |m, cx| m.update_prefs(|p| p.filter = f, cx))
                     })
                 },
             ));
         }
 
-        let panel = self.options_open.then(|| self.options_panel(shown, narrow, cx));
+        let panel = self
+            .options_open
+            .then(|| self.options_panel(shown, narrow, cx));
 
         div()
             .flex_none()
@@ -271,31 +280,36 @@ impl AgentMapView {
     }
 
     /// Grouping, order, hide old, all sessions and fold all.
-    fn options_panel(&mut self, shown: &Shown, _narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn options_panel(
+        &mut self,
+        shown: &Shown,
+        _narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme;
         let c = t.colors;
         let prefs = &shown.prefs;
         let this = cx.entity();
         let seg = |id: &'static str, labels: Vec<&'static str>, sel: usize| {
-            SegmentedControl::new(
-                id,
-                &t,
-                labels.into_iter().map(SharedString::from),
-            )
-            .selected(sel)
-            .track(c.surface_3)
+            SegmentedControl::new(id, &t, labels.into_iter().map(SharedString::from))
+                .selected(sel)
+                .track(c.surface_3)
         };
         let group = {
             let this = this.clone();
             seg(
                 "agentmap-group",
                 GroupBy::ALL.iter().map(|g| g.label()).collect(),
-                GroupBy::ALL.iter().position(|g| *g == prefs.group).unwrap_or(0),
+                GroupBy::ALL
+                    .iter()
+                    .position(|g| *g == prefs.group)
+                    .unwrap_or(0),
             )
             .on_change(move |ix, _, cx| {
                 let g = GroupBy::ALL.get(ix).copied().unwrap_or_default();
                 this.update(cx, |v, cx| {
-                    v.model.update(cx, |m, cx| m.update_prefs(|p| p.group = g, cx))
+                    v.model
+                        .update(cx, |m, cx| m.update_prefs(|p| p.group = g, cx))
                 });
             })
         };
@@ -304,12 +318,16 @@ impl AgentMapView {
             seg(
                 "agentmap-sort",
                 SortBy::ALL.iter().map(|s| s.label()).collect(),
-                SortBy::ALL.iter().position(|s| *s == prefs.sort).unwrap_or(0),
+                SortBy::ALL
+                    .iter()
+                    .position(|s| *s == prefs.sort)
+                    .unwrap_or(0),
             )
             .on_change(move |ix, _, cx| {
                 let s = SortBy::ALL.get(ix).copied().unwrap_or_default();
                 this.update(cx, |v, cx| {
-                    v.model.update(cx, |m, cx| m.update_prefs(|p| p.sort = s, cx))
+                    v.model
+                        .update(cx, |m, cx| m.update_prefs(|p| p.sort = s, cx))
                 });
             })
         };
@@ -317,7 +335,10 @@ impl AgentMapView {
             let this = this.clone();
             seg(
                 "agentmap-hide",
-                HIDE_OLDER_CHOICES.iter().map(|m| hide_older_label(*m)).collect(),
+                HIDE_OLDER_CHOICES
+                    .iter()
+                    .map(|m| hide_older_label(*m))
+                    .collect(),
                 HIDE_OLDER_CHOICES
                     .iter()
                     .position(|m| *m == shown.session.hide_older_min)
@@ -392,7 +413,3 @@ impl AgentMapView {
             .into_any_element()
     }
 }
-
-/// `Entity` helper so the compiler sees the types used in closures above.
-#[allow(dead_code)]
-fn _assert_types(_: Entity<AgentMapView>) {}

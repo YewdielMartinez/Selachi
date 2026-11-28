@@ -27,8 +27,8 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod activity;
-mod camera;
 mod activity_ui;
+mod camera;
 mod events;
 mod events_log;
 mod fmt;
@@ -67,16 +67,20 @@ pub use organize::{
     timeline_lanes,
 };
 pub use prefs::{
-    GroupBy, HIDE_OLDER_CHOICES, MAX_COLLAPSED, MapPrefs, MapSession, Placement as MapPlacement, SortBy,
-    StatusFilter, hide_older_label,
+    GroupBy, HIDE_OLDER_CHOICES, MAX_COLLAPSED, MapPrefs, MapSession, Placement as MapPlacement,
+    SortBy, StatusFilter, hide_older_label,
 };
-pub use title::{MAX_TITLE_CHARS, TitleInput, external_title, meaningful_sentence, strip_agent_prefix, task_title};
 pub use registry::{ApprovalEntry, DiffStatInfo, ResultInfo, RunInfo, RunStatus, read_runs};
 pub use source::{ChatStoreSource, SessionSource};
+pub use title::{
+    MAX_TITLE_CHARS, TitleInput, external_title, meaningful_sentence, strip_agent_prefix,
+    task_title,
+};
 pub use tree::{
     Bar, ExternalProc, Forest, ForestInput, GraphLayout, MAX_EXTERNAL_PER_SESSION, MapNode,
     NodeKey, NodeKind, NodeStatus, Placed, Row, Timeline, Totals, agent_display, agent_id,
-    build_forest, derive_status, graph_layout, graph_layout_of, timeline, timeline_of, visible_rows,
+    build_forest, derive_status, graph_layout, graph_layout_of, timeline, timeline_of,
+    visible_rows,
 };
 pub use view::{
     AgentMapPanelProvider, AgentMapView, INSPECTOR_WIDTH, MAP_ICON, MapMode, PANEL_ID, SPLIT_FROM,

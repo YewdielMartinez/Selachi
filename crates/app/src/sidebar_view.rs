@@ -289,16 +289,6 @@ impl SidebarView {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub fn kids_folded(&self, id: TabId) -> bool {
-        self.kids_folded.contains(&id)
-    }
-
-    #[cfg(test)]
-    pub fn kids_all(&self, id: TabId) -> bool {
-        self.kids_all.contains(&id)
-    }
-
     /// The pointer entered / left a space header (keyed by the space's path).
     pub fn set_space_hover(&mut self, key: &PathBuf, hovered: bool, cx: &mut Context<Self>) {
         let next = if hovered {

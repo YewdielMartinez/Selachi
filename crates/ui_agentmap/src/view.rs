@@ -12,9 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, AnyView, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, ParentElement, Render, ScrollHandle, SharedString, Styled, Subscription, Window,
-    div, prelude::*, px,
+    AnyElement, AnyView, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    ParentElement, Render, ScrollHandle, SharedString, Styled, Subscription, Window, div,
+    prelude::*, px,
 };
 use panel_api::{PanelCtx, PanelId, PanelProvider, PanelZone};
 use theme::{Radius, Theme};
@@ -28,7 +28,7 @@ use crate::camera::Cam;
 use crate::events::AgentMapEvent;
 use crate::model::{AgentMapModel, InspectorTab};
 use crate::organize::{ListRow, Query, Scope, group_collapse_id, list_rows, node_collapse_id};
-use crate::prefs::{MapPrefs, MapSession, Placement as MapPlacement};
+use crate::prefs::{MapPrefs, MapSession};
 use crate::tree::{Forest, NodeKey};
 
 /// Id of the provider (what `layout.right_panel` stores).
@@ -41,8 +41,8 @@ pub const MAP_ICON: Icon = Icon::Map;
 pub const SPLIT_FROM: f32 = 760.0;
 /// Width of the inspector column in the split layout.
 pub const INSPECTOR_WIDTH: f32 = 340.0;
-/// Below this the tree rows use two lines.
-pub const COMPACT_BELOW: f32 = 340.0;
+/// Below this the tree rows use two lines (the model chip and the metrics need about 560 px next to a title).
+pub const COMPACT_BELOW: f32 = 560.0;
 /// Below this the tree drops the files count and the worktree pill.
 pub const LITE_BELOW: f32 = 880.0;
 
@@ -281,13 +281,8 @@ impl AgentMapView {
             return;
         }
         self.attached = active;
-        self.model.update(cx, |m, cx| {
-            if active {
-                m.attach(cx)
-            } else {
-                m.detach(cx)
-            }
-        });
+        self.model
+            .update(cx, |m, cx| if active { m.attach(cx) } else { m.detach(cx) });
         cx.notify();
     }
 
@@ -302,7 +297,8 @@ impl AgentMapView {
     pub fn set_mode(&mut self, mode: MapMode, cx: &mut Context<Self>) {
         if self.model.read(cx).prefs().mode != mode {
             self.cam = Cam::default();
-            self.model.update(cx, |m, cx| m.update_prefs(|p| p.mode = mode, cx));
+            self.model
+                .update(cx, |m, cx| m.update_prefs(|p| p.mode = mode, cx));
         }
     }
 
@@ -348,8 +344,14 @@ impl AgentMapView {
     /// Collapses or expands a node or a group by its id (remembered).
     pub(crate) fn toggle_collapse_id(&mut self, id: &str, cx: &mut Context<Self>) {
         let id = id.to_string();
-        self.model
-            .update(cx, |m, cx| m.update_prefs(|p| drop(p.toggle_collapsed(&id)), cx));
+        self.model.update(cx, |m, cx| {
+            m.update_prefs(
+                |p| {
+                    p.toggle_collapsed(&id);
+                },
+                cx,
+            )
+        });
     }
 
     /// «Plegar todo» / «Desplegar todo» over what the list shows now.
@@ -499,9 +501,8 @@ impl AgentMapView {
                     .body("Ninguna delegación coincide con la búsqueda o los filtros."),
             )
             .child(
-                ui_kit::Button::tonal("agentmap-clear", &t, "Quitar filtros").on_click(
-                    move |_, _, cx| this.update(cx, |v, cx| v.clear_filters(cx)),
-                ),
+                ui_kit::Button::tonal("agentmap-clear", &t, "Quitar filtros")
+                    .on_click(move |_, _, cx| this.update(cx, |v, cx| v.clear_filters(cx))),
             )
             .into_any_element()
     }
@@ -522,7 +523,12 @@ impl AgentMapView {
     }
 
     /// Keys of the tree: up / down move the selection, left / right fold, Home / End jump.
-    pub(crate) fn tree_key(&mut self, key: &str, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn tree_key(
+        &mut self,
+        key: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let shown = self.shown(cx);
         let rows = shown.rows();
         let nodes: Vec<(usize, &crate::tree::Row)> = rows
@@ -537,9 +543,11 @@ impl AgentMapView {
             return false;
         }
         let selected = self.model.read(cx).selected().cloned();
-        let cur = selected
-            .as_ref()
-            .and_then(|k| nodes.iter().position(|(_, n)| &shown.forest.nodes[n.node].key == k));
+        let cur = selected.as_ref().and_then(|k| {
+            nodes
+                .iter()
+                .position(|(_, n)| &shown.forest.nodes[n.node].key == k)
+        });
         let go = |this: &mut Self, at: usize, cx: &mut Context<Self>| {
             let (row_ix, n) = nodes[at];
             this.tree_scroll
@@ -690,12 +698,6 @@ impl Render for AgentMapView {
 // ---------------------------------------------------------------------------------------------
 // Panel provider
 // ---------------------------------------------------------------------------------------------
-
-/// Where a map view lives, as the placement preference says it (re-exported for the host).
-pub fn placement_of(prefs: &MapPrefs) -> MapPlacement {
-    prefs.placement
-}
-
 
 /// `PanelProvider` of the map (id `agentmap`, zones Main and Right).
 pub struct AgentMapPanelProvider {

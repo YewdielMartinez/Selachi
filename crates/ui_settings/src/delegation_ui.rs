@@ -451,7 +451,7 @@ impl SettingsView {
         let add = self.input(
             cx,
             EXTRA_AGENT_FIELD,
-            "Añadir ejecutable, p. ej. aider (Enter)",
+            "Añadir ejecutable (Enter)",
             260.0,
             true,
         );

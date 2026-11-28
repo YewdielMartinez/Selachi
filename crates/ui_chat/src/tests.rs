@@ -665,6 +665,7 @@ fn a_parent_chat_lists_its_delegations_and_sums_their_cost(cx: &mut TestAppConte
                 cost_usd: 0.42,
                 tokens: 12_000,
                 summary: "Añadí tres pruebas.".into(),
+                task: None,
             }],
             cx,
         );

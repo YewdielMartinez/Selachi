@@ -155,6 +155,81 @@ fn seed(store: &ChatStore, root: PathBuf) -> Option<(ThreadId, ThreadId, ThreadI
     Some((parent.id, codex.id, gemini.id))
 }
 
+/// `agentmap-many`: eight more `agy` runs under the parent, as the harness records them (raw first
+/// prompt line as the thread title), so the sidebar chip, its fold after five and the map's
+/// organization have something to organize.
+fn seed_many(store: &ChatStore, root: PathBuf, parent: ThreadId) {
+    let Some(dir) = data_dir() else { return };
+    let reg = Registry::new(&dir);
+    let now = chat_core::now_ms();
+    let tasks = [
+        "Audita el manejo de errores del cliente HTTP",
+        "Revisa la cobertura de tests del módulo de sesiones",
+        "Busca usos de unwrap en crates de servicios",
+        "Documenta la API pública de store",
+        "Compara el esquema de la base con las migraciones",
+        "Lista los TODO del repositorio",
+        "Revisa la accesibilidad del panel de ajustes",
+        "Prueba el flujo de actualización",
+    ];
+    for (i, task) in tasks.iter().enumerate() {
+        let mut s = ThreadSpec::new(root.clone(), AgentKind::Acp { command: "agy acp".into() });
+        s.title = Some("agy: tarea de ejemplo".to_string());
+        s.link = Some(ThreadLink {
+            parent_thread_id: Some(parent),
+            parent_tab: None,
+            depth: 1,
+            delegated_by: Some("mcp".to_string()),
+        });
+        let Ok(t) = store.create_thread(s) else { continue };
+        let running = i >= 6;
+        let status = if running {
+            RunStatus::Running
+        } else if i == 2 {
+            RunStatus::Error
+        } else {
+            RunStatus::Done
+        };
+        let mut result = RunResult::empty(status);
+        result.usage = UsageOut::new(8_000 + 2_000 * i as u64, 500, 0, 40_000);
+        let started = now - (20 - 2 * i as i64) * 60_000;
+        let rec = RunRecord {
+            run_id: t.id.0.to_string(),
+            thread_id: t.id.0,
+            agent: "agy".into(),
+            model: Some("gemini-3-pro".into()),
+            permission: "read-only".into(),
+            cwd: root.clone(),
+            project_root: root.clone(),
+            worktree_path: None,
+            checkpoint_id: None,
+            prompt: format!("Repo: Terminal
+HARD RULES
+- Solo lectura
+
+{task}. Cita archivo y línea."),
+            parent_thread_id: Some(parent.0),
+            depth: 1,
+            started_ms: started,
+            finished_ms: (!running).then(|| started + 90_000),
+            status,
+            runner_pid: std::process::id(),
+            runner_start_ms: None,
+            deadline_ms: now + 900_000,
+            result: (!running).then_some(result),
+            applied_ms: None,
+            profile: None,
+            final_prompt: None,
+            limits: None,
+            launcher: Some("mcp".into()),
+            effort: Some("medium".into()),
+            output_format: None,
+            context_files: Vec::new(),
+        };
+        let _ = reg.save(&rec);
+    }
+}
+
 /// The events log (`<run id>.events.jsonl`, the harness' own format) of the demo's running run: what
 /// the map's Actividad tab shows (messages, commands with their state, an edit, an approval).
 fn write_demo_events(reg: &Registry, run: ThreadId, now: i64) {
@@ -216,8 +291,14 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> bool {
         match name {
-            "delegation" | "approval" | "agentmap" => {
-                self.demo_delegation(name == "approval", name == "agentmap", window, cx);
+            "delegation" | "approval" | "agentmap" | "agentmap-many" => {
+                self.demo_delegation(
+                    name == "approval",
+                    name.starts_with("agentmap"),
+                    name == "agentmap-many",
+                    window,
+                    cx,
+                );
                 true
             }
             "copy" => {
@@ -361,6 +442,7 @@ impl AppShell {
         &mut self,
         with_cards: bool,
         with_map: bool,
+        many: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -393,7 +475,13 @@ impl AppShell {
             let root = std::env::current_dir().unwrap_or_default();
             let ids = cx
                 .background_executor()
-                .spawn(async move { seed(&store, root) })
+                .spawn(async move {
+                    let ids = seed(&store, root.clone());
+                    if many && let Some((parent, ..)) = &ids {
+                        seed_many(&store, root, *parent);
+                    }
+                    ids
+                })
                 .await;
             let Some((parent, codex, gemini)) = ids else {
                 return;

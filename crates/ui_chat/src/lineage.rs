@@ -39,6 +39,8 @@ pub struct DelegationRun {
     pub tokens: u64,
     /// Final answer of the agent, already redacted and capped by the harness.
     pub summary: String,
+    /// Short task title derived from the prompt or the profile (`None`: the thread title is used).
+    pub task: Option<String>,
 }
 
 impl DelegationRun {
@@ -83,12 +85,18 @@ pub fn files_label(n: usize) -> String {
     }
 }
 
+/// The short title of a delegated child: its task when the host derived one, else its thread title.
+pub fn task_title_of(child: &ThreadRecord, run: Option<&DelegationRun>) -> String {
+    run.and_then(|r| r.task.clone())
+        .unwrap_or_else(|| child.display_title().to_string())
+}
+
 /// The text of the parent's row: `Delegó en Codex · revisa tests de auth · 2 min · 3 archivos`.
 /// Without a run record only the agent and the title are known.
 pub fn delegation_line(child: &ThreadRecord, run: Option<&DelegationRun>, now_ms: i64) -> String {
     let mut parts = vec![
         format!("Delegó en {}", chat_core::agent_label(&child.agent)),
-        child.display_title().to_string(),
+        task_title_of(child, run),
     ];
     if let Some(run) = run {
         parts.push(format_duration_ms(run.duration_ms(now_ms)));
@@ -327,6 +335,7 @@ mod tests {
             cost_usd: usd,
             tokens: 1000,
             summary: String::new(),
+            task: None,
         }
     }
 
@@ -406,6 +415,20 @@ mod tests {
     }
 
     #[test]
+    fn the_task_replaces_the_raw_thread_title_in_the_row() {
+        let mut child = rec(2, Some(1), 0);
+        child.title = "agy: Repo: C:/Users/vent".into();
+        let mut r = run(2, RunState::Done, 0, 0, Some(60_000), 0.0);
+        assert_eq!(task_title_of(&child, Some(&r)), "agy: Repo: C:/Users/vent");
+        r.task = Some("Revisa los tests de auth".into());
+        assert_eq!(task_title_of(&child, Some(&r)), "Revisa los tests de auth");
+        assert!(
+            delegation_line(&child, Some(&r), 0)
+                .starts_with("Delegó en Codex · Revisa los tests de auth")
+        );
+    }
+
+    #[test]
     fn the_chip_counts_subagents_and_the_running_ones() {
         assert_eq!(subagents_summary(1, 0), "1 subagente");
         assert_eq!(subagents_summary(3, 1), "3 subagentes · 1 en marcha");
@@ -423,7 +446,10 @@ mod tests {
         assert_eq!(got, vec![1, 4, 5, 6, 7, 8]);
         assert_eq!(visible_rows(&depths, &running, true).len(), 9);
         // up to five groups nothing is hidden
-        assert_eq!(visible_rows(&[0, 0, 1, 0], &[false; 4], false), vec![0, 1, 2, 3]);
+        assert_eq!(
+            visible_rows(&[0, 0, 1, 0], &[false; 4], false),
+            vec![0, 1, 2, 3]
+        );
         assert!(visible_rows(&[], &[], false).is_empty());
     }
 

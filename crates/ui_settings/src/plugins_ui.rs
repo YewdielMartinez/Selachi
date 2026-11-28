@@ -221,6 +221,7 @@ impl SettingsView {
                             .text_size(px(ty.ui_size_md))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(c.text)
+                            .whitespace_nowrap()
                             .child(SharedString::from(r.name.clone())),
                     )
                     .children(version)
@@ -229,6 +230,7 @@ impl SettingsView {
                             div()
                                 .text_size(px(ty.ui_size_xs))
                                 .text_color(c.outline)
+                                .whitespace_nowrap()
                                 .child(SharedString::from(exts)),
                         )
                     }),

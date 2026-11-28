@@ -441,7 +441,11 @@ impl RenderOnce for KidsLine {
             })
             .children(self.open.map(|open| {
                 icon(
-                    if open { Icon::ChevronDown } else { Icon::ChevronRight },
+                    if open {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
                     12.0,
                     c.muted,
                 )
@@ -450,7 +454,7 @@ impl RenderOnce for KidsLine {
                 div()
                     .text_size(px(ty.ui_size_xs))
                     .text_color(if self.running { c.accent } else { c.muted })
-                    .child(self.label.clone()),
+                    .child(self.label),
             );
         ui_kit::focus::wire(el, Some(handle), &id, Radius::PILL, c.accent)
     }
@@ -1268,7 +1272,11 @@ mod tests {
     #[test]
     fn subagents_nest_under_their_parent_behind_a_counting_chip() {
         assert_eq!(kids_plan(&[], false, false), None);
-        let rows = vec![kid(1, 0, false, true), kid(2, 0, true, false), kid(3, 1, false, true)];
+        let rows = vec![
+            kid(1, 0, false, true),
+            kid(2, 0, true, false),
+            kid(3, 1, false, true),
+        ];
         let plan = kids_plan(&rows, false, false).unwrap();
         assert_eq!(plan.summary, "3 subagentes · 1 en marcha");
         assert_eq!(plan.rows, vec![0, 1, 2]);

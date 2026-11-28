@@ -328,7 +328,9 @@ mod tests {
     #[test]
     fn garbage_and_unknown_values_fall_back_to_the_defaults() {
         assert_eq!(MapPrefs::from_json("no es json"), MapPrefs::default());
-        let p = MapPrefs::from_json(r#"{"mode":"hologram","group":"x","collapsed":[1,"a"],"filter":3}"#);
+        let p = MapPrefs::from_json(
+            r#"{"mode":"hologram","group":"x","collapsed":[1,"a"],"filter":3}"#,
+        );
         assert_eq!(p.mode, MapMode::Tree);
         assert_eq!(p.group, GroupBy::Parent);
         assert_eq!(p.filter, StatusFilter::All);

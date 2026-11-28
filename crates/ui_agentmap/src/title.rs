@@ -147,10 +147,7 @@ fn strip_markup(line: &str) -> String {
         let digits = s.chars().take_while(char::is_ascii_digit).count();
         if digits > 0 && digits <= 2 {
             let rest = &s[digits..];
-            if let Some(r) = rest
-                .strip_prefix(". ")
-                .or_else(|| rest.strip_prefix(") "))
-            {
+            if let Some(r) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
                 s = r;
             }
         }
@@ -218,8 +215,15 @@ fn looks_like_path(l: &str) -> bool {
         return false;
     }
     let b = l.as_bytes();
-    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
-    drive || l.starts_with('/') || l.starts_with(".\\") || l.starts_with("./") || l.starts_with("~/")
+    let drive = b.len() > 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/');
+    drive
+        || l.starts_with('/')
+        || l.starts_with(".\\")
+        || l.starts_with("./")
+        || l.starts_with("~/")
 }
 
 /// `Tarea: x` -> `x`; a bare `Tarea:` header -> empty (skip it).
@@ -348,7 +352,10 @@ mod tests {
     #[test]
     fn repo_hard_rules_and_profile_boilerplate_are_skipped() {
         let prompt = "Repo: C:\\Users\\venta\\Desktop\\Terminal\nHARD RULES\n- No edites nada\n- Solo lectura\n\nAudita el manejo del parámetro state en el callback OAuth. Cita archivo y línea.";
-        assert_eq!(t(prompt), "Audita el manejo del parámetro state en el callback OAuth");
+        assert_eq!(
+            t(prompt),
+            "Audita el manejo del parámetro state en el callback OAuth"
+        );
 
         let prompt = "=== SELACHI PROFILE: Revisor ===\nSolo lectura. Cita archivo y línea.\n=== END SELACHI PROFILE ===\n\n=== TASK ===\nEscribe la migración de sesiones";
         assert_eq!(t(prompt), "Escribe la migración de sesiones");
@@ -356,15 +363,26 @@ mod tests {
 
     #[test]
     fn task_labels_fences_paths_and_markdown_are_cleaned() {
-        assert_eq!(t("Tarea: documenta los endpoints"), "Documenta los endpoints");
+        assert_eq!(
+            t("Tarea: documenta los endpoints"),
+            "Documenta los endpoints"
+        );
         assert_eq!(t("TAREA:\nrevisa los logs"), "Revisa los logs");
-        assert_eq!(t("```\nsecreto\n```\n# **Corrige** el lint"), "Corrige el lint");
-        assert_eq!(t("C:\\Users\\x\\repo\n1. Lista los TODO del repo"), "Lista los TODO del repo");
+        assert_eq!(
+            t("```\nsecreto\n```\n# **Corrige** el lint"),
+            "Corrige el lint"
+        );
+        assert_eq!(
+            t("C:\\Users\\x\\repo\n1. Lista los TODO del repo"),
+            "Lista los TODO del repo"
+        );
     }
 
     #[test]
     fn long_titles_are_clipped_at_a_word() {
-        let long = t("Investiga por qué el proceso de sincronización de sesiones falla de forma intermitente cuando hay muchos agentes");
+        let long = t(
+            "Investiga por qué el proceso de sincronización de sesiones falla de forma intermitente cuando hay muchos agentes",
+        );
         assert!(long.chars().count() <= MAX_TITLE_CHARS, "{long}");
         assert!(long.ends_with('…'));
     }

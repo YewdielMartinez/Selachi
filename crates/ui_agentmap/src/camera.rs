@@ -60,9 +60,18 @@ pub fn clamp_pan(mut cam: Cam, content: (f32, f32), view: (f32, f32)) -> Cam {
 }
 
 /// Zooms by `factor` keeping the content point under `anchor` (viewport coordinates) in place.
-pub fn zoom_at(cam: Cam, factor: f32, anchor: (f32, f32), content: (f32, f32), view: (f32, f32)) -> Cam {
+pub fn zoom_at(
+    cam: Cam,
+    factor: f32,
+    anchor: (f32, f32),
+    content: (f32, f32),
+    view: (f32, f32),
+) -> Cam {
     let zoom = (cam.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-    let at = ((anchor.0 - cam.pan.0) / cam.zoom, (anchor.1 - cam.pan.1) / cam.zoom);
+    let at = (
+        (anchor.0 - cam.pan.0) / cam.zoom,
+        (anchor.1 - cam.pan.1) / cam.zoom,
+    );
     clamp_pan(
         Cam {
             zoom,
@@ -151,9 +160,15 @@ mod tests {
             fit: true,
         };
         let anchor = (150.0, 120.0);
-        let before = ((anchor.0 - c0.pan.0) / c0.zoom, (anchor.1 - c0.pan.1) / c0.zoom);
+        let before = (
+            (anchor.0 - c0.pan.0) / c0.zoom,
+            (anchor.1 - c0.pan.1) / c0.zoom,
+        );
         let c1 = zoom_at(c0, 1.5, anchor, content, VIEW);
-        let after = ((anchor.0 - c1.pan.0) / c1.zoom, (anchor.1 - c1.pan.1) / c1.zoom);
+        let after = (
+            (anchor.0 - c1.pan.0) / c1.zoom,
+            (anchor.1 - c1.pan.1) / c1.zoom,
+        );
         assert!((before.0 - after.0).abs() < 1e-3 && (before.1 - after.1).abs() < 1e-3);
         assert!(!c1.fit, "a manual zoom stops the auto-fit");
         assert!((c1.zoom - 1.5).abs() < 1e-6);
@@ -189,7 +204,11 @@ mod tests {
         assert_eq!(reveal(c, (50.0, 50.0, 100.0, 40.0), content, VIEW), c);
         // far to the right and down: pan so it ends inside with a margin
         let r = reveal(c, (900.0, 700.0, 100.0, 40.0), content, VIEW);
-        assert!(r.pan.0 + 900.0 >= 0.0 && r.pan.0 + 1000.0 <= VIEW.0, "{:?}", r.pan);
+        assert!(
+            r.pan.0 + 900.0 >= 0.0 && r.pan.0 + 1000.0 <= VIEW.0,
+            "{:?}",
+            r.pan
+        );
         assert!(r.pan.1 + 740.0 <= VIEW.1);
     }
 

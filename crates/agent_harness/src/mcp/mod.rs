@@ -43,6 +43,7 @@
 
 pub mod runs;
 pub mod schema;
+pub mod teams;
 pub mod tools;
 
 use std::collections::HashMap;
@@ -71,7 +72,7 @@ const INSTRUCTIONS: &str = "Selachi delegates work to other coding agents (Codex
 Use list_agents first, and list_profiles: when a profile fits the task, call run_agent with profile=<name> (a profile can only narrow your limits, never raise them). \
 Then run_agent with a self-contained prompt (never secrets). Default permission is read_only; for edits use \
 permission=accept_edits with worktree=true, review with get_diff, then apply_changes (the user must confirm; it never applies silently). \
-Long task: run_agent with async=true, then agent_status / agent_result. Respect refusals: they say what to change.";
+Long task: run_agent with async=true, then agent_status / agent_result. When several specialists should look at the same task (tester, security, backend...), list_teams then run_team: it sends the task to each role of the team and returns every role's report (and the synthesis). Respect refusals: they say what to change.";
 
 /// A JSON-RPC error.
 #[derive(Debug, Clone)]

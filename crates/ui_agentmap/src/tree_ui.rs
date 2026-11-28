@@ -278,7 +278,7 @@ pub(crate) fn group_row(
     let el_id = format!("agentmap-group-{}", g.id);
     div()
         .id(ElementId::Name(SharedString::from(el_id.clone())))
-        .debug_selector(move || el_id.clone())
+        .debug_selector(move || el_id)
         .occlude()
         .w_full()
         .h(px(slot_h - 4.0))

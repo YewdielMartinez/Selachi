@@ -246,15 +246,69 @@ fn add_many(store: &ChatStore, runs: &Path, root: &Path, parent: i64) {
     let now = now_ms();
     let min = |m: f64| (m * 60_000.0) as i64;
     let tasks = [
-        ("Audita el manejo de errores del cliente HTTP.", "done", 1.4, 22.0, "proyecto"),
-        ("Revisa la cobertura de tests del módulo de sesiones.", "done", 2.2, 21.0, "proyecto"),
-        ("Busca usos de unwrap en crates de servicios.", "error", 0.6, 19.0, "proyecto"),
-        ("Documenta la API pública de store.", "done", 3.8, 18.0, "api"),
-        ("Compara el esquema de la base con las migraciones.", "done", 1.1, 16.0, "api"),
-        ("Lista los TODO del repositorio y agrúpalos por crate.", "done", 0.9, 14.0, "proyecto"),
-        ("Revisa la accesibilidad del panel de ajustes.", "running", 0.0, 6.0, "proyecto"),
-        ("Prueba el flujo de actualización en una instalación limpia.", "running", 0.0, 4.0, "api"),
-        ("Resume los cambios de la rama para el PR.", "cancelled", 0.4, 12.0, "proyecto"),
+        (
+            "Audita el manejo de errores del cliente HTTP.",
+            "done",
+            1.4,
+            22.0,
+            "proyecto",
+        ),
+        (
+            "Revisa la cobertura de tests del módulo de sesiones.",
+            "done",
+            2.2,
+            21.0,
+            "proyecto",
+        ),
+        (
+            "Busca usos de unwrap en crates de servicios.",
+            "error",
+            0.6,
+            19.0,
+            "proyecto",
+        ),
+        (
+            "Documenta la API pública de store.",
+            "done",
+            3.8,
+            18.0,
+            "api",
+        ),
+        (
+            "Compara el esquema de la base con las migraciones.",
+            "done",
+            1.1,
+            16.0,
+            "api",
+        ),
+        (
+            "Lista los TODO del repositorio y agrúpalos por crate.",
+            "done",
+            0.9,
+            14.0,
+            "proyecto",
+        ),
+        (
+            "Revisa la accesibilidad del panel de ajustes.",
+            "running",
+            0.0,
+            6.0,
+            "proyecto",
+        ),
+        (
+            "Prueba el flujo de actualización en una instalación limpia.",
+            "running",
+            0.0,
+            4.0,
+            "api",
+        ),
+        (
+            "Resume los cambios de la rama para el PR.",
+            "cancelled",
+            0.4,
+            12.0,
+            "proyecto",
+        ),
     ];
     for (i, (task, status, ran, ago, project)) in tasks.iter().enumerate() {
         let proj = root.join(project);
@@ -262,7 +316,12 @@ fn add_many(store: &ChatStore, runs: &Path, root: &Path, parent: i64) {
         let prompt = format!(
             "Repo: C:\\\\Users\\\\venta\\\\Desktop\\\\{project}\\nHARD RULES\\n- Solo lectura\\n- No ejecutes comandos destructivos\\n\\n{task} Cita archivo y línea."
         );
-        let mut spec = ThreadSpec::new(&proj, AgentKind::Acp { command: "agy acp".into() });
+        let mut spec = ThreadSpec::new(
+            &proj,
+            AgentKind::Acp {
+                command: "agy acp".into(),
+            },
+        );
         spec.title = Some("agy: Repo: C:\\Users\\vent…".into());
         spec.model = Some("gemini-3-pro".into());
         spec.effort = Some(if i % 3 == 0 { "high" } else { "medium" }.into());
@@ -282,7 +341,9 @@ fn add_many(store: &ChatStore, runs: &Path, root: &Path, parent: i64) {
             "cwd":"C:/Users/demo/{project}","project_root":"C:/Users/demo/{project}","prompt":"{prompt}","parent_thread_id":{parent},
             "depth":1,"started_ms":{started},{f}"status":"{status}","launcher":"mcp","deadline_ms":{dl},
             "result":{{"summary":"ok","files_changed":[],"usage":{{"billable":{tok}}},"cost":{{"usd":{cost},"exact":false}},"notes":[]}}}}"#,
-            f = fin.map(|f| format!(r#""finished_ms":{f},"#)).unwrap_or_default(),
+            f = fin
+                .map(|f| format!(r#""finished_ms":{f},"#))
+                .unwrap_or_default(),
             dl = started + min(15.0),
             tok = 8_000 + 3_000 * i as u64,
             cost = 0.05 + 0.03 * i as f64,

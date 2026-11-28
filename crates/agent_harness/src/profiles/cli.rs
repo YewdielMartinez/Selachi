@@ -74,6 +74,7 @@ fn allowed(action: &str) -> &'static [&'static str] {
             "--timeout",
             "--budget-tokens",
             "--approvals",
+            "--allow-command",
         ],
         "init" => &["--project", "--cwd", "--only", "--force", "--dry-run"],
         "import-claude" => &[
@@ -187,7 +188,7 @@ pub fn parse(mut positional: Vec<String>, flags: &Flags) -> Result<ProfilesCmd, 
     })
 }
 
-fn project_root(cwd: &Option<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn project_root(cwd: &Option<PathBuf>) -> Result<PathBuf, String> {
     let dir = match cwd {
         Some(c) => c.clone(),
         None => std::env::current_dir().map_err(|e| e.to_string())?,
@@ -199,7 +200,7 @@ fn project_root(cwd: &Option<PathBuf>) -> Result<PathBuf, String> {
     )))
 }
 
-fn short(s: &str, n: usize) -> String {
+pub(crate) fn short(s: &str, n: usize) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() <= n {
         one
@@ -346,7 +347,7 @@ fn user_claude_agents_dir() -> Result<PathBuf, String> {
 
 /// Write `items` (file, text) into `dir`, creating it. Refuses to overwrite without `force`, before
 /// writing anything.
-fn write_all(dir: &Path, items: &[(PathBuf, String)], force: bool) -> Result<(), String> {
+pub(crate) fn write_all(dir: &Path, items: &[(PathBuf, String)], force: bool) -> Result<(), String> {
     let existing: Vec<String> = items
         .iter()
         .filter(|(p, _)| p.exists())
@@ -436,6 +437,7 @@ pub fn execute(cmd: ProfilesCmd) -> Result<i32, String> {
             req.timeout = run.timeout;
             req.budget_tokens = run.budget_tokens;
             req.approvals = run.approvals;
+            req.allowed_commands = run.allowed_commands.clone();
             match h.prepare(&req) {
                 Ok(prep) => {
                     if json {

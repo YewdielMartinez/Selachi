@@ -11,7 +11,7 @@
 //! window test of the real `AppShell` (the `selachi` crate, with the Settings tab open), so both
 //! prove the same thing.
 
-use gpui::{Bounds, Pixels, VisualTestContext, size, px};
+use gpui::{Bounds, Pixels, VisualTestContext, px, size};
 use ui_kit::layout_probe::{self, BoxKind, BoxProbe};
 
 const EDGE_TOLERANCE: f32 = 1.0;
@@ -34,29 +34,41 @@ fn f(p: Pixels) -> f32 {
 pub fn measure(
     vcx: &mut VisualTestContext,
     width: f32,
-) -> (Vec<BoxProbe>, Vec<gpui::text_probe::TextProbe>) {
+) -> (Vec<BoxProbe>, Vec<gpui::text_probe::TextProbe>, bool) {
     vcx.simulate_resize(size(px(width), px(6000.0)));
     // The width probe of the view measures while painting and the shell hands its zone width down
     // on the next frames: frames are drawn until two in a row report the same boxes (a screen that
-    // keeps moving after 16 frames is reported as it is).
+    // keeps moving after 24 frames is reported as it is).
     let mut last: Option<String> = None;
     let mut frames = 0;
     loop {
+        // the shell eases zone widths over a few hundred ms: let the clock run between frames
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
         layout_probe::start();
         gpui::text_probe::start();
         vcx.update(|window, _| window.refresh());
         vcx.run_until_parked();
         let (boxes, texts) = (layout_probe::take(), gpui::text_probe::take());
         frames += 1;
-        let key = format!(
-            "{:?}",
-            boxes
-                .iter()
-                .map(|b| (b.kind as u8, b.label.clone(), b.bounds))
-                .collect::<Vec<_>>()
-        );
-        if (last.as_deref() == Some(key.as_str()) && frames >= 3) || frames >= 16 {
-            return (boxes, texts);
+        let mut parts: Vec<String> = boxes
+            .iter()
+            .map(|b| format!("{}|{}|{:?}", b.kind as u8, b.label, b.bounds))
+            .collect();
+        parts.sort_unstable();
+        let key = parts.join(";");
+        if std::env::var_os("SELACHI_LAYOUT_DEBUG").is_some()
+            && last.as_deref().is_some_and(|l| l != key)
+        {
+            let prev: std::collections::HashSet<&str> =
+                last.as_deref().unwrap_or("").split(';').collect();
+            for p in key.split(';').filter(|p| !prev.contains(p)).take(4) {
+                eprintln!("frame {frames}: changed {p}");
+            }
+        }
+        let settled = last.as_deref() == Some(key.as_str());
+        if (settled && frames >= 3) || frames >= 24 {
+            return (boxes, texts, settled);
         }
         last = Some(key);
     }
@@ -86,10 +98,19 @@ pub fn check(
     width: f32,
     boxes: &[BoxProbe],
     texts: &[gpui::text_probe::TextProbe],
+    settled: bool,
     bad: &mut Vec<String>,
 ) {
     let at = |what: &str| format!("{screen:?} at {width}px: {what}");
     ensure!(bad, !boxes.is_empty(), "{}", at("nothing reported its box"));
+    ensure!(
+        bad,
+        settled,
+        "{}",
+        at(
+            "the layout never settled (it changes on every frame: a width probe and a stacking switch feed each other)"
+        )
+    );
     // (a) controls inside their card; (b) one right edge per group.
     let mut edges: Vec<(String, String, f32)> = Vec::new();
     for c in boxes.iter().filter(|b| b.kind == BoxKind::Control) {
@@ -187,7 +208,7 @@ pub fn check(
             bad,
             f(b.bounds.size.width) >= 48.0 && f(b.bounds.size.height) >= 20.0,
             "{}",
-            at(&format!("{:?} collapsed to {:?}", b.kind, b.bounds.size))
+            at(&format!("{:?} collapsed to {:?}", b.kind, b.bounds))
         );
     }
     // (c) no column of text; a wrapped text stays inside its box; nothing paints out of its card.
@@ -233,7 +254,10 @@ pub fn check(
                     .iter()
                     .any(|b| b.kind == BoxKind::Card && !b.label.is_empty() && b.label == t.text)),
             "{}",
-            at(&format!("group title `{}` wraps into {} rows", t.text, t.rows))
+            at(&format!(
+                "group title `{}` wraps into {} rows",
+                t.text, t.rows
+            ))
         );
         // a sentence squeezed into a column of one or two words per row
         ensure!(
@@ -241,10 +265,12 @@ pub fn check(
             !(t.rows >= 4 && f(t.painted_width) < 100.0 && t.text.chars().count() >= 20),
             "{}",
             at(&format!(
-                "text `{}` is a column of words: {} rows, {} px wide",
+                "text `{}` is a column of words: {} rows, {} px wide, box {:?}, card {:?}",
                 t.text.replace(char::from(10), "|"),
                 t.rows,
-                f(t.painted_width)
+                f(t.painted_width),
+                t.bounds,
+                card_at(boxes, f(t.bounds.left()) + 1.0, f(t.bounds.top()) + 1.0).map(|c| c.bounds)
             ))
         );
         // a text of one word (a pill, a badge, a value) is one row: it is never stacked
@@ -276,4 +302,3 @@ pub fn check(
         }
     }
 }
-

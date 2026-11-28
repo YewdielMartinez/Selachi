@@ -226,14 +226,18 @@ impl SettingsView {
                         .find(|x| &x.id == other)
                         .map_or(other.clone(), |x| x.label.clone());
                     message = Some(
+                        // the message takes the row; the two actions sit under it
                         div()
                             .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(10.0))
+                            .flex_col()
+                            .items_start()
+                            .gap(px(8.0))
+                            .w_full()
+                            .min_w_0()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(px(ty.ui_size_sm))
                                     .text_color(c.error)
                                     .child(SharedString::from(format!(
@@ -242,15 +246,22 @@ impl SettingsView {
                                     ))),
                             )
                             .child(
-                                Button::tonal("key-swap", &t, "Intercambiar")
-                                    .on_click(cx.listener(|s, _, _, cx| s.resolve_conflict(cx))),
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(10.0))
+                                    .child(Button::tonal("key-swap", &t, "Intercambiar").on_click(
+                                        cx.listener(|s, _, _, cx| s.resolve_conflict(cx)),
+                                    ))
+                                    .child(
+                                        GhostButton::new("key-cancel", &t, "Cancelar").on_click(
+                                            cx.listener(|s, _, _, cx| {
+                                                s.cancel_capture();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
                             )
-                            .child(GhostButton::new("key-cancel", &t, "Cancelar").on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    s.cancel_capture();
-                                    cx.notify();
-                                }),
-                            ))
                             .into_any_element(),
                     );
                 }
@@ -262,17 +273,24 @@ impl SettingsView {
                     .flex_col()
                     .gap(px(6.0))
                     .w_full()
+                    .min_w_0()
                     .px(px(16.0))
                     .py(px(10.0))
                     .child(
+                        // explicit full width: a stretched row of a column is sized from its
+                        // content first, and under the 860 px page cap its label collapsed to
+                        // its widest word
                         div()
                             .flex()
                             .flex_row()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .flex_1()
+                                    // grows into the free space, shrinks only when it must
+                                    .flex_auto()
                                     .min_w(px(0.0))
                                     .text_size(px(ty.ui_size_md))
                                     .font_weight(FontWeight::MEDIUM)

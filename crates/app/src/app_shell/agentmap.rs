@@ -22,11 +22,11 @@ use ui_review::ReviewSource;
 
 use super::AppShell;
 use super::delegation::data_dir;
-use crate::splits::pane_count;
 use crate::agentmap_feed;
 use crate::agentmap_host::{self, ApplyView};
 use crate::hint::Hint;
 use crate::services::Services;
+use crate::splits::pane_count;
 
 /// `meta` key of the map's preferences (view, grouping, folds, where it lives).
 const MAP_PREFS_KEY: &str = "agentmap.prefs";
@@ -494,7 +494,8 @@ impl AppShell {
         let handle = self.host.window;
         cx.spawn(async move |this, cx| {
             let _ = cx.update_window(handle, |_, window, cx| {
-                this.update(cx, |s, cx| s.open_agentmap_tab(window, cx)).ok();
+                this.update(cx, |s, cx| s.open_agentmap_tab(window, cx))
+                    .ok();
             });
         })
         .detach();
@@ -550,7 +551,9 @@ impl AppShell {
     /// «Abrir en pestaña»: the map leaves the dock for a tab and stays there next time.
     fn agentmap_to_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = self.agentmap_model(cx) {
-            m.update(cx, |m, cx| m.update_prefs(|p| p.placement = MapPlacement::Tab, cx));
+            m.update(cx, |m, cx| {
+                m.update_prefs(|p| p.placement = MapPlacement::Tab, cx)
+            });
         }
         if self.right_panel_active(&panel_id()) {
             self.toggle_right_panel(panel_id(), cx);
@@ -561,7 +564,9 @@ impl AppShell {
     /// «Acoplar a la derecha»: the tab closes and the map goes back to the dock.
     fn agentmap_to_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = self.agentmap_model(cx) {
-            m.update(cx, |m, cx| m.update_prefs(|p| p.placement = MapPlacement::Dock, cx));
+            m.update(cx, |m, cx| {
+                m.update_prefs(|p| p.placement = MapPlacement::Dock, cx)
+            });
         }
         if let Some(id) = self.agentmap_tab_id() {
             self.close_tab(id, window, cx);

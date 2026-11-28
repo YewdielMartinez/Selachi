@@ -101,6 +101,10 @@ pub fn call(ctx: &Ctx, name: &str, args: Value, state: &CallState) -> Option<Too
         "cancel_agent" => cancel(&h, &s("run_id").unwrap_or_default()),
         "get_diff" => diff(&h, &s("run_id").unwrap_or_default(), b("stat")),
         "apply_changes" => apply_changes(&h, &s("run_id").unwrap_or_default()),
+        "list_teams" => list_teams(&h, s("cwd").as_deref()),
+        "run_team" => run_team(&h, &args, state),
+        "team_status" => team_status(&h, &s("team_run_id").unwrap_or_default()),
+        "cancel_team" => cancel_team(&h, &s("team_run_id").unwrap_or_default()),
         _ => return None,
     })
 }
@@ -268,6 +272,7 @@ fn run_agent(h: &Harness, args: &Value, state: &CallState) -> ToolOutput {
         timeout_s: args.get("timeout_s").and_then(Value::as_u64),
         budget_tokens: args.get("budget_tokens").and_then(Value::as_u64),
         approvals,
+        allowed_commands: Vec::new(),
         background: args.get("async").and_then(Value::as_bool).unwrap_or(false),
     };
     if spec.agent.is_none() && spec.profile.is_none() {
@@ -513,5 +518,185 @@ pub fn apply_with(
             plan.to_text()
         ),
         pending("no Selachi window is reachable to confirm; showing the plan only"),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Teams (ola 11)
+// ---------------------------------------------------------------------------
+
+fn team_library(
+    h: &Harness,
+    cwd: Option<&str>,
+) -> Result<crate::teams::TeamLibrary, String> {
+    let root = match cwd {
+        Some(c) => match std::fs::canonicalize(c) {
+            Ok(p) => Some(PathBuf::from(store::paths::clean_display(&p.to_string_lossy()))),
+            Err(e) => return Err(format!("cwd {c} is not an existing directory: {e}")),
+        },
+        None => None,
+    };
+    Ok(crate::teams::cli::library_for(h, root.as_deref()))
+}
+
+/// `list_teams`: every usable team with its roles and the permission each would really get for this caller.
+fn list_teams(h: &Harness, cwd: Option<&str>) -> ToolOutput {
+    let lib = match team_library(h, cwd) {
+        Ok(x) => x,
+        Err(e) => return ToolOutput::error(e),
+    };
+    let listing = lib.list();
+    let cap = h
+        .caller()
+        .permission
+        .min(h.config().max_permission.min(Permission::AcceptEdits));
+    let role_value = |r: &crate::teams::Role| {
+        let mut v = r.to_value();
+        let wanted = r.permission.unwrap_or(Permission::ReadOnly);
+        v["effective_permission"] = json!(wanted.min(cap).as_str());
+        v
+    };
+    let mut teams: Vec<Value> = Vec::new();
+    let mut text = String::new();
+    for t in &listing.teams {
+        let mut v = t.to_value();
+        if let Ok(rt) = crate::teams::resolve(t, &listing.roles) {
+            v["role_details"] = Value::Array(rt.roles.iter().map(&role_value).collect());
+            v["synthesizer_role"] = rt
+                .synthesizer
+                .as_ref()
+                .map(&role_value)
+                .unwrap_or(Value::Null);
+            text.push_str(&format!(
+                "- {} [{}, {}]: {} (roles: {}{})\n",
+                t.name,
+                t.scope.as_str(),
+                t.mode.as_str(),
+                if t.description.is_empty() {
+                    "(no description)"
+                } else {
+                    &t.description
+                },
+                rt.roles
+                    .iter()
+                    .map(|r| r.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                rt.synthesizer
+                    .as_ref()
+                    .map(|s| format!("; synthesis by {}", s.label))
+                    .unwrap_or_default()
+            ));
+            v["usable"] = json!(true);
+        } else {
+            v["usable"] = json!(false);
+        }
+        teams.push(v);
+    }
+    let errors: Vec<Value> = listing
+        .errors
+        .iter()
+        .map(|e| json!({"path": store::paths::clean_display(&e.path.to_string_lossy()), "problems": e.problems}))
+        .collect();
+    let text = if listing.teams.is_empty() {
+        "no teams found; run_agent works with a single agent or profile.".to_string()
+    } else {
+        format!("teams (pass the name as `team` to run_team):\n{text}")
+    };
+    ToolOutput::ok(
+        text,
+        json!({"teams": teams, "errors": errors, "caller_permission": h.caller().permission.as_str()}),
+    )
+}
+
+fn run_team(h: &Harness, args: &Value, state: &CallState) -> ToolOutput {
+    let get = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+    let cwd = get("cwd").unwrap_or_default();
+    let team = get("team").unwrap_or_default();
+    // fail early and clearly, before a process is started
+    let lib = match team_library(h, Some(&cwd)) {
+        Ok(x) => x,
+        Err(e) => return ToolOutput::error(e),
+    };
+    if let Err(e) = lib.find(&team) {
+        return ToolOutput::error(e);
+    }
+    let spec = super::teams::TeamSpec {
+        team,
+        task: get("task").unwrap_or_default(),
+        cwd: PathBuf::from(cwd),
+        files: args.get("files").and_then(Value::as_array).map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().replace('\\', "/"))
+                .filter(|s| !s.is_empty())
+                .collect()
+        }),
+        all: args.get("all").and_then(Value::as_bool).unwrap_or(false),
+        budget_tokens: args.get("budget_tokens").and_then(Value::as_u64),
+        background: args.get("async").and_then(Value::as_bool).unwrap_or(false),
+    };
+    match super::teams::start(&spec, state, h.registry()) {
+        Ok(super::teams::TeamStarted::Finished(rec)) => team_output(&rec, false),
+        Ok(super::teams::TeamStarted::Background { team_run_id }) => ToolOutput::ok(
+            format!("team run {team_run_id} started in the background; poll with team_status (cancel_team stops it)"),
+            json!({"team_run_id": team_run_id, "status": "running", "async": true, "team": spec.team}),
+        ),
+        Err(e) => ToolOutput::error(e),
+    }
+}
+
+fn team_output(rec: &crate::teams::TeamRecord, info_only: bool) -> ToolOutput {
+    let mut structured = to_value(rec);
+    if let Some(o) = structured.as_object_mut() {
+        o.insert("async".into(), Value::Bool(false));
+    }
+    ToolOutput {
+        is_error: !info_only
+            && matches!(
+                rec.status,
+                crate::teams::TeamStatus::Error | crate::teams::TeamStatus::Cancelled
+            ),
+        text: rec.to_text(),
+        structured,
+    }
+}
+
+fn team_status(h: &Harness, id: &str) -> ToolOutput {
+    match h.registry().load_team(id) {
+        Ok(rec) => team_output(&rec, true),
+        Err(e) => ToolOutput::error(e),
+    }
+}
+
+fn cancel_team(h: &Harness, id: &str) -> ToolOutput {
+    let rec = match h.registry().load_team(id) {
+        Ok(r) => r,
+        Err(e) => return ToolOutput::error(e),
+    };
+    if rec.status.is_final() {
+        return ToolOutput::ok(
+            format!("team run {id} had already finished ({})", rec.status.as_str()),
+            json!({"team_run_id": id, "outcome": "already_finished", "status": rec.status.as_str()}),
+        );
+    }
+    if let Err(e) = h.registry().request_team_cancel(id) {
+        return ToolOutput::error(format!("cannot request the cancellation: {e}"));
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut now = rec;
+    while std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(r) = h.registry().load_team(id) {
+            now = r;
+            if now.status.is_final() {
+                break;
+            }
+        }
+    }
+    let outcome = if now.status.is_final() { "cancelled" } else { "requested" };
+    ToolOutput::ok(
+        format!("team run {id}: {outcome} ({})", now.status.as_str()),
+        json!({"team_run_id": id, "outcome": outcome, "status": now.status.as_str()}),
     )
 }

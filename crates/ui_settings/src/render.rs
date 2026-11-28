@@ -145,10 +145,14 @@ impl SettingsView {
         field.update(cx, |f, cx| apply_error(f, key, message, cx));
         // The slot is exactly `width` (never shrinks to its content: a field is not a label) and
         // never wider than its column.
+        // Beside the text the slot is exactly `width` (a percentage cap against a content-sized
+        // column resolves to nothing and collapsed the field to its padding); stacked, the
+        // column is the full row and the cap keeps a wide field inside it.
+        let stacked = self.rows_stacked;
         div()
             .w(px(width))
             .flex_none()
-            .max_w_full()
+            .when(stacked, |d| d.max_w_full())
             .flex()
             .child(field)
             .into_any_element()
@@ -295,7 +299,8 @@ impl Render for SettingsView {
         let t = self.theme;
         let c = t.colors;
         let narrow = self.is_narrow(window);
-        let blocks = self.render_section(self.stack_rows(window), cx);
+        self.rows_stacked = self.stack_rows(window);
+        let blocks = self.render_section(self.rows_stacked, cx);
         let title = ui::page_header(&t, self.section.label(), self.section.subtitle());
         let content = div()
             .id("settings-scroll")
