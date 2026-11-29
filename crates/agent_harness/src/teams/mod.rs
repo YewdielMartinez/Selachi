@@ -74,7 +74,7 @@ use crate::cli::parse_duration;
 use crate::policy::Permission;
 use crate::profiles::{TimeoutValue, MAX_NAME_CHARS};
 
-pub use record::{Phase, RoleEntry, RoleState, Synthesis, TeamRecord, TeamStatus};
+pub use record::{Phase, RoleEntry, RoleState, Synthesis, TeamOfRun, TeamRecord, TeamStatus};
 
 /// Biggest team or role file read.
 pub const MAX_FILE_BYTES: u64 = 128 * 1024;
@@ -273,7 +273,9 @@ impl RoleFile {
         };
         for (field, text) in [("focus", &self.focus), ("output", &self.output)] {
             if text.chars().count() > MAX_TEXT_CHARS {
-                problems.push(format!("`{field}` is longer than {MAX_TEXT_CHARS} characters"));
+                problems.push(format!(
+                    "`{field}` is longer than {MAX_TEXT_CHARS} characters"
+                ));
             }
         }
         if self.focus.trim().is_empty() {
@@ -293,7 +295,9 @@ impl RoleFile {
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(str::to_string);
-        if profile.as_deref().is_some_and(|p| p.chars().count() > MAX_NAME_CHARS || has_control(p))
+        if profile
+            .as_deref()
+            .is_some_and(|p| p.chars().count() > MAX_NAME_CHARS || has_control(p))
         {
             problems.push("`profile` must be the name of a subagent profile".into());
         }
@@ -388,7 +392,9 @@ impl RoleFile {
             Some(a) => match ApprovalMode::parse(a) {
                 Some(m) => Some(m),
                 None => {
-                    problems.push(format!("`approvals` = {a:?} must be ask, allowlist or auto"));
+                    problems.push(format!(
+                        "`approvals` = {a:?} must be ask, allowlist or auto"
+                    ));
                     None
                 }
             },
@@ -586,7 +592,9 @@ impl TeamFile {
                 DEFAULT_TEAM_CONCURRENT
             }
             Some(n) if n > MAX_TEAM_CONCURRENT => {
-                problems.push(format!("`max_concurrent` must be at most {MAX_TEAM_CONCURRENT}"));
+                problems.push(format!(
+                    "`max_concurrent` must be at most {MAX_TEAM_CONCURRENT}"
+                ));
                 DEFAULT_TEAM_CONCURRENT
             }
             Some(n) => n,
@@ -781,14 +789,21 @@ impl TeamLibrary {
     /// Every usable role and team (project replaces global by name), the unusable files, and the
     /// teams that cannot be resolved.
     pub fn list(&self) -> Listing {
-        let load_role = |scope| move |p: &Path| read_limited(p).and_then(|t| Role::from_toml(&t, p, scope));
-        let load_team = |scope| move |p: &Path| read_limited(p).and_then(|t| Team::from_toml(&t, p, scope));
+        let load_role =
+            |scope| move |p: &Path| read_limited(p).and_then(|t| Role::from_toml(&t, p, scope));
+        let load_team =
+            |scope| move |p: &Path| read_limited(p).and_then(|t| Team::from_toml(&t, p, scope));
         let mut errors = Vec::new();
 
         let mut roles: Vec<Role> = Vec::new();
         let mut teams: Vec<Team> = Vec::new();
         if let Some(pd) = self.project() {
-            let (r, e) = scan(&roles_dir(pd), load_role(Scope::Project), |r: &Role| &r.name, "role");
+            let (r, e) = scan(
+                &roles_dir(pd),
+                load_role(Scope::Project),
+                |r: &Role| &r.name,
+                "role",
+            );
             roles = r;
             errors.extend(e);
             let (t, e) = scan(pd, load_team(Scope::Project), |t: &Team| &t.name, "team");
@@ -808,7 +823,12 @@ impl TeamLibrary {
                 None => roles.push(g),
             }
         }
-        let (gt, e) = scan(&self.global_dir, load_team(Scope::Global), |t: &Team| &t.name, "team");
+        let (gt, e) = scan(
+            &self.global_dir,
+            load_team(Scope::Global),
+            |t: &Team| &t.name,
+            "team",
+        );
         errors.extend(e);
         for g in gt {
             match teams.iter_mut().find(|t| same(&t.name, &g.name)) {
@@ -878,7 +898,11 @@ pub fn resolve(team: &Team, roles: &[Role]) -> Result<ResolvedTeam, TeamError> {
                 if roles.is_empty() {
                     "none".to_string()
                 } else {
-                    roles.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
+                    roles
+                        .iter()
+                        .map(|r| r.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 }
             )),
         }
@@ -1004,7 +1028,10 @@ pub fn emit_role_toml(r: &RoleFile, header: Option<&str>) -> String {
         out.push_str(&format!("approvals = {}\n", s(a)));
     }
     if !r.allowed_commands.is_empty() {
-        out.push_str(&format!("allowed_commands = {}\n", list(&r.allowed_commands)));
+        out.push_str(&format!(
+            "allowed_commands = {}\n",
+            list(&r.allowed_commands)
+        ));
     }
     if !r.when.is_empty() {
         out.push_str(&format!("when = {}\n", list(&r.when)));
@@ -1020,7 +1047,11 @@ pub fn emit_team_toml(t: &TeamFile, header: Option<&str>) -> String {
     header_lines(header, &mut out);
     out.push_str(&format!("name = {}\n", s(&t.name)));
     out.push_str(&format!("description = {}\n", s(&t.description)));
-    let mode = if t.mode.trim().is_empty() { "broadcast" } else { t.mode.trim() };
+    let mode = if t.mode.trim().is_empty() {
+        "broadcast"
+    } else {
+        t.mode.trim()
+    };
     out.push_str(&format!("mode = {}\n", s(mode)));
     out.push_str(&format!("roles = {}\n", list(&t.roles)));
     if let Some(e) = &t.executor {
@@ -1089,7 +1120,11 @@ allowed_commands = ["cargo   test *"]
     fn role_validation_collects_clear_errors() {
         let e = role("description=\"x\"\n").unwrap_err();
         let all = e.problems.join("\n");
-        for needle in ["`name` is required", "`focus` is required", "needs a `profile`"] {
+        for needle in [
+            "`name` is required",
+            "`focus` is required",
+            "needs a `profile`",
+        ] {
             assert!(all.contains(needle), "{needle} in {all}");
         }
         let e = role(
@@ -1111,9 +1146,13 @@ allowed_commands = ["cargo   test *"]
             assert!(all.contains(needle), "{needle} missing in {all}");
         }
         // an unknown key (a typo) is an error, not a dropped restriction
-        let e = role("name=\"a\"\nfocus=\"f\"\nagent=\"codex\"\npermision=\"read-only\"\n").unwrap_err();
+        let e = role("name=\"a\"\nfocus=\"f\"\nagent=\"codex\"\npermision=\"read-only\"\n")
+            .unwrap_err();
         assert!(e.to_string().contains("permision"), "{e}");
-        assert!(role("name = ").unwrap_err().to_string().contains("not a valid role"));
+        assert!(role("name = ")
+            .unwrap_err()
+            .to_string()
+            .contains("not a valid role"));
         // a profile alone is enough
         assert!(role("name=\"a\"\nfocus=\"f\"\nprofile=\"Tests\"\n").is_ok());
     }
@@ -1122,15 +1161,31 @@ allowed_commands = ["cargo   test *"]
     fn team_validation() {
         let t = team("name=\"T\"\nroles=[\"a\",\"b\"]\n").unwrap();
         assert_eq!((t.mode, t.max_concurrent), (Mode::Broadcast, 3));
-        assert_eq!(team("name=\"T\"\nmode=\"Revisión\"\nroles=[\"a\",\"b\"]\nexecutor=\"a\"\n").unwrap().mode, Mode::Review);
+        assert_eq!(
+            team("name=\"T\"\nmode=\"Revisión\"\nroles=[\"a\",\"b\"]\nexecutor=\"a\"\n")
+                .unwrap()
+                .mode,
+            Mode::Review
+        );
         let bad = |txt: &str| team(txt).unwrap_err().problems.join("\n");
         assert!(bad("name=\"T\"\nroles=[]\n").contains("`roles` is empty"));
         assert!(bad("name=\"T\"\nroles=[\"a\",\"A\"]\n").contains("listed twice"));
-        assert!(bad("name=\"T\"\nmode=\"review\"\nroles=[\"a\",\"b\"]\n").contains("needs an `executor`"));
-        assert!(bad("name=\"T\"\nmode=\"review\"\nroles=[\"a\",\"b\"]\nexecutor=\"z\"\n").contains("not one of"));
-        assert!(bad("name=\"T\"\nmode=\"broadcast\"\nroles=[\"a\"]\nexecutor=\"a\"\n").contains("only makes sense"));
-        assert!(bad("name=\"T\"\nmode=\"x\"\nroles=[\"a\"]\n").contains("broadcast, review or synthesis"));
-        assert!(bad("name=\"T\"\nroles=[\"a\"]\nmax_concurrent=0\nbudget_tokens=0\n").contains("at least 1"));
+        assert!(bad("name=\"T\"\nmode=\"review\"\nroles=[\"a\",\"b\"]\n")
+            .contains("needs an `executor`"));
+        assert!(
+            bad("name=\"T\"\nmode=\"review\"\nroles=[\"a\",\"b\"]\nexecutor=\"z\"\n")
+                .contains("not one of")
+        );
+        assert!(
+            bad("name=\"T\"\nmode=\"broadcast\"\nroles=[\"a\"]\nexecutor=\"a\"\n")
+                .contains("only makes sense")
+        );
+        assert!(bad("name=\"T\"\nmode=\"x\"\nroles=[\"a\"]\n")
+            .contains("broadcast, review or synthesis"));
+        assert!(
+            bad("name=\"T\"\nroles=[\"a\"]\nmax_concurrent=0\nbudget_tokens=0\n")
+                .contains("at least 1")
+        );
         assert!(bad("name=\"T\"\nroles=[\"a\"]\nmax_concurrent=99\n").contains("at most 8"));
         assert!(bad("name=\"T\"\nroles=[\"a\"]\nrole=\"x\"\n").contains("role"));
     }
@@ -1147,12 +1202,17 @@ allowed_commands = ["cargo   test *"]
         let proj = tmp.path().join("proj");
         let g = store::paths::teams_dir_in(&data);
         let p = store::paths::project_teams_dir(&proj);
-        let role_text = |n: &str, agent: &str| format!("name=\"{n}\"\nfocus=\"f\"\nagent=\"{agent}\"\n");
+        let role_text =
+            |n: &str, agent: &str| format!("name=\"{n}\"\nfocus=\"f\"\nagent=\"{agent}\"\n");
         write(&roles_dir(&g), "tester.toml", &role_text("tester", "codex"));
         write(&roles_dir(&g), "sec.toml", &role_text("sec", "codex"));
         write(&roles_dir(&p), "mine.toml", &role_text("TESTER", "claude"));
         write(&roles_dir(&g), "broken.toml", "name=\"x\"\n");
-        write(&g, "all.toml", "name=\"All\"\nroles=[\"tester\",\"sec\"]\nsynthesizer=\"sec\"\n");
+        write(
+            &g,
+            "all.toml",
+            "name=\"All\"\nroles=[\"tester\",\"sec\"]\nsynthesizer=\"sec\"\n",
+        );
         write(&g, "ghost.toml", "name=\"Ghost\"\nroles=[\"nobody\"]\n");
         write(&p, "all2.toml", "name=\"all\"\nroles=[\"tester\"]\n");
         write(&g, "notes.txt", "ignored");
@@ -1161,11 +1221,24 @@ allowed_commands = ["cargo   test *"]
         assert_eq!(l.roles.len(), 2, "{:?}", l.roles);
         assert_eq!(l.teams.len(), 2);
         // the project role replaced the global one
-        let t = l.roles.iter().find(|r| r.name.eq_ignore_ascii_case("tester")).unwrap();
-        assert_eq!((t.scope, t.shadows_global, t.agent.as_deref()), (Scope::Project, true, Some("claude")));
+        let t = l
+            .roles
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case("tester"))
+            .unwrap();
+        assert_eq!(
+            (t.scope, t.shadows_global, t.agent.as_deref()),
+            (Scope::Project, true, Some("claude"))
+        );
         // broken role file + ghost team
-        assert!(l.errors.iter().any(|e| e.to_string().contains("broken.toml")));
-        assert!(l.errors.iter().any(|e| e.to_string().contains("\"nobody\" does not exist")));
+        assert!(l
+            .errors
+            .iter()
+            .any(|e| e.to_string().contains("broken.toml")));
+        assert!(l
+            .errors
+            .iter()
+            .any(|e| e.to_string().contains("\"nobody\" does not exist")));
         let all = lib.find("ALL").unwrap();
         assert_eq!(all.team.scope, Scope::Project);
         assert_eq!(all.roles.len(), 1);
@@ -1173,13 +1246,26 @@ allowed_commands = ["cargo   test *"]
         let off = TeamLibrary::new(&data, Some(&proj), false);
         let all = off.find("all").unwrap();
         assert_eq!(all.synthesizer.as_ref().unwrap().name, "sec");
-        assert_eq!(all.roles.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["tester"]);
+        assert_eq!(
+            all.roles
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["tester"]
+        );
         let e = lib.find("nope").unwrap_err();
-        assert!(e.contains("available: ") && e.contains("team file(s) have errors"), "{e}");
+        assert!(
+            e.contains("available: ") && e.contains("team file(s) have errors"),
+            "{e}"
+        );
         assert!(lib.find("ghost").unwrap_err().contains("nobody"));
         // a duplicate name in one folder is reported
         write(&g, "all3.toml", "name=\"ALL\"\nroles=[\"tester\"]\n");
-        assert!(TeamLibrary::new(&data, None, true).list().errors.iter().any(|e| e.to_string().contains("already used")));
+        assert!(TeamLibrary::new(&data, None, true)
+            .list()
+            .errors
+            .iter()
+            .any(|e| e.to_string().contains("already used")));
     }
 
     #[test]

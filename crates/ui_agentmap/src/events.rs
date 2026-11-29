@@ -36,4 +36,7 @@ pub enum AgentMapEvent {
     OpenInTab,
     /// «Acoplar a la derecha»: move the map from its tab back to the right dock.
     DockRight,
+    /// Cancel a whole team run (its team run id): the user confirmed. The host writes the team's
+    /// cancel marker and every role is cancelled.
+    CancelTeam(String),
 }

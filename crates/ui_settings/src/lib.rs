@@ -52,6 +52,8 @@ mod registration;
 mod render;
 mod save;
 mod sections;
+mod teams;
+mod teams_ui;
 mod terminal_ui;
 mod ui;
 mod validate;
@@ -86,6 +88,12 @@ pub use profiles_ui::{ProfilesEditor, ProfilesEvent};
 pub use registration::{CommandRunner, McpTarget, SystemRunner};
 pub use save::{SAVE_DEBOUNCE, SaveGate, merge_external};
 pub use sections::LANGUAGES;
+pub use teams::{
+    Entry as TeamEntry, Issue as TeamIssue, MODES as TEAM_MODES, Role as TeamRole, Team,
+    dry_run as team_dry_run, role_from_toml, role_prompt as team_role_prompt, role_to_toml,
+    team_from_toml, team_to_toml, validate_role, validate_team,
+};
+pub use teams_ui::{Starter as TeamStarter, TeamsEditor, TeamsEvent};
 pub use validate::{
     FieldError, field_errors, first_error, join_args, parse_count, parse_number, split_args,
 };

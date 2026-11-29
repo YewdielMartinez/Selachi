@@ -525,13 +525,12 @@ pub fn apply_with(
 // Teams (ola 11)
 // ---------------------------------------------------------------------------
 
-fn team_library(
-    h: &Harness,
-    cwd: Option<&str>,
-) -> Result<crate::teams::TeamLibrary, String> {
+fn team_library(h: &Harness, cwd: Option<&str>) -> Result<crate::teams::TeamLibrary, String> {
     let root = match cwd {
         Some(c) => match std::fs::canonicalize(c) {
-            Ok(p) => Some(PathBuf::from(store::paths::clean_display(&p.to_string_lossy()))),
+            Ok(p) => Some(PathBuf::from(store::paths::clean_display(
+                &p.to_string_lossy(),
+            ))),
             Err(e) => return Err(format!("cwd {c} is not an existing directory: {e}")),
         },
         None => None,
@@ -561,11 +560,11 @@ fn list_teams(h: &Harness, cwd: Option<&str>) -> ToolOutput {
     for t in &listing.teams {
         let mut v = t.to_value();
         if let Ok(rt) = crate::teams::resolve(t, &listing.roles) {
-            v["role_details"] = Value::Array(rt.roles.iter().map(&role_value).collect());
+            v["role_details"] = Value::Array(rt.roles.iter().map(role_value).collect());
             v["synthesizer_role"] = rt
                 .synthesizer
                 .as_ref()
-                .map(&role_value)
+                .map(role_value)
                 .unwrap_or(Value::Null);
             text.push_str(&format!(
                 "- {} [{}, {}]: {} (roles: {}{})\n",
@@ -676,7 +675,10 @@ fn cancel_team(h: &Harness, id: &str) -> ToolOutput {
     };
     if rec.status.is_final() {
         return ToolOutput::ok(
-            format!("team run {id} had already finished ({})", rec.status.as_str()),
+            format!(
+                "team run {id} had already finished ({})",
+                rec.status.as_str()
+            ),
             json!({"team_run_id": id, "outcome": "already_finished", "status": rec.status.as_str()}),
         );
     }
@@ -694,7 +696,11 @@ fn cancel_team(h: &Harness, id: &str) -> ToolOutput {
             }
         }
     }
-    let outcome = if now.status.is_final() { "cancelled" } else { "requested" };
+    let outcome = if now.status.is_final() {
+        "cancelled"
+    } else {
+        "requested"
+    };
     ToolOutput::ok(
         format!("team run {id}: {outcome} ({})", now.status.as_str()),
         json!({"team_run_id": id, "outcome": outcome, "status": now.status.as_str()}),

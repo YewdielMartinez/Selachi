@@ -398,10 +398,13 @@ impl Registry {
                 "`{id}` is not a team run id (they are numbers, see `selachi-agent team run`)"
             ));
         }
-        let text = std::fs::read_to_string(team_file(self.dir(), id)).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => format!("no team run {id} in {}", self.dir().display()),
-            _ => format!("cannot read team run {id}: {e}"),
-        })?;
+        let text =
+            std::fs::read_to_string(team_file(self.dir(), id)).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => {
+                    format!("no team run {id} in {}", self.dir().display())
+                }
+                _ => format!("cannot read team run {id}: {e}"),
+            })?;
         let mut rec: TeamRecord =
             serde_json::from_str(&text).map_err(|e| format!("team run {id} is corrupt: {e}"))?;
         if rec.status == TeamStatus::Running && !coordinator_alive(&rec) {
@@ -453,6 +456,36 @@ impl Registry {
 
     pub fn clear_team_cancel(&self, id: &str) {
         let _ = std::fs::remove_file(cancel_file(self.dir(), id));
+    }
+}
+
+/// The team run a role run belongs to (what the attention queue groups approvals by).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamOfRun {
+    pub team_run_id: String,
+    pub team: String,
+    pub role: String,
+    /// Visible name of the role.
+    pub label: String,
+    pub phase: Phase,
+}
+
+impl Registry {
+    /// The team run that started `run_id`, if any (newest team first). Reads the team files only.
+    pub fn team_of_run(&self, run_id: &str) -> Option<TeamOfRun> {
+        self.list_teams().into_iter().find_map(|t| {
+            let e = t
+                .entries
+                .iter()
+                .find(|e| e.run_id.as_deref() == Some(run_id))?;
+            Some(TeamOfRun {
+                team_run_id: t.team_run_id.clone(),
+                team: t.team.clone(),
+                role: e.role.clone(),
+                label: e.label.clone(),
+                phase: e.phase,
+            })
+        })
     }
 }
 
@@ -508,7 +541,10 @@ mod tests {
         a.entries[0].state = RoleState::Done;
         reg.save_team(&a).unwrap();
         reg.save_team(&rec("6")).unwrap();
-        assert_eq!(reg.load_team("5").unwrap().entries[0].state, RoleState::Done);
+        assert_eq!(
+            reg.load_team("5").unwrap().entries[0].state,
+            RoleState::Done
+        );
         assert_eq!(reg.list_teams().len(), 2);
         assert!(reg.load_team("9").unwrap_err().contains("no team run 9"));
         assert!(reg.load_team("../x").is_err());
@@ -521,6 +557,17 @@ mod tests {
         assert!(reg.list().is_empty());
         let id = reg.new_team_run_id();
         assert!(valid_team_id(&id));
+        // the team of a role run
+        let mut c = rec("8");
+        c.entries[0].run_id = Some("77".into());
+        c.entries[0].label = "Tester".into();
+        reg.save_team(&c).unwrap();
+        let of = reg.team_of_run("77").unwrap();
+        assert_eq!(
+            (of.team_run_id.as_str(), of.label.as_str()),
+            ("8", "Tester")
+        );
+        assert!(reg.team_of_run("78").is_none());
     }
 
     #[test]

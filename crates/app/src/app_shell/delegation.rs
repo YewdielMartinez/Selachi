@@ -187,6 +187,7 @@ impl AppShell {
                 if plan.is_none() {
                     self.read_run_profile(id, &request.run_id, cx);
                 }
+                self.read_run_team(id, &request.run_id, cx);
                 let title = self.child_title(request.thread_id, cx);
                 let agent = approvals_ui::display_agent(&request.agent);
                 // What the agent wants to run may carry secrets: through the redactor like the rest.
@@ -250,6 +251,45 @@ impl AppShell {
         if decision == Decision::AlwaysProfile {
             self.reload_profile_library_soon(cx);
         }
+    }
+
+    /// Is the run a role of a team? (ola 11) One look at the team files off the UI thread; the card then
+    /// says «Equipo X · Rol», the approvals of one team sit together, and the bell names the team.
+    fn read_run_team(&mut self, request_id: &str, run_id: &str, cx: &mut Context<Self>) {
+        let Some(dir) = data_dir() else { return };
+        if !Registry::valid_id(run_id) {
+            return;
+        }
+        let (request_id, run_id) = (request_id.to_string(), run_id.to_string());
+        let job = cx
+            .background_executor()
+            .spawn(async move { Registry::new(&dir).team_of_run(&run_id) });
+        cx.spawn(async move |this, cx| {
+            let Some(of) = job.await else { return };
+            this.update(cx, |shell, cx| {
+                let badge = approval_queue::TeamBadge {
+                    team_run_id: of.team_run_id,
+                    team: of.team,
+                    role: of.label,
+                };
+                shell
+                    .deleg
+                    .approvals
+                    .update(cx, |q, cx| q.set_team(&request_id, Some(badge.clone()), cx));
+                if let Some(services) = cx.try_global::<Services>().cloned() {
+                    let aid = approval_queue::attention_id(&request_id);
+                    services.attention.update(cx, |m, cx| {
+                        if let Some(mut item) = m.get(&aid).cloned() {
+                            item.owner_label =
+                                format!("{} · {}", badge.label(), item.owner_label).into();
+                            m.upsert(item, cx);
+                        }
+                    });
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Reads the profile of a run off the UI thread (one small JSON file, once per request) so the card

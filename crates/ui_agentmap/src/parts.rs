@@ -48,6 +48,16 @@ pub fn lead_mark(theme: &Theme, node: &MapNode, size: f32) -> AnyElement {
     let color = if node.is_root() { c.text } else { c.muted };
     match &node.key {
         crate::tree::NodeKey::Tab(_) => icon(Icon::Terminal, size, color).into_any_element(),
+        crate::tree::NodeKey::Team(s) => icon(
+            if s.contains('/') {
+                Icon::Node
+            } else {
+                Icon::Delegate
+            },
+            size,
+            color,
+        )
+        .into_any_element(),
         _ => ui_kit::agent_icon(node.mark, size, color).into_any_element(),
     }
 }

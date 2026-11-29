@@ -174,7 +174,13 @@ mod tests {
             .collect();
         assert_eq!(
             roles.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
-            ["tester", "backend", "frontend", "ciberseguridad", "buenas-practicas"]
+            [
+                "tester",
+                "backend",
+                "frontend",
+                "ciberseguridad",
+                "buenas-practicas"
+            ]
         );
         let backend = roles.iter().find(|r| r.name == "backend").unwrap();
         assert_eq!(backend.permission, Some(Permission::AcceptEdits));

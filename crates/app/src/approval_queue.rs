@@ -89,6 +89,24 @@ pub struct PendingApproval {
     /// Name of the profile the run uses, once known (read from the run's record). «Permitir siempre en
     /// este perfil» is only offered when there is one.
     pub profile: Option<String>,
+    /// The team run the request's run belongs to, once known (ola 11): the cards and the bell group
+    /// the approvals of one team together.
+    pub team: Option<TeamBadge>,
+}
+
+/// «Equipo Revisión · Tester»: which team and role asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamBadge {
+    pub team_run_id: String,
+    pub team: String,
+    /// Visible name of the role.
+    pub role: String,
+}
+
+impl TeamBadge {
+    pub fn label(&self) -> String {
+        format!("Equipo {} · {}", self.team, self.role)
+    }
 }
 
 impl PendingApproval {
@@ -183,6 +201,7 @@ impl ApprovalQueue {
             incoming,
             plan,
             profile: None,
+            team: None,
         });
         cx.emit(ApprovalEvent::Added(id));
         cx.notify();
@@ -212,6 +231,40 @@ impl ApprovalQueue {
             p.profile = profile;
             cx.notify();
         }
+    }
+
+    /// The run belongs to a team: the card says so, and the approvals of one team sit together (a stable
+    /// move behind the last one of the same team run).
+    pub fn set_team(&mut self, id: &str, team: Option<TeamBadge>, cx: &mut Context<Self>) {
+        let Some(pos) = self.pending.iter().position(|p| p.request.request_id == id) else {
+            return;
+        };
+        if self.pending[pos].team == team {
+            return;
+        }
+        self.pending[pos].team = team.clone();
+        if let Some(t) = team {
+            let last_same = self
+                .pending
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| {
+                    *i != pos
+                        && p.team
+                            .as_ref()
+                            .is_some_and(|x| x.team_run_id == t.team_run_id)
+                })
+                .map(|(i, _)| i)
+                .next_back();
+            if let Some(last) = last_same
+                && last + 1 != pos
+                && last < pos
+            {
+                let item = self.pending.remove(pos);
+                self.pending.insert(last + 1, item);
+            }
+        }
+        cx.notify();
     }
 
     fn remove(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -459,6 +512,71 @@ mod queue_tests {
             queue.read_with(cx, |q, _| q.pending()[0].profile.clone()),
             None
         );
+    }
+
+    /// The approvals of the roles of one team sit together in the queue (ola 11), whatever the order
+    /// their run records were read in.
+    #[gpui::test]
+    fn the_approvals_of_a_team_are_grouped(cx: &mut TestAppContext) {
+        let queue = cx.new(|cx| ApprovalQueue::new(None, cx));
+        let ids = ["t1", "solo", "t2", "other", "t3"];
+        queue.update(cx, |q, cx| {
+            for (i, id) in ids.iter().enumerate() {
+                let mut r = req(id, "Bash");
+                r.run_id = format!("{}", 10 + i);
+                q.add_demo(r, cx);
+            }
+        });
+        let badge = |team: &str, role: &str| TeamBadge {
+            team_run_id: team.into(),
+            team: "Revisión".into(),
+            role: role.into(),
+        };
+        queue.update(cx, |q, cx| {
+            q.set_team("t1", Some(badge("5", "Tester")), cx);
+            q.set_team("t3", Some(badge("5", "Seguridad")), cx);
+            q.set_team("t2", Some(badge("5", "Backend")), cx);
+            q.set_team("other", Some(badge("6", "Otro")), cx);
+            q.set_team("nope", Some(badge("5", "x")), cx);
+        });
+        let order: Vec<String> = queue.read_with(cx, |q, _| {
+            q.pending()
+                .iter()
+                .map(|p| p.request.request_id.clone())
+                .collect()
+        });
+        let team5: Vec<usize> = order
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| ["t1", "t2", "t3"].contains(&id.as_str()))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            team5.windows(2).filter(|w| w[1] != w[0] + 1).count(),
+            0,
+            "{order:?}"
+        );
+        assert_eq!(
+            queue.read_with(cx, |q, _| q
+                .pending()
+                .iter()
+                .find(|p| p.request.request_id == "t1")
+                .unwrap()
+                .team
+                .as_ref()
+                .unwrap()
+                .label()),
+            "Equipo Revisión · Tester"
+        );
+        // a card without a team stays as it was
+        assert!(queue.read_with(cx, |q, _| {
+            q.pending()
+                .iter()
+                .find(|p| p.request.request_id == "solo")
+                .unwrap()
+                .team
+                .is_none()
+        }));
     }
 
     #[gpui::test]

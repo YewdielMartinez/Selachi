@@ -25,6 +25,8 @@ pub mod id {
     pub const SETTINGS_OPEN: &str = "settings.open";
     pub const SIDEBAR_TOGGLE: &str = "sidebar.toggle";
     pub const AGENTMAP_OPEN: &str = "agentmap.open";
+    /// «Enviar al equipo…»: the chat composer's text goes to a team (ola 11).
+    pub const TEAM_SEND: &str = "team.send";
     pub const PROJECT_ADD: &str = "project.add";
     pub const PANEL_PREFIX: &str = "panel.";
 }
@@ -67,6 +69,11 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(id::AGENTMAP_OPEN, "Mapa de subagentes")
             .icon(ui_agentmap::MAP_ICON)
             .keywords("delegaciones árbol grafo agentes harness orquestador"),
+        ActionEntry::new(id::TEAM_SEND, "Enviar al equipo…")
+            .icon(Icon::Delegate)
+            .keywords(
+                "equipo roles tester seguridad backend frontend tarea composer enviar agentes",
+            ),
         ActionEntry::new(id::SIDEBAR_TOGGLE, "Plegar la barra lateral")
             .icon(Icon::Layout)
             .keywords("sidebar iconos colapsar"),
@@ -87,6 +94,17 @@ pub fn palette_actions(
             e
         })
         .collect();
+    // the teams read when the user asked to send to one
+    for name in crate::app_shell::team_names() {
+        actions.push(
+            ActionEntry::new(
+                format!("{}{name}", crate::app_shell::TEAM_RUN_PREFIX),
+                format!("Enviar al equipo: {name}"),
+            )
+            .icon(Icon::Delegate)
+            .keywords("equipo roles tarea"),
+        );
+    }
     if let Some(reg) = cx.try_global::<panel_api::PanelRegistry>() {
         for p in reg.for_zone(panel_api::PanelZone::Right) {
             // The map has its own action (it also picks the session to show).

@@ -347,7 +347,11 @@ fn user_claude_agents_dir() -> Result<PathBuf, String> {
 
 /// Write `items` (file, text) into `dir`, creating it. Refuses to overwrite without `force`, before
 /// writing anything.
-pub(crate) fn write_all(dir: &Path, items: &[(PathBuf, String)], force: bool) -> Result<(), String> {
+pub(crate) fn write_all(
+    dir: &Path,
+    items: &[(PathBuf, String)],
+    force: bool,
+) -> Result<(), String> {
     let existing: Vec<String> = items
         .iter()
         .filter(|(p, _)| p.exists())
@@ -437,7 +441,7 @@ pub fn execute(cmd: ProfilesCmd) -> Result<i32, String> {
             req.timeout = run.timeout;
             req.budget_tokens = run.budget_tokens;
             req.approvals = run.approvals;
-            req.allowed_commands = run.allowed_commands.clone();
+            req.allowed_commands = run.allowed_commands;
             match h.prepare(&req) {
                 Ok(prep) => {
                     if json {

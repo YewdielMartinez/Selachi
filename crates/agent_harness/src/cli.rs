@@ -30,8 +30,8 @@ use crate::control::CancelOutcome;
 use crate::output::RunStatus;
 use crate::policy::Permission;
 use crate::profiles::cli::{self as profiles_cli, ProfilesCmd};
-use crate::teams::cli::{self as teams_cli, TeamCmd};
 use crate::run::{Harness, RunRequest};
+use crate::teams::cli::{self as teams_cli, TeamCmd};
 
 pub const USAGE: &str = "\
 selachi-agent: delegate work to another coding agent (Claude Code, Codex, OpenCode, Gemini, Antigravity)
@@ -211,7 +211,6 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "--only",
         "--allow-command",
         "--files",
-
     ];
     let mut only_positional = false;
     while let Some(a) = it.next() {

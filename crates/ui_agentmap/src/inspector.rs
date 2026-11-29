@@ -233,7 +233,7 @@ pub fn decision_label(d: &str) -> &'static str {
     }
 }
 
-fn fact(theme: &Theme, label: &str, value: impl Into<SharedString>) -> AnyElement {
+pub(crate) fn fact(theme: &Theme, label: &str, value: impl Into<SharedString>) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
     div()
@@ -260,7 +260,7 @@ fn fact(theme: &Theme, label: &str, value: impl Into<SharedString>) -> AnyElemen
         .into_any_element()
 }
 
-fn mono_block(theme: &Theme, id: &'static str, text: &str, max_h: f32) -> AnyElement {
+pub(crate) fn mono_block(theme: &Theme, id: &'static str, text: &str, max_h: f32) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
     div()
@@ -279,7 +279,7 @@ fn mono_block(theme: &Theme, id: &'static str, text: &str, max_h: f32) -> AnyEle
         .into_any_element()
 }
 
-fn section(theme: &Theme, title: &str, body: Vec<AnyElement>) -> AnyElement {
+pub(crate) fn section(theme: &Theme, title: &str, body: Vec<AnyElement>) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -289,7 +289,7 @@ fn section(theme: &Theme, title: &str, body: Vec<AnyElement>) -> AnyElement {
         .into_any_element()
 }
 
-fn muted(theme: &Theme, text: impl Into<SharedString>) -> AnyElement {
+pub(crate) fn muted(theme: &Theme, text: impl Into<SharedString>) -> AnyElement {
     div()
         .text_size(px(theme.typography.ui_size_sm))
         .text_color(theme.colors.muted)
@@ -297,10 +297,10 @@ fn muted(theme: &Theme, text: impl Into<SharedString>) -> AnyElement {
         .into_any_element()
 }
 
-type Act = Box<dyn Fn(&mut AgentMapView, &mut Context<AgentMapView>) + 'static>;
+pub(crate) type Act = Box<dyn Fn(&mut AgentMapView, &mut Context<AgentMapView>) + 'static>;
 
 /// A tonal (or ghost) button that runs `f` on the view.
-fn button(
+pub(crate) fn button(
     this: &Entity<AgentMapView>,
     theme: &Theme,
     id: &'static str,
@@ -359,7 +359,7 @@ impl AgentMapView {
     }
 
     /// A scrolling column that fills the tab area (`Resumen`, `Prompt`).
-    fn scroll_tab(&self, id: &'static str, body: Vec<AnyElement>) -> AnyElement {
+    pub(crate) fn scroll_tab(&self, id: &'static str, body: Vec<AnyElement>) -> AnyElement {
         div()
             .id(id)
             .size_full()
@@ -423,6 +423,10 @@ impl AgentMapView {
             })
             .when(split, |d| d.child(SectionLabel::new(&t, "Inspector")))
             .child(close);
+
+        if node.team_group().is_some() || node.team_role().is_some() {
+            return self.team_inspector(&node, top.into_any_element(), now, &this, cx);
+        }
 
         if let Some(ext) = node.external() {
             return self.external_inspector(
@@ -786,7 +790,7 @@ impl AgentMapView {
 
     /// The frame of every inspector: header (close, title, confirmation, tabs) and the tab body,
     /// which takes the rest of the height.
-    fn inspector_shell(
+    pub(crate) fn inspector_shell(
         &self,
         top: AnyElement,
         title: AnyElement,
@@ -968,7 +972,11 @@ impl AgentMapView {
     }
 
     /// The inline confirmation of a pending cancel / retry (only when it is about `node`).
-    fn confirm_strip(&self, node: &MapNode, this: &Entity<AgentMapView>) -> Option<AnyElement> {
+    pub(crate) fn confirm_strip(
+        &self,
+        node: &MapNode,
+        this: &Entity<AgentMapView>,
+    ) -> Option<AnyElement> {
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
@@ -992,7 +1000,12 @@ impl AgentMapView {
         };
         match self.pending.as_ref()? {
             Pending::Cancel(k) if *k == node.key => {
-                let id = node.run_id()?;
+                let team_id = node.team_group().map(|t| t.team_run_id.clone());
+                let is_team = team_id.is_some();
+                let id = match &team_id {
+                    Some(t) => t.clone(),
+                    None => node.run_id()?,
+                };
                 let back = button(
                     this,
                     &t,
@@ -1012,13 +1025,20 @@ impl AgentMapView {
                     false,
                     Box::new(move |v, cx| {
                         v.pending = None;
-                        v.emit_action(AgentMapEvent::Cancel(id.clone()), cx);
+                        let ev = if team_id.is_some() {
+                            AgentMapEvent::CancelTeam(id.clone())
+                        } else {
+                            AgentMapEvent::Cancel(id.clone())
+                        };
+                        v.emit_action(ev, cx);
                     }),
                 );
                 Some(strip(vec![
-                    text(
-                        "¿Cancelar esta ejecución? El agente se detiene y los cambios parciales quedan en su worktree.",
-                    ),
+                    text(if is_team {
+                        "¿Cancelar el equipo? Todos los roles en marcha se detienen y no empieza ninguno más."
+                    } else {
+                        "¿Cancelar esta ejecución? El agente se detiene y los cambios parciales quedan en su worktree."
+                    }),
                     div()
                         .flex()
                         .flex_row()

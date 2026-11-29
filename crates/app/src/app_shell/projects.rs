@@ -1192,7 +1192,10 @@ mod child_menu_tests {
         assert_eq!(titles, vec!["Abrir hilo", "Ver en el mapa", "Cancelar"]);
         let done = child_items(6, false, vec![6, 7]);
         let titles: Vec<&str> = done.iter().map(|i| i.title).collect();
-        assert_eq!(titles, vec!["Abrir hilo", "Ver en el mapa", "Archivar terminados"]);
+        assert_eq!(
+            titles,
+            vec!["Abrir hilo", "Ver en el mapa", "Archivar terminados"]
+        );
         assert_eq!(done[2].action, MenuAction::ArchiveFinished(vec![6, 7]));
         // every entry has its own key
         let keys: std::collections::HashSet<char> = done.iter().map(|i| i.key).collect();

@@ -712,8 +712,11 @@ impl AppShell {
             action_id::SETTINGS_OPEN => self.open_settings(window, cx),
             action_id::SIDEBAR_TOGGLE => self.toggle_sidebar_collapsed(cx),
             action_id::AGENTMAP_OPEN => self.open_agentmap_from_palette(cx),
+            action_id::TEAM_SEND => self.ask_team_picker(window, cx),
             other => {
-                if let Some(panel) = other.strip_prefix(action_id::PANEL_PREFIX) {
+                if let Some(team) = other.strip_prefix(super::teams::TEAM_RUN_PREFIX) {
+                    self.send_to_team(team.to_string(), cx);
+                } else if let Some(panel) = other.strip_prefix(action_id::PANEL_PREFIX) {
                     self.toggle_right_panel(PanelId::new(panel), cx);
                 } else {
                     log::warn!("unknown palette action {other}");
@@ -775,6 +778,10 @@ impl AppShell {
         let view = ui_settings::settings_view((*self.config).clone(), self.theme, options, cx);
         let status = self.update_status_for_settings(cx);
         view.update(cx, |s, cx| s.set_update_status(status, cx));
+        // the starter roles and teams of Agentes -> Equipos, as the harness renders them
+        view.update(cx, |s, cx| {
+            s.set_team_starters(super::teams::team_starters(), cx)
+        });
         let provider = ui_settings::SettingsPanelProvider::new(view.clone());
         cx.update_global::<PanelRegistry, _>(|registry, _| registry.register(provider));
         let sub = cx.subscribe_in(

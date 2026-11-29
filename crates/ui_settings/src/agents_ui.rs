@@ -59,18 +59,35 @@ impl SettingsView {
             .segmented(
                 cx,
                 "agents-tab",
-                ["Agentes y delegación", "Perfiles"],
-                usize::from(self.agents_tab == AgentsTab::Profiles),
+                ["Agentes y delegación", "Perfiles", "Equipos"],
+                match self.agents_tab {
+                    AgentsTab::General => 0,
+                    AgentsTab::Profiles => 1,
+                    AgentsTab::Teams => 2,
+                },
                 |s, ix, cx| {
-                    s.agents_tab = if ix == 1 {
-                        AgentsTab::Profiles
-                    } else {
-                        AgentsTab::General
+                    s.agents_tab = match ix {
+                        1 => AgentsTab::Profiles,
+                        2 => AgentsTab::Teams,
+                        _ => AgentsTab::General,
                     };
                     cx.notify();
                 },
             )
             .into_any_element();
+        if self.agents_tab == AgentsTab::Teams {
+            let editor = self.teams_editor(cx);
+            let project = self.cwd.as_deref().map(crate::profiles::find_project_root);
+            let limits = crate::profiles::Limits::from_delegation(&self.cfg.delegation);
+            let theme = self.theme;
+            editor.update(cx, |e, cx| {
+                e.set_theme(theme, cx);
+                e.set_narrow(narrow, cx);
+                e.set_project(project, cx);
+                e.set_limits(limits, cx);
+            });
+            return vec![tabs, editor.into_any_element()];
+        }
         if self.agents_tab == AgentsTab::Profiles {
             let editor = self.profile_editor(cx);
             let project = self.cwd.as_deref().map(crate::profiles::find_project_root);

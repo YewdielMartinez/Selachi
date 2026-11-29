@@ -40,6 +40,8 @@ mod parts;
 mod prefs;
 mod registry;
 mod source;
+mod team_ui;
+mod teams;
 mod title;
 mod toolbar;
 mod tree;
@@ -72,6 +74,9 @@ pub use prefs::{
 };
 pub use registry::{ApprovalEntry, DiffStatInfo, ResultInfo, RunInfo, RunStatus, read_runs};
 pub use source::{ChatStoreSource, SessionSource};
+pub use teams::{
+    RoleState, SynthesisInfo, TeamEntryInfo, TeamInfo, TeamState, TeamTag, read_teams,
+};
 pub use title::{
     MAX_TITLE_CHARS, TitleInput, external_title, meaningful_sentence, strip_agent_prefix,
     task_title,

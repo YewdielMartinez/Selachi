@@ -9,6 +9,9 @@
 //! | `delegation-settings` | Settings -> Agentes, scrolled to Delegación |
 //! | `update` | Settings -> General at Actualizaciones and the "Actualización 0.2.0 lista" card |
 //! | `settings:<section>[:<scroll>]` | Settings on `general`, `appearance`, `design`, `terminal`, `agents`, `profiles` (Agentes > Perfiles), `git`, `processes`, `plugins`, `keyboard` or `about`, scrolled `<scroll>` logical px (or `end`). `SELACHI_DEMO_SIZE=1100x900` resizes the window (logical px), `SELACHI_DEMO_INVALID=1` types invalid text in the number fields of Agentes > Delegación so their errors show. The pane width is written to `<data dir>/demo-pane.txt` |
+//! | `agentmap-team` | `agentmap` over a team run: a group node with a node per role and its inspector (needs `SELACHI_CHAT_FAKE=1`) |
+//! | `approval-team` | `approval` where the requests come from the roles of a team run: the cards say «Equipo X · Rol» (needs `SELACHI_CHAT_FAKE=1`) |
+//! | `settings:teams` | Settings -> Agentes -> Equipos with the starter roles and teams written to the (throwaway) data folder and the review team open with its dry run |
 //! | `whatsnew` | The "Novedades" screen with sample release notes |
 //!
 //! The demo threads are written to the data folder like real delegations (chat.db + `agent-runs`),
@@ -173,7 +176,12 @@ fn seed_many(store: &ChatStore, root: PathBuf, parent: ThreadId) {
         "Prueba el flujo de actualización",
     ];
     for (i, task) in tasks.iter().enumerate() {
-        let mut s = ThreadSpec::new(root.clone(), AgentKind::Acp { command: "agy acp".into() });
+        let mut s = ThreadSpec::new(
+            root.clone(),
+            AgentKind::Acp {
+                command: "agy acp".into(),
+            },
+        );
         s.title = Some("agy: tarea de ejemplo".to_string());
         s.link = Some(ThreadLink {
             parent_thread_id: Some(parent),
@@ -181,7 +189,9 @@ fn seed_many(store: &ChatStore, root: PathBuf, parent: ThreadId) {
             depth: 1,
             delegated_by: Some("mcp".to_string()),
         });
-        let Ok(t) = store.create_thread(s) else { continue };
+        let Ok(t) = store.create_thread(s) else {
+            continue;
+        };
         let running = i >= 6;
         let status = if running {
             RunStatus::Running
@@ -203,11 +213,13 @@ fn seed_many(store: &ChatStore, root: PathBuf, parent: ThreadId) {
             project_root: root.clone(),
             worktree_path: None,
             checkpoint_id: None,
-            prompt: format!("Repo: Terminal
+            prompt: format!(
+                "Repo: Terminal
 HARD RULES
 - Solo lectura
 
-{task}. Cita archivo y línea."),
+{task}. Cita archivo y línea."
+            ),
             parent_thread_id: Some(parent.0),
             depth: 1,
             started_ms: started,
@@ -277,6 +289,66 @@ fn write_demo_events(reg: &Registry, run: ThreadId, now: i64) {
     let _ = std::fs::write(path, lines.join("\n") + "\n");
 }
 
+/// Id of the demo team run (`agentmap-team`).
+const DEMO_TEAM_RUN: &str = "1700000000000";
+
+/// `agentmap-team`: a review team run over the demo's two children (Codex = the executor, done;
+/// OpenCode = a reviewer, running), a reviewer that has not started, one skipped by `when`, and the
+/// synthesis role waiting. Written like the harness records it (`team-<id>.json`), so the map and
+/// the queue read it by the real code paths.
+fn seed_team(parent: ThreadId, codex: ThreadId, gemini: ThreadId) {
+    use agent_harness::teams::record::{Phase, RoleEntry, RoleState, TeamRecord, TeamStatus};
+    let Some(dir) = data_dir() else { return };
+    let now = chat_core::now_ms();
+    let mut backend = RoleEntry::new("backend", "Backend", Phase::Executor);
+    backend.state = RoleState::Done;
+    backend.run_id = Some(codex.0.to_string());
+    backend.summary =
+        Some("Añadí la expiración de sesión en `Session::is_expired` y tres pruebas.".into());
+    backend.files_changed = vec![
+        "crates/auth/src/session.rs".into(),
+        "crates/auth/tests/expiry.rs".into(),
+    ];
+    backend.billable_tokens = 44_200;
+    backend.cost_usd = 0.31;
+    backend.agent = Some("codex".into());
+    backend.started_ms = Some(now - 150_000);
+    backend.finished_ms = Some(now - 60_000);
+    let mut tester = RoleEntry::new("tester", "Tester", Phase::Review);
+    tester.state = RoleState::Running;
+    tester.run_id = Some(gemini.0.to_string());
+    tester.agent = Some("opencode".into());
+    tester.started_ms = Some(now - 45_000);
+    let sec = RoleEntry::new("ciberseguridad", "Ciberseguridad", Phase::Review);
+    let mut front = RoleEntry::new("frontend", "Frontend", Phase::Review);
+    front.state = RoleState::Skipped;
+    front.reason =
+        Some("none of the files the executor changed matches when = [**/*.tsx, **/*.css]".into());
+    let synth = RoleEntry::new("buenas-practicas", "Buenas prácticas", Phase::Synthesis);
+    let rec = TeamRecord {
+        team_run_id: DEMO_TEAM_RUN.into(),
+        team: "Cambio con revisión".into(),
+        mode: "review".into(),
+        task: "Arregla la expiración de sesión en el módulo de autenticación".into(),
+        project_root: std::env::current_dir().unwrap_or_default(),
+        parent_thread_id: Some(parent.0),
+        parent_tab: None,
+        launcher: Some("mcp".into()),
+        started_ms: now - 160_000,
+        finished_ms: None,
+        status: TeamStatus::Running,
+        runner_pid: std::process::id(),
+        runner_start_ms: None,
+        budget_tokens: Some(900_000),
+        tokens_used: 44_200,
+        max_concurrent: 3,
+        entries: vec![backend, tester, sec, front, synth],
+        synthesis: None,
+        notes: Vec::new(),
+    };
+    let _ = Registry::new(&dir).save_team(&rec);
+}
+
 struct ThreadRecordLite {
     id: ThreadId,
     agent: &'static str,
@@ -291,11 +363,13 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> bool {
         match name {
-            "delegation" | "approval" | "agentmap" | "agentmap-many" => {
+            "delegation" | "approval" | "agentmap" | "agentmap-many" | "agentmap-team"
+            | "approval-team" => {
                 self.demo_delegation(
-                    name == "approval",
+                    name == "approval" || name == "approval-team",
                     name.starts_with("agentmap"),
                     name == "agentmap-many",
+                    name.ends_with("-team"),
                     window,
                     cx,
                 );
@@ -386,6 +460,7 @@ impl AppShell {
             "terminal" => (Section::Terminal, AgentsTab::General),
             "agents" => (Section::Agents, AgentsTab::General),
             "profiles" => (Section::Agents, AgentsTab::Profiles),
+            "teams" => (Section::Agents, AgentsTab::Teams),
             "git" => (Section::Git, AgentsTab::General),
             "processes" => (Section::Processes, AgentsTab::General),
             "plugins" => (Section::Plugins, AgentsTab::General),
@@ -393,11 +468,27 @@ impl AppShell {
             "about" => (Section::About, AgentsTab::General),
             _ => (Section::General, AgentsTab::General),
         };
+        if name == "teams" {
+            // the starter roles and teams, written like the editor's «Plantillas iniciales» does
+            if let Some(dir) = data_dir() {
+                for s in super::teams::team_starters() {
+                    let base = if s.is_team {
+                        dir.join("teams")
+                    } else {
+                        dir.join("teams").join("roles")
+                    };
+                    let _ = std::fs::create_dir_all(&base);
+                    let _ = std::fs::write(base.join(&s.file), &s.text);
+                }
+            }
+        }
         self.open_settings(window, cx);
         let invalid = std::env::var_os("SELACHI_DEMO_INVALID").is_some();
         if let Some(v) = self.settings_view() {
             v.update(cx, |s, cx| {
-                if section == Section::Agents {
+                if name == "teams" {
+                    s.open_team("Cambio con revisión", true, cx);
+                } else if section == Section::Agents {
                     s.set_agents_tab(tab, cx);
                 } else {
                     s.set_section(section, cx);
@@ -443,12 +534,17 @@ impl AppShell {
         with_cards: bool,
         with_map: bool,
         many: bool,
+        team: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !crate::chat_host::fake_requested() {
             log::warn!("SELACHI_DEMO=delegation needs SELACHI_CHAT_FAKE=1");
             return;
+        }
+        if team {
+            // tall enough to read the inspector of the group (its roles' reports)
+            window.resize(gpui::size(gpui::px(1500.0), gpui::px(1500.0)));
         }
         // The hub opens `chat.db` in the background: the demo continues when it is ready.
         self.chat.update(cx, |c, cx| c.ensure(cx));
@@ -480,6 +576,9 @@ impl AppShell {
                     if many && let Some((parent, ..)) = &ids {
                         seed_many(&store, root, *parent);
                     }
+                    if team && let Some((parent, codex, gemini)) = &ids {
+                        seed_team(*parent, *codex, *gemini);
+                    }
                     ids
                 })
                 .await;
@@ -500,6 +599,27 @@ impl AppShell {
                             m.set_inspector_tab(ui_agentmap::InspectorTab::Activity, cx);
                         });
                     }
+                }
+                if team
+                    && let Some(model) = cx
+                        .try_global::<crate::services::Services>()
+                        .map(|s| s.agentmap.clone())
+                {
+                    // the group node exists once the map has read the registry: select it then
+                    cx.spawn_in(window, async move |_, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1800))
+                            .await;
+                        model
+                            .update(cx, |m, cx| {
+                                m.select(
+                                    Some(ui_agentmap::NodeKey::Team(DEMO_TEAM_RUN.to_string())),
+                                    cx,
+                                )
+                            })
+                            .ok();
+                    })
+                    .detach();
                 }
                 if with_cards {
                     shell.deleg.approvals.update(cx, |q, cx| {

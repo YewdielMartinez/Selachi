@@ -23,7 +23,12 @@ pub const MAX_EXTERNAL_PER_SESSION: usize = 200;
 pub enum NodeKey {
     Thread(ThreadId),
     Tab(String),
-    External { pid: u32, started_ms: i64 },
+    External {
+        pid: u32,
+        started_ms: i64,
+    },
+    /// A team run (`<team run id>`) or one of its roles that never ran (`<team run id>/<role>`).
+    Team(String),
 }
 
 impl NodeKey {
@@ -31,7 +36,7 @@ impl NodeKey {
     pub fn run_id(&self) -> Option<String> {
         match self {
             NodeKey::Thread(t) => Some(t.0.to_string()),
-            NodeKey::Tab(_) | NodeKey::External { .. } => None,
+            NodeKey::Tab(_) | NodeKey::External { .. } | NodeKey::Team(_) => None,
         }
     }
 
@@ -41,6 +46,7 @@ impl NodeKey {
             NodeKey::Thread(t) => format!("t:{}", t.0),
             NodeKey::Tab(s) => format!("b:{s}"),
             NodeKey::External { pid, started_ms } => format!("e:{pid}:{started_ms}"),
+            NodeKey::Team(s) => format!("g:{s}"),
         }
     }
 
@@ -48,7 +54,7 @@ impl NodeKey {
     pub fn external_pid(&self) -> Option<u32> {
         match self {
             NodeKey::External { pid, .. } => Some(*pid),
-            NodeKey::Thread(_) | NodeKey::Tab(_) => None,
+            NodeKey::Thread(_) | NodeKey::Tab(_) | NodeKey::Team(_) => None,
         }
     }
 }
@@ -119,6 +125,10 @@ pub enum NodeKind {
     Tab,
     /// Agent CLI launched outside the Selachi harness.
     External(Box<ExternalProc>),
+    /// A team run: the group node of its roles (ola 11).
+    Team(Box<crate::teams::TeamInfo>),
+    /// A role of a team run that has no run of its own (skipped, pending, refused).
+    TeamRole(Box<crate::teams::TeamEntryInfo>),
 }
 
 /// What a node is doing, merged from the registry (what the harness knows) and the thread (what
@@ -260,6 +270,8 @@ pub struct MapNode {
     pub permission: Option<String>,
     pub run: Option<RunInfo>,
     pub thread: Option<ThreadRecord>,
+    /// The team run and role this node belongs to (ola 11); `None` for everything else.
+    pub team: Option<crate::teams::TeamTag>,
 }
 
 impl MapNode {
@@ -274,7 +286,23 @@ impl MapNode {
     pub fn external(&self) -> Option<&ExternalProc> {
         match &self.kind {
             NodeKind::External(ext) => Some(ext),
-            NodeKind::Thread | NodeKind::Tab => None,
+            NodeKind::Thread | NodeKind::Tab | NodeKind::Team(_) | NodeKind::TeamRole(_) => None,
+        }
+    }
+
+    /// The team run this node is the group of.
+    pub fn team_group(&self) -> Option<&crate::teams::TeamInfo> {
+        match &self.kind {
+            NodeKind::Team(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// A role of a team run that never ran.
+    pub fn team_role(&self) -> Option<&crate::teams::TeamEntryInfo> {
+        match &self.kind {
+            NodeKind::TeamRole(e) => Some(e),
+            _ => None,
         }
     }
 
@@ -315,7 +343,7 @@ pub struct Forest {
     /// Indices of the nodes without parent.
     pub roots: Vec<usize>,
     pub now_ms: i64,
-    index: HashMap<NodeKey, usize>,
+    pub(crate) index: HashMap<NodeKey, usize>,
 }
 
 /// Counters of a subtree (the header of the map).
@@ -355,7 +383,7 @@ fn mark_for_agent(agent: &str, raw_name: Option<&str>) -> AgentMark {
         .unwrap_or(AgentMark::Unknown)
 }
 
-fn make_node(
+pub(crate) fn make_node(
     key: NodeKey,
     thread: Option<&ThreadRecord>,
     run: Option<&RunInfo>,
@@ -370,7 +398,7 @@ fn make_node(
     let status = derive_status(run, thread);
     let kind = match &key {
         NodeKey::Tab(_) => NodeKind::Tab,
-        NodeKey::Thread(_) | NodeKey::External { .. } => NodeKind::Thread,
+        NodeKey::Thread(_) | NodeKey::External { .. } | NodeKey::Team(_) => NodeKind::Thread,
     };
     // A delegated run is named after its task (profile, first meaningful sentence of the prompt),
     // not after the raw first line the harness stored as the thread title; an orchestrator keeps
@@ -393,6 +421,7 @@ fn make_node(
         }),
         (NodeKey::Thread(id), None) => format!("Hilo {}", id.0),
         (NodeKey::External { pid, .. }, None) => format!("Agente · PID {pid}"),
+        (NodeKey::Team(id), None) => format!("Equipo {id}"),
     };
     let files = result
         .map(|r| {
@@ -443,6 +472,7 @@ fn make_node(
             .or_else(|| thread.map(|t| permission_word(&format!("{:?}", t.permission)))),
         run: run.cloned(),
         thread: thread.cloned(),
+        team: None,
     }
 }
 
@@ -480,6 +510,7 @@ fn make_external_node(ext: &ExternalProc) -> MapNode {
         permission: None,
         run: None,
         thread: None,
+        team: None,
     }
 }
 
@@ -534,7 +565,7 @@ impl Builder<'_> {
                 self.by_thread.get(id).copied(),
                 self.by_run.get(id).copied(),
             ),
-            NodeKey::Tab(_) | NodeKey::External { .. } => (None, None),
+            NodeKey::Tab(_) | NodeKey::External { .. } | NodeKey::Team(_) => (None, None),
         };
         self.index.insert(key.clone(), self.nodes.len());
         self.nodes
@@ -604,6 +635,7 @@ pub fn build_forest(input: &ForestInput<'_>) -> Forest {
         NodeKey::Thread(t) => (0u8, t.0, String::new()),
         NodeKey::Tab(s) => (1u8, 0, s.clone()),
         NodeKey::External { pid, started_ms } => (2u8, *started_ms, pid.to_string()),
+        NodeKey::Team(s) => (3u8, 0, s.clone()),
     });
     for parent in ext_parents {
         let mut procs = input.external[parent].clone();
@@ -760,7 +792,12 @@ impl Forest {
         let mut t = Totals::default();
         for n in self.subtree(root) {
             let node = &self.nodes[n];
-            if n != root {
+            // a team group and the roles that never ran are not runs: their real runs are counted
+            let counts = matches!(
+                node.kind,
+                NodeKind::Thread | NodeKind::Tab | NodeKind::External(_)
+            );
+            if n != root && counts {
                 if node.is_external() {
                     t.external += 1;
                 } else {
@@ -773,9 +810,12 @@ impl Forest {
                     _ => {}
                 }
             }
-            t.tokens += node.tokens.unwrap_or(0);
-            t.cost_usd += node.cost_usd.unwrap_or(0.0);
-            t.files += node.files;
+            // a team group repeats what its roles already add up to
+            if !matches!(node.kind, NodeKind::Team(_)) {
+                t.tokens += node.tokens.unwrap_or(0);
+                t.cost_usd += node.cost_usd.unwrap_or(0.0);
+                t.files += node.files;
+            }
         }
         t
     }

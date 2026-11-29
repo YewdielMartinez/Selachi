@@ -27,6 +27,7 @@ pub(crate) fn node_id_string(prefix: &str, key: &NodeKey) -> String {
         NodeKey::Thread(t) => t.0.to_string(),
         NodeKey::Tab(s) => format!("tab-{s}"),
         NodeKey::External { pid, started_ms } => format!("ext-{pid}-{started_ms}"),
+        NodeKey::Team(s) => format!("team-{}", s.replace('/', "-")),
     };
     format!("{prefix}-{tail}")
 }

@@ -31,14 +31,43 @@ pub const TEAM_ID_MARKER: &str = "SELACHI_TEAM_ID=";
 /// A parsed `team` command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TeamCmd {
-    List { json: bool, cwd: Option<PathBuf> },
-    Show { name: String, json: bool, cwd: Option<PathBuf> },
-    DryRun { run: TeamRunArgs, json: bool },
-    Run { run: TeamRunArgs, json: bool, announce: bool },
-    Init { project: bool, force: bool, dry_run: bool, cwd: Option<PathBuf>, only: Vec<String> },
-    Status { id: String, json: bool },
-    Result { id: String, json: bool },
-    Cancel { id: String, json: bool },
+    List {
+        json: bool,
+        cwd: Option<PathBuf>,
+    },
+    Show {
+        name: String,
+        json: bool,
+        cwd: Option<PathBuf>,
+    },
+    DryRun {
+        run: TeamRunArgs,
+        json: bool,
+    },
+    Run {
+        run: TeamRunArgs,
+        json: bool,
+        announce: bool,
+    },
+    Init {
+        project: bool,
+        force: bool,
+        dry_run: bool,
+        cwd: Option<PathBuf>,
+        only: Vec<String>,
+    },
+    Status {
+        id: String,
+        json: bool,
+    },
+    Result {
+        id: String,
+        json: bool,
+    },
+    Cancel {
+        id: String,
+        json: bool,
+    },
 }
 
 /// What `run` and `dry-run` take.
@@ -59,7 +88,14 @@ fn allowed(action: &str) -> &'static [&'static str] {
     match action {
         "list" | "show" => &["--cwd", "--json"],
         "dry-run" => &["--cwd", "--json", "--files", "--all", "--budget-tokens"],
-        "run" => &["--cwd", "--json", "--files", "--all", "--budget-tokens", "--announce-team-id"],
+        "run" => &[
+            "--cwd",
+            "--json",
+            "--files",
+            "--all",
+            "--budget-tokens",
+            "--announce-team-id",
+        ],
         "init" => &["--project", "--cwd", "--only", "--force", "--dry-run"],
         "status" | "result" | "cancel" => &["--json"],
         _ => &[],
@@ -122,7 +158,9 @@ pub fn parse(mut positional: Vec<String>, flags: &Flags) -> Result<TeamCmd, Stri
         match positional {
             [x] => Ok(x.clone()),
             [] => Err(format!("`team {action}` needs {what}")),
-            _ => Err(format!("`team {action}` takes a single {what} (quote names with spaces)")),
+            _ => Err(format!(
+                "`team {action}` takes a single {what} (quote names with spaces)"
+            )),
         }
     };
     Ok(match action.as_str() {
@@ -132,12 +170,25 @@ pub fn parse(mut positional: Vec<String>, flags: &Flags) -> Result<TeamCmd, Stri
             }
             TeamCmd::List { json, cwd }
         }
-        "show" => TeamCmd::Show { name: one(&positional, "a team name")?, json, cwd },
-        "dry-run" => TeamCmd::DryRun { run: run_args(positional)?, json },
-        "run" => TeamCmd::Run { run: run_args(positional)?, json, announce: has("--announce-team-id") },
+        "show" => TeamCmd::Show {
+            name: one(&positional, "a team name")?,
+            json,
+            cwd,
+        },
+        "dry-run" => TeamCmd::DryRun {
+            run: run_args(positional)?,
+            json,
+        },
+        "run" => TeamCmd::Run {
+            run: run_args(positional)?,
+            json,
+            announce: has("--announce-team-id"),
+        },
         "init" => {
             if !positional.is_empty() {
-                return Err("`team init` takes no arguments (use --only NAME to pick starters)".into());
+                return Err(
+                    "`team init` takes no arguments (use --only NAME to pick starters)".into(),
+                );
             }
             TeamCmd::Init {
                 project: has("--project"),
@@ -145,13 +196,27 @@ pub fn parse(mut positional: Vec<String>, flags: &Flags) -> Result<TeamCmd, Stri
                 dry_run: has("--dry-run"),
                 cwd,
                 only: val("--only")
-                    .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+                    .map(|v| {
+                        v.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
                     .unwrap_or_default(),
             }
         }
-        "status" => TeamCmd::Status { id: one(&positional, "a team run id")?, json },
-        "result" => TeamCmd::Result { id: one(&positional, "a team run id")?, json },
-        "cancel" => TeamCmd::Cancel { id: one(&positional, "a team run id")?, json },
+        "status" => TeamCmd::Status {
+            id: one(&positional, "a team run id")?,
+            json,
+        },
+        "result" => TeamCmd::Result {
+            id: one(&positional, "a team run id")?,
+            json,
+        },
+        "cancel" => TeamCmd::Cancel {
+            id: one(&positional, "a team run id")?,
+            json,
+        },
         _ => unreachable!("filtered above"),
     })
 }
@@ -186,7 +251,11 @@ fn read_task(task: &str) -> Result<String, String> {
     }
 }
 
-fn request_of(run: &TeamRunArgs, task: String, h: &crate::run::Harness) -> Result<TeamRequest, String> {
+fn request_of(
+    run: &TeamRunArgs,
+    task: String,
+    h: &crate::run::Harness,
+) -> Result<TeamRequest, String> {
     let cwd = match &run.cwd {
         Some(_) => project_root(&run.cwd)?,
         None => project_root(&None)?,
@@ -214,10 +283,23 @@ pub fn list_text(l: &super::Listing, lib: &TeamLibrary) -> String {
         if let Some(p) = &lib.project_dir {
             let _ = writeln!(s, "  project: {}", p.display());
         }
-        let _ = writeln!(s, "`selachi-agent team init` writes starter roles and teams.");
+        let _ = writeln!(
+            s,
+            "`selachi-agent team init` writes starter roles and teams."
+        );
     } else {
-        let w = l.teams.iter().map(|t| t.name.chars().count()).max().unwrap_or(4).clamp(4, 28);
-        let _ = writeln!(s, "{:<w$}  {:<10} {:<5} {:<8} DESCRIPTION", "TEAM", "MODE", "ROLES", "SCOPE");
+        let w = l
+            .teams
+            .iter()
+            .map(|t| t.name.chars().count())
+            .max()
+            .unwrap_or(4)
+            .clamp(4, 28);
+        let _ = writeln!(
+            s,
+            "{:<w$}  {:<10} {:<5} {:<8} DESCRIPTION",
+            "TEAM", "MODE", "ROLES", "SCOPE"
+        );
         for t in &l.teams {
             let _ = writeln!(
                 s,
@@ -225,13 +307,25 @@ pub fn list_text(l: &super::Listing, lib: &TeamLibrary) -> String {
                 short(&t.name, w),
                 t.mode.as_str(),
                 t.roles.len(),
-                if t.shadows_global { "project*" } else { t.scope.as_str() },
+                if t.shadows_global {
+                    "project*"
+                } else {
+                    t.scope.as_str()
+                },
                 short(&t.description, 60)
             );
         }
     }
     if !l.roles.is_empty() {
-        let _ = writeln!(s, "\nroles: {}", l.roles.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "));
+        let _ = writeln!(
+            s,
+            "\nroles: {}",
+            l.roles
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     for e in &l.errors {
         let _ = writeln!(s, "error: {e}");
@@ -255,7 +349,10 @@ fn show_text(t: &super::ResolvedTeam) -> String {
         "mode: {}   max_concurrent: {}   budget_tokens: {}   executor: {}   synthesizer: {}",
         t.team.mode.as_str(),
         t.team.max_concurrent,
-        t.team.budget_tokens.map(|b| b.to_string()).unwrap_or_else(|| "-".into()),
+        t.team
+            .budget_tokens
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "-".into()),
         t.team.executor.as_deref().unwrap_or("-"),
         t.team.synthesizer.as_deref().unwrap_or("-")
     );
@@ -267,8 +364,14 @@ fn show_text(t: &super::ResolvedTeam) -> String {
             r.name,
             r.agent.as_deref().unwrap_or("(profile's)"),
             r.profile.as_deref().unwrap_or("-"),
-            r.permission.map(|p| p.as_str()).unwrap_or("(profile's / read-only)"),
-            if r.when.is_empty() { "always".to_string() } else { r.when.join(", ") },
+            r.permission
+                .map(|p| p.as_str())
+                .unwrap_or("(profile's / read-only)"),
+            if r.when.is_empty() {
+                "always".to_string()
+            } else {
+                r.when.join(", ")
+            },
             short(&r.focus, 200)
         );
     }
@@ -318,23 +421,39 @@ pub fn execute(cmd: TeamCmd) -> Result<i32, String> {
                 match prepared {
                     Ok(p) => {
                         out.push(json!({"role": entry.role, "label": entry.label, "phase": entry.phase.as_str(), "prepared": p.to_value()}));
-                        text.push_str(&format!("=== {} [{}] ===\n{}\n", entry.label, entry.phase.as_str(), p.to_text()));
+                        text.push_str(&format!(
+                            "=== {} [{}] ===\n{}\n",
+                            entry.label,
+                            entry.phase.as_str(),
+                            p.to_text()
+                        ));
                     }
                     Err(r) => {
                         out.push(json!({"role": entry.role, "label": entry.label, "phase": entry.phase.as_str(), "refused": true, "code": r.code, "reason": r.reason}));
-                        text.push_str(&format!("=== {} [{}] ===\nrefused: {}\n\n", entry.label, entry.phase.as_str(), r.reason));
+                        text.push_str(&format!(
+                            "=== {} [{}] ===\nrefused: {}\n\n",
+                            entry.label,
+                            entry.phase.as_str(),
+                            r.reason
+                        ));
                     }
                 }
             }
             if json {
-                print_json(&json!({"dry_run": true, "team": team.team.name, "mode": team.team.mode.as_str(), "roles": out}))?;
+                print_json(
+                    &json!({"dry_run": true, "team": team.team.name, "mode": team.team.mode.as_str(), "roles": out}),
+                )?;
             } else {
                 print!("{text}");
                 println!("(dry run: nothing was run)");
             }
             Ok(0)
         }
-        TeamCmd::Run { run, json, announce } => {
+        TeamCmd::Run {
+            run,
+            json,
+            announce,
+        } => {
             let h = harness(false)?;
             warn_config(&h);
             let task = read_task(&run.task)?;
@@ -359,14 +478,24 @@ pub fn execute(cmd: TeamCmd) -> Result<i32, String> {
             let mut out = std::io::stdout();
             use std::io::Write as _;
             let _ = if json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&rec).unwrap_or_default())
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(&rec).unwrap_or_default()
+                )
             } else {
                 write!(out, "{}", rec.to_text())
             };
             let _ = out.flush();
             Ok(rec.status.exit_code())
         }
-        TeamCmd::Init { project, force, dry_run, cwd, only } => {
+        TeamCmd::Init {
+            project,
+            force,
+            dry_run,
+            cwd,
+            only,
+        } => {
             let h = harness(false)?;
             let dir = if project {
                 store::paths::project_teams_dir(&project_root(&cwd)?)
@@ -383,8 +512,16 @@ pub fn execute(cmd: TeamCmd) -> Result<i32, String> {
                 }) {
                     return Err(format!(
                         "no starter role or team named `{bad}` (roles: {}; teams: {})",
-                        roles.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "),
-                        teams.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")
+                        roles
+                            .iter()
+                            .map(|r| r.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        teams
+                            .iter()
+                            .map(|t| t.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
                 roles.retain(|r| want.iter().any(|w| is(&r.name, w)));
@@ -407,7 +544,11 @@ pub fn execute(cmd: TeamCmd) -> Result<i32, String> {
                 return Ok(0);
             }
             // two folders: check every file before writing any
-            let existing: Vec<String> = items.iter().filter(|(p, _)| p.exists()).map(|(p, _)| p.display().to_string()).collect();
+            let existing: Vec<String> = items
+                .iter()
+                .filter(|(p, _)| p.exists())
+                .map(|(p, _)| p.display().to_string())
+                .collect();
             if !existing.is_empty() && !force {
                 return Err(format!(
                     "refusing to overwrite {} (use --force to replace {})",
@@ -437,13 +578,20 @@ pub fn execute(cmd: TeamCmd) -> Result<i32, String> {
             let rec = h.registry().load_team(&id)?;
             if rec.status.is_final() {
                 if json {
-                    print_json(&json!({"team_run_id": id, "outcome": "already_finished", "status": rec.status.as_str()}))?;
+                    print_json(
+                        &json!({"team_run_id": id, "outcome": "already_finished", "status": rec.status.as_str()}),
+                    )?;
                 } else {
-                    println!("team run {id} had already finished ({})", rec.status.as_str());
+                    println!(
+                        "team run {id} had already finished ({})",
+                        rec.status.as_str()
+                    );
                 }
                 return Ok(0);
             }
-            h.registry().request_team_cancel(&id).map_err(|e| format!("cannot request the cancellation: {e}"))?;
+            h.registry()
+                .request_team_cancel(&id)
+                .map_err(|e| format!("cannot request the cancellation: {e}"))?;
             let end = Instant::now() + Duration::from_secs(30);
             let mut now = rec;
             while Instant::now() < end {
@@ -454,9 +602,18 @@ pub fn execute(cmd: TeamCmd) -> Result<i32, String> {
                 }
             }
             if json {
-                print_json(&json!({"team_run_id": id, "outcome": if now.status == TeamStatus::Cancelled { "cancelled" } else { "requested" }, "status": now.status.as_str()}))?;
+                print_json(
+                    &json!({"team_run_id": id, "outcome": if now.status == TeamStatus::Cancelled { "cancelled" } else { "requested" }, "status": now.status.as_str()}),
+                )?;
             } else {
-                println!("team run {id}: {}", if now.status.is_final() { format!("{}", now.status.as_str()) } else { "cancellation requested; the roles are stopping".into() });
+                println!(
+                    "team run {id}: {}",
+                    if now.status.is_final() {
+                        now.status.as_str().to_string()
+                    } else {
+                        "cancellation requested; the roles are stopping".into()
+                    }
+                );
             }
             Ok(0)
         }
@@ -480,7 +637,11 @@ pub fn list_value(l: &super::Listing, lib: &TeamLibrary) -> Value {
 pub fn resolved_value(t: &super::ResolvedTeam) -> Value {
     let mut v = t.team.to_value();
     v["role_details"] = Value::Array(t.roles.iter().map(|r| r.to_value()).collect());
-    v["synthesizer_role"] = t.synthesizer.as_ref().map(|r| r.to_value()).unwrap_or(Value::Null);
+    v["synthesizer_role"] = t
+        .synthesizer
+        .as_ref()
+        .map(|r| r.to_value())
+        .unwrap_or(Value::Null);
     v
 }
 
@@ -493,7 +654,10 @@ mod tests {
         let mut flags: Vec<(String, Option<String>)> = Vec::new();
         let mut it = line.split_whitespace().map(str::to_string);
         while let Some(a) = it.next() {
-            if matches!(a.as_str(), "--files" | "--cwd" | "--budget-tokens" | "--only") {
+            if matches!(
+                a.as_str(),
+                "--files" | "--cwd" | "--budget-tokens" | "--only"
+            ) {
                 flags.push((a, it.next()));
             } else if a.starts_with("--") {
                 flags.push((a, None));
@@ -506,19 +670,34 @@ mod tests {
 
     #[test]
     fn team_command_lines() {
-        assert!(matches!(p("list --json").unwrap(), TeamCmd::List { json: true, .. }));
+        assert!(matches!(
+            p("list --json").unwrap(),
+            TeamCmd::List { json: true, .. }
+        ));
         let TeamCmd::Run { run, announce, .. } = p("run Equipo haz esto --files a.rs,b/c.tsx --all --budget-tokens 1_000 --announce-team-id").unwrap() else { panic!() };
-        assert_eq!((run.team.as_str(), run.task.as_str()), ("Equipo", "haz esto"));
+        assert_eq!(
+            (run.team.as_str(), run.task.as_str()),
+            ("Equipo", "haz esto")
+        );
         assert_eq!(run.files.unwrap(), ["a.rs", "b/c.tsx"]);
         assert!(run.all && announce);
         assert_eq!(run.budget_tokens, Some(1000));
-        assert!(p("run Equipo").unwrap_err().contains("needs a team and a task"));
-        assert!(p("dry-run E t --announce-team-id").unwrap_err().contains("does not take"));
+        assert!(p("run Equipo")
+            .unwrap_err()
+            .contains("needs a team and a task"));
+        assert!(p("dry-run E t --announce-team-id")
+            .unwrap_err()
+            .contains("does not take"));
         assert!(p("nope").unwrap_err().contains("unknown team action"));
         assert!(p("").unwrap_err().contains("needs an action"));
         assert!(p("show").unwrap_err().contains("needs a team name"));
         assert!(matches!(p("cancel 5").unwrap(), TeamCmd::Cancel { .. }));
-        assert!(matches!(p("init --only tester,backend --force").unwrap(), TeamCmd::Init { force: true, .. }));
-        assert!(p("run E t --budget-tokens x").unwrap_err().contains("not a number"));
+        assert!(matches!(
+            p("init --only tester,backend --force").unwrap(),
+            TeamCmd::Init { force: true, .. }
+        ));
+        assert!(p("run E t --budget-tokens x")
+            .unwrap_err()
+            .contains("not a number"));
     }
 }

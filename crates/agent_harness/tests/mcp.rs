@@ -277,7 +277,7 @@ fn modern_discover_and_version_errors() {
 
     let l = m.rpc("tools/list", meta("2026-07-28"));
     assert_eq!(l["result"]["resultType"], "complete");
-    assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 12);
 
     let bad = m.rpc("tools/list", meta("1900-01-01"));
     assert_eq!(bad["error"]["code"], -32022);
@@ -355,7 +355,7 @@ fn partial_lines_crlf_and_blank_lines() {
     );
     m.wait_for("101", |v| v["id"] == 101);
     let l = m.wait_for("102", |v| v["id"] == 102);
-    assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 12);
     // a UTF-8 BOM and multibyte text survive
     m.write_raw("\u{feff}".as_bytes());
     let r = m.call("agent_status", json!({"run_id": "ñandú-✓"}));
@@ -896,7 +896,7 @@ fn cancelled_notification_stops_the_run_and_the_response() {
             .as_array()
             .unwrap()
             .len(),
-        8
+        12
     );
     m.notify(
         "notifications/cancelled",
@@ -1333,7 +1333,10 @@ fn teams_are_listed_with_the_callers_effective_permissions_and_a_schema() {
     let tools = m.rpc("tools/list", json!({}));
     let list = tools["result"]["tools"].as_array().unwrap();
     let rt = list.iter().find(|t| t["name"] == "run_team").unwrap();
-    assert_eq!(rt["inputSchema"]["required"], json!(["team", "task", "cwd"]));
+    assert_eq!(
+        rt["inputSchema"]["required"],
+        json!(["team", "task", "cwd"])
+    );
     assert_eq!(rt["inputSchema"]["properties"]["files"]["type"], "array");
     assert_eq!(
         list.iter().find(|t| t["name"] == "list_teams").unwrap()["annotations"]["readOnlyHint"],
@@ -1378,7 +1381,10 @@ fn teams_are_listed_with_the_callers_effective_permissions_and_a_schema() {
         text_of(&r)
     );
     // an unknown team and a missing argument are tool errors that say what to change
-    let e = m.call("run_team", json!({"team": "nope", "task": "x", "cwd": repo}));
+    let e = m.call(
+        "run_team",
+        json!({"team": "nope", "task": "x", "cwd": repo}),
+    );
     assert!(
         is_err(&e) && text_of(&e).contains("no team named `nope`"),
         "{e}"
@@ -1389,10 +1395,7 @@ fn teams_are_listed_with_the_callers_effective_permissions_and_a_schema() {
         "{e}"
     );
     let e = m.call("team_status", json!({"team_run_id": "999"}));
-    assert!(
-        is_err(&e) && text_of(&e).contains("no team run 999"),
-        "{e}"
-    );
+    assert!(is_err(&e) && text_of(&e).contains("no team run 999"), "{e}");
 }
 
 #[test]
@@ -1496,7 +1499,10 @@ fn review_team_gives_the_reviewers_the_diff_of_the_executor() {
         json!({"team": "rev", "task": "agrega nuevo.txt", "cwd": repo}),
     );
     assert!(!is_err(&r), "{r}");
-    let entries = r["structuredContent"]["entries"].as_array().unwrap().clone();
+    let entries = r["structuredContent"]["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
     let exec = entries.iter().find(|e| e["role"] == "backend").unwrap();
     assert_eq!(
         (exec["phase"].clone(), exec["state"].clone()),

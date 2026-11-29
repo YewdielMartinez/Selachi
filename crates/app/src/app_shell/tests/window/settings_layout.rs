@@ -80,12 +80,20 @@ fn run(cx: &mut TestAppContext, invalid: bool) {
         let (rig, vcx) = rig(cx, false);
         add_tab(&rig, vcx, "uno", None);
         open(&rig, vcx, Screen::Section(Section::General), false);
-        PANES.iter().map(|p| window_for_pane(&rig, vcx, *p)).collect()
+        PANES
+            .iter()
+            .map(|p| window_for_pane(&rig, vcx, *p))
+            .collect()
     };
     for screen in screens() {
         let (rig, vcx) = rig(cx, false);
         add_tab(&rig, vcx, "uno", None);
-        open(&rig, vcx, screen, invalid && matches!(screen, Screen::Section(Section::Agents)));
+        open(
+            &rig,
+            vcx,
+            screen,
+            invalid && matches!(screen, Screen::Section(Section::Agents)),
+        );
         for (pane, window) in PANES.into_iter().zip(windows.iter().copied()) {
             let (boxes, texts, settled) = measure(vcx, window);
             let got = vcx.update(|_, cx| rig.shell.read(cx).main_pane_width());

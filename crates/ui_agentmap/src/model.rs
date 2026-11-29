@@ -901,7 +901,7 @@ impl AgentMapModel {
                     let threads = source.threads();
                     let live_threads: HashSet<ThreadId> = threads.iter().map(|t| t.id).collect();
                     let runs = read_runs(&dir);
-                    let forest = build_forest(&ForestInput {
+                    let mut forest = build_forest(&ForestInput {
                         threads: &threads,
                         runs: &runs,
                         wanted: wanted.as_ref(),
@@ -909,6 +909,8 @@ impl AgentMapModel {
                         tab_titles: &titles,
                         external: &external,
                     });
+                    // team runs (ola 11): a group node over the role runs
+                    forest.apply_teams(&crate::teams::read_teams(&dir), &titles);
                     (forest, live_threads, sig)
                 })
                 .await;
@@ -1041,7 +1043,7 @@ impl AgentMapModel {
             feed: Arc::new(ActivityFeed::default()),
             loaded: false,
         });
-        if matches!(key, NodeKey::External { .. }) {
+        if matches!(key, NodeKey::External { .. } | NodeKey::Team(_)) {
             self.refresh_external_feed(&key, store::now_ms());
             if let Some(a) = self.activity.as_mut() {
                 a.loaded = true;
@@ -1175,7 +1177,7 @@ impl AgentMapModel {
 
     /// Reads the prompt and the approvals of a node off the UI thread (once; see [`Self::detail`]).
     pub fn load_detail(&mut self, key: &NodeKey, cx: &mut Context<Self>) {
-        if matches!(key, NodeKey::External { .. }) {
+        if matches!(key, NodeKey::External { .. } | NodeKey::Team(_)) {
             // External nodes have no registry prompt or chat approvals: everything is on MapNode.
             return;
         }
@@ -1198,7 +1200,7 @@ impl AgentMapModel {
             .unwrap_or_default();
         let thread_id = match key {
             NodeKey::Thread(id) => Some(*id),
-            NodeKey::Tab(_) | NodeKey::External { .. } => None,
+            NodeKey::Tab(_) | NodeKey::External { .. } | NodeKey::Team(_) => None,
         };
         let source = self.source.clone();
         self.detail_loading.insert(key.clone());

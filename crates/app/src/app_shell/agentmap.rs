@@ -290,7 +290,7 @@ impl AppShell {
                 .into_iter()
                 .find(|i| i.id.as_u64().to_string() == *n)
                 .and_then(|i| i.cwd.or(i.project_root)),
-            NodeKey::External { .. } => None,
+            NodeKey::External { .. } | NodeKey::Team(_) => None,
         }
     }
 
@@ -672,6 +672,7 @@ impl AppShell {
             AgentMapEvent::OpenThread(id) => self.open_chat_thread(id, window, cx),
             AgentMapEvent::OpenDiff(run_id) => self.agentmap_open_diff(run_id, window, cx),
             AgentMapEvent::Cancel(run_id) => self.agentmap_cancel(run_id, cx),
+            AgentMapEvent::CancelTeam(team_run_id) => self.agentmap_cancel_team(team_run_id, cx),
             AgentMapEvent::Retry {
                 run_id,
                 agent,
@@ -733,6 +734,27 @@ impl AppShell {
             let text = match job.await {
                 Ok(()) => format!("Cancelación solicitada para la ejecución {run_id}"),
                 Err(e) => format!("No se pudo cancelar: {e}"),
+            };
+            this.update(cx, |shell, cx| shell.show_hint(Hint::text(text), cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// «Cancelar equipo»: the team's cancel marker; its coordinator cancels every running role and
+    /// starts no other. Written off the UI thread.
+    pub(super) fn agentmap_cancel_team(&mut self, team_run_id: String, cx: &mut Context<Self>) {
+        let Some(dir) = data_dir() else {
+            return;
+        };
+        let id = team_run_id.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { Registry::new(&dir).request_team_cancel(&id) });
+        cx.spawn(async move |this, cx| {
+            let text = match job.await {
+                Ok(()) => format!("Cancelación solicitada para el equipo {team_run_id}"),
+                Err(e) => format!("No se pudo cancelar el equipo: {e}"),
             };
             this.update(cx, |shell, cx| shell.show_hint(Hint::text(text), cx))
                 .ok();

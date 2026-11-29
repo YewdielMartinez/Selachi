@@ -90,11 +90,13 @@ mod projects;
 mod render;
 mod shortcuts;
 mod tabs;
+mod teams;
 mod updates;
 
 pub use crate::rail::RAIL_W;
 pub use crate::titlebar::TITLEBAR_H as TAB_H;
 pub use delegation::data_dir;
+pub(crate) use teams::{TEAM_RUN_PREFIX, team_names};
 
 pub const TERM_PAD: f32 = 8.0;
 /// Gap between a zone's card and the next one (also the drag-handle width).

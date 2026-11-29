@@ -118,10 +118,7 @@ pub fn review_extra(
     diff_problem: Option<&str>,
     worktree: Option<&str>,
 ) -> String {
-    let mut s = format!(
-        "## Cambio que revisas (hecho por «{}»)\n",
-        executor.label
-    );
+    let mut s = format!("## Cambio que revisas (hecho por «{}»)\n", executor.label);
     if let Some(w) = worktree {
         s.push_str(&format!("Worktree con el cambio: {w}\n"));
     }
@@ -145,7 +142,9 @@ pub fn review_extra(
         (_, Some(p)) => s.push_str(&format!("\n(No hay diff disponible: {p}.)\n")),
         _ => s.push_str("\n(El ejecutor no dejó cambios en el diff.)\n"),
     }
-    s.push_str("\nRevisa este cambio desde tu rol: no lo reescribas, informa de lo que encuentres.");
+    s.push_str(
+        "\nRevisa este cambio desde tu rol: no lo reescribas, informa de lo que encuentres.",
+    );
     s
 }
 
@@ -165,7 +164,10 @@ pub fn synthesis_prompt(team_name: &str, task: &str, entries: &[&RoleEntry]) -> 
                 cap_chars(e.summary.as_deref().unwrap_or("").trim(), MAX_REPORT_CHARS)
             ));
             if !e.files_changed.is_empty() {
-                s.push_str(&format!("Archivos cambiados: {}\n", e.files_changed.join(", ")));
+                s.push_str(&format!(
+                    "Archivos cambiados: {}\n",
+                    e.files_changed.join(", ")
+                ));
             }
         } else {
             missing.push(format!(
@@ -180,10 +182,7 @@ pub fn synthesis_prompt(team_name: &str, task: &str, entries: &[&RoleEntry]) -> 
         }
     }
     if !missing.is_empty() {
-        s.push_str(&format!(
-            "\n## Roles sin informe\n{}\n",
-            missing.join("\n")
-        ));
+        s.push_str(&format!("\n## Roles sin informe\n{}\n", missing.join("\n")));
     }
     s.push_str(
         "\n## Qué entregar\n\
@@ -235,7 +234,11 @@ pub struct SpecInput<'a> {
 }
 
 /// The effective permission of a role: its own, else its profile's, else read-only, never above `cap`.
-pub fn role_permission(role: &Role, profile_permission: Option<Permission>, cap: Permission) -> Permission {
+pub fn role_permission(
+    role: &Role,
+    profile_permission: Option<Permission>,
+    cap: Permission,
+) -> Permission {
     role.permission
         .or(profile_permission)
         .unwrap_or(Permission::ReadOnly)
@@ -409,7 +412,11 @@ impl Shared<'_> {
     fn run_role(&self, job: &Job<'_>) {
         let idx = job.idx;
         if self.is_cancelled() {
-            self.finish_entry(idx, RoleState::Cancelled, Some("the team was cancelled before this role started".into()));
+            self.finish_entry(
+                idx,
+                RoleState::Cancelled,
+                Some("the team was cancelled before this role started".into()),
+            );
             return;
         }
         // the budget: the check and the reservation are one step
@@ -418,7 +425,13 @@ impl Shared<'_> {
             let mut reserved = lock(&self.reserved);
             let used = rec.billable_tokens();
             let held: u64 = reserved.values().sum();
-            match allocate_budget(rec.budget_tokens, used, held, self.planned, job.role.budget_tokens) {
+            match allocate_budget(
+                rec.budget_tokens,
+                used,
+                held,
+                self.planned,
+                job.role.budget_tokens,
+            ) {
                 Ok(b) => {
                     reserved.insert(idx, b.unwrap_or(0));
                     b
@@ -464,7 +477,8 @@ impl Shared<'_> {
         let wait_start = Instant::now();
         let result = loop {
             let res = self.runner.run(&spec, &state, &on_id);
-            let busy = res.status == RunStatus::Refused && res.code == Some(RefusalCode::Concurrency);
+            let busy =
+                res.status == RunStatus::Refused && res.code == Some(RefusalCode::Concurrency);
             if busy && !self.is_cancelled() && wait_start.elapsed() < SLOT_WAIT {
                 // other runs fill the slots: wait for one, then try again
                 let until = Instant::now() + Duration::from_secs(2);
@@ -525,7 +539,11 @@ fn entry_index(entries: &[RoleEntry], role: &str) -> Option<usize> {
 }
 
 /// Does `role` run, given the touched files? `Err` carries the reason it is skipped.
-fn when_allows(role: &Role, touched: Option<&[String]>, ignore: bool) -> Result<Option<String>, String> {
+fn when_allows(
+    role: &Role,
+    touched: Option<&[String]>,
+    ignore: bool,
+) -> Result<Option<String>, String> {
     if role.when.is_empty() || ignore {
         return Ok(None);
     }
@@ -569,7 +587,11 @@ pub fn run_team(
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    let conc = team.team.max_concurrent.min(runner.max_concurrent().max(1)).max(1);
+    let conc = team
+        .team
+        .max_concurrent
+        .min(runner.max_concurrent().max(1))
+        .max(1);
     let task = store::redact(&req.task).text;
     let entries = plan_entries(team);
     let planned = entries.len();
@@ -670,12 +692,12 @@ fn drive(shared: &Shared<'_>, team: &ResolvedTeam, req: &TeamRequest, task: &str
         });
     }
     let entries_snapshot = lock(&shared.rec).entries.clone();
-    let role_of = |name: &str| -> &Role {
+    // the entries were planned from these roles, so a miss is an internal error: it fails the entry
+    let role_of = |name: &str| -> Option<&Role> {
         team.roles
             .iter()
             .chain(team.synthesizer.iter())
             .find(|r| r.name == name)
-            .expect("the entries were planned from these roles")
     };
 
     // ---- phase 1: the roles (broadcast) or the executor (review) ----
@@ -688,7 +710,14 @@ fn drive(shared: &Shared<'_>, team: &ResolvedTeam, req: &TeamRequest, task: &str
     let mut jobs: Vec<Job<'_>> = Vec::new();
     for &i in &first {
         let e = &entries_snapshot[i];
-        let role = role_of(&e.role);
+        let Some(role) = role_of(&e.role) else {
+            shared.finish_entry(
+                i,
+                RoleState::Error,
+                Some("internal error: the role is not in the team".into()),
+            );
+            continue;
+        };
         // the executor always runs; the others obey `when`
         let verdict = if e.phase == Phase::Executor {
             Ok(None)
@@ -719,13 +748,26 @@ fn drive(shared: &Shared<'_>, team: &ResolvedTeam, req: &TeamRequest, task: &str
         .map(|(i, _)| i)
         .collect();
     if !review.is_empty() {
-        let exec_i = entries_snapshot
+        let Some(exec_i) = entries_snapshot
             .iter()
             .position(|e| e.phase == Phase::Executor)
-            .expect("a review team has an executor");
+        else {
+            skip_pending(
+                shared,
+                &review,
+                RoleState::Skipped,
+                "the team has no executor, so there is nothing to review",
+            );
+            return;
+        };
         let exec = lock(&shared.rec).entries[exec_i].clone();
         if shared.is_cancelled() {
-            skip_pending(shared, &review, RoleState::Cancelled, "the team was cancelled");
+            skip_pending(
+                shared,
+                &review,
+                RoleState::Cancelled,
+                "the team was cancelled",
+            );
         } else if !exec.state.is_ok() {
             skip_pending(
                 shared,
@@ -742,7 +784,10 @@ fn drive(shared: &Shared<'_>, team: &ResolvedTeam, req: &TeamRequest, task: &str
                 shared,
                 &review,
                 RoleState::Skipped,
-                &format!("the executor «{}» changed no files, so there is nothing to review", exec.label),
+                &format!(
+                    "the executor «{}» changed no files, so there is nothing to review",
+                    exec.label
+                ),
             );
         } else {
             let (diff, problem) = match exec.run_id.as_deref() {
@@ -753,12 +798,27 @@ fn drive(shared: &Shared<'_>, team: &ResolvedTeam, req: &TeamRequest, task: &str
                 None => (None, Some("the executor has no run".to_string())),
             };
             if let Some(p) = &problem {
-                shared.update(|r| r.notes.push(format!("the executor's diff is unavailable: {p}")));
+                shared.update(|r| {
+                    r.notes
+                        .push(format!("the executor's diff is unavailable: {p}"))
+                });
             }
-            let extra = review_extra(&exec, diff.as_deref(), problem.as_deref(), exec.worktree_path.as_deref());
+            let extra = review_extra(
+                &exec,
+                diff.as_deref(),
+                problem.as_deref(),
+                exec.worktree_path.as_deref(),
+            );
             let mut jobs: Vec<Job<'_>> = Vec::new();
             for &i in &review {
-                let role = role_of(&entries_snapshot[i].role);
+                let Some(role) = role_of(&entries_snapshot[i].role) else {
+                    shared.finish_entry(
+                        i,
+                        RoleState::Error,
+                        Some("internal error: the role is not in the team".into()),
+                    );
+                    continue;
+                };
                 match when_allows(role, Some(exec.files_changed.as_slice()), req.ignore_when) {
                     Ok(_) => jobs.push(Job {
                         idx: i,
@@ -784,7 +844,13 @@ fn drive(shared: &Shared<'_>, team: &ResolvedTeam, req: &TeamRequest, task: &str
     let all = lock(&shared.rec).entries.clone();
     let reports: Vec<&RoleEntry> = all.iter().filter(|e| e.phase != Phase::Synthesis).collect();
     let any_ok = reports.iter().any(|e| e.state.is_ok());
-    let synth_i = entry_index(&all, team.synthesizer.as_ref().map(|s| s.name.as_str()).unwrap_or(""));
+    let synth_i = entry_index(
+        &all,
+        team.synthesizer
+            .as_ref()
+            .map(|s| s.name.as_str())
+            .unwrap_or(""),
+    );
     if shared.is_cancelled() {
         if let Some(i) = synth_i {
             skip_pending(shared, &[i], RoleState::Cancelled, "the team was cancelled");
@@ -793,9 +859,17 @@ fn drive(shared: &Shared<'_>, team: &ResolvedTeam, req: &TeamRequest, task: &str
     }
     if !any_ok {
         if let Some(i) = synth_i {
-            skip_pending(shared, &[i], RoleState::Skipped, "no role produced a report to merge");
+            skip_pending(
+                shared,
+                &[i],
+                RoleState::Skipped,
+                "no role produced a report to merge",
+            );
         }
-        shared.update(|r| r.notes.push("no role produced a report, so there is nothing to merge".into()));
+        shared.update(|r| {
+            r.notes
+                .push("no role produced a report, so there is nothing to merge".into())
+        });
         return;
     }
     let merged = synthesis_prompt(&team.team.name, task, &reports);
@@ -845,13 +919,12 @@ pub fn dry_specs(
     };
     entries
         .into_iter()
-        .map(|mut e| {
+        .filter_map(|mut e| {
             let role = team
                 .roles
                 .iter()
                 .chain(team.synthesizer.iter())
-                .find(|r| r.name == e.role)
-                .expect("planned from these roles");
+                .find(|r| r.name == e.role)?;
             let extra = match e.phase {
                 Phase::Review => Some(
                     "## Cambio que revisas\n(aquí irán el informe del ejecutor y su diff cuando termine)".to_string(),
@@ -880,7 +953,7 @@ pub fn dry_specs(
             e.budget_tokens = spec.budget_tokens;
             e.permission = spec.permission.clone();
             e.agent = spec.agent.clone();
-            (e, spec)
+            Some((e, spec))
         })
         .collect()
 }
@@ -971,7 +1044,10 @@ impl RoleRunner for ProcessRunner {
 
     fn profile_permission(&self, cwd: &Path, profile: &str) -> Option<Permission> {
         let h = self.harness().ok()?;
-        h.library(Some(cwd)).find(profile).ok().and_then(|p| p.permission)
+        h.library(Some(cwd))
+            .find(profile)
+            .ok()
+            .and_then(|p| p.permission)
     }
 }
 
@@ -983,7 +1059,10 @@ mod tests {
 
     fn role(name: &str, extra: &str) -> Role {
         Role::from_toml(
-            &format!("name=\"{name}\"\nrole=\"{}\"\nfocus=\"focus of {name}\"\nagent=\"codex\"\n{extra}", name.to_uppercase()),
+            &format!(
+                "name=\"{name}\"\nrole=\"{}\"\nfocus=\"focus of {name}\"\nagent=\"codex\"\n{extra}",
+                name.to_uppercase()
+            ),
             Path::new("C:/x/r.toml"),
             Scope::Global,
         )
@@ -992,15 +1071,29 @@ mod tests {
 
     fn team_of(mode: &str, extra: &str, roles: Vec<Role>, synth: Option<Role>) -> ResolvedTeam {
         let names: Vec<String> = roles.iter().map(|r| format!("\"{}\"", r.name)).collect();
-        let synth_line = synth.as_ref().map(|s| format!("synthesizer=\"{}\"\n", s.name)).unwrap_or_default();
+        let synth_line = synth
+            .as_ref()
+            .map(|s| format!("synthesizer=\"{}\"\n", s.name))
+            .unwrap_or_default();
         let team = Team::from_toml(
-            &format!("name=\"Eq\"\nmode=\"{mode}\"\nroles=[{}]\n{synth_line}{extra}", names.join(",")),
+            &format!(
+                "name=\"Eq\"\nmode=\"{mode}\"\nroles=[{}]\n{synth_line}{extra}",
+                names.join(",")
+            ),
             Path::new("C:/x/t.toml"),
             Scope::Global,
         )
         .unwrap();
-        ResolvedTeam { team, roles, synthesizer: synth }
+        ResolvedTeam {
+            team,
+            roles,
+            synthesizer: synth,
+        }
     }
+
+    /// What a scripted role answers: status, report, files changed, billable tokens, delay in ms.
+    type Answer = (RunStatus, String, Vec<String>, u64, u64);
+    type ScriptFn = dyn Fn(&Spec) -> Answer + Send + Sync;
 
     /// A runner that answers from a script, records what it was asked and how many ran at once.
     struct Scripted {
@@ -1010,7 +1103,7 @@ mod tests {
         conc: usize,
         touched: Option<Vec<String>>,
         /// role marker (in the prompt) -> (status, summary, files, billable tokens, delay ms)
-        script: Box<dyn Fn(&Spec) -> (RunStatus, String, Vec<String>, u64, u64) + Send + Sync>,
+        script: Box<ScriptFn>,
         seen: Mutex<Vec<Spec>>,
         now: AtomicUsize,
         peak: AtomicUsize,
@@ -1019,7 +1112,9 @@ mod tests {
     }
 
     impl Scripted {
-        fn new(script: impl Fn(&Spec) -> (RunStatus, String, Vec<String>, u64, u64) + Send + Sync + 'static) -> Scripted {
+        fn new(
+            script: impl Fn(&Spec) -> (RunStatus, String, Vec<String>, u64, u64) + Send + Sync + 'static,
+        ) -> Scripted {
             let dir = tempfile::tempdir().unwrap();
             Scripted {
                 reg: Registry::new(dir.path()),
@@ -1039,7 +1134,11 @@ mod tests {
             lock(&self.seen).iter().map(|s| s.prompt.clone()).collect()
         }
         fn spec_for(&self, who: &str) -> Spec {
-            lock(&self.seen).iter().find(|s| s.prompt.contains(&format!("Eres «{}»", who.to_uppercase()))).cloned().unwrap_or_else(|| panic!("no run of {who}: {:?}", self.prompts()))
+            lock(&self.seen)
+                .iter()
+                .find(|s| s.prompt.contains(&format!("Eres «{}»", who.to_uppercase())))
+                .cloned()
+                .unwrap_or_else(|| panic!("no run of {who}: {:?}", self.prompts()))
         }
     }
 
@@ -1105,12 +1204,28 @@ mod tests {
 
     #[test]
     fn fan_out_sends_the_task_to_every_role_in_parallel_under_the_limit() {
-        let r = Scripted::new(|s| (RunStatus::Done, format!("report {}", s.prompt.len() % 7), Vec::new(), 5, 120));
-        let team = team_of("broadcast", "max_concurrent=2\n", vec![role("a", ""), role("b", ""), role("c", ""), role("d", "")], None);
+        let r = Scripted::new(|s| {
+            (
+                RunStatus::Done,
+                format!("report {}", s.prompt.len() % 7),
+                Vec::new(),
+                5,
+                120,
+            )
+        });
+        let team = team_of(
+            "broadcast",
+            "max_concurrent=2\n",
+            vec![role("a", ""), role("b", ""), role("c", ""), role("d", "")],
+            None,
+        );
         let rec = run_team(&r, &team, &request("revisa auth"), &|_| {});
         assert_eq!(rec.status, TeamStatus::Done);
         assert_eq!(rec.entries.len(), 4);
-        assert!(rec.entries.iter().all(|e| e.state == RoleState::Done && e.run_id.is_some()));
+        assert!(rec
+            .entries
+            .iter()
+            .all(|e| e.state == RoleState::Done && e.run_id.is_some()));
         // every role got the task, from its own point of view
         for p in r.prompts() {
             assert!(p.contains("revisa auth") && p.contains("## Tu rol"), "{p}");
@@ -1148,21 +1263,40 @@ mod tests {
         for who in ["edit", "read", "plain"] {
             let s = r.spec_for(who);
             assert_eq!(s.permission.as_deref(), Some("read-only"), "{who}");
-            assert!(!s.worktree, "{who} cannot edit when the caller is read-only");
+            assert!(
+                !s.worktree,
+                "{who} cannot edit when the caller is read-only"
+            );
         }
         // with a caller that may edit, the editing role gets its own worktree and the others not
         let r = Scripted::new(|_| ok("x"));
         run_team(&r, &team, &request("t"), &|_| {});
-        assert_eq!(r.spec_for("edit").permission.as_deref(), Some("accept-edits"));
+        assert_eq!(
+            r.spec_for("edit").permission.as_deref(),
+            Some("accept-edits")
+        );
         assert!(r.spec_for("edit").worktree);
         assert!(!r.spec_for("read").worktree);
         assert!(!r.spec_for("plain").worktree);
         // a role with a profile and no permission of its own leaves it to the profile
-        let with_profile = team_of("broadcast", "", vec![Role::from_toml("name=\"p\"\nrole=\"P\"\nfocus=\"f\"\nprofile=\"Tests\"\n", Path::new("x.toml"), Scope::Global).unwrap()], None);
+        let with_profile = team_of(
+            "broadcast",
+            "",
+            vec![Role::from_toml(
+                "name=\"p\"\nrole=\"P\"\nfocus=\"f\"\nprofile=\"Tests\"\n",
+                Path::new("x.toml"),
+                Scope::Global,
+            )
+            .unwrap()],
+            None,
+        );
         let r = Scripted::new(|_| ok("x"));
         run_team(&r, &with_profile, &request("t"), &|_| {});
         let s = lock(&r.seen)[0].clone();
-        assert_eq!((s.permission, s.profile.as_deref(), s.agent), (None, Some("Tests"), None));
+        assert_eq!(
+            (s.permission, s.profile.as_deref(), s.agent),
+            (None, Some("Tests"), None)
+        );
     }
 
     #[test]
@@ -1170,26 +1304,59 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::<String>::new()));
         let o = order.clone();
         let r = Scripted::new(move |s| {
-            let who = s.prompt.split('«').nth(1).and_then(|x| x.split('»').next()).unwrap_or("?").to_string();
+            let who = s
+                .prompt
+                .split('«')
+                .nth(1)
+                .and_then(|x| x.split('»').next())
+                .unwrap_or("?")
+                .to_string();
             lock(&o).push(who.clone());
             if who == "EXEC" {
-                (RunStatus::Done, "cambié a.rs".into(), vec!["a.rs".into()], 7, 60)
+                (
+                    RunStatus::Done,
+                    "cambié a.rs".into(),
+                    vec!["a.rs".into()],
+                    7,
+                    60,
+                )
             } else {
-                (RunStatus::Done, format!("revisión de {who}"), Vec::new(), 3, 0)
+                (
+                    RunStatus::Done,
+                    format!("revisión de {who}"),
+                    Vec::new(),
+                    3,
+                    0,
+                )
             }
         });
-        let team = team_of("review", "executor=\"exec\"\n", vec![role("rev1", ""), role("exec", "permission=\"accept-edits\"\n"), role("rev2", "")], None);
+        let team = team_of(
+            "review",
+            "executor=\"exec\"\n",
+            vec![
+                role("rev1", ""),
+                role("exec", "permission=\"accept-edits\"\n"),
+                role("rev2", ""),
+            ],
+            None,
+        );
         let rec = run_team(&r, &team, &request("arregla el bug"), &|_| {});
         assert_eq!(rec.status, TeamStatus::Done);
         let seen = lock(&order).clone();
-        assert_eq!(seen[0], "EXEC", "the executor runs before any reviewer: {seen:?}");
+        assert_eq!(
+            seen[0], "EXEC",
+            "the executor runs before any reviewer: {seen:?}"
+        );
         assert_eq!(seen.len(), 3);
         // the executor does not get a diff; the reviewers do, with its report
         assert!(!r.spec_for("exec").prompt.contains("```diff"));
         for who in ["rev1", "rev2"] {
             let p = r.spec_for(who).prompt;
             assert!(p.contains("```diff") && p.contains("+nuevo"), "{who}: {p}");
-            assert!(p.contains("cambié a.rs") && p.contains("hecho por «EXEC»"), "{p}");
+            assert!(
+                p.contains("cambié a.rs") && p.contains("hecho por «EXEC»"),
+                "{p}"
+            );
             assert!(p.contains("arregla el bug"));
             assert!(!r.spec_for(who).worktree);
         }
@@ -1200,24 +1367,55 @@ mod tests {
 
     #[test]
     fn review_without_a_finished_executor_or_changes_skips_the_reviewers() {
-        let team = team_of("review", "executor=\"exec\"\n", vec![role("exec", "permission=\"accept-edits\"\n"), role("rev", "")], None);
+        let team = team_of(
+            "review",
+            "executor=\"exec\"\n",
+            vec![
+                role("exec", "permission=\"accept-edits\"\n"),
+                role("rev", ""),
+            ],
+            None,
+        );
         // the executor fails
-        let r = Scripted::new(|s| if s.prompt.starts_with("Eres «EXEC»") { (RunStatus::Error, "boom".into(), Vec::new(), 1, 0) } else { ok("x") });
+        let r = Scripted::new(|s| {
+            if s.prompt.starts_with("Eres «EXEC»") {
+                (RunStatus::Error, "boom".into(), Vec::new(), 1, 0)
+            } else {
+                ok("x")
+            }
+        });
         let rec = run_team(&r, &team, &request("t"), &|_| {});
         assert_eq!(rec.entries[1].state, RoleState::Skipped);
-        assert!(rec.entries[1].reason.as_deref().unwrap().contains("did not finish"));
+        assert!(rec.entries[1]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("did not finish"));
         assert_eq!(rec.status, TeamStatus::Error);
         assert_eq!(r.prompts().len(), 1);
         // the executor changes nothing
         let r = Scripted::new(|_| ok("nada que cambiar"));
         let rec = run_team(&r, &team, &request("t"), &|_| {});
-        assert!(rec.entries[1].reason.as_deref().unwrap().contains("changed no files"));
+        assert!(rec.entries[1]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("changed no files"));
         assert_eq!(r.prompts().len(), 1);
         // the diff cannot be read: the reviewers still run, told why
-        let mut r = Scripted::new(|s| if s.prompt.starts_with("Eres «EXEC»") { (RunStatus::Done, "ok".into(), vec!["a.rs".into()], 1, 0) } else { ok("rev") });
+        let mut r = Scripted::new(|s| {
+            if s.prompt.starts_with("Eres «EXEC»") {
+                (RunStatus::Done, "ok".into(), vec!["a.rs".into()], 1, 0)
+            } else {
+                ok("rev")
+            }
+        });
         r.diff = Err("no checkpoint".into());
         let rec = run_team(&r, &team, &request("t"), &|_| {});
-        assert!(r.spec_for("rev").prompt.contains("No hay diff disponible: no checkpoint"));
+        assert!(r
+            .spec_for("rev")
+            .prompt
+            .contains("No hay diff disponible: no checkpoint"));
         assert!(rec.notes.iter().any(|n| n.contains("diff is unavailable")));
     }
 
@@ -1232,16 +1430,30 @@ mod tests {
                 ok("hallazgo de A")
             }
         });
-        let team = team_of("synthesis", "", vec![role("a", ""), role("b", "")], Some(role("sint", "")));
+        let team = team_of(
+            "synthesis",
+            "",
+            vec![role("a", ""), role("b", "")],
+            Some(role("sint", "")),
+        );
         let rec = run_team(&r, &team, &request("tarea"), &|_| {});
         // the synthesizer ran last, once, and saw what each role said and who failed
         let p = r.spec_for("sint").prompt;
-        assert!(p.contains("### A (role)") && p.contains("hallazgo de A"), "{p}");
-        assert!(p.contains("## Roles sin informe") && p.contains("B (error"), "{p}");
+        assert!(
+            p.contains("### A (role)") && p.contains("hallazgo de A"),
+            "{p}"
+        );
+        assert!(
+            p.contains("## Roles sin informe") && p.contains("B (error"),
+            "{p}"
+        );
         assert!(p.contains("Conflictos") && p.contains("Prioridades") && p.contains("Qué aplicar"));
         assert_eq!(r.prompts().len(), 3);
         let syn = rec.synthesis.as_ref().unwrap();
-        assert_eq!((syn.by.as_str(), syn.report.as_deref()), ("sint", Some("informe final")));
+        assert_eq!(
+            (syn.by.as_str(), syn.report.as_deref()),
+            ("sint", Some("informe final"))
+        );
         assert_eq!(rec.entries.last().unwrap().phase, Phase::Synthesis);
         assert_eq!(rec.status, TeamStatus::Partial);
         // without a synthesizer role the orchestrator gets the merged prompt
@@ -1266,7 +1478,11 @@ mod tests {
         let team = team_of(
             "broadcast",
             "",
-            vec![role("front", "when=[\"**/*.tsx\"]\n"), role("back", "when=[\"src/**/*.rs\"]\n"), role("any", "")],
+            vec![
+                role("front", "when=[\"**/*.tsx\"]\n"),
+                role("back", "when=[\"src/**/*.rs\"]\n"),
+                role("any", ""),
+            ],
             None,
         );
         let mut r = Scripted::new(|_| ok("x"));
@@ -1275,10 +1491,17 @@ mod tests {
         let by = |n: &str| rec.entry(n).unwrap().clone();
         assert_eq!(by("front").state, RoleState::Done);
         assert_eq!(by("back").state, RoleState::Skipped);
-        assert!(by("back").reason.unwrap().contains("none of the touched files matches"));
+        assert!(by("back")
+            .reason
+            .unwrap()
+            .contains("none of the touched files matches"));
         assert_eq!(by("any").state, RoleState::Done);
         assert_eq!(r.prompts().len(), 2);
-        assert_eq!(rec.status, TeamStatus::Done, "a skipped role is not a failure");
+        assert_eq!(
+            rec.status,
+            TeamStatus::Done,
+            "a skipped role is not a failure"
+        );
         // explicit files win over the project's changes
         let mut r = Scripted::new(|_| ok("x"));
         r.touched = Some(vec![]);
@@ -1291,7 +1514,13 @@ mod tests {
         let mut r = Scripted::new(|_| ok("x"));
         r.touched = Some(vec![]);
         let rec = run_team(&r, &team, &request("t"), &|_| {});
-        assert!(rec.entry("front").unwrap().reason.as_deref().unwrap().contains("--all"));
+        assert!(rec
+            .entry("front")
+            .unwrap()
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("--all"));
         // `--all`
         let mut req = request("t");
         req.ignore_when = true;
@@ -1303,7 +1532,10 @@ mod tests {
         r.touched = None;
         let rec = run_team(&r, &team, &request("t"), &|_| {});
         assert!(rec.entries.iter().all(|e| e.state == RoleState::Done));
-        assert!(rec.notes.iter().any(|n| n.contains("touched files are unknown")));
+        assert!(rec
+            .notes
+            .iter()
+            .any(|n| n.contains("touched files are unknown")));
     }
 
     #[test]
@@ -1311,25 +1543,61 @@ mod tests {
         // pure allocation
         assert_eq!(allocate_budget(None, 0, 0, 3, Some(5)).unwrap(), Some(5));
         assert_eq!(allocate_budget(None, 0, 0, 3, None).unwrap(), None);
-        assert_eq!(allocate_budget(Some(900), 0, 0, 3, None).unwrap(), Some(300));
-        assert_eq!(allocate_budget(Some(900), 0, 0, 3, Some(100)).unwrap(), Some(100));
-        assert_eq!(allocate_budget(Some(900), 0, 0, 3, Some(5000)).unwrap(), Some(900));
-        assert_eq!(allocate_budget(Some(900), 500, 300, 3, None).unwrap(), Some(100));
-        assert!(allocate_budget(Some(900), 600, 300, 3, None).unwrap_err().contains("spent"));
+        assert_eq!(
+            allocate_budget(Some(900), 0, 0, 3, None).unwrap(),
+            Some(300)
+        );
+        assert_eq!(
+            allocate_budget(Some(900), 0, 0, 3, Some(100)).unwrap(),
+            Some(100)
+        );
+        assert_eq!(
+            allocate_budget(Some(900), 0, 0, 3, Some(5000)).unwrap(),
+            Some(900)
+        );
+        assert_eq!(
+            allocate_budget(Some(900), 500, 300, 3, None).unwrap(),
+            Some(100)
+        );
+        assert!(allocate_budget(Some(900), 600, 300, 3, None)
+            .unwrap_err()
+            .contains("spent"));
         // through a run: each role is capped, and what the first ones used is not given again
         let r = Scripted::new(|_| (RunStatus::Done, "x".into(), Vec::new(), 400, 0));
-        let team = team_of("broadcast", "budget_tokens=1000\nmax_concurrent=1\n", vec![role("a", ""), role("b", ""), role("c", ""), role("d", "")], None);
+        let team = team_of(
+            "broadcast",
+            "budget_tokens=1000\nmax_concurrent=1\n",
+            vec![role("a", ""), role("b", ""), role("c", ""), role("d", "")],
+            None,
+        );
         let rec = run_team(&r, &team, &request("t"), &|_| {});
         let caps: Vec<Option<u64>> = rec.entries.iter().map(|e| e.budget_tokens).collect();
         assert_eq!(caps[0], Some(250));
         assert_eq!(lock(&r.seen)[0].budget_tokens, Some(250));
         // 400 tokens each: after three roles 1200 > 1000, the fourth finds nothing left
-        assert_eq!(rec.entries[3].state, RoleState::Skipped, "{:?}", rec.entries.iter().map(|e| (e.state, e.budget_tokens)).collect::<Vec<_>>());
-        assert!(rec.entries[3].reason.as_deref().unwrap().contains("budget is spent"));
+        assert_eq!(
+            rec.entries[3].state,
+            RoleState::Skipped,
+            "{:?}",
+            rec.entries
+                .iter()
+                .map(|e| (e.state, e.budget_tokens))
+                .collect::<Vec<_>>()
+        );
+        assert!(rec.entries[3]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("budget is spent"));
         assert_eq!(rec.budget_tokens, Some(1000));
         // a role's own budget is respected, and a request can only lower the team's
         let r = Scripted::new(|_| ok("x"));
-        let team = team_of("broadcast", "budget_tokens=1000\n", vec![role("a", "budget_tokens=50\n"), role("b", "")], None);
+        let team = team_of(
+            "broadcast",
+            "budget_tokens=1000\n",
+            vec![role("a", "budget_tokens=50\n"), role("b", "")],
+            None,
+        );
         let mut req = request("t");
         req.budget_tokens = Some(400);
         let rec = run_team(&r, &team, &req, &|_| {});
@@ -1340,14 +1608,25 @@ mod tests {
 
     #[test]
     fn cancelling_the_team_cancels_every_running_role_and_starts_no_other() {
-        let r = Arc::new(Scripted::new(|_| (RunStatus::Done, "x".into(), Vec::new(), 1, 5000)));
-        let team = team_of("broadcast", "max_concurrent=2\n", vec![role("a", ""), role("b", ""), role("c", ""), role("d", "")], None);
+        let r = Arc::new(Scripted::new(|_| {
+            (RunStatus::Done, "x".into(), Vec::new(), 1, 5000)
+        }));
+        let team = team_of(
+            "broadcast",
+            "max_concurrent=2\n",
+            vec![role("a", ""), role("b", ""), role("c", ""), role("d", "")],
+            None,
+        );
         let id_seen = Arc::new(Mutex::new(None::<String>));
         let rr = r.clone();
         let seen = id_seen.clone();
         let started = Instant::now();
         let h = std::thread::scope(|sc| {
-            let t = sc.spawn(|| run_team(&*rr, &team, &request("t"), &|id| *lock(&seen) = Some(id.to_string())));
+            let t = sc.spawn(|| {
+                run_team(&*rr, &team, &request("t"), &|id| {
+                    *lock(&seen) = Some(id.to_string())
+                })
+            });
             // wait until two roles run, then cancel through the marker, like `team cancel`
             let until = Instant::now() + Duration::from_secs(5);
             while r.now.load(Ordering::SeqCst) < 2 && Instant::now() < until {
@@ -1357,10 +1636,20 @@ mod tests {
             r.reg.request_team_cancel(&id).unwrap();
             t.join().unwrap()
         });
-        assert!(started.elapsed() < Duration::from_secs(4), "the roles stopped early");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the roles stopped early"
+        );
         assert_eq!(h.status, TeamStatus::Cancelled);
         let states: Vec<RoleState> = h.entries.iter().map(|e| e.state).collect();
-        assert_eq!(states.iter().filter(|s| **s == RoleState::Cancelled).count(), 4, "{states:?}");
+        assert_eq!(
+            states
+                .iter()
+                .filter(|s| **s == RoleState::Cancelled)
+                .count(),
+            4,
+            "{states:?}"
+        );
         assert_eq!(r.prompts().len(), 2, "the queued roles never started");
         // the marker is cleaned up
         assert!(!r.reg.team_cancel_requested(&h.team_run_id));
@@ -1372,7 +1661,10 @@ mod tests {
         let team = team_of(
             "review",
             "executor=\"exec\"\nbudget_tokens=900\n",
-            vec![role("exec", "permission=\"accept-edits\"\n"), role("rev", "")],
+            vec![
+                role("exec", "permission=\"accept-edits\"\n"),
+                role("rev", ""),
+            ],
             Some(role("sint", "")),
         );
         let specs = dry_specs(&r, &team, &request("la tarea"));
@@ -1384,6 +1676,9 @@ mod tests {
         assert_eq!(specs[2].0.phase, Phase::Synthesis);
         assert_eq!(specs[0].1.budget_tokens, Some(300));
         let req = spec_to_request(&specs[0].1);
-        assert_eq!((req.permission, req.worktree, req.agent.as_str()), (Permission::AcceptEdits, true, "codex"));
+        assert_eq!(
+            (req.permission, req.worktree, req.agent.as_str()),
+            (Permission::AcceptEdits, true, "codex")
+        );
     }
 }

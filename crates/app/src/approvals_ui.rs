@@ -196,9 +196,10 @@ pub fn approval_card(p: &PendingApproval, ctx: &CardCtx) -> AnyElement {
     let profile_name = p.profile.clone();
     let mark = AgentMark::from_name(&req.agent);
     let title = card_title(&req.agent, apply);
-    let thread_line = match (&ctx.thread_title, req.depth) {
-        (Some(t), _) => format!("Hilo delegado: {t}"),
-        (None, _) => format!("Ejecución {}", req.run_id),
+    let thread_line = match (&p.team, &ctx.thread_title, req.depth) {
+        (Some(team), _, _) => team.label(),
+        (None, Some(t), _) => format!("Hilo delegado: {t}"),
+        (None, None, _) => format!("Ejecución {}", req.run_id),
     };
 
     let body: AnyElement = if let Some(plan) = p.plan.as_ref().filter(|_| apply) {

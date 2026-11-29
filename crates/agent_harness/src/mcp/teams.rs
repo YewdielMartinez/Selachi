@@ -73,7 +73,11 @@ struct Announce {
 }
 
 /// Run (or start) the team. Blocks until it ends unless `spec.background`.
-pub fn start(spec: &TeamSpec, state: &CallState, registry: &Registry) -> Result<TeamStarted, String> {
+pub fn start(
+    spec: &TeamSpec,
+    state: &CallState,
+    registry: &Registry,
+) -> Result<TeamStarted, String> {
     let exe = agent_exe()?;
     let mut cmd = Command::new(&exe);
     cmd.args(child_args(spec))
@@ -102,7 +106,8 @@ pub fn start(spec: &TeamSpec, state: &CallState, registry: &Registry) -> Result<
                 let line = String::from_utf8_lossy(&raw);
                 let line = line.trim_end_matches('\r');
                 if let Some(id) = line.strip_prefix(TEAM_ID_MARKER) {
-                    *announce.id.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.trim().to_string());
+                    *announce.id.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(id.trim().to_string());
                     announce.cv.notify_all();
                 } else {
                     let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
@@ -128,7 +133,11 @@ pub fn start(spec: &TeamSpec, state: &CallState, registry: &Registry) -> Result<
     let mut announced: Option<String> = None;
     loop {
         if announced.is_none() {
-            announced = announce.id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            announced = announce
+                .id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
         }
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -140,7 +149,9 @@ pub fn start(spec: &TeamSpec, state: &CallState, registry: &Registry) -> Result<
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
-                return Ok(TeamStarted::Background { team_run_id: id.clone() });
+                return Ok(TeamStarted::Background {
+                    team_run_id: id.clone(),
+                });
             }
             if started.elapsed() > ANNOUNCE_TIMEOUT {
                 let _ = proc_svc::terminate_tree(pid, Duration::from_millis(500));
@@ -219,7 +230,11 @@ mod tests {
         let a = child_args(&spec);
         assert_eq!(&a[..2], ["team", "run"]);
         let dd = a.iter().position(|x| x == "--").unwrap();
-        assert_eq!(&a[dd + 1..], ["--json", "-"], "the team name and the task marker come after `--`");
+        assert_eq!(
+            &a[dd + 1..],
+            ["--json", "-"],
+            "the team name and the task marker come after `--`"
+        );
         assert!(a.contains(&"--cwd=C:/my project".to_string()));
         assert!(a.contains(&"--files=a.rs,b.tsx".to_string()));
         assert!(a.contains(&"--all".to_string()));

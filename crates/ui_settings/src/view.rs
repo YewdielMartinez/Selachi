@@ -116,6 +116,8 @@ pub enum AgentsTab {
     General,
     /// Subagent profiles.
     Profiles,
+    /// Teams of specialised agents (roles and teams, ola 11).
+    Teams,
 }
 
 /// What the host tells the view about updates (the settings row shows it).
@@ -254,6 +256,9 @@ pub struct SettingsView {
     /// Agentes: the detected-CLI page or the profile editor.
     pub(crate) agents_tab: AgentsTab,
     pub(crate) profiles: Option<Entity<crate::profiles_ui::ProfilesEditor>>,
+    pub(crate) teams: Option<Entity<crate::teams_ui::TeamsEditor>>,
+    /// The starter roles and teams the host rendered (shown by the editor's «Plantillas iniciales»).
+    pub(crate) team_starters: Vec<crate::teams_ui::Starter>,
     pub(crate) catalog: Vec<KeyAction>,
     pub(crate) capture: Option<Capture>,
     pub(crate) capture_sub: Option<Subscription>,
@@ -370,6 +375,8 @@ impl SettingsView {
             agents_task: None,
             agents_tab: AgentsTab::General,
             profiles: None,
+            teams: None,
+            team_starters: Vec::new(),
             catalog: options.key_catalog.unwrap_or_else(keys::default_catalog),
             capture: None,
             capture_sub: None,
@@ -859,6 +866,51 @@ impl SettingsView {
         let editor = cx.new(|cx| crate::profiles_ui::ProfilesEditor::new(theme, data_dir, cx));
         self.profiles = Some(editor.clone());
         editor
+    }
+
+    /// The editor of roles and teams, created the first time it is needed.
+    pub fn teams_editor(&mut self, cx: &mut Context<Self>) -> Entity<crate::teams_ui::TeamsEditor> {
+        if let Some(t) = &self.teams {
+            return t.clone();
+        }
+        let data_dir = self
+            .path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        let theme = self.theme;
+        let starters = self.team_starters.clone();
+        let editor = cx.new(|cx| {
+            let mut e = crate::teams_ui::TeamsEditor::new(theme, data_dir, cx);
+            e.set_starters(starters);
+            e
+        });
+        self.teams = Some(editor.clone());
+        editor
+    }
+
+    /// The starter roles and teams, rendered by the harness (the settings crate does not depend on it).
+    pub fn set_team_starters(
+        &mut self,
+        starters: Vec<crate::teams_ui::Starter>,
+        cx: &mut Context<Self>,
+    ) {
+        self.team_starters = starters.clone();
+        if let Some(t) = self.teams.clone() {
+            t.update(cx, |e, _| e.set_starters(starters));
+        }
+    }
+
+    /// Shows Agentes -> Equipos with the team called `name` open (the chat's «Enviar al equipo…»
+    /// and the demos).
+    pub fn open_team(&mut self, name: &str, dry_run: bool, cx: &mut Context<Self>) {
+        self.set_agents_tab(AgentsTab::Teams, cx);
+        let editor = self.teams_editor(cx);
+        let name = name.to_string();
+        editor.update(cx, |e, cx| {
+            e.reload(cx);
+            e.open_team_when_loaded(&name, dry_run, cx);
+        });
     }
 
     /// Rereads the profile library if the editor exists (a profile file changed on disk, e.g. the
