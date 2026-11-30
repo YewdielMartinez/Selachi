@@ -913,6 +913,17 @@ impl SettingsView {
         });
     }
 
+    /// Screenshot helper (`SELACHI_DEMO=settings:teams-templates`): Agentes -> Equipos with the
+    /// «Plantillas iniciales» confirmation open.
+    pub fn demo_ask_starters(&mut self, cx: &mut Context<Self>) {
+        self.set_agents_tab(AgentsTab::Teams, cx);
+        let editor = self.teams_editor(cx);
+        editor.update(cx, |e, cx| {
+            e.reload(cx);
+            e.ask_starters(cx);
+        });
+    }
+
     /// Rereads the profile library if the editor exists (a profile file changed on disk, e.g. the
     /// harness added a command to `allowed_commands` after «Permitir siempre en este perfil»).
     /// Nothing happens when the profile section was never opened: it loads on first use anyway.

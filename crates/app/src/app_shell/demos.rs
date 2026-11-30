@@ -11,6 +11,7 @@
 //! | `settings:<section>[:<scroll>]` | Settings on `general`, `appearance`, `design`, `terminal`, `agents`, `profiles` (Agentes > Perfiles), `git`, `processes`, `plugins`, `keyboard` or `about`, scrolled `<scroll>` logical px (or `end`). `SELACHI_DEMO_SIZE=1100x900` resizes the window (logical px), `SELACHI_DEMO_INVALID=1` types invalid text in the number fields of Agentes > Delegación so their errors show. The pane width is written to `<data dir>/demo-pane.txt` |
 //! | `agentmap-team` | `agentmap` over a team run: a group node with a node per role and its inspector (needs `SELACHI_CHAT_FAKE=1`) |
 //! | `approval-team` | `approval` where the requests come from the roles of a team run: the cards say «Equipo X · Rol» (needs `SELACHI_CHAT_FAKE=1`) |
+//! | `settings:teams-templates` | Settings -> Agentes -> Equipos with the «Plantillas iniciales» confirmation open (its text names the folder: a long path) |
 //! | `settings:teams` | Settings -> Agentes -> Equipos with the starter roles and teams written to the (throwaway) data folder and the review team open with its dry run |
 //! | `whatsnew` | The "Novedades" screen with sample release notes |
 //!
@@ -105,7 +106,11 @@ fn seed(store: &ChatStore, root: PathBuf) -> Option<(ThreadId, ThreadId, ThreadI
             permission: "read-only".into(),
             cwd: root.clone(),
             project_root: root.clone(),
-            worktree_path: None,
+            // the Codex run has a worktree: its inspector offers the whole row of actions
+            worktree_path: (t.agent == "codex").then(|| {
+                root.join(".selachi-worktrees")
+                    .join("selachi-codex-12-expiracion-de-sesion")
+            }),
             checkpoint_id: None,
             prompt: "demo".into(),
             parent_thread_id: Some(parent.id.0),
@@ -122,7 +127,7 @@ fn seed(store: &ChatStore, root: PathBuf) -> Option<(ThreadId, ThreadId, ThreadI
             profile: (t.agent == "codex").then(|| "Tests".to_string()),
             final_prompt: None,
             limits: None,
-            launcher: Some("mcp".into()),
+            launcher: Some(if t.agent == "codex" { "cli" } else { "mcp" }.into()),
             effort: None,
             output_format: None,
             context_files: Vec::new(),
@@ -244,7 +249,7 @@ HARD RULES
 
 /// The events log (`<run id>.events.jsonl`, the harness' own format) of the demo's running run: what
 /// the map's Actividad tab shows (messages, commands with their state, an edit, an approval).
-fn write_demo_events(reg: &Registry, run: ThreadId, now: i64) {
+pub(super) fn write_demo_events(reg: &Registry, run: ThreadId, now: i64) {
     let t = |ago_s: i64| now - ago_s * 1000;
     let lines = [
         format!(r#"{{"t":{},"type":"status","status":"working"}}"#, t(44)),
@@ -290,15 +295,26 @@ fn write_demo_events(reg: &Registry, run: ThreadId, now: i64) {
 }
 
 /// Id of the demo team run (`agentmap-team`).
-const DEMO_TEAM_RUN: &str = "1700000000000";
+pub(super) const DEMO_TEAM_RUN: &str = "1700000000000";
 
 /// `agentmap-team`: a review team run over the demo's two children (Codex = the executor, done;
 /// OpenCode = a reviewer, running), a reviewer that has not started, one skipped by `when`, and the
 /// synthesis role waiting. Written like the harness records it (`team-<id>.json`), so the map and
 /// the queue read it by the real code paths.
-fn seed_team(parent: ThreadId, codex: ThreadId, gemini: ThreadId) {
+pub(super) fn seed_team(parent: ThreadId, codex: ThreadId, gemini: ThreadId) {
+    if let Some(dir) = data_dir() {
+        seed_team_in(&dir, parent, codex, gemini);
+    }
+}
+
+/// [`seed_team`] into the data folder `dir` (the window tests use a throwaway one).
+pub(super) fn seed_team_in(
+    dir: &std::path::Path,
+    parent: ThreadId,
+    codex: ThreadId,
+    gemini: ThreadId,
+) {
     use agent_harness::teams::record::{Phase, RoleEntry, RoleState, TeamRecord, TeamStatus};
-    let Some(dir) = data_dir() else { return };
     let now = chat_core::now_ms();
     let mut backend = RoleEntry::new("backend", "Backend", Phase::Executor);
     backend.state = RoleState::Done;
@@ -346,7 +362,39 @@ fn seed_team(parent: ThreadId, codex: ThreadId, gemini: ThreadId) {
         synthesis: None,
         notes: Vec::new(),
     };
-    let _ = Registry::new(&dir).save_team(&rec);
+    let _ = Registry::new(dir).save_team(&rec);
+}
+
+/// `SELACHI_DEMO_NODE=done|running|none`, `SELACHI_DEMO_TAB=summary|activity|prompt`,
+/// `SELACHI_DEMO_MODE=tree|graph|timeline`: what the map of `agentmap*` shows (screenshots).
+fn demo_map_overrides(
+    m: &mut ui_agentmap::AgentMapModel,
+    codex: ThreadId,
+    gemini: ThreadId,
+    cx: &mut Context<ui_agentmap::AgentMapModel>,
+) {
+    use ui_agentmap::{InspectorTab, MapMode};
+    let var = |k: &str| std::env::var(k).ok();
+    match var("SELACHI_DEMO_NODE").as_deref() {
+        Some("done") => m.open_run(codex, cx),
+        Some("running") => m.open_run(gemini, cx),
+        _ => {}
+    }
+    match var("SELACHI_DEMO_TAB").as_deref() {
+        Some("summary") => m.set_inspector_tab(InspectorTab::Summary, cx),
+        Some("prompt") => m.set_inspector_tab(InspectorTab::Prompt, cx),
+        Some("activity") => m.set_inspector_tab(InspectorTab::Activity, cx),
+        _ => {}
+    }
+    let mode = match var("SELACHI_DEMO_MODE").as_deref() {
+        Some("tree") => Some(MapMode::Tree),
+        Some("graph") => Some(MapMode::Graph),
+        Some("timeline") => Some(MapMode::Timeline),
+        _ => None,
+    };
+    if let Some(mode) = mode {
+        m.update_prefs(|p| p.mode = mode, cx);
+    }
 }
 
 struct ThreadRecordLite {
@@ -460,7 +508,7 @@ impl AppShell {
             "terminal" => (Section::Terminal, AgentsTab::General),
             "agents" => (Section::Agents, AgentsTab::General),
             "profiles" => (Section::Agents, AgentsTab::Profiles),
-            "teams" => (Section::Agents, AgentsTab::Teams),
+            "teams" | "teams-templates" => (Section::Agents, AgentsTab::Teams),
             "git" => (Section::Git, AgentsTab::General),
             "processes" => (Section::Processes, AgentsTab::General),
             "plugins" => (Section::Plugins, AgentsTab::General),
@@ -488,6 +536,8 @@ impl AppShell {
             v.update(cx, |s, cx| {
                 if name == "teams" {
                     s.open_team("Cambio con revisión", true, cx);
+                } else if name == "teams-templates" {
+                    s.demo_ask_starters(cx);
                 } else if section == Section::Agents {
                     s.set_agents_tab(tab, cx);
                 } else {
@@ -546,6 +596,14 @@ impl AppShell {
             // tall enough to read the inspector of the group (its roles' reports)
             window.resize(gpui::size(gpui::px(1500.0), gpui::px(1500.0)));
         }
+        if let Some((w, h)) = std::env::var("SELACHI_DEMO_SIZE")
+            .ok()
+            .as_deref()
+            .and_then(|v| v.split_once('x'))
+            .and_then(|(w, h)| Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?)))
+        {
+            window.resize(gpui::size(gpui::px(w), gpui::px(h)));
+        }
         // The hub opens `chat.db` in the background: the demo continues when it is ready.
         self.chat.update(cx, |c, cx| c.ensure(cx));
         cx.spawn_in(window, async move |this, cx| {
@@ -590,13 +648,19 @@ impl AppShell {
                 shell.open_chat_thread(parent, window, cx);
                 if with_map {
                     shell.set_agentmap_root(Some(ui_agentmap::NodeKey::Thread(parent)), cx);
+                    if std::env::var("SELACHI_DEMO_PLACE").as_deref() == Ok("tab") {
+                        shell.agentmap_to_tab(window, cx);
+                    }
                     if let Some(model) = cx
                         .try_global::<crate::services::Services>()
                         .map(|s| s.agentmap.clone())
                     {
                         model.update(cx, |m, cx| {
-                            m.open_run(gemini, cx);
+                            if std::env::var("SELACHI_DEMO_NODE").as_deref() != Ok("none") {
+                                m.open_run(gemini, cx);
+                            }
                             m.set_inspector_tab(ui_agentmap::InspectorTab::Activity, cx);
+                            demo_map_overrides(m, codex, gemini, cx);
                         });
                     }
                 }

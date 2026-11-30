@@ -650,20 +650,27 @@ impl Render for AgentMapView {
                         .flex_col()
                         .child(body),
                 )
-                .child(
+                .child(ui_kit::layout_probe::mark(
                     div()
                         .w(px(INSPECTOR_WIDTH))
                         .flex_none()
+                        .flex()
+                        .flex_col()
                         .min_h(px(0.0))
                         .rounded(px(Radius::MD))
                         .bg(c.surface_2)
                         .child(ins),
-                )
+                    ui_kit::layout_probe::BoxKind::Region,
+                    "agentmap-side",
+                    false,
+                ))
                 .into_any_element(),
             // Narrow: the inspector takes the place of the body (it has its own "back" button).
             (Some(ins), false) => div()
                 .flex_1()
                 .min_h(px(0.0))
+                .flex()
+                .flex_col()
                 .rounded(px(Radius::MD))
                 .bg(c.surface_2)
                 .child(ins)
@@ -678,20 +685,26 @@ impl Render for AgentMapView {
         };
 
         let hide_header = !split && selected_key.is_some() && shown.scope.is_some();
-        div()
+        let root = div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .p(px(if narrow { 10.0 } else { 14.0 }))
+            .p(px(panel_pad(root_w)))
             .font_family(t.typography.ui_family)
             .text_size(px(t.typography.ui_size_md))
             .text_color(c.text)
             .track_focus(&self.focus)
             .child(self.measured.probe())
             .when(!hide_header, |d| d.child(header))
-            .child(content)
+            .child(content);
+        ui_kit::layout_probe::mark(
+            root,
+            ui_kit::layout_probe::BoxKind::Region,
+            "agentmap",
+            false,
+        )
     }
 }
 
@@ -769,4 +782,9 @@ pub fn thumbnail(theme: &Theme) -> Wireframe {
         r(7, 16, 14, 1, Dither),
         r(25, 16, 6, 1, Solid),
     ])
+}
+
+/// Padding of the panel for a view `width` px wide.
+pub(crate) fn panel_pad(width: f32) -> f32 {
+    if width < 460.0 { 10.0 } else { 14.0 }
 }

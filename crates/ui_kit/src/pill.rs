@@ -151,7 +151,7 @@ impl RenderOnce for Pill {
         };
         let hover_bg = c.surface_2;
 
-        let mut el = div()
+        let el = div()
             .id(id.clone())
             // Pills often live in the drag area of the titlebar: they must not be part of it.
             .occlude()
@@ -193,6 +193,12 @@ impl RenderOnce for Pill {
                 }
             })
             .children(self.children);
+        let mut el = crate::layout_probe::mark(
+            el,
+            crate::layout_probe::BoxKind::Widget,
+            self.id.to_string(),
+            false,
+        );
         if let Some(f) = self.on_click {
             el = el.on_click(move |e, w, cx| f(e, w, cx));
         }

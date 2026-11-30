@@ -668,7 +668,7 @@ impl TextLayout {
             }
         }
         #[cfg(any(test, feature = "test-support"))]
-        text_probe::record(element_state, bounds);
+        text_probe::record(element_state, bounds, window.content_mask().bounds);
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -1317,6 +1317,13 @@ pub mod text_probe {
         /// A soft wrap fell inside a word (between two non-space characters): the text was
         /// squeezed into a box narrower than its longest word.
         pub broke_a_word: bool,
+        /// Height of one row.
+        pub line_height: Pixels,
+        /// The text style wraps (`white-space: normal`).
+        pub wraps: bool,
+        /// The visible area at that point of the tree (the content mask: what the ancestors with
+        /// `overflow: hidden/scroll` clip to). What lies outside is not painted.
+        pub clip: Bounds<Pixels>,
     }
 
     thread_local! {
@@ -1333,7 +1340,7 @@ pub mod text_probe {
         PROBE.with(|p| p.borrow_mut().take().unwrap_or_default())
     }
 
-    pub(super) fn record(inner: &TextLayoutInner, bounds: Bounds<Pixels>) {
+    pub(super) fn record(inner: &TextLayoutInner, bounds: Bounds<Pixels>, clip: Bounds<Pixels>) {
         PROBE.with(|p| {
             if let Some(v) = p.borrow_mut().as_mut() {
                 v.push(TextProbe {
@@ -1355,6 +1362,9 @@ pub mod text_probe {
                         .iter()
                         .map(|l| l.width())
                         .fold(Pixels::ZERO, Pixels::max),
+                    line_height: inner.line_height,
+                    wraps: inner.shaping.wraps,
+                    clip,
                     broke_a_word: inner.lines.iter().any(|l| {
                         l.wrap_boundaries().iter().any(|b| {
                             let ix = l.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix].index;

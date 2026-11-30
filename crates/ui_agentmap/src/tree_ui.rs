@@ -131,7 +131,7 @@ fn tree_row(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .children(model.clone().map(|m| model_chip(theme, m, 150.0)))
+                    .children(model.clone().map(|m| model_chip(theme, m, 92.0)))
                     .child(
                         div()
                             .min_w(px(0.0))
@@ -326,8 +326,12 @@ pub(crate) fn group_row(
                 .child(SharedString::from(g.label.clone())),
         )
         .child(
+            // the totals give way (ellipsis) before the label of a narrow row does
             div()
-                .flex_none()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
                 .text_size(px(ty.ui_size_sm))
                 .text_color(if g.running > 0 { c.accent } else { c.muted })
                 .child(SharedString::from(counts)),

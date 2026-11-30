@@ -22,6 +22,12 @@ pub enum BoxKind {
     Field,
     /// A drop-down trigger.
     Select,
+    /// A clickable widget of the kit (button, pill, segmented control, chip): text that overlaps
+    /// one without sitting inside it is a bug.
+    Widget,
+    /// A container whose children must stay inside it horizontally (a panel, a toolbar, the
+    /// inspector). Nested regions are fine: an element answers to the smallest one around it.
+    Region,
 }
 
 /// One reported box.
@@ -88,6 +94,8 @@ pub fn mark<P: ParentElement>(
         |_, (), _, _| {},
     )
     .absolute()
+    .top_0()
+    .left_0()
     .size_full()
     .into_any_element();
     let mut parent = parent;

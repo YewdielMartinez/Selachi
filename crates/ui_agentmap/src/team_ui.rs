@@ -146,6 +146,7 @@ impl AgentMapView {
         _cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let stack = self.facts_stacked();
         let c = t.colors;
         let ty = t.typography;
         let confirm = self.confirm_strip(node, this);
@@ -207,25 +208,27 @@ impl AgentMapView {
         let mut body: Vec<AnyElement> = Vec::new();
         if let Some(team) = node.team_group() {
             let mut facts = vec![
-                fact(&t, "Equipo", team.team.clone()),
-                fact(&t, "Modo", team.mode_label()),
-                fact(&t, "Roles", team.entries.len().to_string()),
+                fact(&t, stack, "Equipo", team.team.clone()),
+                fact(&t, stack, "Modo", team.mode_label()),
+                fact(&t, stack, "Roles", team.entries.len().to_string()),
                 fact(
                     &t,
+                    stack,
                     "Tokens",
                     tokens_text(team.tokens_used, team.budget_tokens),
                 ),
                 fact(
                     &t,
+                    stack,
                     "Concurrencia",
                     format!("{} a la vez", team.max_concurrent),
                 ),
             ];
             if team.cost_usd() > 0.0 {
-                facts.push(fact(&t, "Coste", format!("${:.2}", team.cost_usd())));
+                facts.push(fact(&t, stack, "Coste", format!("${:.2}", team.cost_usd())));
             }
             if let Some(l) = &team.launcher {
-                facts.push(fact(&t, "Lanzado por", l.to_uppercase()));
+                facts.push(fact(&t, stack, "Lanzado por", l.to_uppercase()));
             }
             body.push(section(&t, "Resumen", facts));
             if !team.task.is_empty() {
@@ -313,11 +316,11 @@ impl AgentMapView {
             }
         } else if let Some(r) = node.team_role() {
             let mut facts = vec![
-                fact(&t, "Rol", r.label.clone()),
-                fact(&t, "Estado", r.state.label()),
+                fact(&t, stack, "Rol", r.label.clone()),
+                fact(&t, stack, "Estado", r.state.label()),
             ];
             if !r.phase_label().is_empty() {
-                facts.push(fact(&t, "Fase", r.phase_label()));
+                facts.push(fact(&t, stack, "Fase", r.phase_label()));
             }
             body.push(section(&t, "Resumen", facts));
             body.push(section(

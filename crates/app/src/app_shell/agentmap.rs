@@ -549,7 +549,7 @@ impl AppShell {
     }
 
     /// «Abrir en pestaña»: the map leaves the dock for a tab and stays there next time.
-    fn agentmap_to_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn agentmap_to_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = self.agentmap_model(cx) {
             m.update(cx, |m, cx| {
                 m.update_prefs(|p| p.placement = MapPlacement::Tab, cx)

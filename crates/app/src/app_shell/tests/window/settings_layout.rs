@@ -20,17 +20,21 @@ const PANES: [f32; 7] = [520.0, 700.0, 900.0, 1000.0, 1100.0, 1200.0, 1300.0];
 enum Screen {
     Section(Section),
     AgentProfiles,
+    /// Agentes > Equipos with the «Plantillas iniciales» confirmation open (its text names the
+    /// folder the files would go to: a long path).
+    AgentTeams,
 }
 
 fn screens() -> Vec<Screen> {
     let mut v: Vec<Screen> = Section::ALL.into_iter().map(Screen::Section).collect();
     v.push(Screen::AgentProfiles);
+    v.push(Screen::AgentTeams);
     v
 }
 
 /// Window width that gives the settings tab a pane `pane` px wide. The shell's chrome changes with
 /// the window's width class (rail, drawers, sidebar), so the width is searched on the shell itself.
-fn window_for_pane(rig: &Rig, vcx: &mut VisualTestContext, pane: f32) -> f32 {
+pub(super) fn window_for_pane(rig: &Rig, vcx: &mut VisualTestContext, pane: f32) -> f32 {
     let mut best = (f32::MAX, 480.0);
     let mut w = 480.0;
     while w <= 1800.0 {
@@ -53,10 +57,28 @@ fn open(rig: &Rig, vcx: &mut VisualTestContext, screen: Screen, invalid: bool) {
             v.update(cx, |s, cx| match screen {
                 Screen::Section(sec) => s.set_section(sec, cx),
                 Screen::AgentProfiles => s.set_agents_tab(AgentsTab::Profiles, cx),
+                Screen::AgentTeams => s.set_agents_tab(AgentsTab::Teams, cx),
             });
         })
     });
     vcx.run_until_parked();
+    if matches!(screen, Screen::AgentTeams) {
+        // the editor reads the folders in the background, then the buttons exist
+        vcx.executor().allow_parking();
+        for _ in 0..200 {
+            vcx.run_until_parked();
+            if ui_kit::testing::bounds_of(vcx, "teams-starters").is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ui_kit::testing::click_id(vcx, "teams-starters");
+        vcx.run_until_parked();
+        assert!(
+            ui_kit::testing::bounds_of(vcx, "teams-starters-go").is_some(),
+            "the templates confirmation is open"
+        );
+    }
     if invalid {
         vcx.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(6000.0)));
         for _ in 0..3 {
@@ -103,6 +125,12 @@ fn run(cx: &mut TestAppContext, invalid: bool) {
             );
             let label = format!("{screen:?} (pane {pane})");
             check(&label, window, &boxes, &texts, settled, &mut bad);
+            if matches!(screen, Screen::AgentTeams) {
+                // the stricter rules of the shared probe: boxes as tall as their rows, no text
+                // running out of its box
+                let at = |what: &str| format!("{label} at {window}px: {what}");
+                ui_kit::layout_audit::check_texts(&at, &texts, true, &mut bad);
+            }
         }
         let _ = layout_probe::take();
     }

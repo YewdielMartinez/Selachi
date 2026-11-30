@@ -3,6 +3,11 @@
 use gpui::{AnyView, App, Context, IntoElement, Render, SharedString, Window, div, prelude::*, px};
 use theme::Theme;
 
+/// Longest hint shown on one line, in characters.
+const SINGLE_LINE_CHARS: usize = 60;
+/// Widest a wrapping hint grows, in px.
+const MAX_W: f32 = 360.0;
+
 /// A small hint bubble. Multi-line text is supported (`\n`), which is how the usage pill lists
 /// its breakdown.
 ///
@@ -45,7 +50,13 @@ impl Tooltip {
     fn element(&self) -> impl IntoElement + use<> {
         let c = self.theme.colors;
         let ty = self.theme.typography;
+        // A hint is one line as long as it is short: the bubble sizes itself from its text, and a
+        // tooltip opened near the window edge used to wrap «Mapa de subagentes» into two lines.
+        // Longer text (or text with its own line breaks) wraps at words inside `MAX_W`.
+        let short = !self.text.contains('\n') && self.text.chars().count() <= SINGLE_LINE_CHARS;
         div()
+            .when(short, |d| d.whitespace_nowrap())
+            .when(!short, |d| d.max_w(px(MAX_W)))
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(8.0))

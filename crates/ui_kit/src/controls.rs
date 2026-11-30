@@ -59,6 +59,7 @@ pub struct SegmentedControl {
     selected: usize,
     track: Option<Rgba>,
     focusable: bool,
+    compact: bool,
     on_change: Option<IndexFn>,
 }
 
@@ -75,8 +76,16 @@ impl SegmentedControl {
             selected: 0,
             track: None,
             focusable: true,
+            compact: false,
             on_change: None,
         }
+    }
+
+    /// Tighter segments (8 px of padding instead of 14): for a control that has to fit a narrow
+    /// panel next to other things.
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
     }
 
     /// Keyboard focus: every segment is a tab stop (`Enter` / `Space` select it) and shows the
@@ -136,6 +145,12 @@ impl RenderOnce for SegmentedControl {
         let on_change = self.on_change;
         let id = self.id;
         let focusable = self.focusable && on_change.is_some();
+        let pad = if self.compact { 6.0 } else { 14.0 };
+        let text_size = if self.compact {
+            ty.ui_size_sm
+        } else {
+            ty.ui_size_md
+        };
         let items: Vec<_> = self
             .segments
             .into_iter()
@@ -150,9 +165,12 @@ impl RenderOnce for SegmentedControl {
                     .id(seg_id.clone())
                     .occlude()
                     .h(px(28.0))
-                    .px(px(14.0))
-                    // A segment is as wide as its label and the label never wraps.
-                    .flex_none()
+                    .px(px(pad))
+                    // A segment is as wide as its label and the label never wraps; in a row that is
+                    // too narrow the segments shrink together and cut their label with an ellipsis.
+                    .flex_shrink()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
                     .whitespace_nowrap()
                     .flex()
                     .flex_row()
@@ -165,7 +183,14 @@ impl RenderOnce for SegmentedControl {
                     .when(selected, |d| d.bg(pill))
                     .when(!selected, |d| d.hover(move |s| s.text_color(c.text)))
                     .when_some(seg.icon, |d, i| d.child(icon(i, 16.0, fg)))
-                    .child(seg.label)
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(seg.label),
+                    )
                     .on_click(move |_, window, cx| {
                         if let Some(f) = &on_change {
                             f(ix, window, cx);
@@ -174,18 +199,26 @@ impl RenderOnce for SegmentedControl {
                 focus::wire(el, focus, &seg_id, 9.0, c.accent)
             })
             .collect();
-        div()
+        let root = div()
             .flex()
             .flex_row()
-            .flex_none()
+            .flex_shrink()
+            .min_w(px(0.0))
+            .max_w_full()
             .items_center()
             .gap(px(2.0))
             .p(px(3.0))
             .rounded(px(Radius::SM))
             .bg(track)
             .font_family(ty.ui_family)
-            .text_size(px(ty.ui_size_md))
-            .children(items)
+            .text_size(px(text_size))
+            .children(items);
+        crate::layout_probe::mark(
+            root,
+            crate::layout_probe::BoxKind::Widget,
+            id.to_string(),
+            false,
+        )
     }
 }
 

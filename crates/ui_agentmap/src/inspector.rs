@@ -10,6 +10,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 use theme::{Radius, Theme};
+use ui_kit::layout_probe::{self, BoxKind};
 use ui_kit::{Button, GhostButton, Icon, IconButton, Pill, SectionLabel, SegmentedControl};
 
 use crate::events::AgentMapEvent;
@@ -233,31 +234,92 @@ pub fn decision_label(d: &str) -> &'static str {
     }
 }
 
-pub(crate) fn fact(theme: &Theme, label: &str, value: impl Into<SharedString>) -> AnyElement {
+/// Horizontal padding of the inspector blocks.
+const INSPECTOR_PAD: f32 = 14.0;
+/// Same in a panel narrower than [`NARROW_PANEL`].
+const INSPECTOR_PAD_NARROW: f32 = 10.0;
+/// Inspector width below which the blocks use the narrow padding.
+const NARROW_PANEL: f32 = 260.0;
+
+/// Below this inner width of the inspector a fact puts its label above its value: next to a label
+/// column of 88 px the value would be a few words wide.
+pub(crate) const STACK_BELOW: f32 = 300.0;
+
+/// A `label: value` row of the inspector. `stack`: the label above the value (narrow inspector).
+/// The value wraps between words and never sizes the row from its own text.
+pub(crate) fn fact(
+    theme: &Theme,
+    stack: bool,
+    label: &str,
+    value: impl Into<SharedString>,
+) -> AnyElement {
+    fact_cell(theme, stack, label, value.into(), false)
+}
+
+/// Same for a path (worktree, folder): one row cut with an ellipsis, the whole path in the
+/// tooltip. A path has no words to wrap between, and a long folder name would be broken in the
+/// middle of the word.
+pub(crate) fn fact_path(
+    theme: &Theme,
+    stack: bool,
+    label: &str,
+    value: impl Into<SharedString>,
+) -> AnyElement {
+    fact_cell(theme, stack, label, value.into(), true)
+}
+
+fn fact_cell(
+    theme: &Theme,
+    stack: bool,
+    label: &str,
+    value: SharedString,
+    path: bool,
+) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
-    div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap(px(10.0))
-        .child(
-            div()
-                .w(px(88.0))
-                .flex_none()
-                .text_size(px(ty.ui_size_sm))
-                .text_color(c.muted)
-                .child(SharedString::from(label.to_string())),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(ty.ui_size_md))
-                .text_color(c.text)
-                .child(value.into()),
-        )
-        .into_any_element()
+    let label_el = div()
+        .when(!stack, |d| d.w(px(88.0)).flex_none())
+        .text_size(px(ty.ui_size_sm))
+        .text_color(c.muted)
+        .child(SharedString::from(label.to_string()));
+    let value_el = div()
+        .min_w(px(0.0))
+        .text_size(px(ty.ui_size_md))
+        .text_color(c.text)
+        .when(!stack, |d| d.flex_1())
+        .when(stack, |d| d.w_full())
+        .when(path, |d| {
+            d.overflow_hidden().text_ellipsis().whitespace_nowrap()
+        });
+    let value_el: AnyElement = if path {
+        value_el
+            .id(SharedString::from(format!("fact-path-{label}")))
+            .tooltip(ui_kit::Tooltip::text(theme, value.clone()))
+            .child(value)
+            .into_any_element()
+    } else {
+        value_el.child(value).into_any_element()
+    };
+    if stack {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(label_el)
+            .child(value_el)
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(10.0))
+            .child(label_el)
+            .child(value_el)
+            .into_any_element()
+    }
 }
 
 pub(crate) fn mono_block(theme: &Theme, id: &'static str, text: &str, max_h: f32) -> AnyElement {
@@ -280,13 +342,18 @@ pub(crate) fn mono_block(theme: &Theme, id: &'static str, text: &str, max_h: f32
 }
 
 pub(crate) fn section(theme: &Theme, title: &str, body: Vec<AnyElement>) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(SectionLabel::new(theme, title.to_string()))
-        .children(body)
-        .into_any_element()
+    layout_probe::mark(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(SectionLabel::new(theme, title.to_string()))
+            .children(body),
+        BoxKind::Region,
+        format!("section {title}"),
+        false,
+    )
+    .into_any_element()
 }
 
 pub(crate) fn muted(theme: &Theme, text: impl Into<SharedString>) -> AnyElement {
@@ -350,6 +417,7 @@ impl AgentMapView {
         )
         .selected(tabs.iter().position(|x| *x == tab).unwrap_or(0))
         .track(t.colors.surface_1)
+        .compact(true)
         .on_change(move |ix, _, cx| {
             if let Some(next) = tabs.get(ix).copied() {
                 this.update(cx, |v, cx| v.set_inspector_tab(next, cx));
@@ -358,22 +426,66 @@ impl AgentMapView {
         .into_any_element()
     }
 
+    /// The inspector is too narrow for a label column next to the values.
+    pub(crate) fn facts_stacked(&self) -> bool {
+        self.inspector_width()
+            .is_some_and(|w| w - 2.0 * self.inspector_pad() < STACK_BELOW)
+    }
+
+    /// Side padding of the inspector blocks: tighter in a narrow panel, where the tabs need the room.
+    pub(crate) fn inspector_pad(&self) -> f32 {
+        if self.inspector_width().is_some_and(|w| w < NARROW_PANEL) {
+            INSPECTOR_PAD_NARROW
+        } else {
+            INSPECTOR_PAD
+        }
+    }
+
+    /// Width of the inspector box as the view lays it out (beside the body: its fixed column;
+    /// over it: the width of the view minus its padding). `None` until the view has measured
+    /// itself. The inspector sets this width on its blocks instead of leaving them to stretch:
+    /// a block that gets its width from its parent is measured at the width of its content first
+    /// (a text next to a label as wide as nothing, wrapped one word per row), the height found
+    /// there is the one the parent keeps, and the stretched block ends up shorter than the space
+    /// reserved for it (empty gaps) or its text ends up over the next one.
+    pub(crate) fn inspector_width(&self) -> Option<f32> {
+        let w = self.measured.width()?;
+        Some(if w >= crate::view::SPLIT_FROM {
+            crate::view::INSPECTOR_WIDTH
+        } else {
+            w - 2.0 * crate::view::panel_pad(w)
+        })
+    }
+
     /// A scrolling column that fills the tab area (`Resumen`, `Prompt`).
     pub(crate) fn scroll_tab(&self, id: &'static str, body: Vec<AnyElement>) -> AnyElement {
+        let column = div()
+            .flex_none()
+            .when_some(self.inspector_width(), |d, w| d.w(px(w)))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .px(px(self.inspector_pad()))
+            .pb(px(self.inspector_pad()))
+            .children(body);
+        // The scrolling box is itself a flex column (its content is a flex item that stretches to
+        // its width): a block box with a flex column inside it took the width of its widest line
+        // here, and the values ran out of the panel.
         div()
             .id(id)
-            .size_full()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
             .overflow_y_scroll()
             .track_scroll(&self.inspector_scroll)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.0))
-                    .px(px(14.0))
-                    .pb(px(14.0))
-                    .children(body),
-            )
+            .child(layout_probe::mark(
+                column,
+                BoxKind::Region,
+                "agentmap-flow",
+                false,
+            ))
             .into_any_element()
     }
 
@@ -386,6 +498,7 @@ impl AgentMapView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let stack = self.facts_stacked();
         let c = t.colors;
         let ty = t.typography;
         let (forest, detail, tab) = {
@@ -473,6 +586,8 @@ impl AgentMapView {
                     .when_some(status_mark(&t, node.status), |d, s| d.child(s))
                     .child(
                         div()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .text_size(px(ty.ui_size_md))
                             .text_color(status_color(&t, node.status))
                             .child(node.status.label()),
@@ -480,6 +595,8 @@ impl AgentMapView {
                     .when_some(node.duration_ms(now), |d, ms| {
                         d.child(
                             div()
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .text_size(px(ty.ui_size_sm))
                                 .text_color(c.muted)
                                 .child(SharedString::from(fmt::duration_ms(ms))),
@@ -496,14 +613,15 @@ impl AgentMapView {
         // ---- facts ---------------------------------------------------------------------------
         let mut facts: Vec<AnyElement> = Vec::new();
         if !node.agent.is_empty() {
-            facts.push(fact(&t, "Agente", agent_display(&node.agent)));
+            facts.push(fact(&t, stack, "Agente", agent_display(&node.agent)));
         }
         if let Some(m) = fmt::model_effort(node.model.as_deref(), node.effort.as_deref()) {
-            facts.push(fact(&t, "Modelo", m));
+            facts.push(fact(&t, stack, "Modelo", m));
         }
         if let Some(tok) = node.tokens.filter(|n| *n > 0) {
             facts.push(fact(
                 &t,
+                stack,
                 "Tokens",
                 format!("{} facturables", fmt::tokens(tok)),
             ));
@@ -521,10 +639,15 @@ impl AgentMapView {
                 None if node.is_external() => " (estimado)",
                 None => "",
             };
-            facts.push(fact(&t, "Costo", format!("{}{suffix}", fmt::cost(cost))));
+            facts.push(fact(
+                &t,
+                stack,
+                "Costo",
+                format!("{}{suffix}", fmt::cost(cost)),
+            ));
         }
         if let Some(w) = &node.worktree {
-            facts.push(fact(&t, "Worktree", w.display().to_string()));
+            facts.push(fact_path(&t, stack, "Worktree", w.display().to_string()));
         }
         if let Some(n) = node
             .run
@@ -532,7 +655,7 @@ impl AgentMapView {
             .and_then(|r| r.auto_approved)
             .filter(|n| *n > 0)
         {
-            facts.push(fact(&t, "Aprobaciones", fmt::auto_approved(n)));
+            facts.push(fact(&t, stack, "Aprobaciones", fmt::auto_approved(n)));
         }
         let facts = section(&t, "Resumen", facts);
 
@@ -542,7 +665,10 @@ impl AgentMapView {
             section(
                 &t,
                 "Límites aplicados",
-                limits.into_iter().map(|(l, v)| fact(&t, &l, v)).collect(),
+                limits
+                    .into_iter()
+                    .map(|(l, v)| fact(&t, stack, &l, v))
+                    .collect(),
             )
         });
 
@@ -798,27 +924,42 @@ impl AgentMapView {
         tabs: AnyElement,
         body: AnyElement,
     ) -> AnyElement {
-        div()
-            .id("agentmap-inspector")
-            .size_full()
+        let head = div()
+            .flex_none()
+            .when_some(self.inspector_width(), |d, w| d.w(px(w)))
             .flex()
             .flex_col()
+            .gap(px(12.0))
+            .px(px(self.inspector_pad()))
+            .pt(px(14.0))
+            .pb(px(10.0))
+            .child(top)
+            .child(title)
+            .children(confirm)
+            .child(tabs);
+        let shell = div()
+            .id("agentmap-inspector")
+            .when_some(self.inspector_width(), |d, w| d.w(px(w)))
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .child(layout_probe::mark(
+                head,
+                BoxKind::Region,
+                "agentmap-flow",
+                false,
+            ))
             .child(
                 div()
-                    .flex_none()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
-                    .px(px(14.0))
-                    .pt(px(14.0))
-                    .pb(px(10.0))
-                    .child(top)
-                    .child(title)
-                    .children(confirm)
-                    .child(tabs),
-            )
-            .child(div().flex_1().min_h(px(0.0)).child(body))
-            .into_any_element()
+                    .child(body),
+            );
+        layout_probe::mark(shell, BoxKind::Region, "agentmap-inspector", false).into_any_element()
     }
 
     /// Inspector for an agent CLI launched directly outside the Selachi harness.
@@ -835,6 +976,7 @@ impl AgentMapView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let stack = self.facts_stacked();
         let c = t.colors;
         let ty = t.typography;
 
@@ -869,6 +1011,8 @@ impl AgentMapView {
                     .when_some(status_mark(&t, node.status), |d, s| d.child(s))
                     .child(
                         div()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .text_size(px(ty.ui_size_md))
                             .text_color(node_status_color(&t, node))
                             .child(SharedString::from(ext.status_label())),
@@ -876,6 +1020,8 @@ impl AgentMapView {
                     .when_some(node.duration_ms(now), |d, ms| {
                         d.child(
                             div()
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .text_size(px(ty.ui_size_sm))
                                 .text_color(c.muted)
                                 .child(SharedString::from(fmt::duration_ms(ms))),
@@ -899,7 +1045,7 @@ impl AgentMapView {
             "Resumen",
             external_facts(node, now)
                 .into_iter()
-                .map(|(l, v)| fact(&t, &l, v))
+                .map(|(l, v)| fact(&t, stack, &l, v))
                 .collect(),
         );
 

@@ -222,29 +222,50 @@ impl AgentMapView {
         let feed = feed.unwrap_or_default();
         self.act.sync(key, node.mark, feed.clone());
 
+        let pad = self.inspector_pad();
         let this = cx.entity();
         let counts = feed.counts();
-        let filters = SegmentedControl::new(
-            "agentmap-activity-filter",
-            &t,
-            ActivityFilter::ALL
-                .iter()
-                .map(|f| SharedString::from(f.label())),
-        )
-        .selected(
-            ActivityFilter::ALL
-                .iter()
-                .position(|f| *f == self.act.filter)
-                .unwrap_or(0),
-        )
-        .track(c.surface_1)
-        .on_change({
-            let this = this.clone();
-            move |ix, _, cx| {
-                let f = ActivityFilter::ALL.get(ix).copied().unwrap_or_default();
-                this.update(cx, |v, cx| v.set_activity_filter(f, cx));
+        // In a narrow panel the four filters would not fit side by side with a readable label:
+        // they become toggle chips that wrap onto a second row.
+        let wrap_filters = self.facts_stacked();
+        let filters: AnyElement = if wrap_filters {
+            let mut row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+            for (ix, f) in ActivityFilter::ALL.iter().copied().enumerate() {
+                let this = this.clone();
+                row = row.child(crate::toolbar::pill_toggle(
+                    format!("agentmap-activity-filter-{ix}"),
+                    &t,
+                    f.label(),
+                    self.act.filter == f,
+                    move |_, cx| this.update(cx, |v, cx| v.set_activity_filter(f, cx)),
+                ));
             }
-        });
+            row.into_any_element()
+        } else {
+            SegmentedControl::new(
+                "agentmap-activity-filter",
+                &t,
+                ActivityFilter::ALL
+                    .iter()
+                    .map(|f| SharedString::from(f.label())),
+            )
+            .selected(
+                ActivityFilter::ALL
+                    .iter()
+                    .position(|f| *f == self.act.filter)
+                    .unwrap_or(0),
+            )
+            .track(c.surface_1)
+            .compact(true)
+            .on_change({
+                let this = this.clone();
+                move |ix, _, cx| {
+                    let f = ActivityFilter::ALL.get(ix).copied().unwrap_or_default();
+                    this.update(cx, |v, cx| v.set_activity_filter(f, cx));
+                }
+            })
+            .into_any_element()
+        };
 
         let live = feed.active && loaded;
         let status_line = {
@@ -325,18 +346,19 @@ impl AgentMapView {
         });
 
         div()
-            .size_full()
+            .when_some(self.inspector_width(), |d, w| d.w(px(w)))
+            .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(div().flex_none().px(px(14.0)).child(filters))
-            .child(div().flex_none().px(px(14.0)).child(status_line))
+            .child(div().flex_none().px(px(pad)).child(filters))
+            .child(div().flex_none().px(px(pad)).child(status_line))
             .when(feed.external, |d| {
                 d.child(
                     div()
                         .flex_none()
-                        .mx(px(14.0))
+                        .mx(px(pad))
                         .p(px(8.0))
                         .rounded(px(Radius::CONTROL))
                         .bg(c.surface_1)

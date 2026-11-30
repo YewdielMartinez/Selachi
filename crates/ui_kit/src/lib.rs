@@ -43,6 +43,8 @@ mod empty_state;
 mod file_icon;
 pub mod focus;
 mod icon;
+#[cfg(any(test, feature = "test-support"))]
+pub mod layout_audit;
 pub mod layout_probe;
 mod list;
 mod logo;
@@ -60,6 +62,8 @@ pub mod text_field;
 mod tooltip;
 mod wireframe;
 
+#[cfg(test)]
+mod layout_audit_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 #[cfg(test)]

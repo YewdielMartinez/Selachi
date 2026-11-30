@@ -91,12 +91,16 @@ pub fn worktree_pill(theme: &Theme, path: &std::path::Path) -> AnyElement {
         .into_any_element()
 }
 
+/// Longest a text chip grows before it cuts its text with an ellipsis.
+pub const CHIP_MAX_W: f32 = 180.0;
+
 /// A rounded text chip (`launcher`, `perfil`).
 pub fn chip(theme: &Theme, text: impl Into<SharedString>) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
     div()
         .flex_none()
+        .max_w(px(CHIP_MAX_W))
         .h(px(20.0))
         .px(px(7.0))
         .flex()
@@ -105,7 +109,15 @@ pub fn chip(theme: &Theme, text: impl Into<SharedString>) -> AnyElement {
         .bg(c.surface_3)
         .text_size(px(ty.ui_size_xs))
         .text_color(c.text)
-        .child(text.into())
+        .child(
+            // one row, cut with an ellipsis when the text is longer than the chip may be
+            div()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(text.into()),
+        )
         .into_any_element()
 }
 
@@ -123,7 +135,7 @@ pub fn external_badge(theme: &Theme) -> AnyElement {
         .bg(c.surface_2)
         .text_size(px(ty.ui_size_xs))
         .text_color(c.muted)
-        .child("Fuera de Selachi")
+        .child(div().whitespace_nowrap().child("Fuera de Selachi"))
         .into_any_element()
 }
 
@@ -161,12 +173,18 @@ pub fn model_chip(theme: &Theme, text: impl Into<SharedString>, max_w: f32) -> A
         .items_center()
         .rounded(px(Radius::CHIP))
         .bg(c.surface_3)
-        .overflow_hidden()
-        .text_ellipsis()
-        .whitespace_nowrap()
         .text_size(px(ty.ui_size_xs))
         .text_color(c.muted)
-        .child(text.into())
+        .child(
+            // The ellipsis needs a box that can shrink below its text (as in `chip`): text placed
+            // straight in the flex row was only clipped ("gemini-3-pro · r").
+            div()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(text.into()),
+        )
         .into_any_element()
 }
 

@@ -25,11 +25,14 @@ pub(crate) fn pill_toggle(
 ) -> gpui::Stateful<gpui::Div> {
     let c = theme.colors;
     let ty = theme.typography;
-    div()
+    let label: SharedString = label.into();
+    let probe = label.clone();
+    let el = div()
         .id(id.into())
         .flex_none()
         .h(px(24.0))
         .px(px(10.0))
+        .whitespace_nowrap()
         .flex()
         .items_center()
         .rounded(px(Radius::PILL))
@@ -42,7 +45,8 @@ pub(crate) fn pill_toggle(
                 .hover(|s| s.bg(c.surface_3))
         })
         .on_click(move |_, window, cx| on_click(window, cx))
-        .child(label.into())
+        .child(label);
+    ui_kit::layout_probe::mark(el, ui_kit::layout_probe::BoxKind::Widget, probe, false)
 }
 
 fn row_label(theme: &Theme, text: &'static str) -> impl IntoElement + use<> {
@@ -241,12 +245,45 @@ impl AgentMapView {
             ));
         }
 
+        // The view switch and the totals. Wide: side by side, the totals take what is left of the
+        // row (basis 0, so they never size themselves from their own text). Narrow: the totals sit
+        // on a line of their own under the switch and wrap there like any paragraph. A text that
+        // is a flex item sized by its content ends up at its widest word in this layout engine.
+        let wide = self.measured.width().unwrap_or(0.0) >= 640.0;
+        let totals_text = |s: String| {
+            div()
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.muted)
+                .child(SharedString::from(s))
+        };
+        let switch_row = if wide {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(modes)
+                .when_some(summary, |d, s| {
+                    d.child(totals_text(s).flex_1().min_w(px(0.0)).text_right())
+                })
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(div().flex().flex_row().child(modes))
+                .when_some(summary, |d, s| d.child(totals_text(s)))
+        };
+
         let panel = self
             .options_open
             .then(|| self.options_panel(shown, narrow, cx));
 
-        div()
+        let block = div()
             .flex_none()
+            .when_some(self.measured.width(), |d, w| {
+                d.w(px(w - 2.0 * crate::view::panel_pad(w)))
+            })
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -254,29 +291,17 @@ impl AgentMapView {
             .when(many && narrow && !prefs.all_sessions, |d| {
                 d.child(self.root_select.clone())
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(modes)
-                    .when_some(summary, |d, s| {
-                        d.child(
-                            div()
-                                .min_w(px(0.0))
-                                .text_size(px(ty.ui_size_sm))
-                                .text_color(c.muted)
-                                .child(SharedString::from(s)),
-                        )
-                    }),
-            )
+            .child(switch_row)
             .child(search_row)
             .child(chips)
-            .children(panel)
-            .into_any_element()
+            .children(panel);
+        ui_kit::layout_probe::mark(
+            block,
+            ui_kit::layout_probe::BoxKind::Region,
+            "agentmap-flow",
+            false,
+        )
+        .into_any_element()
     }
 
     /// Grouping, order, hide old, all sessions and fold all.

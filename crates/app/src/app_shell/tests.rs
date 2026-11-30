@@ -863,6 +863,7 @@ mod window {
         );
     }
 
+    mod agentmap_layout;
     mod keys;
     mod projects;
     mod settings;

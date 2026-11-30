@@ -161,7 +161,7 @@ impl RenderOnce for IconButton {
         };
         let focus =
             (self.focusable && self.on_click.is_some()).then(|| focus::handle(window, cx, &id));
-        let mut el = div()
+        let el = div()
             .id(id.clone())
             .when_some(group, |d, g| d.group(g))
             .when(!self.passthrough, |d| d.occlude())
@@ -182,6 +182,12 @@ impl RenderOnce for IconButton {
                     .active(move |s| s.bg(bg_press))
             })
             .child(glyph);
+        let mut el = crate::layout_probe::mark(
+            el,
+            crate::layout_probe::BoxKind::Widget,
+            self.id.to_string(),
+            false,
+        );
         if let Some(f) = self.on_click {
             el = el.on_click(move |e, w, cx| f(e, w, cx));
         }
@@ -360,8 +366,9 @@ impl RenderOnce for Button {
         let focus = (enabled && self.focusable && self.on_click.is_some())
             .then(|| focus::handle(window, cx, &id));
         let ring_radius = self.radius.unwrap_or(self.height / 2.0);
+        let probe_label = self.label.clone();
         let base: Stateful<Div> = div().id(id.clone());
-        let mut el = base
+        let el = base
             .occlude()
             .h(px(self.height))
             .flex_none()
@@ -389,6 +396,8 @@ impl RenderOnce for Button {
             })
             .when_some(self.icon, |d, i| d.child(icon(i, 16.0, fg)))
             .child(self.label);
+        let mut el =
+            crate::layout_probe::mark(el, crate::layout_probe::BoxKind::Widget, probe_label, false);
         if enabled && let Some(f) = self.on_click {
             el = el.on_click(move |e, w, cx| f(e, w, cx));
         }

@@ -802,7 +802,7 @@ impl TeamsEditor {
         base.join(&s.file)
     }
 
-    fn ask_starters(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn ask_starters(&mut self, cx: &mut Context<Self>) {
         let missing: Vec<String> = self
             .starters
             .iter()
@@ -1197,11 +1197,16 @@ impl TeamsEditor {
             rows.push(
                 plain_row(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(10.0))
                         .child(
+                            // the folder is a path: it breaks before a backslash, never inside a name
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(px(ty.ui_size_md))
                                 .text_color(c.text)
                                 .child(SharedString::from(text)),

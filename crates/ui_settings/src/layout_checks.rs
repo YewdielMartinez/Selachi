@@ -7,12 +7,15 @@
 //! * a wrapped text never paints wider than its box or breaks a word, a field never collapses,
 //!   a pill is one row, and a text column never runs under its own control.
 //!
+//! The text rules that are not about a card (no letter column, no broken word, a wrapped text inside
+//! its box) live in `ui_kit::layout_audit`, the probe the subagent map tests use too.
+//!
 //! Shared by the settings view tests (`layout_tests`, a demo window with a test font) and by the
 //! window test of the real `AppShell` (the `selachi` crate, with the Settings tab open), so both
 //! prove the same thing.
 
-use gpui::{Bounds, Pixels, VisualTestContext, px, size};
-use ui_kit::layout_probe::{self, BoxKind, BoxProbe};
+use gpui::{Bounds, Pixels, VisualTestContext};
+use ui_kit::layout_probe::{BoxKind, BoxProbe};
 
 const EDGE_TOLERANCE: f32 = 1.0;
 
@@ -35,43 +38,8 @@ pub fn measure(
     vcx: &mut VisualTestContext,
     width: f32,
 ) -> (Vec<BoxProbe>, Vec<gpui::text_probe::TextProbe>, bool) {
-    vcx.simulate_resize(size(px(width), px(6000.0)));
-    // The width probe of the view measures while painting and the shell hands its zone width down
-    // on the next frames: frames are drawn until two in a row report the same boxes (a screen that
-    // keeps moving after 24 frames is reported as it is).
-    let mut last: Option<String> = None;
-    let mut frames = 0;
-    loop {
-        // the shell eases zone widths over a few hundred ms: let the clock run between frames
-        vcx.executor()
-            .advance_clock(std::time::Duration::from_millis(400));
-        layout_probe::start();
-        gpui::text_probe::start();
-        vcx.update(|window, _| window.refresh());
-        vcx.run_until_parked();
-        let (boxes, texts) = (layout_probe::take(), gpui::text_probe::take());
-        frames += 1;
-        let mut parts: Vec<String> = boxes
-            .iter()
-            .map(|b| format!("{}|{}|{:?}", b.kind as u8, b.label, b.bounds))
-            .collect();
-        parts.sort_unstable();
-        let key = parts.join(";");
-        if std::env::var_os("SELACHI_LAYOUT_DEBUG").is_some()
-            && last.as_deref().is_some_and(|l| l != key)
-        {
-            let prev: std::collections::HashSet<&str> =
-                last.as_deref().unwrap_or("").split(';').collect();
-            for p in key.split(';').filter(|p| !prev.contains(p)).take(4) {
-                eprintln!("frame {frames}: changed {p}");
-            }
-        }
-        let settled = last.as_deref() == Some(key.as_str());
-        if (settled && frames >= 3) || frames >= 24 {
-            return (boxes, texts, settled);
-        }
-        last = Some(key);
-    }
+    let frame = ui_kit::layout_audit::measure(vcx, width, 6000.0);
+    (frame.boxes, frame.texts, frame.settled)
 }
 
 fn contains(b: &Bounds<Pixels>, x: f32, y: f32) -> bool {
@@ -211,41 +179,10 @@ pub fn check(
             at(&format!("{:?} collapsed to {:?}", b.kind, b.bounds))
         );
     }
-    // (c) no column of text; a wrapped text stays inside its box; nothing paints out of its card.
+    // (c) no column of text, no broken word, a wrapped text stays inside its box (the generic rules
+    // of `ui_kit::layout_audit`); nothing paints out of its card.
+    ui_kit::layout_audit::check_texts(&at, texts, false, bad);
     for t in texts {
-        ensure!(
-            bad,
-            !(f(t.bounds.size.width) < 24.0 && t.rows > 3),
-            "{}",
-            at(&format!(
-                "text `{}` is a {} px wide column of {} rows",
-                t.text.replace('\n', "|"),
-                f(t.bounds.size.width),
-                t.rows
-            ))
-        );
-        ensure!(
-            bad,
-            !t.broke_a_word,
-            "{}",
-            at(&format!(
-                "text `{}` is broken in the middle of a word",
-                t.text.replace(char::from(10), "|")
-            ))
-        );
-        if t.rows > 1 {
-            ensure!(
-                bad,
-                f(t.painted_width) <= f(t.bounds.size.width) + 1.0,
-                "{}",
-                at(&format!(
-                    "wrapped text `{}` paints {} px in a {} px box",
-                    t.text.replace('\n', "|"),
-                    f(t.painted_width),
-                    f(t.bounds.size.width)
-                ))
-            );
-        }
         // a group title (the label above a card) is one row
         ensure!(
             bad,
@@ -257,32 +194,6 @@ pub fn check(
             at(&format!(
                 "group title `{}` wraps into {} rows",
                 t.text, t.rows
-            ))
-        );
-        // a sentence squeezed into a column of one or two words per row
-        ensure!(
-            bad,
-            !(t.rows >= 4 && f(t.painted_width) < 100.0 && t.text.chars().count() >= 20),
-            "{}",
-            at(&format!(
-                "text `{}` is a column of words: {} rows, {} px wide, box {:?}, card {:?}",
-                t.text.replace(char::from(10), "|"),
-                t.rows,
-                f(t.painted_width),
-                t.bounds,
-                card_at(boxes, f(t.bounds.left()) + 1.0, f(t.bounds.top()) + 1.0).map(|c| c.bounds)
-            ))
-        );
-        // a text of one word (a pill, a badge, a value) is one row: it is never stacked
-        ensure!(
-            bad,
-            !(t.rows > 1 && !t.text.trim().contains(char::is_whitespace)),
-            "{}",
-            at(&format!(
-                "one-word text `{}` is stacked in {} rows ({} px wide box)",
-                t.text.replace(char::from(10), "|"),
-                t.rows,
-                f(t.bounds.size.width)
             ))
         );
         let (x, y) = (f(t.bounds.left()) + 1.0, f(t.bounds.top()) + 1.0);

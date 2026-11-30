@@ -30,7 +30,17 @@ To update: copy new gpui from ~/.cargo/registry, rm .cargo-ok, patch -p1 < bench
      without an ellipsis never changes) and the text is shaped again for the final width. The line
      layout cache of gpui makes this free when nothing changed.
    * `gpui::text_probe` (feature `test-support` / tests only): records what each text painted
-     (rows, widest row, bounds) so layouts can be asserted without pixels.
+     (rows, widest row, bounds, line height, whether it wraps, the clip of its ancestors) so layouts
+     can be asserted without pixels. `ui_kit::layout_audit` builds the reusable layout probe on it
+     (no letter column, no text over a widget, nothing past its region, box as tall as the rows
+     painted, no empty gap in a flow).
+   * Engine finding (wave 12, not changed here, see `docs/DESIGN.md`): taffy measures a flex item's
+     height under whatever width it has in that pass (content, min-content, 0 for `flex: 1`) and
+     the parent keeps that height; a block that gets its width by stretching or by a percentage
+     inside a block parent can end up laid out at its content width. The text measure is right for
+     every width it is asked; the layouts avoid the two shapes (explicit widths for the blocks of
+     a panel, flex columns instead of block boxes around flex children, no content-sized wrapping
+     text as a flex item).
    Tests: `crates/ui_kit/src/text_layout_tests.rs`, the segment rule in `min_content::tests`, and the
    real-shell window test `crates/app/src/app_shell/tests/window/settings_layout.rs`.
 

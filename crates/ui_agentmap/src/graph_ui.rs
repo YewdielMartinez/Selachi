@@ -32,6 +32,8 @@ pub(crate) const NODE_H: f32 = 52.0;
 pub(crate) const COL_GAP: f32 = 40.0;
 pub(crate) const ROW_GAP: f32 = 10.0;
 const PAD: f32 = 12.0;
+/// Room the graph hint leaves on its right for the zoom readout and «Ajustar».
+const HINT_RIGHT_GAP: f32 = 124.0;
 /// Connector thickness.
 const LINE: f32 = 2.0;
 /// Fixed line heights of the two rows of a card (title, chips): gpui would use 1.618 x the font size.
@@ -185,7 +187,7 @@ fn node_card(
                 .h(px(META_H))
                 .when(external, |d| d.child(external_badge(theme)))
                 .when(!external && live.is_none(), |d| {
-                    d.child(model_chip(theme, model.clone(), 118.0))
+                    d.child(model_chip(theme, model.clone(), 88.0))
                 })
                 .child(
                     div()
@@ -527,6 +529,8 @@ impl AgentMapView {
                     .gap(px(6.0))
                     .child(
                         div()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .text_size(px(ty.ui_size_xs))
                             .text_color(c.muted)
                             .child(SharedString::from(format!("{:.0} %", z * 100.0))),
@@ -537,7 +541,12 @@ impl AgentMapView {
                 div()
                     .absolute()
                     .left(px(10.0))
+                    // leaves room for the zoom readout and «Ajustar» on the right
+                    .right(px(HINT_RIGHT_GAP))
                     .bottom(px(10.0))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
                     .text_size(px(ty.ui_size_xs))
                     .text_color(c.muted)
                     .child("Rueda: zoom · arrastrar: mover · flechas: navegar"),
@@ -590,6 +599,9 @@ impl AgentMapView {
                 div()
                     .w(px(label_w))
                     .flex_none()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
                     .child(SharedString::from(format!(
                         "Paralelismo máx. {}",
                         tl.peak_parallel
@@ -601,9 +613,17 @@ impl AgentMapView {
                     .flex()
                     .flex_row()
                     .justify_between()
-                    .child("0 s")
-                    .child(SharedString::from(fmt::duration_ms(span / 2)))
-                    .child(SharedString::from(fmt::duration_ms(span))),
+                    .child(div().whitespace_nowrap().child("0 s"))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .child(SharedString::from(fmt::duration_ms(span / 2))),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .child(SharedString::from(fmt::duration_ms(span))),
+                    ),
             );
 
         let tl_rows = std::sync::Arc::new((tl, rows));
@@ -701,10 +721,11 @@ impl AgentMapView {
                             )
                             .child(
                                 div()
-                                    .w(px(52.0))
+                                    .w(px(64.0))
                                     .flex_none()
                                     .flex()
                                     .justify_end()
+                                    .whitespace_nowrap()
                                     .text_size(px(ty.ui_size_xs))
                                     .text_color(c.muted)
                                     .when_some(dur, |d, t| d.child(SharedString::from(t))),

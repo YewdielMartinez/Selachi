@@ -347,7 +347,16 @@ impl AppShell {
             .text_size(px(ty.ui_size_md))
             .text_color(c.muted);
         if let Some((title, ic)) = registry_info {
-            header = header.child(icon(ic, 16.0, c.muted)).child(title);
+            // one row, cut with an ellipsis: a title squeezed by the window controls used to
+            // wrap into two lines of the panel title bar
+            header = header.child(icon(ic, 16.0, c.muted)).child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(title),
+            );
         }
         header = header.child(div().flex_1());
         if with_controls {
