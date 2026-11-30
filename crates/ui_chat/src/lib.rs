@@ -76,9 +76,9 @@ pub use composer::{
 };
 pub use hub::{ChatEvent, ChatHub, FilesReady, ModelsReady};
 pub use lineage::{
-    DelegationRun, ExternalNote, MAX_NEST_DEPTH, RunState, children_of, delegation_cost,
-    COLLAPSE_AFTER, delegation_line, task_title_of, external_note_line, files_label, nest, run_state_label,
-    subagents_summary, visible_rows,
+    COLLAPSE_AFTER, DelegationRun, ExternalNote, MAX_NEST_DEPTH, RunState, children_of,
+    delegation_cost, delegation_line, external_note_line, files_label, nest, run_state_label,
+    subagents_summary, task_title_of, visible_rows,
 };
 pub use md::{MdBody, ParsedMd, parse_markdown, render_md, render_md_selectable};
 pub use mentions::{MentionQuery, filter_files, mention_at, walk_files};

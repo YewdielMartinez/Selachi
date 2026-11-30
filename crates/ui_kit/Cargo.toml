@@ -2,7 +2,7 @@
 name = "ui_kit"
 version = "0.1.0"
 edition = "2024"
-description = "Selachi UI kit: theme-driven gpui components (pills, buttons, meters, popovers, lists, wireframes) and the embedded icon/logo assets"
+description = "Selachi UI kit: re-exports mk_ui / mk_icons (motion-kit-gpui) plus the Selachi-only pieces (agent marks, logo, wireframes, asset source)"
 
 [lints]
 workspace = true
@@ -10,11 +10,14 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 gpui.workspace = true
+mk_icons.workspace = true
+mk_ui.workspace = true
 theme = { version = "0.1.0", path = "../theme" }
 
 [features]
-# `ui_kit::testing` for the crates that test their views (enable it in their dev-dependencies).
-test-support = ["gpui/test-support"]
+# `ui_kit::testing` / `ui_kit::layout_audit` for the crates that test their views (enable it in their
+# dev-dependencies).
+test-support = ["mk_ui/test-support", "gpui/test-support"]
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

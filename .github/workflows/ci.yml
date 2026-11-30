@@ -50,7 +50,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
-      # No git submodules in this repository (vendor/gpui is a regular directory tracked in git).
+      # No git submodules in this repository. gpui (patched) and the UI kit come from the motion-kit-gpui git
+      # dependency declared in Cargo.toml (see .cargo/config.toml.example for local development).
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           submodules: recursive # no-op today; keeps the job correct if one is ever added
@@ -58,11 +59,11 @@ jobs:
       - name: Install Rust (stable, clippy)
         run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
 
-      # The cache key includes a hash of the patched gpui fork, so changing vendor/gpui (or the patch it
-      # carries) starts a fresh cache. Only main saves the cache; PRs restore it.
+      # The cache key includes the lockfile hash (it pins the motion-kit-gpui revision, hence the patched gpui),
+      # so bumping the library starts a fresh cache. Only main saves the cache; PRs restore it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: gpui-${{ hashFiles('vendor/gpui/**', 'bench/patches/gpui-selachi.patch') }}
+          key: gpui-${{ hashFiles('Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo clippy

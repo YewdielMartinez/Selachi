@@ -459,7 +459,10 @@ impl AppShell {
                     RailAction::Review,
                 )
             } else {
-                let Some(p) = cx.try_global::<PanelRegistry>().and_then(|r| r.get(id)) else {
+                let Some(p) = cx
+                    .try_global::<PanelRegistry>()
+                    .and_then(|r| r.get(&PanelId::new(id_str)))
+                else {
                     continue;
                 };
                 if !p.allowed_zones().contains(&PanelZone::Right) {
@@ -468,8 +471,8 @@ impl AppShell {
                 (
                     p.icon(),
                     p.title(),
-                    self.right_panel_active(id),
-                    RailAction::Panel(id.clone()),
+                    self.right_panel_active(&PanelId::new(id_str)),
+                    RailAction::Panel(PanelId::new(id_str)),
                 )
             };
             out.push(TitleButton::Panel {

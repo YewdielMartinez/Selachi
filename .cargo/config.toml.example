@@ -1,0 +1,15 @@
+# Desarrollo local contra la copia de la biblioteca de UI (carpeta motion-kit-gpui/ junto a este Cargo.toml,
+# ignorada por git). Copia este archivo a .cargo/config.toml (ignorado por git) para activarlo; sin el, cargo
+# usa el repo de GitHub declarado en Cargo.toml (lo que hace la CI).
+#
+# Cambia las rutas si tu checkout de la biblioteca esta en otro sitio (por ejemplo ../motion-kit-gpui).
+
+[patch."https://github.com/YewdielMartinez/motion-kit-gpui"]
+mk_theme = { path = "motion-kit-gpui/crates/mk_theme" }
+mk_icons = { path = "motion-kit-gpui/crates/mk_icons" }
+mk_ui = { path = "motion-kit-gpui/crates/mk_ui" }
+mk_panels = { path = "motion-kit-gpui/crates/mk_panels" }
+
+# El fork de gpui sale de la misma biblioteca. Este [patch.crates-io] tiene prioridad sobre el del Cargo.toml.
+[patch.crates-io]
+gpui = { path = "motion-kit-gpui/vendor/gpui" }

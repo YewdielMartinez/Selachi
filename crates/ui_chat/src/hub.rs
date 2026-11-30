@@ -416,7 +416,9 @@ impl ChatHub {
                     &cwd,
                     std::time::Duration::from_secs(25),
                 ),
-                Err(_) => agents_driver::probe_models(kind, cwd, std::time::Duration::from_secs(20)),
+                Err(_) => {
+                    agents_driver::probe_models(kind, cwd, std::time::Duration::from_secs(20))
+                }
             }
         });
         cx.spawn(async move |this, cx| match task.await {

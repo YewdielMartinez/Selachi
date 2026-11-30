@@ -2,9 +2,10 @@
 name = "theme"
 version = "0.1.0"
 edition = "2024"
+description = "Selachi design tokens: re-exports mk_theme (motion-kit-gpui)"
 
 [lints]
 workspace = true
 
 [dependencies]
-gpui.workspace = true
+mk_theme.workspace = true

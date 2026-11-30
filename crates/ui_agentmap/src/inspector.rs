@@ -1202,7 +1202,7 @@ impl AgentMapView {
                     let k = key.clone();
                     picks = picks.child(
                         Pill::new(format!("agentmap-retry-pick-{aid}"), &t)
-                            .agent(ui_kit::AgentMark::from_name(aid))
+                            .brand(ui_kit::AgentMark::from_name(aid).path())
                             .label(label)
                             .active(aid == agent)
                             .on_click(move |_, _, cx| {

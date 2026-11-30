@@ -39,3 +39,9 @@ desktop.ini
 
 # Landing (repositorio aparte: github.com/YewdielMartinez/selachi-landing)
 /selachi-landing/
+
+# Librería de UI (repositorio aparte: github.com/YewdielMartinez/motion-kit-gpui)
+/motion-kit-gpui/
+
+# Override local de la biblioteca de UI (ver .cargo/config.toml.example)
+/.cargo/config.toml

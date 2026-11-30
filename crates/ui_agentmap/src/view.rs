@@ -34,7 +34,7 @@ use crate::tree::{Forest, NodeKey};
 /// Id of the provider (what `layout.right_panel` stores).
 pub const PANEL_ID: &str = "agentmap";
 /// Icon of the map everywhere (panel, header, sidebar affordance).
-/// `assets/icons/map.svg`, designed by the user.
+/// `map.svg` of the motion-kit-gpui icon set (`mk_icons::Icon::Map`), designed by the user.
 pub const MAP_ICON: Icon = Icon::Map;
 
 /// Width from which the inspector sits beside the body instead of replacing it.

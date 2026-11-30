@@ -48,7 +48,7 @@ pub fn agent_mark(kind: &AgentKind) -> AgentMark {
     }
 }
 
-/// Name of the agent for the `TabIcon::Agent` and `group_by = agent`.
+/// Name of the agent for the `TabIcon::Brand` and `group_by = agent`.
 pub fn agent_name(kind: &AgentKind) -> &'static str {
     match kind {
         AgentKind::ClaudeCode => "claude",

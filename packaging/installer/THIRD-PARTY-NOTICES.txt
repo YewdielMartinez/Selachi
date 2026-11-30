@@ -8,7 +8,7 @@ license.
 1. GPUI (UI framework)
    Copyright 2022 - 2025 Zed Industries, Inc. Licensed under the Apache License, Version 2.0.
    Selachi ships a locally modified copy (patch: on-demand frame clock and lazy path textures; see
-   vendor/gpui/SELACHI_PATCH.md in the source repository). Modified files carry that notice.
+   vendor/gpui/GPUI_PATCH.md in the motion-kit-gpui repository). Modified files carry that notice.
    Full text: licenses\LICENSE-APACHE-gpui.txt
 
 2. alacritty_terminal (terminal emulation core)

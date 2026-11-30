@@ -247,7 +247,9 @@ fn tab_row(p: &SidebarProps, info: &TabInfo) -> impl IntoElement + use<> {
     let mut row = ListRow::new(("srow", id), theme)
         .on_hover(move |h, _, cx| view_hover.update(cx, |v, cx| v.set_row_hover(id, h, cx)))
         .icon(info.icon.icon())
-        .when_some(crate::agents::agent_of(&info.icon), |r, m| r.agent(m))
+        .when_some(crate::agents::agent_of(&info.icon), |r, m| {
+            r.brand(m.path())
+        })
         .glass(p.glass)
         .title(info.title.clone())
         .selected(Some(id) == p.active)

@@ -3658,6 +3658,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "mk_icons"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+]
+
+[[package]]
+name = "mk_panels"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "mk_icons",
+ "mk_theme",
+ "mk_ui",
+]
+
+[[package]]
+name = "mk_theme"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+]
+
+[[package]]
+name = "mk_ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "mk_icons",
+ "mk_theme",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4179,10 +4214,7 @@ dependencies = [
 name = "panel_api"
 version = "0.1.0"
 dependencies = [
- "gpui",
- "store",
- "theme",
- "ui_kit",
+ "mk_panels",
 ]
 
 [[package]]
@@ -6055,7 +6087,7 @@ dependencies = [
 name = "theme"
 version = "0.1.0"
 dependencies = [
- "gpui",
+ "mk_theme",
 ]
 
 [[package]]
@@ -6650,6 +6682,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui",
+ "mk_icons",
+ "mk_ui",
  "theme",
 ]
 

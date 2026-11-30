@@ -3,7 +3,7 @@
 
 use gpui::{Hsla, Svg, prelude::*, px, svg};
 
-use crate::icon::{Icon, icon};
+use mk_icons::{Icon, icon};
 
 /// The agents Selachi knows a mark for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

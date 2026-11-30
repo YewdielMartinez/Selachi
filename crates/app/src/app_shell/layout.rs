@@ -368,7 +368,7 @@ impl AppShell {
         if self.eff.breakpoint <= Breakpoint::S {
             self.drawer.open == Some(Overlay::Right) && &self.drawer.right == id
         } else {
-            self.layout.right_panel.as_ref() == Some(id)
+            self.layout.right_panel.as_ref().map(|p| p.as_str()) == Some(id.as_str())
         }
     }
 
@@ -394,10 +394,10 @@ impl AppShell {
             return;
         }
         self.tweak_global(true, cx, |l| {
-            l.right_panel = if l.right_panel.as_ref() == Some(&id) {
+            l.right_panel = if l.right_panel.as_ref().map(|p| p.as_str()) == Some(id.as_str()) {
                 None
             } else {
-                Some(id.clone())
+                Some(store::PanelId::new(id.as_str()))
             };
         });
     }
@@ -445,12 +445,17 @@ impl AppShell {
         if self.drawer.open == Some(Overlay::Right) {
             return Some(self.drawer.right.clone());
         }
-        self.eff.layout.right_panel.clone().or_else(|| {
-            self.anim
-                .transition
-                .as_ref()
-                .and_then(|t| t.from.right_panel.clone())
-        })
+        self.eff
+            .layout
+            .right_panel
+            .clone()
+            .or_else(|| {
+                self.anim
+                    .transition
+                    .as_ref()
+                    .and_then(|t| t.from.right_panel.clone())
+            })
+            .map(|p| PanelId::new(p.as_str()))
     }
 
     // ------------------------------------------------------------------------------------

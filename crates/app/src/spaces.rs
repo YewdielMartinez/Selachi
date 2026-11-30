@@ -219,7 +219,7 @@ mod tests {
             last_activity: None,
             cwd: Some(PathBuf::from(cwd)),
             project_root: None,
-            agent: None,
+            tag: None,
         }
     }
 

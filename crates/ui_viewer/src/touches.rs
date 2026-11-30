@@ -583,7 +583,7 @@ impl TabModel for AgentTouchesTab {
     }
 
     fn icon(&self, _cx: &App) -> TabIcon {
-        TabIcon::Agent(self.agent.clone())
+        TabIcon::Brand(self.agent.clone())
     }
 
     fn subtitle(&self, cx: &App) -> Option<SharedString> {
@@ -591,7 +591,7 @@ impl TabModel for AgentTouchesTab {
         Some(format!("{n} archivos").into())
     }
 
-    fn agent(&self, _cx: &App) -> Option<SharedString> {
+    fn tag(&self, _cx: &App) -> Option<SharedString> {
         Some(self.agent.clone())
     }
 

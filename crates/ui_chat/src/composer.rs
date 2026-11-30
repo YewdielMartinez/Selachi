@@ -1323,7 +1323,7 @@ impl Composer {
             .cloned()
             .unwrap_or_else(|| AgentOption::new(self.state.agent.clone()));
         let mut pill = Pill::new("cmp-agent", &t)
-            .agent(cur.mark())
+            .brand(cur.mark().path())
             .child(chevron(&t))
             .tooltip(format!("Agente: {}", cur.label))
             .on_click(

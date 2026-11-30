@@ -143,9 +143,9 @@ impl TabModel for ChatTab {
 
     fn icon(&self, cx: &App) -> TabIcon {
         match self.record(cx) {
-            Some(r) => TabIcon::Agent(agent_name(&r.agent).into()),
+            Some(r) => TabIcon::Brand(agent_name(&r.agent).into()),
             None => match self.view.read(cx).draft_spec() {
-                Some(s) => TabIcon::Agent(agent_name(&s.agent).into()),
+                Some(s) => TabIcon::Brand(agent_name(&s.agent).into()),
                 None => TabIcon::Kind(Icon::Agents),
             },
         }
@@ -206,7 +206,7 @@ impl TabModel for ChatTab {
         }
     }
 
-    fn agent(&self, cx: &App) -> Option<SharedString> {
+    fn tag(&self, cx: &App) -> Option<SharedString> {
         self.record(cx).map(|r| agent_name(&r.agent).into())
     }
 

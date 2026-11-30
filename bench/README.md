@@ -17,7 +17,7 @@ Requirements: Windows 10/11, PowerShell 7 (`pwsh`). No other dependencies. Run f
 | `bench/vmregions.ps1` | VMMap-style breakdown of a process' committed memory (private / image / mapped, biggest private regions). Answers "where do the Private Bytes come from?". |
 | `bench/chat-ram.ps1` | Memory regression of long chat sessions: runs the release `chat_demo` example over synthetic threads (`--long 400`, all rows expanded, 4K images attached) and fails if private MB exceeds an absolute or growth threshold (docs/olas/ola-9.md, 9C). |
 | `bench/shot.ps1` | Launches an exe, optionally types keys into it, saves a PNG of its window (visual check after render-path changes). |
-| `bench/patches/gpui-selachi.patch` | Patch for gpui 0.2.2 (demand-driven vsync thread + lazy path textures); see the perf notes below. |
+| (motion-kit-gpui repo) `patches/gpui-motion-kit.patch` | Patch for gpui 0.2.2 (demand-driven vsync thread + lazy path textures); Selachi gets the patched gpui from that repo through `[patch.crates-io]`. See the perf notes below. |
 
 Output goes to `bench/results/` (`results.csv` = raw rows, `latest.md` = last comparison).
 

@@ -460,7 +460,9 @@ impl Render for Host {
                     .active(true)
                     .label(info.title.to_string());
                 p = match &info.icon {
-                    panel_api::TabIcon::Agent(name) => p.agent(ui_kit::AgentMark::from_name(name)),
+                    panel_api::TabIcon::Brand(name) => {
+                        p.brand(ui_kit::AgentMark::from_name(name).path())
+                    }
                     panel_api::TabIcon::Kind(i) => p.icon(*i),
                 };
                 p

@@ -116,11 +116,20 @@ try {
     Copy-Item $lic "$stage\LICENSE.txt"
     Copy-Item (Join-Path $here 'THIRD-PARTY-NOTICES.txt') $stage
 
-    # Licenses that must travel with the binary (fonts are embedded in selachi.exe).
-    Copy-Item (Join-Path $repo 'assets\fonts\OFL-DMSans.txt') "$stage\licenses\OFL-DMSans.txt"
-    Copy-Item (Join-Path $repo 'assets\fonts\OFL-GeistMono.txt') "$stage\licenses\OFL-GeistMono.txt"
-    Copy-Item (Join-Path $repo 'vendor\gpui\LICENSE-APACHE') "$stage\licenses\LICENSE-APACHE-gpui.txt"
+    # Licenses that must travel with the binary (fonts are embedded in selachi.exe). The fonts and the patched
+    # gpui come from the motion-kit-gpui dependency (git checkout, or the local override), so they are located
+    # through cargo metadata instead of a path in this repository.
     $meta = cargo metadata --format-version 1 --offline | ConvertFrom-Json
+    $pkgDir = {
+        param($name)
+        $p = $meta.packages | Where-Object { $_.name -eq $name } | Select-Object -First 1
+        if (-not $p) { throw "$name not found in cargo metadata" }
+        Split-Path -Parent $p.manifest_path
+    }
+    $fontsDir = Join-Path (Join-Path (& $pkgDir 'mk_theme') 'assets') 'fonts'
+    Copy-Item (Join-Path $fontsDir 'OFL-DMSans.txt') "$stage\licenses\OFL-DMSans.txt"
+    Copy-Item (Join-Path $fontsDir 'OFL-GeistMono.txt') "$stage\licenses\OFL-GeistMono.txt"
+    Copy-Item (Join-Path (& $pkgDir 'gpui') 'LICENSE-APACHE') "$stage\licenses\LICENSE-APACHE-gpui.txt"
     $alac = $meta.packages | Where-Object { $_.name -eq 'alacritty_terminal' } | Select-Object -First 1
     if (-not $alac) { throw 'alacritty_terminal not found in cargo metadata' }
     $alacLic = Join-Path (Split-Path -Parent $alac.manifest_path) 'LICENSE-APACHE'

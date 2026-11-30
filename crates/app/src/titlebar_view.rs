@@ -277,7 +277,9 @@ impl TitleBarView {
             let v = me.clone();
             let mut row = ListRow::new(("alltab", id), &m.theme)
                 .icon(info.icon.icon())
-                .when_some(crate::agents::agent_of(&info.icon), |r, mark| r.agent(mark))
+                .when_some(crate::agents::agent_of(&info.icon), |r, mark| {
+                    r.brand(mark.path())
+                })
                 .title(info.title.clone())
                 .selected(Some(id) == m.active)
                 .on_click(move |_, _, cx| {

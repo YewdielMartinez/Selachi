@@ -206,7 +206,7 @@ impl SettingsView {
             let this = cx.entity();
             chips = chips.child(
                 ui_kit::Pill::new(SharedString::from(format!("deleg-agent-{id}")), &t)
-                    .agent(AgentMark::from_name(id))
+                    .brand(AgentMark::from_name(id).path())
                     .label(label)
                     .active(on)
                     .on_click(move |_, _, cx| {

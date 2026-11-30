@@ -223,7 +223,7 @@ mod window {
             .select_preset(store::BuiltinPreset::EspaciosUnificados.into());
         let mut target = config.global_layout();
         target.sidebar.show_actions = false;
-        target.right_panel = right_panel.then(|| PanelId::new("fake-panel"));
+        target.right_panel = right_panel.then(|| store::PanelId::new("fake-panel"));
         let mut layout = config.layout.clone();
         layout.set_resolved(&target);
         config.set_layout(layout);

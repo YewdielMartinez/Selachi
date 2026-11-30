@@ -66,7 +66,7 @@ pub fn group_tabs(tabs: &[TabInfo], by: GroupBy) -> Vec<Group> {
             None => "Sin proyecto".to_string(),
         }),
         GroupBy::Agent => group_by_key(tabs, |t| {
-            t.agent
+            t.tag
                 .as_ref()
                 .map_or_else(|| "Terminal".to_string(), ToString::to_string)
         }),
@@ -149,7 +149,7 @@ mod tests {
             last_activity: None,
             cwd: Some(PathBuf::from(cwd)),
             project_root: None,
-            agent: agent.map(|a| SharedString::from(a.to_string())),
+            tag: agent.map(|a| SharedString::from(a.to_string())),
         }
     }
 

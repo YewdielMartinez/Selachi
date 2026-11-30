@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# La biblioteca de UI (checkout local, ignorado por git) es su propio workspace.
+exclude = ["motion-kit-gpui"]
 
 [workspace.package]
 edition = "2021"
@@ -9,6 +11,13 @@ license = "MIT"
 
 [workspace.dependencies]
 gpui = "0.2.2"
+# Biblioteca de UI reutilizable (repo aparte). Selachi la consume por git; para desarrollar contra la copia
+# local (motion-kit-gpui/ junto a este repo, ignorada por git) copia .cargo/config.toml.example a
+# .cargo/config.toml (ver ahi). Los crates `theme`, `ui_kit` y `panel_api` son shims que la reexportan.
+mk_theme = { git = "https://github.com/YewdielMartinez/motion-kit-gpui", branch = "main" }
+mk_icons = { git = "https://github.com/YewdielMartinez/motion-kit-gpui", branch = "main" }
+mk_ui = { git = "https://github.com/YewdielMartinez/motion-kit-gpui", branch = "main" }
+mk_panels = { git = "https://github.com/YewdielMartinez/motion-kit-gpui", branch = "main" }
 alacritty_terminal = "0.26.0"
 futures = "0.3"
 anyhow = "1"
@@ -50,8 +59,9 @@ debug = false
 [profile.test]
 debug = "line-tables-only"
 
-# Fork local de gpui 0.2.2 con el parche de rendimiento de Selachi (bench/patches/gpui-selachi.patch):
-# reloj de frames bajo demanda (0% CPU en reposo) y texturas de paths perezosas (-47 MB).
-# Quitar cuando upstream lo corrija.
+# gpui 0.2.2 con el parche de rendimiento y de medicion de texto: reloj de frames bajo demanda (0% CPU en
+# reposo), texturas de paths perezosas (-47 MB) y texto correcto en filas flex. La unica fuente es la
+# biblioteca (vendor/gpui + patches/gpui-motion-kit.patch + vendor/gpui/GPUI_PATCH.md); cargo encuentra el
+# paquete `gpui` dentro del repo. Quitar cuando upstream lo corrija.
 [patch.crates-io]
-gpui = { path = "vendor/gpui" }
+gpui = { git = "https://github.com/YewdielMartinez/motion-kit-gpui", branch = "main" }
