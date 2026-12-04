@@ -17,13 +17,16 @@ use ui_kit::{EmptyState, Icon, VirtualList};
 use crate::camera::{self, Cam};
 use crate::fmt;
 use crate::organize::{
-    Dir, LaneRow, Scope, keep_flags, nav_target, node_collapse_id, timeline_lanes,
+    Dir, LaneRow, Scope, cleanup_mask, combine_masks, keep_flags, nav_target, node_collapse_id,
+    project_sections, timeline_lanes,
 };
 use crate::parts::{
     external_badge, lead_mark, metrics, model_chip, node_status_color, status_dot, status_mark,
 };
 use crate::toolbar::pill_toggle;
-use crate::tree::{GraphLayout, MapNode, NodeKey, graph_layout_of};
+use crate::tree::{
+    BAND_ROWS, GraphLayout, MapNode, NodeKey, graph_layout_of, graph_layout_sections,
+};
 use crate::tree_ui::{group_row, node_element_id, node_id_string};
 use crate::view::{AgentMapView, GraphDrag, Shown};
 
@@ -39,6 +42,8 @@ const LINE: f32 = 2.0;
 /// Fixed line heights of the two rows of a card (title, chips): gpui would use 1.618 x the font size.
 const TITLE_H: f32 = 16.0;
 const META_H: f32 = 18.0;
+/// Zoom from which the project headers of the graph are drawn (a strip below that is too thin).
+const BAND_TEXT_FROM: f32 = 0.5;
 /// Zoom from which a card has two lines, and from which it shows text at all.
 const TWO_LINES_FROM: f32 = 0.8;
 const TEXT_FROM: f32 = 0.45;
@@ -50,12 +55,27 @@ pub(crate) fn layout_for(shown: &Shown, scope: Scope) -> GraphLayout {
     let q = shown.query();
     let roots = scope.roots(&shown.forest);
     let keep = keep_flags(&shown.forest, &roots, &q);
+    let clean = cleanup_mask(&shown.forest, &q);
+    let keep = combine_masks(keep, clean);
+    let searching = !q.text.trim().is_empty();
+    let prefs = &shown.prefs;
+    // Several sessions across projects: a header strip per project, its sessions under it.
+    if let Some(sections) =
+        project_sections(&shown.forest, &roots, keep.as_deref(), prefs, searching)
+    {
+        return graph_layout_sections(
+            &shown.forest,
+            &sections,
+            &|k| prefs.is_collapsed(&node_collapse_id(k)),
+            keep.as_deref(),
+            prefs.sort,
+            shown.now,
+        );
+    }
     let roots: Vec<usize> = roots
         .into_iter()
         .filter(|r| keep.as_ref().is_none_or(|k| k[*r]))
         .collect();
-    let searching = !q.text.trim().is_empty();
-    let prefs = &shown.prefs;
     graph_layout_of(
         &shown.forest,
         &roots,
@@ -279,7 +299,7 @@ impl AgentMapView {
         let ty = theme.typography;
         let forest = shown.forest.clone();
         let layout = layout_for(shown, scope);
-        if layout.placed.is_empty() {
+        if layout.placed.is_empty() && layout.bands.is_empty() {
             return self.no_results(cx);
         }
         let content = content_size(&layout);
@@ -506,6 +526,27 @@ impl AgentMapView {
                     .top(px(y))
                     .child(node_card(&theme, n, sel, z, now, &this, l)),
             );
+        }
+
+        // Project headers (several projects): a strip above each project's sessions.
+        if z >= BAND_TEXT_FROM {
+            let band_h = BAND_ROWS * (NODE_H + ROW_GAP) - ROW_GAP;
+            let cols = layout.cols.max(1) as f32;
+            let w = (cols * NODE_W + (cols - 1.0) * COL_GAP) * z;
+            for b in &layout.bands {
+                let (x, y) = at(0, b.row);
+                if !visible(x, y) {
+                    continue;
+                }
+                surface = surface.child(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y - 2.0))
+                        .w(px(w))
+                        .child(group_row(&theme, &b.header, band_h * z + 4.0, &this)),
+                );
+            }
         }
 
         // Zoom readout, «Ajustar» and the hint.

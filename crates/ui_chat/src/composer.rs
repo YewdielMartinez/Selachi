@@ -71,6 +71,8 @@ pub struct ComposerState {
     pub commands: Vec<agents_driver::SlashCommand>,
     /// What the live agent reported (MCP servers, modes, exact context).
     pub info: chat_core::AgentInfo,
+    /// The "Programar envío" button is shown (a bound thread has a destination to target).
+    pub can_schedule: bool,
 }
 
 impl Default for ComposerState {
@@ -91,6 +93,7 @@ impl Default for ComposerState {
             placeholder: "Pide algo al agente…  (@ para mencionar archivos)".into(),
             commands: Vec::new(),
             info: chat_core::AgentInfo::default(),
+            can_schedule: false,
         }
     }
 }
@@ -123,6 +126,11 @@ pub enum ComposerEvent {
     Send {
         text: String,
         attachments: Vec<PathBuf>,
+    },
+    /// The user scheduled the current text to be sent later (the owner decides the destination).
+    Schedule {
+        text: String,
+        at_ms: i64,
     },
     Stop,
     SetPermission(PermissionMode),
@@ -159,9 +167,14 @@ pub enum Popup {
     Model,
     Effort,
     Agent,
-    Handoff { agent: AgentKind, preview: Preview },
+    Handoff {
+        agent: AgentKind,
+        preview: Preview,
+    },
     /// Context, MCP, mode and Remote Control: what `/mcp` and `/context` open.
     Info,
+    /// The "Programar envío" popover (date/time shortcuts + a free-form time field).
+    Schedule,
 }
 
 /// The slash palette being shown.
@@ -191,6 +204,11 @@ pub struct Composer {
     state: ComposerState,
     field: Entity<TextArea>,
     model_field: Entity<TextField>,
+    schedule_field: Entity<TextField>,
+    /// The time typed in the "Programar envío" popover was not understood.
+    schedule_error: bool,
+    /// The message was just scheduled: give the focus back to the text area on the next render.
+    refocus_field: bool,
     attachments: Vec<PathBuf>,
     /// Downscaled previews of the attached images, by path (dropped with the attachment).
     thumbs: HashMap<PathBuf, Thumb>,
@@ -216,6 +234,11 @@ impl Composer {
                 .placeholder(state.placeholder.clone())
         });
         let model_field = cx.new(|cx| TextField::new(theme, cx).bare().placeholder("Otro modelo…"));
+        let schedule_field = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("14:30 · en 30 min · mañana 9:00")
+        });
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&field, |this, _f, ev: &TextFieldEvent, cx| {
             this.on_field(*ev, cx)
@@ -235,6 +258,18 @@ impl Composer {
                 _ => {}
             }),
         );
+        subs.push(cx.subscribe(&schedule_field, |this, f, ev: &TextFieldEvent, cx| match ev {
+            TextFieldEvent::Submit => {
+                let value = f.read(cx).text().trim().to_string();
+                this.schedule_from(&value, cx);
+            }
+            TextFieldEvent::Cancel => this.close_popup(cx),
+            TextFieldEvent::Changed if this.schedule_error => {
+                this.schedule_error = false;
+                cx.notify();
+            }
+            _ => {}
+        }));
         subs.push(cx.subscribe(&hub, |_, _hub, _: &crate::hub::ModelsReady, cx| cx.notify()));
         subs.push(cx.subscribe(&hub, |this, _hub, ev: &FilesReady, cx| {
             if this.mention.is_some()
@@ -249,6 +284,9 @@ impl Composer {
             state,
             field,
             model_field,
+            schedule_field,
+            schedule_error: false,
+            refocus_field: false,
             attachments: Vec::new(),
             thumbs: HashMap::new(),
             popup: None,
@@ -289,6 +327,7 @@ impl Composer {
         self.theme = theme;
         self.field.update(cx, |f, cx| f.set_theme(theme, cx));
         self.model_field.update(cx, |f, cx| f.set_theme(theme, cx));
+        self.schedule_field.update(cx, |f, cx| f.set_theme(theme, cx));
         cx.notify();
     }
 
@@ -400,8 +439,15 @@ impl Composer {
         self.add_attachments(plan.attach, cx);
         if !mentions.is_empty() {
             // Keep a space between what is typed and the first mention.
-            let lead = typed.chars().next_back().is_some_and(|c| !c.is_whitespace());
-            let text = if lead { format!(" {mentions}") } else { mentions };
+            let lead = typed
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace());
+            let text = if lead {
+                format!(" {mentions}")
+            } else {
+                mentions
+            };
             self.field.update(cx, |f, cx| f.insert(&text, cx));
         }
         cx.notify();
@@ -501,6 +547,38 @@ impl Composer {
             ButtonMode::Stop => cx.emit(ComposerEvent::Stop),
             ButtonMode::Send => self.submit(cx),
             ButtonMode::Disabled => {}
+        }
+    }
+
+    /// Schedules the current text for `at_ms` (a quick shortcut or a parsed expression).
+    fn schedule_at(&mut self, at_ms: i64, cx: &mut Context<Self>) {
+        let text = self.text(cx).trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.popup = None;
+        self.mention = None;
+        self.slash = None;
+        self.schedule_error = false;
+        self.refocus_field = true;
+        self.field.update(cx, |f, cx| {
+            f.take_text(cx);
+            f.set_capture_nav(false);
+        });
+        self.schedule_field.update(cx, |f, cx| f.set_text("", cx));
+        cx.emit(ComposerEvent::Schedule { text, at_ms });
+        cx.notify();
+    }
+
+    /// Parses a free-form expression ("14:30", "en 30 min", "mañana 9:00") and schedules. An
+    /// expression that is not understood keeps the popover open with an error line.
+    fn schedule_from(&mut self, expr: &str, cx: &mut Context<Self>) {
+        match store::parse_when(expr, store::now_ms()) {
+            Some(at_ms) => self.schedule_at(at_ms, cx),
+            None => {
+                self.schedule_error = true;
+                cx.notify();
+            }
         }
     }
 
@@ -1633,6 +1711,99 @@ impl Composer {
             .into_any_element()
     }
 
+    /// The "Programar envío" clock button and its popover (quick times + a free-form time).
+    fn schedule_popover(&self, open: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let this = cx.entity();
+        let has_text = !self.field.read(cx).is_blank();
+        let btn = IconButton::new("cmp-schedule", &t, Icon::History)
+            .size(32.0)
+            .emphasize_on_hover(true)
+            .tooltip("Programar envío")
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.toggle_popup(Popup::Schedule, cx);
+                if matches!(this.popup, Some(Popup::Schedule)) {
+                    this.schedule_error = false;
+                    this.schedule_field.read(cx).focus(window);
+                }
+            }));
+        let shortcut = |label: &'static str| {
+            menu_row(
+                SharedString::from(format!("sched-{label}")),
+                &t,
+                Some(icon(Icon::History, 16.0, c.muted).into_any_element()),
+                label,
+                None,
+                false,
+                has_text,
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.schedule_from(label, cx)),
+            )
+            .into_any_element()
+        };
+        let header = if has_text {
+            "Enviar este mensaje más tarde"
+        } else {
+            "Escribe antes el mensaje que quieres programar"
+        };
+        Popover::new("cmp-schedule-pop", &t)
+            .open(open)
+            .placement(Placement::TopStart)
+            .width(280.0)
+            .padding(8.0)
+            .on_dismiss(move |_, cx| this.update(cx, |c, cx| c.close_popup(cx)))
+            .trigger(btn)
+            .child(
+                div()
+                    .px(px(6.0))
+                    .pt(px(2.0))
+                    .pb(px(6.0))
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child(header),
+            )
+            .child(shortcut("en 30 min"))
+            .child(shortcut("en 1 h"))
+            .child(shortcut("mañana 9:00"))
+            .child(
+                div()
+                    .mt(px(6.0))
+                    .mx(px(4.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(Radius::PILL))
+                    .bg(c.surface_3)
+                    .child(self.schedule_field.clone()),
+            )
+            .when(self.schedule_error, |d| {
+                d.child(
+                    div()
+                        .mt(px(4.0))
+                        .px(px(10.0))
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(c.error)
+                        .child("Hora no válida: prueba «14:30», «en 30 min» o «mañana 9:00»"),
+                )
+            })
+            .child(
+                div()
+                    .mt(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .child(
+                        Button::primary("sched-ok", &t, "Programar")
+                            .disabled(!has_text)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let value = this.schedule_field.read(cx).text().trim().to_string();
+                                this.schedule_from(&value, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn round_button(&self, mode: ButtonMode, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let c = t.colors;
@@ -1675,6 +1846,9 @@ impl Render for Composer {
         let c = t.colors;
         let ty = t.typography;
         let compact = self.measured.narrow(window);
+        if std::mem::take(&mut self.refocus_field) {
+            self.field.read(cx).focus(window);
+        }
         let mode = self.button_mode(cx);
         let popup = self.popup.clone();
         self.sync_thumbs(window, cx);
@@ -1776,6 +1950,9 @@ impl Render for Composer {
                     .child(self.model_popover(matches!(popup, Some(Popup::Model)), cx))
                     .children(self.effort_popover(matches!(popup, Some(Popup::Effort)), cx))
                     .child(self.agent_popover(compact, cx))
+                    .when(self.state.can_schedule, |d| {
+                        d.child(self.schedule_popover(matches!(popup, Some(Popup::Schedule)), cx))
+                    })
                     .child(div().w(px(6.0)).h(px(1.0)))
                     .child(self.round_button(mode, cx)),
             );
@@ -2072,7 +2249,9 @@ mod tests {
             c.set_state(state_with_commands(), cx);
         });
         type_text(vcx, "/");
-        let (items, sel) = c.read_with(vcx, |c, _| c.slash_state()).expect("palette open");
+        let (items, sel) = c
+            .read_with(vcx, |c, _| c.slash_state())
+            .expect("palette open");
         assert_eq!(sel, 0);
         assert!(items.contains(&"compact".to_string()) && items.contains(&"mcp".to_string()));
         type_text(vcx, "pd");
@@ -2096,10 +2275,12 @@ mod tests {
             c.set_text("/compact", cx);
         });
         press(vcx, "enter");
-        assert!(events
-            .borrow()
-            .iter()
-            .any(|e| matches!(e, ComposerEvent::Send { text, .. } if text == "/compact")));
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|e| matches!(e, ComposerEvent::Send { text, .. } if text == "/compact"))
+        );
     }
 
     #[gpui::test]
@@ -2140,5 +2321,67 @@ mod tests {
             c.read_with(vcx, |c, _| c.attachments().to_vec()),
             vec![root.join("shot.png"), outside]
         );
+    }
+
+    // ----- scheduled send --------------------------------------------------------------------
+
+    fn scheduled_events(events: &Rc<RefCell<Vec<ComposerEvent>>>) -> Vec<(String, i64)> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                ComposerEvent::Schedule { text, at_ms } => Some((text.clone(), *at_ms)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn scheduling_emits_the_text_and_the_time_and_clears_the_composer(cx: &mut TestAppContext) {
+        let (_dir, c, vcx, events) = setup_composer(cx);
+        c.update(vcx, |c, cx| {
+            c.set_text("  revisa el PR  ", cx);
+            c.toggle_popup(Popup::Schedule, cx);
+        });
+        let before = store::now_ms();
+        c.update(vcx, |c, cx| c.schedule_from("en 30 min", cx));
+        let sent = scheduled_events(&events);
+        assert_eq!(sent.len(), 1, "one Schedule event");
+        assert_eq!(sent[0].0, "revisa el PR");
+        let wait = sent[0].1 - before;
+        assert!(
+            (1_800_000..1_800_000 + 5_000).contains(&wait),
+            "about 30 minutes ahead, got {wait} ms"
+        );
+        assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "", "the text left the box");
+        assert!(c.read_with(vcx, |c, _| c.popup.is_none()), "the popover closed");
+        assert!(
+            !events
+                .borrow()
+                .iter()
+                .any(|e| matches!(e, ComposerEvent::Send { .. })),
+            "nothing is sent now"
+        );
+    }
+
+    #[gpui::test]
+    fn a_time_that_is_not_understood_keeps_the_text_and_flags_the_error(cx: &mut TestAppContext) {
+        let (_dir, c, vcx, events) = setup_composer(cx);
+        c.update(vcx, |c, cx| {
+            c.set_text("hola", cx);
+            c.toggle_popup(Popup::Schedule, cx);
+            c.schedule_from("cuando quieras", cx);
+        });
+        assert!(scheduled_events(&events).is_empty());
+        assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "hola");
+        assert!(c.read_with(vcx, |c, _| c.schedule_error));
+        assert!(c.read_with(vcx, |c, _| matches!(c.popup, Some(Popup::Schedule))));
+    }
+
+    #[gpui::test]
+    fn scheduling_an_empty_composer_does_nothing(cx: &mut TestAppContext) {
+        let (_dir, c, vcx, events) = setup_composer(cx);
+        c.update(vcx, |c, cx| c.schedule_from("en 1 h", cx));
+        assert!(scheduled_events(&events).is_empty());
     }
 }

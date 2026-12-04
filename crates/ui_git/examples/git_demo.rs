@@ -358,10 +358,19 @@ fn make_demo_repo() -> PathBuf {
     git(&main, &["add", "-A"], None);
     git(
         &main,
-        &["commit", "-q", "-m", "feat(search): primera versión del buscador"],
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "feat(search): primera versión del buscador",
+        ],
         Some(&ago(30 * 3600)),
     );
-    write(&main, "docs/search.md", "# Búsqueda\n\nBusca en el historial.\n");
+    write(
+        &main,
+        "docs/search.md",
+        "# Búsqueda\n\nBusca en el historial.\n",
+    );
     git(&main, &["add", "-A"], None);
     git(
         &main,
@@ -369,7 +378,11 @@ fn make_demo_repo() -> PathBuf {
         Some(&ago(28 * 3600)),
     );
     git(&main, &["switch", "-q", "main"], None);
-    git(&main, &["switch", "-q", "-c", "fix/empty-input", "HEAD~2"], None);
+    git(
+        &main,
+        &["switch", "-q", "-c", "fix/empty-input", "HEAD~2"],
+        None,
+    );
     write(
         &main,
         "src/main.rs",
@@ -393,7 +406,14 @@ fn make_demo_repo() -> PathBuf {
     git(&main, &["switch", "-q", "main"], None);
     git(
         &main,
-        &["merge", "-q", "--no-ff", "fix/empty-input", "-m", "Merge rama fix/empty-input"],
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "fix/empty-input",
+            "-m",
+            "Merge rama fix/empty-input",
+        ],
         Some(&ago(2 * 3600)),
     );
 
@@ -669,7 +689,9 @@ Muestra el PR de la rama y sus checks.
                                         git_svc::CompareMode::MergeBase,
                                         cx,
                                     ),
-                                    None => m.compare(&cur, None, git_svc::CompareMode::MergeBase, cx),
+                                    None => {
+                                        m.compare(&cur, None, git_svc::CompareMode::MergeBase, cx)
+                                    }
                                 });
                             }
                             if let Some(ix) = commit_ix {
@@ -700,7 +722,10 @@ Muestra el PR de la rama y sus checks.
                                                 Some(ui_git::CommitView {
                                                     hash,
                                                     state: ui_git::CommitState::Ready(d),
-                                                }) => d.files.get(k).map(|f| DiffTarget::commit(&hash, f)),
+                                                }) => d
+                                                    .files
+                                                    .get(k)
+                                                    .map(|f| DiffTarget::commit(&hash, f)),
                                                 _ => None,
                                             };
                                             if let Some(t) = t {

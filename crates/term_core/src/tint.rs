@@ -77,9 +77,10 @@ const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OP
 
 /// Extensions that make a bare `name.ext` (no folder, no line number) look like a file.
 const KNOWN_EXT: [&str; 40] = [
-    "rs", "php", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "json", "toml", "yaml",
-    "yml", "md", "css", "scss", "html", "vue", "svelte", "ps1", "sh", "bat", "cmd", "cs", "cpp",
-    "c", "h", "rb", "xml", "sql", "env", "ini", "lock", "kt", "swift", "dart", "twig", "dll",
+    "rs", "php", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "json", "toml",
+    "yaml", "yml", "md", "css", "scss", "html", "vue", "svelte", "ps1", "sh", "bat", "cmd", "cs",
+    "cpp", "c", "h", "rb", "xml", "sql", "env", "ini", "lock", "kt", "swift", "dart", "twig",
+    "dll",
 ];
 
 const ERRNO: [&str; 13] = [
@@ -136,8 +137,8 @@ impl<'a> Classifier<'a> {
         if text.trim_end() == "=======" {
             return self.paint_to_end(0, Tint::Muted);
         }
-        if text.starts_with("@@ ") {
-            if let Some(end) = text[3..].find(" @@") {
+        if let Some(rest) = text.strip_prefix("@@ ") {
+            if let Some(end) = rest.find(" @@") {
                 self.paint(0, 3 + end + 3, Tint::Accent);
             }
             return;
@@ -324,10 +325,26 @@ impl<'a> Classifier<'a> {
             (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => self.paint(0, 2, Tint::Error),
             _ => {
                 if x != b' ' {
-                    self.paint(0, 1, if x == b'R' || x == b'C' { Tint::Accent } else { Tint::Success });
+                    self.paint(
+                        0,
+                        1,
+                        if x == b'R' || x == b'C' {
+                            Tint::Accent
+                        } else {
+                            Tint::Success
+                        },
+                    );
                 }
                 if y != b' ' {
-                    self.paint(1, 2, if y == b'M' { Tint::Warning } else { Tint::Error });
+                    self.paint(
+                        1,
+                        2,
+                        if y == b'M' {
+                            Tint::Warning
+                        } else {
+                            Tint::Error
+                        },
+                    );
                 }
             }
         }
@@ -459,8 +476,20 @@ impl<'a> Classifier<'a> {
                 let unit = next.trim_end_matches([',', ')', ']', '.', ';']);
                 if matches!(
                     unit,
-                    "B" | "KB" | "kB" | "MB" | "GB" | "TB" | "KiB" | "MiB" | "GiB" | "TiB"
-                        | "ms" | "seconds" | "second" | "sec" | "minutes"
+                    "B" | "KB"
+                        | "kB"
+                        | "MB"
+                        | "GB"
+                        | "TB"
+                        | "KiB"
+                        | "MiB"
+                        | "GiB"
+                        | "TiB"
+                        | "ms"
+                        | "seconds"
+                        | "second"
+                        | "sec"
+                        | "minutes"
                 ) {
                     let end = self.toks[i + 1].0 + unit.len();
                     self.paint(a, end, Tint::Muted);
@@ -621,18 +650,25 @@ fn is_prefix_token(tok: &str) -> bool {
         return true;
     }
     if tok.bytes().next().is_some_and(|c| c.is_ascii_digit()) {
-        return tok
-            .bytes()
-            .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b':' | b'.' | b',' | b'T' | b'Z' | b'/' | b']'));
+        return tok.bytes().all(|c| {
+            c.is_ascii_digit() || matches!(c, b'-' | b':' | b'.' | b',' | b'T' | b'Z' | b'/' | b']')
+        });
     }
-    matches!(tok, "PHP" | "Parse" | "Syntax" | "Uncaught" | ">" | "|" | "-")
-        || tok.bytes().all(|c| matches!(c, b'-' | b'=' | b'*' | b'#' | b'>'))
+    matches!(
+        tok,
+        "PHP" | "Parse" | "Syntax" | "Uncaught" | ">" | "|" | "-"
+    ) || tok
+        .bytes()
+        .all(|c| matches!(c, b'-' | b'=' | b'*' | b'#' | b'>'))
 }
 
 /// The token without surrounding quotes, brackets and trailing punctuation: byte range in `tok`.
 /// A closing `)` stays when it closes a `(` of the token (`a.ts(12,5)`).
 fn core_of(tok: &str) -> (usize, usize) {
-    let lead = tok.len() - tok.trim_start_matches(['(', '[', '<', '{', '"', '\'', '`']).len();
+    let lead = tok.len()
+        - tok
+            .trim_start_matches(['(', '[', '<', '{', '"', '\'', '`'])
+            .len();
     if tok[lead..].bytes().all(|c| c == b'.') && tok.len() > lead {
         return (lead, tok.len()); // `........` leaders
     }
@@ -659,9 +695,11 @@ fn core_str(tok: &str) -> &str {
 }
 
 fn is_url(core: &str) -> bool {
-    ["http://", "https://", "ftp://", "file://", "ws://", "wss://"]
-        .iter()
-        .any(|p| core.len() > p.len() && core.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+    [
+        "http://", "https://", "ftp://", "file://", "ws://", "wss://",
+    ]
+    .iter()
+    .any(|p| core.len() > p.len() && core.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
 }
 
 fn is_number(s: &str) -> bool {
@@ -719,7 +757,8 @@ fn is_clock(s: &str) -> bool {
         && s.matches(':').count() >= 1
         && s.matches(':').count() <= 2
         && b[0].is_ascii_digit()
-        && s.bytes().all(|c| c.is_ascii_digit() || c == b':' || c == b'.')
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || c == b':' || c == b'.')
         && s.contains(':')
         && s.matches('.').count() <= 1
         && !s.starts_with(':')
@@ -779,7 +818,8 @@ fn is_path(core: &str) -> bool {
         return false;
     }
     let b = name.as_bytes();
-    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
     if drive {
         return true;
     }
@@ -802,7 +842,8 @@ fn is_path(core: &str) -> bool {
         Some(e) => {
             let known = KNOWN_EXT.iter().any(|k| k.eq_ignore_ascii_case(e));
             let stem = &last[..last.len() - e.len() - 1];
-            known && !stem.is_empty() || has_pos && !stem.is_empty() && stem.bytes().any(|c| c.is_ascii_alphabetic())
+            known && !stem.is_empty()
+                || has_pos && !stem.is_empty() && stem.bytes().any(|c| c.is_ascii_alphabetic())
         }
         None => false,
     }
@@ -878,22 +919,46 @@ mod tests {
 
     #[test]
     fn errors_warnings_and_successes_at_the_start_of_a_line() {
-        assert_eq!(runs("error: could not compile `x`", Tint::Error), ["error: could not compile `x`"]);
+        assert_eq!(
+            runs("error: could not compile `x`", Tint::Error),
+            ["error: could not compile `x`"]
+        );
         assert_eq!(runs("error[E0308]: mismatched types", Tint::Error).len(), 1);
         assert_eq!(runs("Error: ENOENT: no such file", Tint::Error).len(), 1);
         assert_eq!(runs("fatal: not a git repository", Tint::Error).len(), 1);
         assert_eq!(runs("npm ERR! code ELIFECYCLE", Tint::Error).len(), 1);
-        assert_eq!(runs("npm WARN deprecated foo@1.0.0", Tint::Warning).len(), 1);
-        assert_eq!(runs("warning: unused variable: `x`", Tint::Warning).len(), 1);
+        assert_eq!(
+            runs("npm WARN deprecated foo@1.0.0", Tint::Warning).len(),
+            1
+        );
+        assert_eq!(
+            runs("warning: unused variable: `x`", Tint::Warning).len(),
+            1
+        );
         assert_eq!(runs(" WARN  deprecated rimraf@3", Tint::Warning).len(), 1);
-        assert_eq!(runs("[2024-05-01 12:00:00] local.ERROR: boom", Tint::Error).len(), 1);
-        assert_eq!(runs("2024-05-01T12:00:00Z WARN slow query", Tint::Warning).len(), 1);
-        assert_eq!(runs("PHP Fatal error:  Uncaught Exception: x", Tint::Error).len(), 1);
-        assert_eq!(runs("PASS  tests/Unit/FooTest.php", Tint::Success), ["PASS"]);
+        assert_eq!(
+            runs("[2024-05-01 12:00:00] local.ERROR: boom", Tint::Error).len(),
+            1
+        );
+        assert_eq!(
+            runs("2024-05-01T12:00:00Z WARN slow query", Tint::Warning).len(),
+            1
+        );
+        assert_eq!(
+            runs("PHP Fatal error:  Uncaught Exception: x", Tint::Error).len(),
+            1
+        );
+        assert_eq!(
+            runs("PASS  tests/Unit/FooTest.php", Tint::Success),
+            ["PASS"]
+        );
         assert_eq!(runs("Done in 2.1s", Tint::Success), ["Done"]);
         assert_eq!(runs("OK (5 tests, 9 assertions)", Tint::Success), ["OK"]);
         assert_eq!(runs("ok  \tgithub.com/x/y\t0.2s", Tint::Success).len(), 0);
-        assert_eq!(runs("FAIL  src/a.test.ts > adds", Tint::Accent), ["src/a.test.ts"]);
+        assert_eq!(
+            runs("FAIL  src/a.test.ts > adds", Tint::Accent),
+            ["src/a.test.ts"]
+        );
         assert!(!runs("FAIL  src/a.test.ts > adds", Tint::Error).is_empty());
         assert_eq!(runs("   INFO  Running migrations.", Tint::Accent), ["INFO"]);
     }
@@ -936,14 +1001,32 @@ mod tests {
 
     #[test]
     fn paths_with_positions_and_urls() {
-        assert_eq!(runs("  --> src/main.rs:4:5", Tint::Accent), ["src/main.rs:4:5"]);
-        assert_eq!(runs("src/app.ts(12,5): error TS2322: bad", Tint::Accent), ["src/app.ts(12,5)"]);
-        assert_eq!(runs("src/app.ts(12,5): error TS2322: bad", Tint::Error), ["error TS2322:"]);
-        assert_eq!(runs("in C:\\www\\app\\Foo.php on line 12", Tint::Accent), ["C:\\www\\app\\Foo.php"]);
+        assert_eq!(
+            runs("  --> src/main.rs:4:5", Tint::Accent),
+            ["src/main.rs:4:5"]
+        );
+        assert_eq!(
+            runs("src/app.ts(12,5): error TS2322: bad", Tint::Accent),
+            ["src/app.ts(12,5)"]
+        );
+        assert_eq!(
+            runs("src/app.ts(12,5): error TS2322: bad", Tint::Error),
+            ["error TS2322:"]
+        );
+        assert_eq!(
+            runs("in C:\\www\\app\\Foo.php on line 12", Tint::Accent),
+            ["C:\\www\\app\\Foo.php"]
+        );
         assert_eq!(runs("see (./run.sh) now", Tint::Accent), ["./run.sh"]);
-        assert_eq!(runs("Local: http://localhost:5173/", Tint::Accent), ["http://localhost:5173/"]);
+        assert_eq!(
+            runs("Local: http://localhost:5173/", Tint::Accent),
+            ["http://localhost:5173/"]
+        );
         assert_eq!(runs("open composer.json", Tint::Accent), ["composer.json"]);
-        assert_eq!(runs("at /var/www/app/Http/Kernel.php:30", Tint::Accent), ["/var/www/app/Http/Kernel.php:30"]);
+        assert_eq!(
+            runs("at /var/www/app/Http/Kernel.php:30", Tint::Accent),
+            ["/var/www/app/Http/Kernel.php:30"]
+        );
         assert!(runs("took 3.14 seconds", Tint::Accent).is_empty());
         assert!(runs("version v1.2.3", Tint::Accent).is_empty());
         assert!(runs("console.error(x)", Tint::Accent).is_empty());
@@ -957,7 +1040,10 @@ mod tests {
         assert_eq!(runs("dist/app.js  120.4 kB", Tint::Muted), ["120.4 kB"]);
         assert_eq!(runs("Memory: 10.00 MB", Tint::Muted), ["10.00 MB"]);
         assert_eq!(runs("size 3.2MB", Tint::Muted), ["3.2MB"]);
-        assert_eq!(runs("Time: 00:00.123, Memory: 8.00 MB", Tint::Muted).len(), 1);
+        assert_eq!(
+            runs("Time: 00:00.123, Memory: 8.00 MB", Tint::Muted).len(),
+            1
+        );
     }
 
     #[test]
@@ -965,16 +1051,25 @@ mod tests {
         assert_eq!(runs("\tmodified:   src/a.rs", Tint::Warning), ["modified:"]);
         assert_eq!(runs("\tnew file:   b.txt", Tint::Success), ["new file:"]);
         assert_eq!(runs("\tdeleted:    c.txt", Tint::Error), ["deleted:"]);
-        assert_eq!(runs("Changes not staged for commit:", Tint::Warning).len(), 1);
+        assert_eq!(
+            runs("Changes not staged for commit:", Tint::Warning).len(),
+            1
+        );
         assert_eq!(runs(" M src/main.rs", Tint::Warning), ["M"]);
         assert_eq!(runs("?? notes.md", Tint::Error), ["??"]);
         assert_eq!(runs("A  new/file.rs", Tint::Success), ["A"]);
-        assert_eq!(runs("@@ -1,4 +1,5 @@ fn main()", Tint::Accent), ["@@ -1,4 +1,5 @@"]);
+        assert_eq!(
+            runs("@@ -1,4 +1,5 @@ fn main()", Tint::Accent),
+            ["@@ -1,4 +1,5 @@"]
+        );
         assert_eq!(runs("+let x = 1;", Tint::Success), ["+let x = 1;"]);
         assert_eq!(runs("-let y = 2;", Tint::Error), ["-let y = 2;"]);
         assert_eq!(runs("+++ b/src/a.rs", Tint::Muted).len(), 1);
         assert_eq!(runs("diff --git a/a b/a", Tint::Muted).len(), 1);
-        assert!(!tinted("-rw-r--r-- 1 me me 10 a.txt") || runs("-rw-r--r-- 1 me me 10 a.txt", Tint::Error).is_empty());
+        assert!(
+            !tinted("-rw-r--r-- 1 me me 10 a.txt")
+                || runs("-rw-r--r-- 1 me me 10 a.txt", Tint::Error).is_empty()
+        );
         assert!(runs("- name: build", Tint::Error).is_empty());
         assert_eq!(runs("<<<<<<< HEAD", Tint::Error).len(), 1);
     }
@@ -983,7 +1078,10 @@ mod tests {
     fn http_status_codes_in_request_logs() {
         assert_eq!(runs("GET /api/users 200 12ms", Tint::Success), ["200"]);
         assert_eq!(runs("POST /login 422", Tint::Warning), ["422"]);
-        assert_eq!(runs("127.0.0.1 - \"GET /x HTTP/1.1\" 500 123", Tint::Error), ["500"]);
+        assert_eq!(
+            runs("127.0.0.1 - \"GET /x HTTP/1.1\" 500 123", Tint::Error),
+            ["500"]
+        );
         assert_eq!(runs("GET /old 301", Tint::Accent), ["301"]);
         assert!(runs("took 200 items", Tint::Success).is_empty());
         assert!(runs("port 404 is open", Tint::Warning).is_empty());
@@ -992,14 +1090,23 @@ mod tests {
 
     #[test]
     fn stack_frames() {
-        assert_eq!(runs("    at Object.<anonymous> (/app/x.js:10:5)", Tint::Muted).len() > 0, true);
-        assert_eq!(runs("    at Object.<anonymous> (/app/x.js:10:5)", Tint::Accent), ["/app/x.js:10:5"]);
+        assert!(!runs("    at Object.<anonymous> (/app/x.js:10:5)", Tint::Muted).is_empty());
+        assert_eq!(
+            runs("    at Object.<anonymous> (/app/x.js:10:5)", Tint::Accent),
+            ["/app/x.js:10:5"]
+        );
         assert!(!runs("#0 /var/www/a.php(12): Foo->bar()", Tint::Muted).is_empty());
-        assert_eq!(runs("#0 /var/www/a.php(12): Foo->bar()", Tint::Accent), ["/var/www/a.php(12)"]);
+        assert_eq!(
+            runs("#0 /var/www/a.php(12): Foo->bar()", Tint::Accent),
+            ["/var/www/a.php(12)"]
+        );
         assert!(!runs("  File \"app.py\", line 3, in run", Tint::Muted).is_empty());
-        assert_eq!(runs("Traceback (most recent call last):", Tint::Error).len(), 1);
+        assert_eq!(
+            runs("Traceback (most recent call last):", Tint::Error).len(),
+            1
+        );
         assert_eq!(runs("ValueError: bad value", Tint::Error).len(), 1);
-        assert_eq!(runs("thread 'main' panicked at src/main.rs:2:5:", Tint::Error).len() > 0, true);
+        assert!(!runs("thread 'main' panicked at src/main.rs:2:5:", Tint::Error).is_empty());
         assert!(!runs("   0: std::rt::lang_start", Tint::Muted).is_empty());
     }
 
@@ -1010,30 +1117,70 @@ mod tests {
         assert_eq!(runs("test tint::basic ... FAILED", Tint::Error), ["FAILED"]);
         let line = "test result: ok. 3 passed; 0 failed; 0 ignored";
         assert_eq!(runs(line, Tint::Success), ["3 passed"].map(String::from));
-        assert_eq!(runs(line, Tint::Muted).len() >= 1, true);
-        assert_eq!(runs("test result: FAILED. 1 passed; 2 failed;", Tint::Error), ["FAILED", "2 failed"]);
+        assert!(!runs(line, Tint::Muted).is_empty());
+        assert_eq!(
+            runs("test result: FAILED. 1 passed; 2 failed;", Tint::Error),
+            ["FAILED", "2 failed"]
+        );
         // vitest summary
-        assert_eq!(runs(" Test Files  1 failed | 2 passed (3)", Tint::Error), ["1 failed"]);
+        assert_eq!(
+            runs(" Test Files  1 failed | 2 passed (3)", Tint::Error),
+            ["1 failed"]
+        );
         // phpunit
-        assert_eq!(runs("Tests: 5, Assertions: 7, Failures: 1.", Tint::Error), ["Failures: 1"]);
+        assert_eq!(
+            runs("Tests: 5, Assertions: 7, Failures: 1.", Tint::Error),
+            ["Failures: 1"]
+        );
         assert_eq!(runs("FAILURES!", Tint::Error).len(), 1);
         // composer
-        assert_eq!(runs("  - Installing laravel/framework (v11.0.0): Extracting archive", Tint::Success), ["Installing"]);
-        assert_eq!(runs("  - Removing foo/bar (1.0)", Tint::Error), ["Removing"]);
+        assert_eq!(
+            runs(
+                "  - Installing laravel/framework (v11.0.0): Extracting archive",
+                Tint::Success
+            ),
+            ["Installing"]
+        );
+        assert_eq!(
+            runs("  - Removing foo/bar (1.0)", Tint::Error),
+            ["Removing"]
+        );
         assert!(!runs("Generating optimized autoload files", Tint::Muted).is_empty());
         // artisan
-        assert_eq!(runs("  2024_01_01_000000_create_users_table ........ 12ms DONE", Tint::Success), ["DONE"]);
-        assert_eq!(runs("  2024_01_01_000000_create_users_table ........ 12ms DONE", Tint::Muted).len(), 2);
+        assert_eq!(
+            runs(
+                "  2024_01_01_000000_create_users_table ........ 12ms DONE",
+                Tint::Success
+            ),
+            ["DONE"]
+        );
+        assert_eq!(
+            runs(
+                "  2024_01_01_000000_create_users_table ........ 12ms DONE",
+                Tint::Muted
+            )
+            .len(),
+            2
+        );
         // tsc
         assert_eq!(runs("Found 2 errors in 1 file.", Tint::Error), ["2 errors"]);
         assert_eq!(runs("Found 0 errors.", Tint::Success), ["0 errors"]);
         // pnpm
-        assert_eq!(runs(" ERR_PNPM_NO_PKG_MANIFEST  No package.json", Tint::Error), ["ERR_PNPM_NO_PKG_MANIFEST"]);
+        assert_eq!(
+            runs(" ERR_PNPM_NO_PKG_MANIFEST  No package.json", Tint::Error),
+            ["ERR_PNPM_NO_PKG_MANIFEST"]
+        );
     }
 
     #[test]
     fn multibyte_text_never_panics_and_keeps_alignment() {
-        for line in ["日本語のエラー: ファイル", "ñandú error: ✓ ok", "✓✓✓ 12ms", "héllo/wörld.rs:3", "— ✗ —"] {
+        for line in [
+            "日本語のエラー: ファイル",
+            "ñandú error: ✓ ok",
+            "✓✓✓ 12ms",
+            "héllo/wörld.rs:3",
+            "— ✗ —",
+        ] {
             let mut out = Vec::new();
             classify(line, &mut out);
             assert_eq!(out.len(), line.len());
@@ -1061,6 +1208,9 @@ mod tests {
         }
         let per_line = start.elapsed() / n as u32;
         // Generous bound for debug builds on a busy CI box: the point is "microseconds", not ms.
-        assert!(per_line < std::time::Duration::from_micros(200), "{per_line:?} per line");
+        assert!(
+            per_line < std::time::Duration::from_micros(200),
+            "{per_line:?} per line"
+        );
     }
 }

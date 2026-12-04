@@ -144,6 +144,8 @@ fn register_panels(cx: &mut App) {
     ));
     cx.set_global(services);
     cx.set_global(registry);
+    // Scheduled messages: the app is the single writer; chat views read it for their chip.
+    cx.set_global(ui_chat::ScheduleGlobal(store::Schedules::open_default()));
 }
 
 /// Serves the approvals pipe: delegated agents (`selachi-agent`) ask here before they run a tool or

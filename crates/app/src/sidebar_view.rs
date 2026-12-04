@@ -182,11 +182,12 @@ pub enum SidebarEvent {
     /// A delegated thread row that has no tab yet: open its thread.
     OpenThread(i64),
     /// Right click on a tab row: its menu (pin, close, close others / to the right / the project's).
-    TabMenu { id: TabId, at: Point<Pixels> },
+    TabMenu {
+        id: TabId,
+        at: Point<Pixels>,
+    },
     /// Double click on a preview row: keep it.
     KeepPreview(TabId),
-    /// The pin of a pinned row: unpin it.
-    Pin(TabId),
     /// The map icon of a parent row: the subagent map on that tab's session.
     OpenAgentMap(TabId),
     /// Right click on a delegated row: its menu (Abrir hilo, Ver en el mapa, Cancelar, Archivar

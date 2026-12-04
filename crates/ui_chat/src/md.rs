@@ -423,7 +423,11 @@ pub fn enrich(flat: &FlatInline) -> Enrich {
 fn add_paths(t: &str, base: usize, out: &mut Enrich) {
     for p in tint::find_paths(t) {
         let r = base + p.range.start..base + p.range.end;
-        if !out.tones.iter().any(|(x, tn)| *tn == Tone::Path && x.start == r.start) {
+        if !out
+            .tones
+            .iter()
+            .any(|(x, tn)| *tn == Tone::Path && x.start == r.start)
+        {
             out.tones.push((r.clone(), Tone::Path));
         }
         out.files.push((r, p.url()));
@@ -463,11 +467,14 @@ pub fn command_text(cmd: &str, theme: &Theme) -> StyledText {
     StyledText::new(SharedString::from(cmd.to_string())).with_highlights(hl)
 }
 
+/// Highlights and `selachi-file:` links of an output.
+pub type OutputTint = (
+    Vec<(Range<usize>, HighlightStyle)>,
+    Vec<(Range<usize>, String)>,
+);
+
 /// Tones and clickable file links of a command's output (paths with lines, `+N -N`).
-pub fn output_tint(
-    text: &str,
-    theme: &Theme,
-) -> (Vec<(Range<usize>, HighlightStyle)>, Vec<(Range<usize>, String)>) {
+pub fn output_tint(text: &str, theme: &Theme) -> OutputTint {
     const MAX: usize = 64 * 1024;
     let head = &text[..text.floor_char_boundary(text.len().min(MAX))];
     let mut spans: Vec<(Range<usize>, Tone)> = tint::find_diffstat(head);
@@ -549,7 +556,10 @@ fn segments(flat: &FlatInline, en: &Enrich) -> Vec<Seg> {
                 .iter()
                 .find(|(x, _)| x.start <= r.start && r.end <= x.end)
                 .map(|(_, t)| *t);
-            let file = en.files.iter().any(|(x, _)| x.start <= r.start && r.end <= x.end);
+            let file = en
+                .files
+                .iter()
+                .any(|(x, _)| x.start <= r.start && r.end <= x.end);
             Seg {
                 range: r,
                 style,

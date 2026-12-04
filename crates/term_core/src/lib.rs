@@ -33,12 +33,12 @@ pub use color::{Palette, Rgb8, indexed_color};
 pub use keys::{KeyInput, encode_key};
 pub use redact::{REDACTED, redact};
 pub use session::{
-    DEFAULT_PARENT_PERMISSION, ENV_PARENT_PERMISSION, ENV_PARENT_TAB, JobAttachment, Session,
-    SelectionKind, SessionConfig, SessionEvent, SpawnOptions, TermError, parent_env,
+    DEFAULT_PARENT_PERMISSION, ENV_PARENT_PERMISSION, ENV_PARENT_TAB, JobAttachment, SelectionKind,
+    Session, SessionConfig, SessionEvent, SpawnOptions, TermError, parent_env,
 };
 pub use shell::{
     PWSH_INTEGRATION, default_shell, install_pwsh_integration, program_exists,
     pwsh_integration_args,
 };
-pub use tint::{Tint, classify as classify_tint};
 pub use snapshot::{CellFlags, CellView, Selected, Snapshot};
+pub use tint::{Tint, classify as classify_tint};

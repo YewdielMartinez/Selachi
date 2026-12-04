@@ -199,7 +199,8 @@ impl Composer {
                     format_tokens(u.window_tokens),
                     u.percent
                 )));
-                if let Some(why) = reason(Feature::ContextDetail).filter(|_| !info.caps.context_usage)
+                if let Some(why) =
+                    reason(Feature::ContextDetail).filter(|_| !info.caps.context_usage)
                 {
                     ctx = ctx.child(self.note_line(why));
                 }
@@ -244,7 +245,9 @@ impl Composer {
                     }),
                 ));
             }
-            pop = pop.child(self.section_title("Modo del agente")).child(modes);
+            pop = pop
+                .child(self.section_title("Modo del agente"))
+                .child(modes);
         }
 
         // --- MCP ------------------------------------------------------------------------------
@@ -288,8 +291,9 @@ impl Composer {
                     ));
                 }
                 if info.caps.mcp && servers.iter().any(|s| is_bad(&s.status)) {
-                    mcp = mcp
-                        .child(self.note_line("Pulsa un servidor con problemas para reconectarlo."));
+                    mcp = mcp.child(
+                        self.note_line("Pulsa un servidor con problemas para reconectarlo."),
+                    );
                 }
             }
             None => {
@@ -318,16 +322,18 @@ impl Composer {
 
         // --- Remote Control ---------------------------------------------------------------------
         let rc_reason = reason(Feature::RemoteControl).unwrap_or(REMOTE_CONTROL);
-        pop = pop.child(self.section_title("Remote Control")).child(menu_row(
-            "info-remote",
-            &t,
-            Some(icon(Icon::Alert, 16.0, c.muted).into_any_element()),
-            "No disponible",
-            Some(rc_reason.to_string().into()),
-            false,
-            false,
-            |_, _, _| {},
-        ));
+        pop = pop
+            .child(self.section_title("Remote Control"))
+            .child(menu_row(
+                "info-remote",
+                &t,
+                Some(icon(Icon::Alert, 16.0, c.muted).into_any_element()),
+                "No disponible",
+                Some(rc_reason.to_string().into()),
+                false,
+                false,
+                |_, _, _| {},
+            ));
         pop.into_any_element()
     }
 }

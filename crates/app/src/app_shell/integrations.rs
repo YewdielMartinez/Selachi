@@ -508,6 +508,7 @@ impl AppShell {
                     });
                 }
             }
+            ViewerEvent::Hint { message } => self.show_hint(Hint::text(message), cx),
         }
     }
 
@@ -654,10 +655,18 @@ impl AppShell {
         }
     }
 
-    pub(super) fn run_hint_action(&mut self, action: HintAction, cx: &mut Context<Self>) {
+    pub(super) fn run_hint_action(
+        &mut self,
+        action: HintAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             HintAction::Cd(dir) => self.type_in_active(&palette::cd_line(&dir), true, cx),
             HintAction::StopThreadProcs(owner) => self.stop_thread_procs(owner, cx),
+            HintAction::OpenSchedules => self.open_schedule_list(window, cx),
+            HintAction::SendExpiredSchedules => self.send_expired_schedules(cx),
+            HintAction::DiscardExpiredSchedules => self.discard_expired_schedules(cx),
         }
         self.dismiss_hint(cx);
     }
@@ -787,7 +796,10 @@ impl AppShell {
             action_id::SETTINGS_OPEN => self.open_settings(window, cx),
             action_id::SIDEBAR_TOGGLE => self.toggle_sidebar_collapsed(cx),
             action_id::AGENTMAP_OPEN => self.open_agentmap_from_palette(cx),
+            action_id::AGENTMAP_CLEANUP => self.agentmap_cleanup(cx),
             action_id::TEAM_SEND => self.ask_team_picker(window, cx),
+            action_id::SCHEDULE_TERMINAL => self.open_schedule_terminal(window, cx),
+            action_id::SCHEDULE_LIST => self.open_schedule_list(window, cx),
             other => {
                 if let Some(team) = other.strip_prefix(super::teams::TEAM_RUN_PREFIX) {
                     self.send_to_team(team.to_string(), cx);

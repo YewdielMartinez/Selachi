@@ -728,16 +728,19 @@ fn interactive_only_slash_commands_never_reach_the_agent(cx: &mut TestAppContext
     view.update(vcx, |v, cx| v.send("/login".into(), vec![], cx));
     vcx.run_until_parked();
     assert!(e.factory.sent().is_empty(), "nothing was sent to the agent");
-    assert!(rt.with_state(|s| s
-        .messages
-        .iter()
-        .any(|m| matches!(m.role, chat_core::Role::System))));
+    assert!(rt.with_state(|s| {
+        s.messages
+            .iter()
+            .any(|m| matches!(m.role, chat_core::Role::System))
+    }));
     // Remote Control: a clear note, never a request
     view.update(vcx, |v, cx| v.send("/remote-control".into(), vec![], cx));
     vcx.run_until_parked();
     assert!(e.factory.sent().is_empty());
     // a command the agent runs is sent as written
-    view.update(vcx, |v, cx| v.send("/compact keep the plan".into(), vec![], cx));
+    view.update(vcx, |v, cx| {
+        v.send("/compact keep the plan".into(), vec![], cx)
+    });
     settle(vcx, "sent", |_| !e.factory.sent().is_empty());
     assert_eq!(e.factory.sent(), vec!["/compact keep the plan".to_string()]);
 }
@@ -760,7 +763,10 @@ fn slash_mcp_and_context_open_the_info_popover_instead_of_being_sent(cx: &mut Te
 fn a_drop_on_the_chat_mentions_project_files(cx: &mut TestAppContext) {
     let e = env(cx, FakeFactory::silent());
     let (view, vcx, _rt) = thread_view(cx, &e);
-    let paths = vec![e.project().join("src").join("main.rs"), e.project().join("src")];
+    let paths = vec![
+        e.project().join("src").join("main.rs"),
+        e.project().join("src"),
+    ];
     view.update(vcx, |v, cx| v.drop_paths(&paths, cx));
     vcx.run_until_parked();
     let composer = view.read_with(vcx, |v, _| v.composer().clone());
@@ -784,7 +790,10 @@ fn clicking_a_path_in_the_conversation_asks_the_host_to_open_it(cx: &mut TestApp
     view.update(vcx, |v, cx| v.open_file("src/lib.rs".into(), Some(12), cx));
     let g = got.borrow().clone();
     assert_eq!(g.len(), 1);
-    assert_eq!((g[0].path.as_str(), g[0].line, g[0].thread), ("src/lib.rs", Some(12), rt.id()));
+    assert_eq!(
+        (g[0].path.as_str(), g[0].line, g[0].thread),
+        ("src/lib.rs", Some(12), rt.id())
+    );
     assert_eq!(g[0].cwd, e.project());
     drop(sub);
 }
@@ -798,7 +807,9 @@ fn the_chat_panel_hosts_a_draft_then_a_thread_and_forwards_drops(cx: &mut TestAp
         crate::panel::ChatPanel::new(hub, Theme::dark(), Some(project), cx)
     });
     assert!(panel.read_with(vcx, |p, cx| p.thread_id(cx)).is_none());
-    panel.update(vcx, |p, cx| p.drop_paths(&[e.project().join("README.md")], cx));
+    panel.update(vcx, |p, cx| {
+        p.drop_paths(&[e.project().join("README.md")], cx)
+    });
     vcx.run_until_parked();
     let composer = panel.read_with(vcx, |p, cx| p.view().read(cx).composer().clone());
     assert_eq!(composer.read_with(vcx, |c, cx| c.text(cx)), "@README.md ");
@@ -811,4 +822,67 @@ fn the_chat_panel_hosts_a_draft_then_a_thread_and_forwards_drops(cx: &mut TestAp
     settle(vcx, "thread bound", |vcx| {
         panel.read_with(vcx, |p, cx| p.thread_id(cx)) == Some(rec.id)
     });
+}
+
+#[gpui::test]
+fn scheduling_from_a_thread_reaches_the_host_and_the_chip_shows_what_is_pending(
+    cx: &mut TestAppContext,
+) {
+    let e = env(cx, FakeFactory::silent());
+    let schedules = store::Schedules::transient();
+    let global = schedules.clone();
+    cx.update(|cx| cx.set_global(crate::ScheduleGlobal(global)));
+    let (view, vcx, rt) = thread_view(cx, &e);
+    let got: Rc<RefCell<Vec<(i64, String, i64)>>> = Rc::default();
+    let log = got.clone();
+    let _sub = vcx.update(|_, cx| {
+        cx.subscribe(&e.hub, move |_, ev: &crate::hub::ChatEvent, _| {
+            if let crate::hub::ChatEvent::Schedule { thread, text, at_ms } = ev {
+                log.borrow_mut().push((thread.0, text.clone(), *at_ms));
+            }
+        })
+    });
+    vcx.run_until_parked();
+    assert!(
+        ui_kit::testing::bounds_of(vcx, "chat-scheduled").is_none(),
+        "no chip while nothing is scheduled"
+    );
+
+    // The composer's "Programar envío" asks the host; the thread id is the view's own.
+    let composer = view.read_with(vcx, |v, _| v.composer().clone());
+    composer.update(vcx, |_, cx| {
+        cx.emit(ComposerEvent::Schedule {
+            text: "revisa el PR".into(),
+            at_ms: 777,
+        })
+    });
+    vcx.run_until_parked();
+    assert_eq!(*got.borrow(), vec![(rt.id().0, "revisa el PR".to_string(), 777)]);
+
+    // The host (the app shell) stores it and tells the views: the chip appears.
+    let now = store::now_ms();
+    schedules
+        .lock()
+        .push(store::Schedule::new(
+            1,
+            store::Destination::Chat {
+                thread_id: rt.id().0,
+            },
+            "revisa el PR",
+            now + 60_000,
+            now,
+        ))
+        .unwrap();
+    e.hub.update(vcx, |h, cx| h.notify_schedules(cx));
+    vcx.run_until_parked();
+    assert!(
+        ui_kit::testing::bounds_of(vcx, "chat-scheduled").is_some(),
+        "the chip shows the pending message"
+    );
+
+    // Once it is sent the chip is gone.
+    schedules.lock().schedules_mut()[0].state = store::ScheduleState::Sent;
+    e.hub.update(vcx, |h, cx| h.notify_schedules(cx));
+    vcx.run_until_parked();
+    assert!(ui_kit::testing::bounds_of(vcx, "chat-scheduled").is_none());
 }

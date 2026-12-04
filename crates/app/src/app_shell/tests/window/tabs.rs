@@ -135,7 +135,11 @@ fn closing_the_last_tab_keeps_selachi_open_and_offers_a_new_start(cx: &mut TestA
     assert_eq!(active(&shell, vcx), None);
     vcx.update(|window, _| window.refresh());
     vcx.run_until_parked();
-    for id in ["empty-add-project", "empty-open-folder", "empty-new-terminal"] {
+    for id in [
+        "empty-add-project",
+        "empty-open-folder",
+        "empty-new-terminal",
+    ] {
         assert!(
             testing::bounds_of(vcx, id).is_some(),
             "{id} is on the empty state"
@@ -169,7 +173,7 @@ fn removing_a_project_takes_its_tabs_with_it(cx: &mut TestAppContext) {
     // Root cause of "removed projects stay": the project was forgotten but its open tabs kept it
     // listed as a space, so it never left the sidebar.
     let (_dd, database) = db();
-    let (shell, vcx) = rig_db(cx, Some(database.clone()));
+    let (shell, vcx) = rig_db(cx, Some(database));
     let tmp = tempfile::tempdir().unwrap();
     let (a, b) = (mkdir(tmp.path(), "a"), mkdir(tmp.path(), "b"));
     add_project(&shell, vcx, &a);
@@ -204,7 +208,11 @@ fn removing_a_project_with_something_running_asks_once_for_all_its_tabs(cx: &mut
     vcx.run_until_parked();
     assert_eq!(tab_ids(&shell, vcx).len(), 2, "nothing closed yet");
     assert!(vcx.update(|_, cx| shell.read(cx).prompts.confirm_many.is_some()));
-    assert_eq!(listed(&shell, vcx).len(), 1, "and the project is still listed");
+    assert_eq!(
+        listed(&shell, vcx).len(),
+        1,
+        "and the project is still listed"
+    );
     testing::press(vcx, "escape");
     assert_eq!(tab_ids(&shell, vcx).len(), 2, "Esc keeps everything");
     vcx.update(|window, cx| shell.update(cx, |s, cx| s.remove_project(a.clone(), window, cx)));
@@ -274,7 +282,9 @@ fn pinned_tabs_survive_close_others_and_the_project_close(cx: &mut TestAppContex
     let b1 = add_run_tab(&shell, vcx, &b, None);
     vcx.update(|_, cx| shell.update(cx, |s, cx| s.toggle_pin(a1, cx)));
     vcx.update(|window, cx| {
-        shell.update(cx, |s, cx| s.close_scope(a2, CloseScope::Others, window, cx))
+        shell.update(cx, |s, cx| {
+            s.close_scope(a2, CloseScope::Others, window, cx)
+        })
     });
     vcx.run_until_parked();
     assert_eq!(
@@ -294,7 +304,11 @@ fn pinned_tabs_survive_close_others_and_the_project_close(cx: &mut TestAppContex
         })
     });
     vcx.run_until_parked();
-    assert_eq!(tab_ids(&shell, vcx), vec![a1, b1], "the pinned tab never goes in bulk");
+    assert_eq!(
+        tab_ids(&shell, vcx),
+        vec![a1, b1],
+        "the pinned tab never goes in bulk"
+    );
     let _ = a3;
     // unpinned, the project's close takes it
     vcx.update(|_, cx| shell.update(cx, |s, cx| s.toggle_pin(a1, cx)));
@@ -317,9 +331,17 @@ fn ctrl_tab_walks_the_most_recently_used_tabs(cx: &mut TestAppContext) {
     let t3 = add_run_tab(&shell, vcx, &a, None);
     assert_eq!(active(&shell, vcx), Some(t3));
     testing::press(vcx, "ctrl-tab");
-    assert_eq!(active(&shell, vcx), Some(t2), "the tab used before this one");
+    assert_eq!(
+        active(&shell, vcx),
+        Some(t2),
+        "the tab used before this one"
+    );
     testing::press(vcx, "ctrl-tab");
-    assert_eq!(active(&shell, vcx), Some(t1), "still held: one further back");
+    assert_eq!(
+        active(&shell, vcx),
+        Some(t1),
+        "still held: one further back"
+    );
     vcx.update(|_, cx| shell.update(cx, |s, _| s.end_mru_walk()));
     testing::press(vcx, "ctrl-tab");
     assert_eq!(
@@ -330,7 +352,11 @@ fn ctrl_tab_walks_the_most_recently_used_tabs(cx: &mut TestAppContext) {
     // Ctrl+PageDown still walks the list in order.
     vcx.update(|_, cx| shell.update(cx, |s, _| s.end_mru_walk()));
     testing::press(vcx, "ctrl-pagedown");
-    assert_eq!(active(&shell, vcx), Some(t1), "next in the list wraps to the first");
+    assert_eq!(
+        active(&shell, vcx),
+        Some(t1),
+        "next in the list wraps to the first"
+    );
 }
 
 /// `n` files of `dir`.
@@ -356,12 +382,7 @@ fn viewer_paths(shell: &Entity<AppShell>, vcx: &mut VisualTestContext) -> Vec<Pa
     })
 }
 
-fn open_file(
-    shell: &Entity<AppShell>,
-    vcx: &mut VisualTestContext,
-    path: &Path,
-    preview: bool,
-) {
+fn open_file(shell: &Entity<AppShell>, vcx: &mut VisualTestContext, path: &Path, preview: bool) {
     let p = path.to_path_buf();
     vcx.update(|window, cx| {
         shell.update(cx, |s, cx| {
@@ -413,7 +434,11 @@ fn previews_are_off_when_the_setting_is_off(cx: &mut TestAppContext) {
     let f = files(tmp.path(), 2);
     open_file(&shell, vcx, &f[0], true);
     open_file(&shell, vcx, &f[1], true);
-    assert_eq!(viewer_paths(&shell, vcx).len(), 2, "every file keeps its tab");
+    assert_eq!(
+        viewer_paths(&shell, vcx).len(),
+        2,
+        "every file keeps its tab"
+    );
 }
 
 #[gpui::test]

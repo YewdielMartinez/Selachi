@@ -31,13 +31,21 @@ impl Scope {
     }
 }
 
-/// The filters in force (status chip, search box, hide old).
+/// The filters in force (status chip, search box, hide old, cleanup).
 #[derive(Clone, Copy, Debug)]
 pub struct Query<'a> {
     pub filter: StatusFilter,
     pub text: &'a str,
     /// Hide finished nodes that ended more than this long ago.
     pub hide_older_ms: Option<i64>,
+    /// Grace of the «Limpiar terminados» cleanup (`None` = never auto-clean).
+    pub grace_ms: Option<i64>,
+    /// Show finished subagents again (the cleanup hides them by default).
+    pub show_terminated: bool,
+    /// Nodes the user asked to remove right away.
+    pub cleaned: &'a std::collections::HashSet<NodeKey>,
+    /// The node whose inspector is open: the cleanup never hides it.
+    pub selected: Option<&'a NodeKey>,
     pub now_ms: i64,
 }
 
@@ -48,6 +56,34 @@ impl Query<'_> {
             || !self.text.trim().is_empty()
             || self.hide_older_ms.is_some()
     }
+
+    /// The cleanup hides `node` (a finished delegation past its grace, or explicitly cleaned) unless
+    /// it is protected (selected, or has unapplied changes) or «Mostrar terminados» is on.
+    pub fn cleanup_hides(&self, node: &MapNode) -> bool {
+        // «Terminados» / «Fallidos» are an explicit request to see exactly those.
+        let asked = matches!(self.filter, StatusFilter::Done | StatusFilter::Failed);
+        if self.show_terminated || asked || !node.status.is_terminated() {
+            return false;
+        }
+        if self.selected.is_some_and(|s| *s == node.key) {
+            return false;
+        }
+        if node.has_pending_changes() {
+            return false;
+        }
+        if self.cleaned.contains(&node.key) {
+            return true;
+        }
+        match (self.grace_ms, node.finished_ms.or(node.started_ms)) {
+            (Some(g), Some(fin)) => self.now_ms - fin >= g,
+            _ => false,
+        }
+    }
+}
+
+/// Whether the cleanup could hide anything right now (used to decide if the mask is worth building).
+fn cleanup_relevant(q: &Query<'_>) -> bool {
+    q.grace_ms.is_some() || !q.cleaned.is_empty() || q.show_terminated
 }
 
 /// Whether a delegation (a non-root node) passes the filters.
@@ -132,6 +168,44 @@ pub fn keep_flags(forest: &Forest, roots: &[usize], q: &Query<'_>) -> Option<Vec
         mark(forest, *r, 0, q, &mut keep);
     }
     Some(keep)
+}
+
+/// Which nodes the cleanup hides (finished delegations past their grace, or explicitly cleaned).
+/// Roots are never hidden, and neither is a finished node that still has something visible below
+/// it (a running or protected child): hiding it would hide that too. `None` when nothing is hidden.
+pub fn cleanup_mask(forest: &Forest, q: &Query<'_>) -> Option<Vec<bool>> {
+    if !cleanup_relevant(q) {
+        return None;
+    }
+    let n = forest.nodes.len();
+    let mut hidden: Vec<bool> = forest
+        .nodes
+        .iter()
+        .map(|node| !node.is_root() && q.cleanup_hides(node))
+        .collect();
+    if !hidden.iter().any(|h| *h) {
+        return None;
+    }
+    // deepest first: a node stays hidden only if all of its children are
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(forest.nodes[*i].depth));
+    for i in order {
+        if hidden[i] && forest.nodes[i].children.iter().any(|c| !hidden[*c]) {
+            hidden[i] = false;
+        }
+    }
+    let mask: Vec<bool> = hidden.into_iter().map(|h| !h).collect();
+    mask.iter().any(|m| !*m).then_some(mask)
+}
+
+/// Combines the user-filter mask and the cleanup mask into one.
+pub fn combine_masks(keep: Option<Vec<bool>>, clean: Option<Vec<bool>>) -> Option<Vec<bool>> {
+    match (keep, clean) {
+        (None, None) => None,
+        (Some(k), None) => Some(k),
+        (None, Some(c)) => Some(c),
+        (Some(k), Some(c)) => Some(k.into_iter().zip(c).map(|(a, b)| a && b).collect()),
+    }
 }
 
 fn sort_nodes(forest: &Forest, v: &mut [usize], sort: SortBy, now_ms: i64) {
@@ -311,6 +385,95 @@ fn header_of(
     }
 }
 
+/// Roots (sessions) grouped by their project, ordered for display ("Sin proyecto" last).
+pub fn project_groups(forest: &Forest, roots: &[usize]) -> Vec<(String, String, Vec<usize>)> {
+    let mut map: HashMap<String, (String, Vec<usize>)> = HashMap::new();
+    for r in roots {
+        let (k, l) = project_key(&forest.nodes[*r]);
+        map.entry(k).or_insert_with(|| (l, Vec::new())).1.push(*r);
+    }
+    let mut v: Vec<(String, String, Vec<usize>)> = map
+        .into_iter()
+        .map(|(k, (l, members))| (k, l, members))
+        .collect();
+    let active = |members: &[usize]| members.iter().filter(|r| forest.has_active(**r)).count();
+    v.sort_by(|a, b| {
+        (a.1 == "Sin proyecto")
+            .cmp(&(b.1 == "Sin proyecto"))
+            .then_with(|| active(&b.2).cmp(&active(&a.2)))
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    });
+    v
+}
+
+/// The sessions split by project when there is more than one project to tell apart: one section
+/// per project (header + the sessions the mask lets through, empty projects left out). `None` when
+/// everything lives in one project, or while searching (the results are a flat list).
+pub fn project_sections(
+    forest: &Forest,
+    roots: &[usize],
+    mask: Option<&[bool]>,
+    prefs: &MapPrefs,
+    searching: bool,
+) -> Option<Vec<(GroupHeader, Vec<usize>)>> {
+    let groups = project_groups(forest, roots);
+    if groups.len() < 2 || searching {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (key, label, members) in groups {
+        let id = group_collapse_id("project", &key);
+        let collapsed = prefs.is_collapsed(&id);
+        let visible: Vec<usize> = members
+            .into_iter()
+            .filter(|r| mask.is_none_or(|k| k[*r]))
+            .collect();
+        if visible.is_empty() {
+            continue;
+        }
+        let header = project_header(forest, id, label, &visible, mask, collapsed);
+        out.push((header, visible));
+    }
+    Some(out)
+}
+
+/// The header of a project group: how many subagents (and running / failed) it holds, respecting
+/// the filter/cleanup mask.
+fn project_header(
+    forest: &Forest,
+    id: String,
+    label: String,
+    roots: &[usize],
+    mask: Option<&[bool]>,
+    collapsed: bool,
+) -> GroupHeader {
+    let mut count = 0;
+    let mut running = 0;
+    let mut failed = 0;
+    for r in roots {
+        for n in forest.subtree(*r).into_iter().filter(|n| *n != *r) {
+            if mask.is_some_and(|k| !k[n]) {
+                continue;
+            }
+            count += 1;
+            match forest.nodes[n].status {
+                s if s.is_active() => running += 1,
+                s if s.is_failure() => failed += 1,
+                _ => {}
+            }
+        }
+    }
+    GroupHeader {
+        id,
+        label,
+        count,
+        running,
+        failed,
+        collapsed,
+        mark: None,
+    }
+}
+
 /// Groups `nodes` (already filtered): `(group id, label, order, members)`, ordered for display.
 fn group_nodes(
     forest: &Forest,
@@ -376,16 +539,42 @@ pub fn list_rows(forest: &Forest, scope: Scope, prefs: &MapPrefs, q: &Query<'_>)
     let mut out = Vec::new();
     if prefs.group == GroupBy::Parent {
         let keep = keep_flags(forest, &roots, q);
+        let clean = cleanup_mask(forest, q);
+        let mask = combine_masks(keep, clean);
         let ignore_collapse = !q.text.trim().is_empty();
+        // Several sessions across projects: a collapsible header per project.
+        if let Some(sections) =
+            project_sections(forest, &roots, mask.as_deref(), prefs, ignore_collapse)
+        {
+            for (header, visible) in sections {
+                let collapsed = header.collapsed;
+                out.push(ListRow::Group(header));
+                if !collapsed {
+                    for root in visible {
+                        push_tree(
+                            forest,
+                            root,
+                            0,
+                            mask.as_deref(),
+                            prefs,
+                            q,
+                            ignore_collapse,
+                            &mut out,
+                        );
+                    }
+                }
+            }
+            return out;
+        }
         for root in roots {
-            if keep.as_ref().is_some_and(|k| !k[root]) {
+            if mask.as_ref().is_some_and(|k| !k[root]) {
                 continue;
             }
             push_tree(
                 forest,
                 root,
                 0,
-                keep.as_deref(),
+                mask.as_deref(),
                 prefs,
                 q,
                 ignore_collapse,
@@ -394,9 +583,11 @@ pub fn list_rows(forest: &Forest, scope: Scope, prefs: &MapPrefs, q: &Query<'_>)
         }
         return out;
     }
+    let clean = cleanup_mask(forest, q);
     let nodes: Vec<usize> = scope_nodes(forest, scope)
         .into_iter()
         .filter(|n| node_matches(&forest.nodes[*n], q))
+        .filter(|n| clean.as_ref().is_none_or(|c| c[*n]))
         .collect();
     let prefix = prefs.group.id_word();
     for (key, label, members) in group_nodes(forest, &nodes, prefs.group, prefs.sort, q.now_ms) {
@@ -465,9 +656,11 @@ pub fn timeline_lanes(
     prefs: &MapPrefs,
     q: &Query<'_>,
 ) -> (Timeline, Vec<LaneRow>) {
+    let clean = cleanup_mask(forest, q);
     let nodes: Vec<usize> = scope_nodes(forest, scope)
         .into_iter()
         .filter(|n| node_matches(&forest.nodes[*n], q))
+        .filter(|n| clean.as_ref().is_none_or(|c| c[*n]))
         .collect();
     let tl = timeline_of(forest, &nodes, q.now_ms);
     let bar_of: HashMap<usize, Bar> = tl.bars.iter().map(|b| (b.node, *b)).collect();
@@ -556,7 +749,7 @@ pub fn nav_target(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use agents_driver::{AgentKind, PermissionMode};
     use chat_core::{ThreadId, ThreadLink, ThreadRecord, ThreadStatus};
@@ -564,6 +757,12 @@ mod tests {
     use super::*;
     use crate::registry::RunInfo;
     use crate::tree::{ForestInput, build_forest};
+
+    fn no_cleaned() -> &'static std::collections::HashSet<NodeKey> {
+        static EMPTY: std::sync::LazyLock<std::collections::HashSet<NodeKey>> =
+            std::sync::LazyLock::new(std::collections::HashSet::new);
+        &EMPTY
+    }
 
     fn thread(
         id: i64,
@@ -686,6 +885,10 @@ mod tests {
             filter,
             text,
             hide_older_ms: None,
+            grace_ms: None,
+            show_terminated: false,
+            cleaned: no_cleaned(),
+            selected: None,
             now_ms: 100_000,
         }
     }
@@ -817,6 +1020,10 @@ mod tests {
             filter: StatusFilter::All,
             text: "",
             hide_older_ms: Some(40_000),
+            grace_ms: None,
+            show_terminated: false,
+            cleaned: no_cleaned(),
+            selected: None,
             now_ms: 100_000,
         };
         let rows = list_rows(&f, root, &prefs, &query);
@@ -852,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn all_sessions_stack_the_orchestrators() {
+    fn all_sessions_stack_the_orchestrators_grouped_by_project() {
         let f = forest();
         let rows = list_rows(
             &f,
@@ -861,10 +1068,13 @@ mod tests {
             &q(StatusFilter::All, ""),
         );
         let t = titles(&f, &rows);
-        assert!(t.contains(&"Orquestador".to_string()));
-        assert!(t.contains(&"Otro orquestador".to_string()));
-        assert_eq!(t.len(), 7);
-        // a filter hides the sessions without a match
+        assert!(t.contains(&"Orquestador".to_string()), "{t:?}");
+        assert!(t.contains(&"Otro orquestador".to_string()), "{t:?}");
+        // the two sessions live in different projects: one collapsible header each
+        assert!(t.contains(&"[p1:4]".to_string()), "{t:?}");
+        assert!(t.contains(&"[p3:1]".to_string()), "{t:?}");
+        assert_eq!(t.len(), 9);
+        // a filter hides the sessions without a match (and their project header)
         let rows = list_rows(
             &f,
             Scope::All,
@@ -873,9 +1083,25 @@ mod tests {
         );
         assert_eq!(
             titles(&f, &rows),
-            vec!["Orquestador", "-Documenta los endpoints"]
+            vec!["[p1:1]", "Orquestador", "-Documenta los endpoints"]
         );
         assert_eq!(scope_totals(&f, Scope::All).runs, 5);
+    }
+
+    #[test]
+    fn project_headers_fold_and_are_remembered() {
+        let f = forest();
+        let mut prefs = MapPrefs::default();
+        prefs.toggle_collapsed(&group_collapse_id("project", "c:/p1"));
+        let rows = list_rows(&f, Scope::All, &prefs, &q(StatusFilter::All, ""));
+        let t = titles(&f, &rows);
+        // p1 folded: its sessions and delegations are gone, the header stays
+        assert!(t.contains(&"[p1:4]".to_string()), "{t:?}");
+        assert!(!t.contains(&"Orquestador".to_string()), "{t:?}");
+        assert!(t.contains(&"[p3:1]".to_string()), "{t:?}");
+        assert!(t.contains(&"Otro orquestador".to_string()), "{t:?}");
+        let back = MapPrefs::from_json(&prefs.to_json());
+        assert!(back.is_collapsed(&group_collapse_id("project", "c:/p1")));
     }
 
     #[test]
@@ -1011,5 +1237,260 @@ mod tests {
             nav_target(&f, &layout, None, Dir::Down).map(id_of),
             Some(key(1))
         );
+    }
+
+    fn qc<'a>(
+        grace: Option<i64>,
+        show: bool,
+        cleaned: &'a HashSet<NodeKey>,
+        selected: Option<&'a NodeKey>,
+    ) -> Query<'a> {
+        Query {
+            filter: StatusFilter::All,
+            text: "",
+            hide_older_ms: None,
+            grace_ms: grace,
+            show_terminated: show,
+            cleaned,
+            selected,
+            now_ms: 100_000,
+        }
+    }
+
+    #[test]
+    fn the_cleanup_hides_finished_agents_after_the_grace() {
+        let f = forest();
+        let root = Scope::Root(root_of(&f, 1));
+        let prefs = MapPrefs::default();
+        let rows = list_rows(
+            &f,
+            root,
+            &prefs,
+            &qc(Some(40_000), false, no_cleaned(), None),
+        );
+        // finished 65 s and 59 s ago are hidden; done 30 s ago and the running one stay
+        assert_eq!(
+            titles(&f, &rows),
+            vec![
+                "Orquestador",
+                "-Revisa los tests de auth",
+                "-Documenta los endpoints"
+            ]
+        );
+        // no grace: nothing is hidden
+        let rows = list_rows(&f, root, &prefs, &qc(None, false, no_cleaned(), None));
+        assert_eq!(titles(&f, &rows).len(), 5);
+        // the root (an orchestrator) is never hidden even when everything else is
+        let cleaned: HashSet<NodeKey> = f
+            .nodes
+            .iter()
+            .filter(|n| !n.is_root() && n.status.is_terminated())
+            .map(|n| n.key.clone())
+            .collect();
+        let rows = list_rows(&f, root, &prefs, &qc(Some(0), false, &cleaned, None));
+        assert_eq!(
+            titles(&f, &rows),
+            vec!["Orquestador", "-Documenta los endpoints"]
+        );
+    }
+
+    #[test]
+    fn the_cleanup_keeps_the_selected_node_and_pending_changes() {
+        let f = forest();
+        let root = Scope::Root(root_of(&f, 1));
+        let prefs = MapPrefs::default();
+        // the selected node stays even though it finished 65 s ago (past a 40 s grace)
+        let t4 = NodeKey::Thread(ThreadId(4));
+        let rows = list_rows(
+            &f,
+            root,
+            &prefs,
+            &qc(Some(40_000), false, no_cleaned(), Some(&t4)),
+        );
+        assert!(titles(&f, &rows).contains(&"-Corrige el lint".to_string()));
+
+        // a run with unapplied changes stays too
+        let threads = vec![
+            thread(1, "O", AgentKind::ClaudeCode, None, "C:/p1"),
+            thread(9, "t9", AgentKind::Codex, Some(1), "C:/p1"),
+        ];
+        let run9 = RunInfo::from_json(
+            r#"{"run_id":"9","thread_id":9,"agent":"codex","status":"done","started_ms":10,"finished_ms":20,"parent_thread_id":1,"result":{"files_changed":["a.rs"]}}"#,
+        )
+        .unwrap();
+        let ext = HashMap::new();
+        let f2 = build_forest(&ForestInput {
+            threads: &threads,
+            runs: &[run9],
+            wanted: None,
+            now_ms: 100_000,
+            tab_titles: &HashMap::new(),
+            external: &ext,
+        });
+        let r = f2.index_of(&NodeKey::Thread(ThreadId(1))).unwrap();
+        let rows = list_rows(
+            &f2,
+            Scope::Root(r),
+            &prefs,
+            &qc(Some(40_000), false, no_cleaned(), None),
+        );
+        let kept = rows.iter().any(|row| {
+            row.node()
+                .is_some_and(|n| f2.nodes[n].key == NodeKey::Thread(ThreadId(9)))
+        });
+        assert!(kept, "unapplied changes keep the run: {rows:#?}");
+    }
+
+    #[test]
+    fn show_terminated_reveals_what_the_cleanup_hid() {
+        let f = forest();
+        let root = Scope::Root(root_of(&f, 1));
+        let prefs = MapPrefs::default();
+        let cleaned: HashSet<NodeKey> = f
+            .nodes
+            .iter()
+            .filter(|n| !n.is_root() && n.status.is_terminated())
+            .map(|n| n.key.clone())
+            .collect();
+        let hidden = list_rows(&f, root, &prefs, &qc(Some(0), false, &cleaned, None));
+        assert_eq!(titles(&f, &hidden).len(), 2);
+        // «Mostrar terminados» brings them all back
+        let shown = list_rows(&f, root, &prefs, &qc(Some(0), true, &cleaned, None));
+        assert_eq!(titles(&f, &shown).len(), 5);
+    }
+
+    #[test]
+    fn a_finished_parent_with_a_live_child_is_not_cleaned() {
+        // 1 orchestrator -> 2 (done, old) -> 8 (running): hiding 2 would hide the live 8 too
+        let threads = vec![
+            thread(1, "O", AgentKind::ClaudeCode, None, "C:/p1"),
+            thread(2, "t2", AgentKind::Codex, Some(1), "C:/p1"),
+            thread(8, "t8", AgentKind::Codex, Some(2), "C:/p1"),
+            thread(9, "t9", AgentKind::Codex, Some(1), "C:/p1"),
+        ];
+        let runs = vec![
+            run(2, "codex", "done", 1_000, Some(2_000), "padre"),
+            run(8, "codex", "running", 3_000, None, "hijo vivo"),
+            run(9, "codex", "done", 1_000, Some(2_000), "suelto"),
+        ];
+        let (tabs, ext) = (HashMap::new(), HashMap::new());
+        let f = build_forest(&ForestInput {
+            threads: &threads,
+            runs: &runs,
+            wanted: None,
+            now_ms: 100_000,
+            tab_titles: &tabs,
+            external: &ext,
+        });
+        let root = Scope::Root(root_of(&f, 1));
+        let rows = list_rows(
+            &f,
+            root,
+            &MapPrefs::default(),
+            &qc(Some(1_000), false, no_cleaned(), None),
+        );
+        let t = titles(&f, &rows);
+        assert!(t.iter().any(|x| x.ends_with("Padre")), "{t:?}");
+        assert!(t.iter().any(|x| x.ends_with("Hijo vivo")), "{t:?}");
+        assert!(!t.iter().any(|x| x.ends_with("Suelto")), "{t:?}");
+    }
+
+    #[test]
+    fn asking_for_terminados_or_fallidos_shows_them_despite_the_cleanup() {
+        let f = forest();
+        let root = Scope::Root(root_of(&f, 1));
+        let mut query = qc(Some(1_000), false, no_cleaned(), None);
+        query.filter = StatusFilter::Done;
+        let rows = list_rows(&f, root, &MapPrefs::default(), &query);
+        assert!(titles(&f, &rows).contains(&"-Revisa los tests de auth".to_string()));
+        query.filter = StatusFilter::Failed;
+        let rows = list_rows(&f, root, &MapPrefs::default(), &query);
+        assert!(titles(&f, &rows).contains(&"-Corrige el lint".to_string()));
+    }
+
+    #[test]
+    fn project_sections_split_the_sessions_and_the_graph_gets_a_strip_each() {
+        let f = forest();
+        let prefs = MapPrefs::default();
+        let sections = project_sections(&f, &f.roots, None, &prefs, false).unwrap();
+        let labels: Vec<&str> = sections.iter().map(|(h, _)| h.label.as_str()).collect();
+        assert_eq!(labels.len(), 2);
+        assert!(
+            labels.contains(&"p1") && labels.contains(&"p3"),
+            "{labels:?}"
+        );
+        // searching gives a flat list
+        assert!(project_sections(&f, &f.roots, None, &prefs, true).is_none());
+        // one project only: no sections
+        let one = [root_of(&f, 1)];
+        assert!(project_sections(&f, &one, None, &prefs, false).is_none());
+
+        let layout = crate::tree::graph_layout_sections(
+            &f,
+            &sections,
+            &|_| false,
+            None,
+            SortBy::Start,
+            100_000,
+        );
+        assert_eq!(layout.bands.len(), 2);
+        assert!(layout.bands[0].row == 0.0 && layout.bands[1].row > layout.bands[0].row);
+        // cards start below their project's strip
+        assert!(layout.placed[0].row >= crate::tree::BAND_ROWS);
+
+        // a folded project keeps its strip and loses its cards
+        let mut folded = MapPrefs::default();
+        folded.toggle_collapsed(&group_collapse_id("project", "c:/p1"));
+        let sections = project_sections(&f, &f.roots, None, &folded, false).unwrap();
+        let layout = crate::tree::graph_layout_sections(
+            &f,
+            &sections,
+            &|_| false,
+            None,
+            SortBy::Start,
+            100_000,
+        );
+        assert_eq!(layout.bands.len(), 2);
+        let p3 = f.root_of(root_of(&f, 6));
+        assert!(!layout.placed.is_empty());
+        assert!(layout.placed.iter().all(|p| f.root_of(p.node) == p3));
+    }
+
+    #[test]
+    fn terminals_without_a_project_group_under_sin_proyecto_last() {
+        let titles_map = HashMap::new();
+        let threads = vec![
+            thread(1, "O", AgentKind::ClaudeCode, None, "C:/zeta"),
+            thread(2, "t2", AgentKind::Codex, Some(1), "C:/zeta"),
+        ];
+        let runs = vec![run(2, "codex", "done", 1_000, Some(2_000), "x")];
+        let mut ext = HashMap::new();
+        ext.insert(
+            NodeKey::Tab("3".into()),
+            vec![crate::tree::ExternalProc {
+                agent: "opencode".into(),
+                pid: 77,
+                cmdline_redacted: "opencode run x".into(),
+                cwd: None,
+                model: None,
+                effort: None,
+                started_ms: 10_000,
+                ended_ms: None,
+                exit_code: None,
+                cpu_pct: None,
+                rss_bytes: 0,
+            }],
+        );
+        let f = build_forest(&ForestInput {
+            threads: &threads,
+            runs: &runs,
+            wanted: None,
+            now_ms: 100_000,
+            tab_titles: &titles_map,
+            external: &ext,
+        });
+        let groups = project_groups(&f, &f.roots);
+        let labels: Vec<&str> = groups.iter().map(|(_, l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["zeta", "Sin proyecto"]);
     }
 }

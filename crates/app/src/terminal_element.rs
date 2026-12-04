@@ -422,7 +422,14 @@ impl gpui::Element for TerminalElement {
                 CacheEntry {
                     last_used: 0,
                     row: Rc::new(build_row(
-                        row, block_col, tint.as_ref(), default_bg, fonts, font_size, cw, window,
+                        row,
+                        block_col,
+                        tint.as_ref(),
+                        default_bg,
+                        fonts,
+                        font_size,
+                        cw,
+                        window,
                     )),
                 }
             });
@@ -766,6 +773,8 @@ fn run_style(cell: &CellView, fg_override: Option<Rgb8>) -> RunStyle {
 
 impl PaintState {
     /// Is the smart tint applied to the rows painted last? (Follows `terminal.smart_tint` live.)
+    /// Solo lo usan los tests de `terminal_view/settings_tests.rs`.
+    #[cfg(test)]
     pub(crate) fn tint_enabled(&self) -> bool {
         self.epoch.is_some_and(|e| e.tint.is_some())
     }
@@ -793,7 +802,11 @@ mod tint_tests {
             .enumerate()
             .map(|(i, ch)| CellView {
                 ch,
-                fg: if colored.contains(&i) { RED } else { Rgb8::new(230, 230, 230) },
+                fg: if colored.contains(&i) {
+                    RED
+                } else {
+                    Rgb8::new(230, 230, 230)
+                },
                 bg: Rgb8::default(),
                 flags: CellFlags {
                     default_fg: !colored.contains(&i),
@@ -903,6 +916,9 @@ mod tint_tests {
             per_row < std::time::Duration::from_micros(150),
             "{per_row:?} per row"
         );
-        eprintln!("smart tint: {per_row:?} per 160-column row over {} rows", rows.len());
+        eprintln!(
+            "smart tint: {per_row:?} per 160-column row over {} rows",
+            rows.len()
+        );
     }
 }

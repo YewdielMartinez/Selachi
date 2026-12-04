@@ -108,7 +108,10 @@ pub fn mention_at(text: &str, caret: usize) -> Option<MentionQuery> {
     let head = &text[..caret];
     // `@"quoted path with spaces` still open at the caret.
     if let Some(i) = head.rfind("@\"") {
-        let starts_word = head[..i].chars().next_back().is_none_or(char::is_whitespace);
+        let starts_word = head[..i]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace);
         let rest = &head[i + 2..];
         if starts_word && !rest.contains('"') && !rest.contains('\n') {
             return Some(MentionQuery {

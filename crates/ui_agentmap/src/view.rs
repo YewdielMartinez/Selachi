@@ -125,6 +125,7 @@ pub(crate) struct Shown {
     pub scope: Option<Scope>,
     pub prefs: MapPrefs,
     pub session: MapSession,
+    pub selected: Option<NodeKey>,
     pub now: i64,
 }
 
@@ -134,6 +135,10 @@ impl Shown {
             filter: self.prefs.filter,
             text: &self.session.query,
             hide_older_ms: self.session.hide_older_ms(),
+            grace_ms: self.prefs.cleanup_grace_ms(),
+            show_terminated: self.session.show_terminated,
+            cleaned: &self.session.cleaned,
+            selected: self.selected.as_ref(),
             now_ms: self.now,
         }
     }
@@ -411,11 +416,13 @@ impl AgentMapView {
         } else {
             m.root_index().map(Scope::Root)
         };
+        let selected = m.selected().cloned();
         Shown {
             forest,
             scope: scope.filter(|_| !m.forest().is_empty()),
             prefs,
             session: m.session().clone(),
+            selected,
             now: store::now_ms(),
         }
     }

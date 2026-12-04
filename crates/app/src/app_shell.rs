@@ -89,6 +89,7 @@ mod layout;
 mod profile_parity;
 mod projects;
 mod render;
+mod scheduler;
 mod shortcuts;
 mod tabmgmt;
 mod tabs;
@@ -458,6 +459,8 @@ pub struct AppShell {
     whats_new: Option<updates::WhatsNew>,
     session: Entity<SessionPersistence>,
     chrome: Chrome,
+    /// Scheduled messages (the list is a gpui global; the shell owns the timer and the dialogs).
+    sched: scheduler::Sched,
     tasks: Tasks,
     /// Observers and subscriptions live as long as the shell; dropping it (closing the window)
     /// drops the tabs and monitors, which cancels their tasks and watchers.
@@ -906,6 +909,7 @@ impl AppShell {
                 titlebar,
                 right_focus: cx.focus_handle().tab_index(0).tab_stop(false),
             },
+            sched: scheduler::Sched::new(cx.focus_handle()),
             tasks: Tasks {
                 _toast: Some(toast_task),
                 _config: config_task,
@@ -939,6 +943,7 @@ impl AppShell {
         self.init_delegation(window, cx);
         self.init_agentmap(window, cx);
         self.apply_copy_settings(cx);
+        self.init_scheduler(cx);
         self.init_updates(window, cx);
         self.run_demo(window, cx);
         self.refresh(cx);

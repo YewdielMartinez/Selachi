@@ -53,14 +53,13 @@ mod widgets;
 
 pub use cmd::{GitOp, Slot, commit_message, stage_argv, unstage_argv};
 pub use data::{DiffTarget, GitData, HISTORY_LEN, rev_dir, revision_to_open};
-pub use graph::{GraphRow, Lane};
 pub use diffview::{DiffPreview, DiffRow, FileDiff, PreviewLine, parse_unified};
 pub use gate::{Gate, Outcome, Review, ReviewLine, translate_warning};
+pub use graph::{GraphRow, Lane};
 pub use model::{
     BranchesState, CheckpointFiles, CheckpointView, CommitState, CommitView, CompareState,
     CompareView, DiffSlot, DiffState, DraftReady, ExecMode, Fetch, GitModel, GitPanelEvent,
-    HistoryEvent, HistoryState, Load, MAX_LOADED, OpFinished, PAGE, RefsSig, Stats,
-    WATCH_DEBOUNCE,
+    HistoryEvent, HistoryState, Load, MAX_LOADED, OpFinished, PAGE, RefsSig, Stats, WATCH_DEBOUNCE,
 };
 pub use pr::{
     FOCUS_STALE, MAX_FAILED_SENT, PrCreate, PrCreated, PrQuery, PrSnapshot, PrSummary, PrTone,

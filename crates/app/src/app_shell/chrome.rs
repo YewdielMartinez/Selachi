@@ -346,7 +346,8 @@ impl AppShell {
             let groups = crate::tab_state::strip_groups(&shared.infos, |_| false);
             let projects = groups.iter().filter(|g| !g.headless).count();
             let tabs = shared.infos.len();
-            self.status.update(cx, |s, cx| s.set_tabs(tabs, projects, cx));
+            self.status
+                .update(cx, |s, cx| s.set_tabs(tabs, projects, cx));
         }
         let collapsed = |sl: &ResolvedLayout| sl.sidebar.width_px == COLLAPSED_SIDEBAR_W;
         if z.left_w > 0.0 || z.left_from > 0.0 {
@@ -538,7 +539,6 @@ impl AppShell {
             SidebarEvent::DropOnSpace(paths) => self.drop_on_sidebar(&paths, cx),
             SidebarEvent::TabMenu { id, at } => self.open_tab_menu(id, at, window, cx),
             SidebarEvent::KeepPreview(id) => self.keep_preview(id, cx),
-            SidebarEvent::Pin(id) => self.toggle_pin(id, cx),
             SidebarEvent::OpenThread(id) => {
                 self.open_chat_thread(chat_core::ThreadId(id), window, cx)
             }
@@ -568,7 +568,6 @@ impl AppShell {
                 self.open_space_menu(root, at, true, window, cx)
             }
             TitleBarEvent::OpenProject(root) => self.new_tab_in(root, window, cx),
-            TitleBarEvent::AddProject(at) => self.open_add_project_menu(Some(at), window, cx),
         }
     }
 

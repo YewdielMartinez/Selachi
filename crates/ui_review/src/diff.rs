@@ -61,10 +61,7 @@ impl ReviewSource {
             ReviewSource::SinceCheckpoint { id, .. } => format!("checkpoint:{id}"),
             ReviewSource::Commit { hash, .. } => format!("commit:{hash}"),
             ReviewSource::Compare {
-                base,
-                target,
-                mode,
-                ..
+                base, target, mode, ..
             } => format!(
                 "compare:{base}:{}:{}",
                 target.as_deref().unwrap_or("worktree"),
@@ -499,7 +496,9 @@ pub fn load_source(source: &ReviewSource) -> Result<Vec<FileDiff>, String> {
                 .files
                 .iter()
                 .map(|f| {
-                    let old = parent.as_deref().map(|p| (p, f.old_path.as_deref().unwrap_or(&f.path)));
+                    let old = parent
+                        .as_deref()
+                        .map(|p| (p, f.old_path.as_deref().unwrap_or(&f.path)));
                     diff_revs(&repo, f, old, NewSide::Rev(&detail.entry.hash))
                 })
                 .collect()
@@ -756,24 +755,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git(root, &["init", "-q", "-b", "main"]);
-        std::fs::write(root.join("a.txt"), "uno
+        std::fs::write(
+            root.join("a.txt"),
+            "uno
 dos
-").unwrap();
-        std::fs::write(root.join("gone.txt"), "adios
-").unwrap();
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("gone.txt"),
+            "adios
+",
+        )
+        .unwrap();
         git(root, &["add", "-A"]);
         git(root, &["commit", "-q", "-m", "init"]);
-        std::fs::write(root.join("a.txt"), "uno
+        std::fs::write(
+            root.join("a.txt"),
+            "uno
 DOS
 tres
-").unwrap();
+",
+        )
+        .unwrap();
         std::fs::remove_file(root.join("gone.txt")).unwrap();
-        std::fs::write(root.join("new.txt"), "hola
-").unwrap();
+        std::fs::write(
+            root.join("new.txt"),
+            "hola
+",
+        )
+        .unwrap();
         std::fs::write(root.join("blob.bin"), [0u8, 1, 0]).unwrap();
         git(root, &["add", "-A"]);
         git(root, &["commit", "-q", "-m", "second"]);
-        let hash = Repo::discover(root).unwrap().unwrap().resolve("HEAD").unwrap();
+        let hash = Repo::discover(root)
+            .unwrap()
+            .unwrap()
+            .resolve("HEAD")
+            .unwrap();
 
         let source = ReviewSource::Commit {
             root: root.to_path_buf(),
@@ -791,18 +810,27 @@ tres
         assert_eq!(by["blob.bin"].body, FileBody::Binary);
 
         // The first commit has no parent: everything is added.
-        let first = Repo::discover(root).unwrap().unwrap().resolve("HEAD~1").unwrap();
+        let first = Repo::discover(root)
+            .unwrap()
+            .unwrap()
+            .resolve("HEAD~1")
+            .unwrap();
         let files = load_source(&ReviewSource::Commit {
             root: root.to_path_buf(),
             hash: first,
         })
         .unwrap();
-        assert!(files.iter().all(|f| f.status == FileStatus::Added), "{files:?}");
-        assert!(load_source(&ReviewSource::Commit {
-            root: root.to_path_buf(),
-            hash: "nope".into(),
-        })
-        .is_err());
+        assert!(
+            files.iter().all(|f| f.status == FileStatus::Added),
+            "{files:?}"
+        );
+        assert!(
+            load_source(&ReviewSource::Commit {
+                root: root.to_path_buf(),
+                hash: "nope".into(),
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -810,19 +838,31 @@ tres
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git(root, &["init", "-q", "-b", "main"]);
-        std::fs::write(root.join("base.txt"), "base
-").unwrap();
+        std::fs::write(
+            root.join("base.txt"),
+            "base
+",
+        )
+        .unwrap();
         git(root, &["add", "-A"]);
         git(root, &["commit", "-q", "-m", "base"]);
         git(root, &["switch", "-q", "-c", "feature"]);
-        std::fs::write(root.join("feat.txt"), "f1
+        std::fs::write(
+            root.join("feat.txt"),
+            "f1
 f2
-").unwrap();
+",
+        )
+        .unwrap();
         git(root, &["add", "-A"]);
         git(root, &["commit", "-q", "-m", "feat"]);
         git(root, &["switch", "-q", "main"]);
-        std::fs::write(root.join("main_only.txt"), "m
-").unwrap();
+        std::fs::write(
+            root.join("main_only.txt"),
+            "m
+",
+        )
+        .unwrap();
         git(root, &["add", "-A"]);
         git(root, &["commit", "-q", "-m", "main"]);
 
@@ -833,7 +873,10 @@ f2
             mode: CompareMode::MergeBase,
         })
         .unwrap();
-        assert_eq!(pr.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["feat.txt"]);
+        assert_eq!(
+            pr.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["feat.txt"]
+        );
         assert_eq!(pr[0].added, 2);
 
         let direct = load_source(&ReviewSource::Compare {
@@ -848,13 +891,21 @@ f2
         assert_eq!(by["feat.txt"].status, FileStatus::Added);
 
         // Working tree against feature: an edit, and an untracked file.
-        std::fs::write(root.join("base.txt"), "base
+        std::fs::write(
+            root.join("base.txt"),
+            "base
 edit
-").unwrap();
-        std::fs::write(root.join("fresh.txt"), "x
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("fresh.txt"),
+            "x
 y
 z
-").unwrap();
+",
+        )
+        .unwrap();
         let wt = load_source(&ReviewSource::Compare {
             root: root.to_path_buf(),
             base: "feature".into(),

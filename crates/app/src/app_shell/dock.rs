@@ -200,14 +200,7 @@ impl AppShell {
                 .flex_row()
                 .child(panes)
                 .child(gutter)
-                .child(
-                    div()
-                        .w(px(size))
-                        .h_full()
-                        .flex_none()
-                        .min_h_0()
-                        .child(card),
-                )
+                .child(div().w(px(size)).h_full().flex_none().min_h_0().child(card))
                 .into_any_element(),
             DockPlace::Bottom => div()
                 .size_full()
@@ -216,14 +209,7 @@ impl AppShell {
                 .bg(c.bg)
                 .child(panes)
                 .child(gutter)
-                .child(
-                    div()
-                        .h(px(size))
-                        .w_full()
-                        .flex_none()
-                        .min_w_0()
-                        .child(card),
-                )
+                .child(div().h(px(size)).w_full().flex_none().min_w_0().child(card))
                 .into_any_element(),
         }
     }

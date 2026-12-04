@@ -133,6 +133,12 @@ impl TerminalTab {
         self.view.update(cx, |v, cx| v.send_text(text, enter, cx));
     }
 
+    /// What was typed into a shell that has not started yet (tests).
+    #[cfg(test)]
+    pub(crate) fn queued_input(&self, cx: &App) -> Vec<u8> {
+        self.view.read(cx).queued_input().to_vec()
+    }
+
     /// The tab's git monitor (shared with the status bar while the tab is active).
     pub fn git(&self) -> &Entity<GitMonitor> {
         &self.git

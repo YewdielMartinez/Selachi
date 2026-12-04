@@ -5697,6 +5697,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "store"
 version = "0.0.1"
 dependencies = [
+ "chrono",
  "dirs 5.0.1",
  "futures",
  "log",
@@ -5704,6 +5705,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",

@@ -366,7 +366,10 @@ mod tests {
             &palette,
             &mut snap,
         );
-        let flags: Vec<bool> = snap.lines[0][..6].iter().map(|c| c.flags.default_fg).collect();
+        let flags: Vec<bool> = snap.lines[0][..6]
+            .iter()
+            .map(|c| c.flags.default_fg)
+            .collect();
         // a: plain, b: red, c: back to default (SGR 39), d: inverse, e: truecolor, f: dim
         assert_eq!(flags, [true, false, true, false, false, false]);
         // the flag is part of the row hash: a recoloured row never reuses a cached one
@@ -391,9 +394,11 @@ mod tests {
         term.selection = Some(sel);
         assert_eq!(
             term.selection_to_string().as_deref(),
-            Some("abcdefghijklmno
+            Some(
+                "abcdefghijklmno
 hi
-there")
+there"
+            )
         );
     }
 }

@@ -13,9 +13,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    App, Bounds, ClickEvent, Div, Entity, Hsla, IntoElement, MouseButton, Pixels, Point, SharedString,
-    Stateful,
-    Transformation, Window, canvas, div, point, prelude::*, px, radians,
+    App, Bounds, ClickEvent, Div, Entity, Hsla, IntoElement, MouseButton, Pixels, Point,
+    SharedString, Stateful, Transformation, Window, canvas, div, point, prelude::*, px, radians,
 };
 use panel_api::{TabId, TabInfo};
 use store::ResolvedLayout;
@@ -256,14 +255,7 @@ fn tab_row(
             })
             .on_mouse_down(MouseButton::Right, move |e, _, cx| {
                 cx.stop_propagation();
-                send(
-                    &view_menu,
-                    cx,
-                    SidebarEvent::TabMenu {
-                        id,
-                        at: e.position,
-                    },
-                );
+                send(&view_menu, cx, SidebarEvent::TabMenu { id, at: e.position });
             })
             // Keyboard: a tab stop; Delete closes it (the shell asks first when it is running).
             .key_context("SidebarRow")

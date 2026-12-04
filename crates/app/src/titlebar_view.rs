@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, AnyView, Context, Entity, EventEmitter, MouseButton, Pixels, Point, IntoElement,
+    AnyElement, AnyView, Context, Entity, EventEmitter, IntoElement, MouseButton, Pixels, Point,
     Render, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
 use panel_api::{TabId, TabInfo};
@@ -94,7 +94,10 @@ pub enum TitleBarEvent {
     /// A menu opened or closed (the zen bar stays while one is open).
     MenusChanged,
     /// Right click on a tab pill: its menu.
-    TabMenu { id: TabId, at: Point<Pixels> },
+    TabMenu {
+        id: TabId,
+        at: Point<Pixels>,
+    },
     /// The pin of a pinned pill: unpin it.
     Pin(TabId),
     /// Double click on a preview pill: keep it.
@@ -102,11 +105,12 @@ pub enum TitleBarEvent {
     /// A project group of the strip folds or unfolds (its key).
     ToggleGroup(PathBuf),
     /// Right click on a project group: the project menu.
-    GroupMenu { root: PathBuf, at: Point<Pixels> },
+    GroupMenu {
+        root: PathBuf,
+        at: Point<Pixels>,
+    },
     /// A project without tabs in the list: a terminal there.
     OpenProject(PathBuf),
-    /// The list's "Agregar proyecto".
-    AddProject(Point<Pixels>),
 }
 
 pub struct TitleBarView {
@@ -339,6 +343,7 @@ impl TitleBarView {
         cx.notify();
     }
 
+    #[cfg(test)]
     /// What is typed in the "all tabs" search box ("" while the list was never opened).
     pub fn search_text(&self, cx: &gpui::App) -> String {
         self.search
@@ -377,7 +382,13 @@ impl TitleBarView {
                 .gap(px(6.0))
                 .text_size(px(ty.ui_size_sm))
                 .text_color(c.muted)
-                .child(div().min_w_0().overflow_hidden().text_ellipsis().child(text))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(text),
+                )
                 .children(count.map(|n| div().text_color(c.outline).child(n.to_string())))
         };
         let mut list = div()
@@ -389,7 +400,12 @@ impl TitleBarView {
             .overflow_y_scroll();
         let mut shown = 0usize;
         for g in &all_groups {
-            let rows: Vec<usize> = g.tabs.iter().copied().filter(|t| hits.contains(t)).collect();
+            let rows: Vec<usize> = g
+                .tabs
+                .iter()
+                .copied()
+                .filter(|t| hits.contains(t))
+                .collect();
             if rows.is_empty() {
                 continue;
             }
@@ -622,7 +638,9 @@ impl TitleBarView {
                                     }
                                 })
                             },
-                            move |_, _, cx| s2.update(cx, |_, cx| cx.emit(TitleBarEvent::Close(id))),
+                            move |_, _, cx| {
+                                s2.update(cx, |_, cx| cx.emit(TitleBarEvent::Close(id)))
+                            },
                             move |_, _, cx| s3.update(cx, |_, cx| cx.emit(TitleBarEvent::Pin(id))),
                         ))
                         .into_any_element(),

@@ -36,8 +36,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agents_driver::{
-    AgentEvent, AgentKind, AgentStatus, CommandOrigin, ContextReport, McpServerInfo, PermissionMode,
-    SlashCommand, TaskState, ToolKind,
+    AgentEvent, AgentKind, AgentStatus, CommandOrigin, ContextReport, McpServerInfo,
+    PermissionMode, SlashCommand, TaskState, ToolKind,
 };
 use chat_core::{ChatStore, ThreadId, ThreadSpec, ThreadStatus};
 use fake::{FactoryHandle, FakeFactory, Step};
@@ -53,7 +53,7 @@ use ui_kit::{Card, CardTone, Icon, Logo, Pill};
 
 const MODEL: &str = "claude-opus-5-5";
 const TEXT_1: &str = "Voy a revisar el lexer: el problema está en cómo `skip_comment` cierra el comentario en el primer `*/`.\n\nHice un cambio pequeño, contando la profundidad:\n\n```rust\nfn skip_comment(&mut self) {\n    let mut depth = 1;\n    while depth > 0 {\n        match (self.bump(), self.peek()) {\n            ('/', '*') => depth += 1,\n            ('*', '/') => depth -= 1,\n            _ => {}\n        }\n    }\n}\n```\n\nEl plan:\n\n1. Leer el lexer actual\n2. Contar la profundidad de `/* */`\n3. Añadir tests de comentarios anidados\n4. Ejecutar `cargo test`\n";
-const TEXT_2: &str = "Listo. Los comentarios anidados ya se cierran donde toca y los **14 tests** pasan. Añadí dos casos nuevos en `lexer.rs`:\n\n- `/* a /* b */ c */` se consume entero\n- un comentario sin cerrar da el error `UnterminatedComment`\n";
+const TEXT_2: &str = "Listo. Los comentarios anidados ya se cierran donde toca y los **14 tests** pasan. Añadí dos casos nuevos en `lexer.rs`:\n\n- `/* a /* b */ c */` se consume entero\n- un comentario sin cerrar da el error `UnterminatedComment`\n\nPara repetirlo: `cargo test -p parser --release -- --nocapture`. El cambio está en crates/parser/src/lexer.rs:88 (+14 -3) y los tests nuevos en tests/nested.rs:12:5.\n";
 
 fn plan(done: usize, in_progress: bool) -> AgentEvent {
     let items = [

@@ -62,6 +62,18 @@ pub(crate) fn titles_of(infos: &[panel_api::TabInfo]) -> HashMap<String, String>
         .collect()
 }
 
+/// `tab id -> project folder` for the map's terminal parents (the project, else the folder the
+/// terminal is in).
+pub(crate) fn projects_of(infos: &[panel_api::TabInfo]) -> HashMap<String, PathBuf> {
+    infos
+        .iter()
+        .filter_map(|i| {
+            let folder = i.project_root.clone().or_else(|| i.cwd.clone())?;
+            Some((i.id.as_u64().to_string(), folder))
+        })
+        .collect()
+}
+
 impl AppShell {
     fn agentmap_model(&self, cx: &gpui::App) -> Option<gpui::Entity<AgentMapModel>> {
         cx.try_global::<Services>().map(|s| s.agentmap.clone())
@@ -623,6 +635,14 @@ impl AppShell {
         self.set_agentmap_root(key, cx);
     }
 
+    /// «Limpiar terminados del mapa de subagentes» (palette + toolbar): hides every finished
+    /// subagent right away. The registry and the events are untouched.
+    pub(super) fn agentmap_cleanup(&mut self, cx: &mut Context<Self>) {
+        if let Some(model) = self.agentmap_model(cx) {
+            model.update(cx, |m, cx| m.cleanup_terminated(cx));
+        }
+    }
+
     pub(super) fn set_agentmap_root(&mut self, key: Option<NodeKey>, cx: &mut Context<Self>) {
         if let Some(model) = self.agentmap_model(cx) {
             model.update(cx, |m, cx| m.set_root(key, cx));
@@ -639,8 +659,13 @@ impl AppShell {
         if model.read(cx).viewers() == 0 && !self.right_panel_active(&panel_id()) {
             return;
         }
-        let titles = titles_of(&self.infos(cx));
-        model.update(cx, |m, cx| m.set_tab_titles(titles, cx));
+        let infos = self.infos(cx);
+        let titles = titles_of(&infos);
+        let projects = projects_of(&infos);
+        model.update(cx, |m, cx| {
+            m.set_tab_titles(titles, cx);
+            m.set_tab_projects(projects, cx);
+        });
     }
 
     /// The chat database just opened: the map can read threads and listen to them.
@@ -811,10 +836,7 @@ impl AppShell {
             );
             return;
         }
-        if let Err(e) = std::process::Command::new("explorer.exe")
-            .arg(&path)
-            .spawn()
-        {
+        if let Err(e) = ui_viewer::reveal_in_explorer(&path, true) {
             self.show_hint(Hint::text(format!("No se pudo abrir la carpeta: {e}")), cx);
         }
     }

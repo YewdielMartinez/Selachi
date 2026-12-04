@@ -65,6 +65,7 @@ pub use attention::{
 };
 pub use attention_view::{AttentionPanelProvider, AttentionView, PANEL_ID as ATTENTION_PANEL_ID};
 pub use diff::{DiffRow, FileBody, FileDiff, FileStatus, ReviewSource, load_source};
+pub use git_svc::CompareMode;
 pub use markdown::{ReviewMessage, build_markdown, fence_language};
 pub use note::{
     EXCERPT_RADIUS, Note, NoteId, NoteRef, NoteSet, NoteState, Reanchor, SEARCH_WINDOW, Side,
@@ -73,7 +74,6 @@ pub use note::{
 pub use review::{ROW_PAGE, ReviewEvent, ReviewView};
 pub use store::{DraftKey, ReviewStore, draft_key, root_key};
 pub use tab::{ReviewTab, open_review_tab};
-pub use git_svc::CompareMode;
 pub use viewer_svc::GitBase;
 
 /// Registers the key bindings of the shared text field (`ui_kit::init`). Idempotent; call once at startup.

@@ -95,8 +95,16 @@ pub fn native_commands(agent: &AgentKind) -> Vec<SlashCommand> {
 
 /// The palette's list: the agent's commands (or the ones found on disk before it starts) plus
 /// the native ones that are not already there.
-pub fn palette(agent: &AgentKind, reported: &[SlashCommand], discovered: &[SlashCommand]) -> Vec<SlashCommand> {
-    let base = if reported.is_empty() { discovered } else { reported };
+pub fn palette(
+    agent: &AgentKind,
+    reported: &[SlashCommand],
+    discovered: &[SlashCommand],
+) -> Vec<SlashCommand> {
+    let base = if reported.is_empty() {
+        discovered
+    } else {
+        reported
+    };
     let mut out: Vec<SlashCommand> = base.to_vec();
     for n in native_commands(agent) {
         if !out.iter().any(|c| c.name == n.name) {
@@ -160,11 +168,22 @@ mod tests {
     #[test]
     fn palette_merges_native_entries_once() {
         let reported = vec![cmd("mcp", "del agente", CommandOrigin::Custom)];
-        let p = palette(&AgentKind::ClaudeCode, &reported, &[cmd("old", "", CommandOrigin::Custom)]);
+        let p = palette(
+            &AgentKind::ClaudeCode,
+            &reported,
+            &[cmd("old", "", CommandOrigin::Custom)],
+        );
         assert_eq!(p.iter().filter(|c| c.name == "mcp").count(), 1);
         assert!(p.iter().any(|c| c.name == "context"));
-        assert!(!p.iter().any(|c| c.name == "old"), "reported list wins over disk");
-        let p = palette(&AgentKind::ClaudeCode, &[], &[cmd("old", "", CommandOrigin::Custom)]);
+        assert!(
+            !p.iter().any(|c| c.name == "old"),
+            "reported list wins over disk"
+        );
+        let p = palette(
+            &AgentKind::ClaudeCode,
+            &[],
+            &[cmd("old", "", CommandOrigin::Custom)],
+        );
         assert!(p.iter().any(|c| c.name == "old"));
         assert!(palette(&AgentKind::Codex, &[], &[]).is_empty());
     }

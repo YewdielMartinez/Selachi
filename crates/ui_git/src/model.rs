@@ -918,7 +918,10 @@ impl GitModel {
                 format!("cambios desde el checkpoint «{label}»")
             }
             DiffTarget::Commit { hash, .. } => {
-                format!("cambios del commit {}", hash.chars().take(8).collect::<String>())
+                format!(
+                    "cambios del commit {}",
+                    hash.chars().take(8).collect::<String>()
+                )
             }
             DiffTarget::Compare { base, target, .. } => format!(
                 "comparación de {base} con {}",

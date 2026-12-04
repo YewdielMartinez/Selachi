@@ -69,27 +69,155 @@ pub fn parse_file_url(url: &str) -> Option<(String, Option<u32>)> {
 }
 
 const PROGRAMS: &[&str] = &[
-    "cargo", "rustc", "rustup", "npm", "npx", "pnpm", "yarn", "bun", "node", "deno", "git", "gh",
-    "python", "python3", "pip", "pip3", "uv", "dotnet", "nuget", "docker", "kubectl", "helm",
-    "make", "cmake", "go", "java", "mvn", "gradle", "cd", "ls", "dir", "cat", "rm", "cp", "mv",
-    "mkdir", "curl", "wget", "pwsh", "powershell", "cmd", "bash", "sh", "claude", "codex",
-    "gemini", "opencode", "winget", "choco", "scoop", "sudo", "echo", "grep", "rg", "find",
-    "sed", "awk", "tar", "ssh", "scp", "code", "tsc", "vite", "jest", "vitest", "pytest",
-    "msbuild", "terraform", "az", "aws", "gcloud",
+    "cargo",
+    "rustc",
+    "rustup",
+    "npm",
+    "npx",
+    "pnpm",
+    "yarn",
+    "bun",
+    "node",
+    "deno",
+    "git",
+    "gh",
+    "python",
+    "python3",
+    "pip",
+    "pip3",
+    "uv",
+    "dotnet",
+    "nuget",
+    "docker",
+    "kubectl",
+    "helm",
+    "make",
+    "cmake",
+    "go",
+    "java",
+    "mvn",
+    "gradle",
+    "cd",
+    "ls",
+    "dir",
+    "cat",
+    "rm",
+    "cp",
+    "mv",
+    "mkdir",
+    "curl",
+    "wget",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "bash",
+    "sh",
+    "claude",
+    "codex",
+    "gemini",
+    "opencode",
+    "winget",
+    "choco",
+    "scoop",
+    "sudo",
+    "echo",
+    "grep",
+    "rg",
+    "find",
+    "sed",
+    "awk",
+    "tar",
+    "ssh",
+    "scp",
+    "code",
+    "tsc",
+    "vite",
+    "jest",
+    "vitest",
+    "pytest",
+    "msbuild",
+    "terraform",
+    "az",
+    "aws",
+    "gcloud",
 ];
 
 /// Programs whose first non-flag argument is a subcommand worth colouring.
 const WITH_SUBCOMMAND: &[&str] = &[
-    "cargo", "npm", "pnpm", "yarn", "bun", "git", "gh", "dotnet", "docker", "kubectl", "pip",
-    "pip3", "uv", "rustup", "go", "helm", "winget", "choco", "scoop", "terraform",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "git",
+    "gh",
+    "dotnet",
+    "docker",
+    "kubectl",
+    "pip",
+    "pip3",
+    "uv",
+    "rustup",
+    "go",
+    "helm",
+    "winget",
+    "choco",
+    "scoop",
+    "terraform",
 ];
 
 /// File extensions that make a bare `name.ext` a file mention.
 const EXTS: &[&str] = &[
-    "rs", "toml", "lock", "md", "txt", "json", "jsonc", "yaml", "yml", "ts", "tsx", "js", "jsx",
-    "mjs", "cjs", "css", "scss", "html", "vue", "svelte", "py", "ipynb", "cs", "csproj", "sln",
-    "go", "java", "kt", "swift", "c", "h", "cpp", "hpp", "sql", "sh", "ps1", "bat", "cmd", "php",
-    "rb", "xml", "svg", "ini", "env", "cfg", "conf", "log", "dockerfile", "gradle", "proto",
+    "rs",
+    "toml",
+    "lock",
+    "md",
+    "txt",
+    "json",
+    "jsonc",
+    "yaml",
+    "yml",
+    "ts",
+    "tsx",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "css",
+    "scss",
+    "html",
+    "vue",
+    "svelte",
+    "py",
+    "ipynb",
+    "cs",
+    "csproj",
+    "sln",
+    "go",
+    "java",
+    "kt",
+    "swift",
+    "c",
+    "h",
+    "cpp",
+    "hpp",
+    "sql",
+    "sh",
+    "ps1",
+    "bat",
+    "cmd",
+    "php",
+    "rb",
+    "xml",
+    "svg",
+    "ini",
+    "env",
+    "cfg",
+    "conf",
+    "log",
+    "dockerfile",
+    "gradle",
+    "proto",
 ];
 
 fn is_program(word: &str) -> bool {
@@ -111,16 +239,19 @@ pub fn looks_like_command(s: &str) -> bool {
     let mut it = t.split_whitespace();
     let first = it.next().unwrap_or("");
     let has_args = it.next().is_some();
-    (has_args && is_program(first)) || (has_args && (first.starts_with("./") || first.starts_with(".\\")))
+    (has_args && is_program(first))
+        || (has_args && (first.starts_with("./") || first.starts_with(".\\")))
 }
 
 fn is_operator(w: &str) -> bool {
-    matches!(w, "|" | "||" | "&&" | "&" | ";" | ">" | ">>" | "<" | "2>" | "2>&1" | "&>")
+    matches!(
+        w,
+        "|" | "||" | "&&" | "&" | ";" | ">" | ">>" | "<" | "2>" | "2>&1" | "&>"
+    )
 }
 
 fn is_var(w: &str) -> bool {
-    (w.starts_with('$') && w.len() > 1)
-        || (w.starts_with('%') && w.ends_with('%') && w.len() > 2)
+    (w.starts_with('$') && w.len() > 1) || (w.starts_with('%') && w.ends_with('%') && w.len() > 2)
 }
 
 fn path_like(w: &str) -> bool {
@@ -138,8 +269,9 @@ fn has_known_ext(t: &str) -> bool {
     if t.contains(['*', '?']) {
         return false;
     }
-    t.rsplit_once('.')
-        .is_some_and(|(stem, ext)| !stem.is_empty() && EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+    t.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && EXTS.contains(&ext.to_ascii_lowercase().as_str())
+    })
 }
 
 /// Words of `s` with their byte ranges; a quoted run (`"a b"`) is one word.
@@ -198,7 +330,11 @@ pub fn tokenize_command(s: &str) -> Vec<(Range<usize>, Tone)> {
             sub_pending = WITH_SUBCOMMAND.contains(&name);
             continue;
         }
-        let tone = if w.starts_with("--") || (w.starts_with('-') && w.len() > 1 && !w[1..].starts_with(|c: char| c.is_ascii_digit())) {
+        let tone = if w.starts_with("--")
+            || (w.starts_with('-')
+                && w.len() > 1
+                && !w[1..].starts_with(|c: char| c.is_ascii_digit()))
+        {
             // `--key=value`: the flag part only.
             let eq = w.find('=');
             if let Some(e) = eq {
@@ -245,7 +381,13 @@ pub fn tokenize_command(s: &str) -> Vec<(Range<usize>, Tone)> {
 pub fn find_paths(s: &str) -> Vec<PathRef> {
     let mut out = Vec::new();
     let mut i = 0;
-    let is_delim = |c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '|' | '{' | '}');
+    let is_delim = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '|' | '{' | '}'
+            )
+    };
     while i < s.len() {
         if !s.is_char_boundary(i) {
             i += 1;
@@ -288,7 +430,9 @@ fn parse_path_word(word: &str) -> Option<PathRef> {
     let mut nums: Vec<u32> = Vec::new();
     while nums.len() < 2 {
         match path.rsplit_once(':') {
-            Some((head, n)) if !head.is_empty() && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+            Some((head, n))
+                if !head.is_empty() && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) =>
+            {
                 nums.push(n.parse().ok()?);
                 path = head;
             }
@@ -300,9 +444,15 @@ fn parse_path_word(word: &str) -> Option<PathRef> {
     let ok = if separators {
         // needs a file-looking last component: `a/b.rs`, `src/`, `C:\x\y` are fine; plain
         // fractions and dates (`1/2`, `10/12/2025`) are not.
-        let last = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+        let last = path
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("");
         !last.is_empty()
-            && !path.chars().all(|c| c.is_ascii_digit() || c == '/' || c == '\\')
+            && !path
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '/' || c == '\\')
             && (last.contains('.') || path.ends_with(['/', '\\']) || path.len() > 3)
             && !path.starts_with("//")
             && last.chars().any(char::is_alphabetic)
@@ -343,7 +493,14 @@ pub fn find_diffstat(s: &str) -> Vec<(Range<usize>, Tone)> {
                 Some(_) => false,
             };
             if tail_ok {
-                out.push((i..j, if c == b'+' { Tone::Added } else { Tone::Removed }));
+                out.push((
+                    i..j,
+                    if c == b'+' {
+                        Tone::Added
+                    } else {
+                        Tone::Removed
+                    },
+                ));
             }
             i = j;
         } else {
@@ -428,10 +585,22 @@ mod tests {
 
     #[test]
     fn not_paths() {
-        for s in ["https://a.com/x.rs", "1/2", "10/12/2025", "e.g.", "v1.2.3", "and/or", "x.y", "-f.rs"] {
+        for s in [
+            "https://a.com/x.rs",
+            "1/2",
+            "10/12/2025",
+            "e.g.",
+            "v1.2.3",
+            "and/or",
+            "x.y",
+            "-f.rs",
+        ] {
             let found = find_paths(s);
             assert!(
-                found.iter().all(|p| s.contains("://") || p.path == "and/or") || found.is_empty(),
+                found
+                    .iter()
+                    .all(|p| s.contains("://") || p.path == "and/or")
+                    || found.is_empty(),
                 "{s}: {found:?}"
             );
         }
@@ -443,7 +612,10 @@ mod tests {
     fn windows_drive_paths() {
         let p = find_paths(r"abre C:\dev\Selachi\a.rs:7 ahora");
         assert_eq!(p.len(), 1);
-        assert_eq!((p[0].path.as_str(), p[0].line), (r"C:\dev\Selachi\a.rs", Some(7)));
+        assert_eq!(
+            (p[0].path.as_str(), p[0].line),
+            (r"C:\dev\Selachi\a.rs", Some(7))
+        );
     }
 
     #[test]
@@ -455,8 +627,14 @@ mod tests {
 
     #[test]
     fn file_urls_roundtrip() {
-        assert_eq!(parse_file_url("selachi-file:src/a.rs:12"), Some(("src/a.rs".into(), Some(12))));
-        assert_eq!(parse_file_url("selachi-file:src/a.rs:12:3"), Some(("src/a.rs".into(), Some(12))));
+        assert_eq!(
+            parse_file_url("selachi-file:src/a.rs:12"),
+            Some(("src/a.rs".into(), Some(12)))
+        );
+        assert_eq!(
+            parse_file_url("selachi-file:src/a.rs:12:3"),
+            Some(("src/a.rs".into(), Some(12)))
+        );
         assert_eq!(
             parse_file_url(r"selachi-file:C:\x\a.rs"),
             Some((r"C:\x\a.rs".into(), None))

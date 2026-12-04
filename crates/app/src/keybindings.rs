@@ -15,11 +15,10 @@ use ui_settings::{default_catalog, effective, plan, to_gpui};
 
 use crate::app_shell::{
     CancelClose, CancelOverlay, CloseOtherTabs, CloseProjectTabs, CloseTab, CloseTabsToRight,
-    ConfirmClose, FocusSidebar, FocusTerminal, Jump1, Jump2,
-    Jump3, Jump4, Jump5, Jump6, Jump7, Jump8, Jump9, NewTab, NewTerminalTab, NextAttention,
-    NextTab, NextTabInOrder, NextZone, OpenSettings, PinTab, PrevTab, PrevTabInOrder, PrevZone,
-    ShowAllTabs, ToggleFullscreen, ToggleLayoutPanel,
-    ToggleSidebar, ToggleTheme,
+    ConfirmClose, FocusSidebar, FocusTerminal, Jump1, Jump2, Jump3, Jump4, Jump5, Jump6, Jump7,
+    Jump8, Jump9, NewTab, NewTerminalTab, NextAttention, NextTab, NextTabInOrder, NextZone,
+    OpenSettings, PinTab, PrevTab, PrevTabInOrder, PrevZone, ShowAllTabs, ToggleFullscreen,
+    ToggleLayoutPanel, ToggleSidebar, ToggleTheme,
 };
 use crate::sidebar_view;
 

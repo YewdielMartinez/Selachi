@@ -103,6 +103,7 @@ pub fn find_external_agents_with(
     // 1. Walk strict descendants of `root_pid`, collecting every matched external agent.
     let mut matched_pids: HashSet<u32> = HashSet::new();
     let mut matched: Vec<(&ProcInfo, String)> = Vec::new();
+    let mut agent_of: HashMap<u32, String> = HashMap::new();
     let mut visited: HashSet<u32> = HashSet::from([root_pid]);
     let mut stack: Vec<u32> = valid_children(root_pid, &by_pid, &children);
 
@@ -118,8 +119,14 @@ pub fn find_external_agents_with(
             continue;
         }
         if let Some(agent) = match_agent_exe_inner(info, &extras) {
-            matched_pids.insert(pid);
-            matched.push((info, agent));
+            // A launcher and the native binary it starts are one agent (`node ...\opencode-ai\bin\opencode`
+            // -> `opencode.exe`): the inner one is absorbed into the outer, not listed twice.
+            let wrapped = agent_of.get(&info.ppid).is_some_and(|a| *a == agent);
+            agent_of.insert(pid, agent.clone());
+            if !wrapped {
+                matched_pids.insert(pid);
+                matched.push((info, agent));
+            }
         }
         for child in valid_children(pid, &by_pid, &children) {
             if !visited.contains(&child) {
@@ -245,6 +252,11 @@ fn match_runtime_script(cmdline: &str, extras: &[String]) -> Option<String> {
             }
             continue;
         }
+        // A runtime subcommand sits between the runtime and the script (`bun x opencode`,
+        // `bunx opencode`, `deno run x.ts`): skip it and keep looking.
+        if matches!(arg.as_str(), "x" | "run" | "exec" | "dlx") {
+            continue;
+        }
         // First non-flag token is the script path. Check its path components and file stem.
         for seg in arg.split(['\\', '/']).rev() {
             let s = script_stem(seg);
@@ -267,7 +279,11 @@ fn canonical_agent(stem: &str, extras: &[String]) -> Option<String> {
         "codex" => return Some("codex".into()),
         "claude" | "claude-code" => return Some("claude".into()),
         "gemini" | "gemini-cli" => return Some("gemini".into()),
-        "opencode" | "open-code" => return Some("opencode".into()),
+        "opencode" | "open-code" | "opencode-ai" | "opencode-cli" => {
+            return Some("opencode".into());
+        }
+        // The platform packages of the npm install (`opencode-windows-x64`, `...-baseline`).
+        s if s.starts_with("opencode-windows") => return Some("opencode".into()),
         _ => {}
     }
     extras.iter().find(|e| **e == s).cloned()
@@ -723,6 +739,138 @@ mod tests {
             match_agent_exe(&custom, &[r#"acp:"C:\tools\my-agent.exe" --acp"#]).as_deref(),
             Some("my-agent")
         );
+    }
+
+    #[test]
+    fn opencode_is_recognized_by_name_and_by_node_bun_wrappers() {
+        // native binary (also the process that `opencode run` ends up in)
+        let native = proc_entry(
+            1,
+            0,
+            "opencode.exe",
+            Some(r#"opencode run "arregla el bug""#),
+            1,
+            10,
+        );
+        assert_eq!(match_agent_exe(&native, &[]).as_deref(), Some("opencode"));
+
+        // npm global shim: node running the launcher (the JS entry has no extension).
+        let node = proc_entry(
+            2,
+            0,
+            "node.exe",
+            Some(
+                r#""C:\Program Files\nodejs\node.exe" "C:\Users\u\AppData\Roaming\npm\node_modules\opencode-ai\bin\opencode" run "arregla el bug""#,
+            ),
+            1,
+            10,
+        );
+        assert_eq!(match_agent_exe(&node, &[]).as_deref(), Some("opencode"));
+
+        // `bun x opencode run …` (bun global install, subcommand before the package).
+        let bun = proc_entry(
+            3,
+            0,
+            "bun.exe",
+            Some(r#"bun x opencode run "arregla el bug""#),
+            1,
+            10,
+        );
+        assert_eq!(match_agent_exe(&bun, &[]).as_deref(), Some("opencode"));
+
+        // `bunx opencode run …`.
+        let bunx = proc_entry(
+            4,
+            0,
+            "bunx.exe",
+            Some(r#"bunx opencode run "arregla el bug""#),
+            1,
+            10,
+        );
+        assert_eq!(match_agent_exe(&bunx, &[]).as_deref(), Some("opencode"));
+
+        // a plain node script whose path just contains "opencode" in a folder must not match
+        let noise = proc_entry(
+            5,
+            0,
+            "node.exe",
+            Some(r#"node C:\my-opencode-tools\scripts\deploy.js"#),
+            1,
+            10,
+        );
+        assert_eq!(match_agent_exe(&noise, &[]), None);
+    }
+
+    #[test]
+    fn a_launcher_and_its_native_binary_are_one_agent() {
+        // npm shim: node runs the JS launcher, which starts the native opencode.exe.
+        let procs = vec![
+            proc_entry(100, 1, "claude.exe", Some("claude"), 10, 100),
+            proc_entry(110, 100, "bash.exe", Some("bash"), 11, 10),
+            proc_entry(
+                120,
+                110,
+                "node.exe",
+                Some(r#"node C:\u\npm\node_modules\opencode-ai\bin\opencode run "hola""#),
+                12,
+                40,
+            ),
+            proc_entry(
+                121,
+                120,
+                "opencode-windows-x64.exe",
+                Some(r#"opencode-windows-x64.exe run "hola""#),
+                13,
+                160,
+            ),
+            // a separate opencode started by the same shell stays its own agent
+            proc_entry(130, 110, "opencode.exe", Some("opencode run otra"), 14, 90),
+        ];
+        let found = find_external_agents(100, &procs, &HashMap::new());
+        let pids: Vec<u32> = found.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [120, 130], "{found:#?}");
+        // the native child's memory rolls up into the launcher
+        assert_eq!(found[0].rss_bytes, 200 * 1024 * 1024);
+    }
+
+    #[test]
+    fn opencode_ai_package_entry_points_match_without_a_bin_name() {
+        let node = proc_entry(
+            2,
+            0,
+            "node.exe",
+            Some(r#"node C:\u\npm\node_modules\opencode-ai\dist\index.js"#),
+            1,
+            10,
+        );
+        assert_eq!(match_agent_exe(&node, &[]).as_deref(), Some("opencode"));
+    }
+
+    #[test]
+    fn opencode_run_launched_by_an_agent_is_found_in_the_tree() {
+        let procs = vec![
+            proc_entry(100, 1, "claude.exe", Some("claude"), 10, 100),
+            proc_entry(
+                110,
+                100,
+                "bash.exe",
+                Some(r#"bash -c "opencode run 'resume el módulo'""#),
+                11,
+                10,
+            ),
+            proc_entry(
+                120,
+                110,
+                "opencode.exe",
+                Some(r#"opencode run "resume el módulo""#),
+                12,
+                200,
+            ),
+        ];
+        let found = find_external_agents(100, &procs, &HashMap::new());
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].agent, "opencode");
+        assert_eq!(found[0].pid, 120);
     }
 
     #[test]

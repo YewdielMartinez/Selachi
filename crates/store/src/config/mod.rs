@@ -336,7 +336,13 @@ mod tests {
     #[test]
     fn smart_tint_is_on_by_default_and_can_be_turned_off() {
         assert!(Config::default().terminal.smart_tint);
-        assert!(Config::parse("[terminal]").unwrap().config.terminal.smart_tint);
+        assert!(
+            Config::parse("[terminal]")
+                .unwrap()
+                .config
+                .terminal
+                .smart_tint
+        );
         let off = Config::parse("[terminal]\nsmart_tint = false\n").unwrap();
         assert!(off.warnings.is_empty(), "{:?}", off.warnings);
         assert!(!off.config.terminal.smart_tint);

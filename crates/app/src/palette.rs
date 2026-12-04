@@ -35,9 +35,15 @@ pub mod id {
     pub const SETTINGS_OPEN: &str = "settings.open";
     pub const SIDEBAR_TOGGLE: &str = "sidebar.toggle";
     pub const AGENTMAP_OPEN: &str = "agentmap.open";
+    /// «Limpiar terminados»: hide every finished subagent of the map right away.
+    pub const AGENTMAP_CLEANUP: &str = "agentmap.cleanup";
     /// «Enviar al equipo…»: the chat composer's text goes to a team (ola 11).
     pub const TEAM_SEND: &str = "team.send";
     pub const PROJECT_ADD: &str = "project.add";
+    /// «Programar mensaje en esta terminal…».
+    pub const SCHEDULE_TERMINAL: &str = "schedule.terminal";
+    /// «Mensajes programados».
+    pub const SCHEDULE_LIST: &str = "schedule.list";
     pub const PANEL_PREFIX: &str = "panel.";
 }
 
@@ -72,7 +78,8 @@ pub fn base_actions() -> Vec<ActionEntry> {
             .icon(Icon::ChevronRight)
             .keywords("reciente mru alternar anterior"),
         ActionEntry::new(id::TAB_PREV, "Pestaña usada antes (al revés)").icon(Icon::ChevronRight),
-        ActionEntry::new(id::TAB_ORDER_NEXT, "Pestaña vecina a la derecha").icon(Icon::ChevronRight),
+        ActionEntry::new(id::TAB_ORDER_NEXT, "Pestaña vecina a la derecha")
+            .icon(Icon::ChevronRight),
         ActionEntry::new(id::TAB_ORDER_PREV, "Pestaña vecina a la izquierda")
             .icon(Icon::ChevronRight),
         ActionEntry::new(id::TAB_LIST, "Buscar entre las pestañas abiertas")
@@ -81,11 +88,18 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(id::TAB_PIN, "Fijar o desfijar la pestaña")
             .icon(Icon::Pin)
             .keywords("anclar mantener"),
-        ActionEntry::new(id::TAB_CLOSE_OTHERS, "Cerrar las demás pestañas del proyecto")
+        ActionEntry::new(
+            id::TAB_CLOSE_OTHERS,
+            "Cerrar las demás pestañas del proyecto",
+        )
+        .icon(Icon::Close),
+        ActionEntry::new(id::TAB_CLOSE_RIGHT, "Cerrar las pestañas de la derecha")
             .icon(Icon::Close),
-        ActionEntry::new(id::TAB_CLOSE_RIGHT, "Cerrar las pestañas de la derecha").icon(Icon::Close),
-        ActionEntry::new(id::TAB_CLOSE_PROJECT, "Cerrar todas las pestañas del proyecto")
-            .icon(Icon::Close),
+        ActionEntry::new(
+            id::TAB_CLOSE_PROJECT,
+            "Cerrar todas las pestañas del proyecto",
+        )
+        .icon(Icon::Close),
         ActionEntry::new(id::LAYOUT_TOGGLE, "Panel de layout")
             .icon(Icon::Layout)
             .keywords("diseño preset"),
@@ -104,11 +118,20 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(id::AGENTMAP_OPEN, "Mapa de subagentes")
             .icon(ui_agentmap::MAP_ICON)
             .keywords("delegaciones árbol grafo agentes harness orquestador"),
+        ActionEntry::new(id::AGENTMAP_CLEANUP, "Limpiar terminados del mapa de subagentes")
+            .icon(Icon::Trash)
+            .keywords("quitar esconder terminados subagentes limpiar"),
         ActionEntry::new(id::TEAM_SEND, "Enviar al equipo…")
             .icon(Icon::Delegate)
             .keywords(
                 "equipo roles tester seguridad backend frontend tarea composer enviar agentes",
             ),
+        ActionEntry::new(id::SCHEDULE_TERMINAL, "Programar mensaje en esta terminal…")
+            .icon(Icon::History)
+            .keywords("programado enviar hora fecha terminal temporizador"),
+        ActionEntry::new(id::SCHEDULE_LIST, "Mensajes programados")
+            .icon(Icon::History)
+            .keywords("programados enviar hora fecha lista cancelar"),
         ActionEntry::new(id::SIDEBAR_TOGGLE, "Plegar la barra lateral")
             .icon(Icon::Layout)
             .keywords("sidebar iconos colapsar"),

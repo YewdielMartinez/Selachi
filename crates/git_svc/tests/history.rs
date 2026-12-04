@@ -5,9 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use git_svc::{
-    CommitFileStatus, CompareMode, GitAction, LogQuery, RefKind, Repo,
-};
+use git_svc::{CommitFileStatus, CompareMode, GitAction, LogQuery, RefKind, Repo};
 use tempfile::TempDir;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -58,9 +56,17 @@ fn repo() -> (TempDir, Repo) {
 fn log_pages_refs_and_search() {
     let (td, r) = repo();
     let d = td.path();
-    assert!(r.log_page(&LogQuery::default()).unwrap().is_empty(), "unborn");
+    assert!(
+        r.log_page(&LogQuery::default()).unwrap().is_empty(),
+        "unborn"
+    );
     for i in 0..7 {
-        commit(d, &format!("f{i}.txt"), &format!("{i}\n"), &format!("feat: item {i}"));
+        commit(
+            d,
+            &format!("f{i}.txt"),
+            &format!("{i}\n"),
+            &format!("feat: item {i}"),
+        );
     }
     git(d, &["tag", "v1"]);
     git(
@@ -98,7 +104,9 @@ fn log_pages_refs_and_search() {
         })
         .unwrap();
     assert_eq!(second.len(), 3);
-    assert!(first.iter().all(|a| second.iter().all(|b| a.hash != b.hash)));
+    assert!(first
+        .iter()
+        .all(|a| second.iter().all(|b| a.hash != b.hash)));
     let all = r
         .log_page(&LogQuery {
             limit: 100,
@@ -107,7 +115,10 @@ fn log_pages_refs_and_search() {
         .unwrap();
     assert_eq!(all.len(), 9);
     let v1 = all.iter().find(|e| e.subject == "feat: item 6").unwrap();
-    assert!(v1.refs.iter().any(|l| l.name == "v1" && l.kind == RefKind::Tag));
+    assert!(v1
+        .refs
+        .iter()
+        .any(|l| l.name == "v1" && l.kind == RefKind::Tag));
     assert!(all.last().unwrap().parents.is_empty(), "root commit");
 
     // Search: message (case-insensitive), author, path, and the combination.
@@ -116,13 +127,20 @@ fn log_pages_refs_and_search() {
     let by_author = r.log_page(&LogQuery::parse_search("@luis")).unwrap();
     assert_eq!(by_author.len(), 1);
     assert_eq!(by_author[0].author, "Luis Mora");
-    let by_path = r.log_page(&LogQuery::parse_search("ruta:src/lib.rs")).unwrap();
+    let by_path = r
+        .log_page(&LogQuery::parse_search("ruta:src/lib.rs"))
+        .unwrap();
     assert_eq!(by_path.len(), 1);
     assert_eq!(by_path[0].subject, "docs: Readme");
     let none = r.log_page(&LogQuery::parse_search("@luis docs")).unwrap();
     assert!(none.is_empty(), "author AND message");
     // A message with regex characters is taken literally.
-    assert!(r.log_page(&LogQuery::parse_search("fix(parser")).unwrap().len() == 1);
+    assert!(
+        r.log_page(&LogQuery::parse_search("fix(parser"))
+            .unwrap()
+            .len()
+            == 1
+    );
     // A revision that looks like an option is refused.
     assert!(r
         .log_page(&LogQuery {
@@ -139,7 +157,11 @@ fn commit_detail_message_and_files() {
     let root = commit(d, "a.txt", "one\ntwo\nthree\n", "chore: init");
     fs::write(d.join("blob.bin"), [0u8, 1, 2, 0, 3]).unwrap();
     fs::write(d.join("gone.txt"), "bye\n").unwrap();
-    fs::write(d.join("keep.rs"), "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n").unwrap();
+    fs::write(
+        d.join("keep.rs"),
+        "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n",
+    )
+    .unwrap();
     git(d, &["add", "-A"]);
     git(d, &["commit", "-q", "-m", "chore: more files"]);
 
@@ -186,7 +208,11 @@ fn commit_detail_message_and_files() {
 
     // A binary file reports no counts.
     let bin = r.commit_detail(&det.entry.parents[0]).unwrap();
-    let b = bin.files.iter().find(|f| f.path == Path::new("blob.bin")).unwrap();
+    let b = bin
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("blob.bin"))
+        .unwrap();
     assert!(b.binary);
 
     // The root commit lists its files as added (empty tree on the old side).
@@ -198,7 +224,10 @@ fn commit_detail_message_and_files() {
 
     // Per-file diffs of that commit, including the rename.
     let a = r.commit_diff(&head, by["a.txt"]).unwrap();
-    assert!(a.contains("-two") && a.contains("+TWO") && a.contains("+four"), "{a}");
+    assert!(
+        a.contains("-two") && a.contains("+TWO") && a.contains("+four"),
+        "{a}"
+    );
     assert!(!a.contains("hello"), "only the requested file");
     let ren = r.commit_diff(&head, by["renamed.rs"]).unwrap();
     assert!(ren.contains("rename from keep.rs"), "{ren}");
@@ -218,7 +247,11 @@ fn merge_commit_is_listed_against_its_first_parent() {
     git(d, &["merge", "-q", "--no-ff", "side", "-m", "Merge side"]);
     let det = r.commit_detail("HEAD").unwrap();
     assert!(det.entry.is_merge());
-    let names: Vec<_> = det.files.iter().map(|f| f.path.to_string_lossy().to_string()).collect();
+    let names: Vec<_> = det
+        .files
+        .iter()
+        .map(|f| f.path.to_string_lossy().to_string())
+        .collect();
     assert_eq!(names, ["side.txt"], "what the merge brought into main");
 }
 
@@ -229,13 +262,16 @@ fn file_at_and_materialize() {
     let v1 = commit(d, "src/lib.rs", "v1\n", "one");
     commit(d, "src/lib.rs", "v2\n", "two");
     assert_eq!(r.file_at(&v1, Path::new("src/lib.rs")).unwrap(), b"v1\n");
-    assert_eq!(r.file_at("HEAD", Path::new("src\\lib.rs")).unwrap(), b"v2\n");
+    assert_eq!(
+        r.file_at("HEAD", Path::new("src\\lib.rs")).unwrap(),
+        b"v2\n"
+    );
     assert!(r.file_at(&v1, Path::new("missing.rs")).is_err());
 
-    let base = td.path().join("..").join(format!(
-        "selachi-rev-test-{}",
-        std::process::id()
-    ));
+    let base = td
+        .path()
+        .join("..")
+        .join(format!("selachi-rev-test-{}", std::process::id()));
     let p: PathBuf = r
         .materialize_at(&v1, Path::new("src/lib.rs"), &base)
         .unwrap();
@@ -243,7 +279,8 @@ fn file_at_and_materialize() {
     assert_eq!(fs::read_to_string(&p).unwrap(), "v1\n");
     // Reused: a second call returns the same path.
     assert_eq!(
-        r.materialize_at(&v1, Path::new("src/lib.rs"), &base).unwrap(),
+        r.materialize_at(&v1, Path::new("src/lib.rs"), &base)
+            .unwrap(),
         p
     );
     // The copy lives under the given folder.
@@ -261,13 +298,22 @@ fn branches_with_ahead_behind_and_remotes() {
     let main = td.path().join("main");
     let other = td.path().join("other");
     fs::create_dir_all(&main).unwrap();
-    git(td.path(), &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+    git(
+        td.path(),
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
     init(&main);
     commit(&main, "a.txt", "a\n", "one");
-    git(&main, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(
+        &main,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
     git(&main, &["push", "-q", "-u", "origin", "main"]);
     // The remote gets one more commit (behind 1), we get two (ahead 2).
-    git(td.path(), &["clone", "-q", origin.to_str().unwrap(), "other"]);
+    git(
+        td.path(),
+        &["clone", "-q", origin.to_str().unwrap(), "other"],
+    );
     git(&other, &["config", "user.name", "O"]);
     git(&other, &["config", "user.email", "o@example.com"]);
     commit(&other, "o.txt", "o\n", "remote commit");
@@ -297,7 +343,9 @@ fn branches_with_ahead_behind_and_remotes() {
         "origin/HEAD is a pointer, not a branch"
     );
     assert!(list[0].current, "the current branch comes first");
-    assert!(list.iter().position(|b| !b.remote).unwrap() < list.iter().position(|b| b.remote).unwrap());
+    assert!(
+        list.iter().position(|b| !b.remote).unwrap() < list.iter().position(|b| b.remote).unwrap()
+    );
 }
 
 #[test]
@@ -312,22 +360,41 @@ fn compare_branches_both_modes_and_working_tree() {
     commit(d, "main_only.txt", "m\n", "main moves on");
 
     // Pull-request view: what `feature` changed since it left main.
-    let c = r.compare("main", Some("feature"), CompareMode::MergeBase).unwrap();
+    let c = r
+        .compare("main", Some("feature"), CompareMode::MergeBase)
+        .unwrap();
     assert_eq!((c.ahead, c.behind), (2, 1));
-    let names: Vec<_> = c.files.iter().map(|f| f.path.to_string_lossy().to_string()).collect();
+    let names: Vec<_> = c
+        .files
+        .iter()
+        .map(|f| f.path.to_string_lossy().to_string())
+        .collect();
     assert_eq!(names, ["base.txt", "feat.txt"]);
     assert_eq!(c.totals(), (3, 0));
     assert_eq!(c.commits.len(), 2);
     assert!(c.merge_base.is_some());
-    let diff = r.compare_diff("main", Some("feature"), CompareMode::MergeBase, &c.files[0]).unwrap();
+    let diff = r
+        .compare_diff("main", Some("feature"), CompareMode::MergeBase, &c.files[0])
+        .unwrap();
     assert!(diff.contains("+more"), "{diff}");
 
     // Direct view: main_only.txt shows up as removed on the way to feature.
-    let direct = r.compare("main", Some("feature"), CompareMode::Direct).unwrap();
-    let dn: Vec<_> = direct.files.iter().map(|f| f.path.to_string_lossy().to_string()).collect();
+    let direct = r
+        .compare("main", Some("feature"), CompareMode::Direct)
+        .unwrap();
+    let dn: Vec<_> = direct
+        .files
+        .iter()
+        .map(|f| f.path.to_string_lossy().to_string())
+        .collect();
     assert_eq!(dn, ["base.txt", "feat.txt", "main_only.txt"]);
     assert_eq!(
-        direct.files.iter().find(|f| f.path == Path::new("main_only.txt")).unwrap().status,
+        direct
+            .files
+            .iter()
+            .find(|f| f.path == Path::new("main_only.txt"))
+            .unwrap()
+            .status,
         CommitFileStatus::Deleted
     );
 
@@ -344,14 +411,24 @@ fn compare_branches_both_modes_and_working_tree() {
     assert_eq!(by["fresh.txt"].status, CommitFileStatus::Untracked);
     assert_eq!(by["fresh.txt"].added, 3);
     assert!(by["blob.bin"].binary);
-    assert_eq!(by["main_only.txt"].status, CommitFileStatus::Added, "feature has no such file");
-    assert!(wt.files.iter().any(|f| f.path == Path::new("feat.txt")
-        && f.status == CommitFileStatus::Deleted));
-    let wd = r.compare_diff("feature", None, CompareMode::MergeBase, by["main_only.txt"]).unwrap();
+    assert_eq!(
+        by["main_only.txt"].status,
+        CommitFileStatus::Added,
+        "feature has no such file"
+    );
+    assert!(wt
+        .files
+        .iter()
+        .any(|f| f.path == Path::new("feat.txt") && f.status == CommitFileStatus::Deleted));
+    let wd = r
+        .compare_diff("feature", None, CompareMode::MergeBase, by["main_only.txt"])
+        .unwrap();
     assert!(wd.contains("+edited"), "{wd}");
 
     assert!(r.compare("--bad", None, CompareMode::Direct).is_err());
-    assert!(r.compare("nope", Some("main"), CompareMode::Direct).is_err());
+    assert!(r
+        .compare("nope", Some("main"), CompareMode::Direct)
+        .is_err());
 }
 
 #[test]
@@ -365,7 +442,10 @@ fn create_branch_action() {
         name: "topic/new".into(),
         start: Some(first.clone()),
     };
-    assert_eq!(a.argv(), ["git", "switch", "-c", "topic/new", first.as_str()]);
+    assert_eq!(
+        a.argv(),
+        ["git", "switch", "-c", "topic/new", first.as_str()]
+    );
     assert!(a.is_sensitive());
     // Clean tree: no confirmation needed; a dirty one asks when starting elsewhere than HEAD.
     assert!(!r.preflight(&a).unwrap().requires_confirmation);

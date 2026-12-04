@@ -9,13 +9,13 @@
 use std::time::{Duration, SystemTime};
 
 use git_svc::{
-    Branch, CommitDetail, CommitFile, CommitFileStatus, CompareMode, Comparison, LogEntry,
-    RefKind, RefLabel,
+    Branch, CommitDetail, CommitFile, CommitFileStatus, CompareMode, Comparison, LogEntry, RefKind,
+    RefLabel,
 };
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
-    div, point, prelude::*, px, PathBuilder,
+    IntoElement, ParentElement, PathBuilder, SharedString, StatefulInteractiveElement, Styled,
+    Window, canvas, div, point, prelude::*, px,
 };
 use theme::{Radius, Theme, rgb};
 use ui_kit::{GhostButton, Icon, Pill, Spinner, Tooltip, VirtualList, icon};
@@ -24,9 +24,7 @@ use super::{GitPanel, Tab, TextFieldEvent};
 use crate::data::{DiffTarget, GitData, revision_to_open};
 use crate::fmt::{plural, relative_time, truncate_end, unix_secs};
 use crate::graph::{self, COLORS, GraphRow, MAX_COLS};
-use crate::model::{
-    CommitState, CompareState, CompareView, Fetch, GitModel,
-};
+use crate::model::{CommitState, CompareState, CompareView, Fetch, GitModel};
 use crate::sections::{FileRow, Section};
 use crate::widgets::{alpha, diff_card, empty_state, file_row};
 
@@ -92,9 +90,12 @@ fn dot(window: &mut Window, color: Hsla, cx: f32, cy: f32, r: f32) {
     }
 }
 
+/// One line of the graph: color slot and its points.
+pub type Segment = (usize, Vec<(f32, f32)>);
+
 /// The lines and the dot of one row, as segments `(color slot, points)` and the dot position.
 /// Pure (no painting) so a test can check the shapes. Coordinates are relative to the cell.
-pub fn graph_segments(row: &GraphRow, h: f32) -> (Vec<(usize, Vec<(f32, f32)>)>, (f32, f32)) {
+pub fn graph_segments(row: &GraphRow, h: f32) -> (Vec<Segment>, (f32, f32)) {
     let x = |c: usize| COL_W * c.min(MAX_COLS - 1) as f32 + COL_W / 2.0;
     let mid = h / 2.0;
     let mut segs: Vec<(usize, Vec<(f32, f32)>)> = Vec::new();
@@ -167,7 +168,9 @@ fn ref_pill(theme: &Theme, r: &RefLabel) -> AnyElement {
         .text_color(color)
         .text_size(px(theme.typography.ui_size_xs))
         .whitespace_nowrap()
-        .when(r.kind == RefKind::Tag, |d| d.child(icon(Icon::Tag, 10.0, color)))
+        .when(r.kind == RefKind::Tag, |d| {
+            d.child(icon(Icon::Tag, 10.0, color))
+        })
         .child(truncate_end(&r.name, 24))
         .into_any_element()
 }
@@ -327,12 +330,12 @@ impl GitPanel {
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.input_box(&self.hist_search, false, window, cx)),
-            )
+            .child(div().flex_1().min_w_0().child(self.input_box(
+                &self.hist_search,
+                false,
+                window,
+                cx,
+            )))
             .child(
                 Pill::compact("git-hist-all", &theme)
                     .label("Todas")
@@ -382,7 +385,15 @@ impl GitPanel {
                     .flex()
                     .flex_row()
                     .gap(px(12.0))
-                    .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(list))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(list),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -499,7 +510,10 @@ impl GitPanel {
             }
             CommitState::Failed(e) => {
                 return col
-                    .child(muted_text(&theme, format!("No se pudo leer el commit: {e}")))
+                    .child(muted_text(
+                        &theme,
+                        format!("No se pudo leer el commit: {e}"),
+                    ))
                     .into_any_element();
             }
             CommitState::Ready(d) => d.clone(),
@@ -558,19 +572,25 @@ impl GitPanel {
                 div()
                     .text_size(px(theme.typography.ui_size_xs))
                     .text_color(c.muted)
-                    .child(if e.parents.len() > 1 { "Padres" } else { "Padre" })
+                    .child(if e.parents.len() > 1 {
+                        "Padres"
+                    } else {
+                        "Padre"
+                    })
                     .into_any_element(),
             ];
             for p in &e.parents {
                 let model = self.model.clone();
                 let hash = p.clone();
                 parents.push(
-                    GhostButton::new(SharedString::from(format!("git-parent-{p}")), &theme, short(p))
-                        .tooltip("Ir al commit padre")
-                        .on_click(move |_, _, cx| {
-                            model.update(cx, |m, cx| m.select_commit(&hash, cx))
-                        })
-                        .into_any_element(),
+                    GhostButton::new(
+                        SharedString::from(format!("git-parent-{p}")),
+                        &theme,
+                        short(p),
+                    )
+                    .tooltip("Ir al commit padre")
+                    .on_click(move |_, _, cx| model.update(cx, |m, cx| m.select_commit(&hash, cx)))
+                    .into_any_element(),
                 );
             }
             col = col.child(
@@ -619,7 +639,7 @@ impl GitPanel {
     ) -> AnyElement {
         let theme = self.ctx.theme;
         let hash = d.entry.hash.clone();
-        let (h1, h2, h3) = (hash.clone(), hash.clone(), hash.clone());
+        let (h1, h2, h3) = (hash.clone(), hash.clone(), hash);
         let (m2, m3) = (self.model.clone(), self.model.clone());
         let this = this.clone();
         let busy = self.model.read(cx).gate().is_busy();
@@ -641,17 +661,13 @@ impl GitPanel {
                 GhostButton::new("git-commit-review", &theme, "Diff completo")
                     .icon(Icon::Review)
                     .tooltip("Abrir todos los cambios en una pestaña de revisión")
-                    .on_click(move |_, _, cx| {
-                        m2.update(cx, |m, cx| m.open_commit_review(&h2, cx))
-                    }),
+                    .on_click(move |_, _, cx| m2.update(cx, |m, cx| m.open_commit_review(&h2, cx))),
             )
             .child(
                 GhostButton::new("git-commit-checkout", &theme, "Ir a este commit")
                     .disabled(busy)
                     .tooltip("git checkout: deja HEAD separado (pide confirmación)")
-                    .on_click(move |_, _, cx| {
-                        m3.update(cx, |m, cx| m.checkout_commit(&h3, cx))
-                    }),
+                    .on_click(move |_, _, cx| m3.update(cx, |m, cx| m.checkout_commit(&h3, cx))),
             )
             .child(
                 GhostButton::new("git-commit-branch", &theme, "Crear rama aquí")
@@ -685,7 +701,11 @@ impl GitPanel {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(div().w_full().child(self.input_box_plain(&self.commit_branch, cx)))
+            .child(
+                div()
+                    .w_full()
+                    .child(self.input_box_plain(&self.commit_branch, cx)),
+            )
             .when_some(problem, |d, p| d.child(muted_text(&theme, p)))
             .child(
                 div().flex().flex_row().gap(px(4.0)).child(
@@ -750,13 +770,19 @@ impl GitPanel {
                         .text_size(px(theme.typography.ui_size_xs))
                         .flex()
                         .gap(px(6.0))
-                        .child(div().text_color(theme.colors.success).child(format!("+{a}")))
+                        .child(
+                            div()
+                                .text_color(theme.colors.success)
+                                .child(format!("+{a}")),
+                        )
                         .child(div().text_color(theme.colors.error).child(format!("−{r}"))),
                 )
                 .into_any_element(),
         );
         if d.files.is_empty() {
-            out.push(muted_text(&theme, "Commit sin archivos (vacío o solo fusión)").into_any_element());
+            out.push(
+                muted_text(&theme, "Commit sin archivos (vacío o solo fusión)").into_any_element(),
+            );
         }
         for (f, row) in d.files.iter().zip(rows) {
             let target = DiffTarget::commit(&hash, f);
@@ -852,12 +878,12 @@ impl GitPanel {
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.input_box(&self.branch_filter, false, window, cx)),
-            )
+            .child(div().flex_1().min_w_0().child(self.input_box(
+                &self.branch_filter,
+                false,
+                window,
+                cx,
+            )))
             .child(
                 Pill::compact("git-branch-new", &theme)
                     .icon(Icon::Plus)
@@ -865,7 +891,6 @@ impl GitPanel {
                     .active(self.branch_new_open)
                     .tooltip("Crear una rama desde HEAD")
                     .on_click({
-                        let this = this.clone();
                         move |_, _, cx| {
                             this.update(cx, |p, cx| {
                                 p.branch_new_open = !p.branch_new_open;
@@ -936,7 +961,16 @@ impl GitPanel {
         let rows = VirtualList::new("git-branches", shown.len(), ROW_H, move |range, _, _| {
             range
                 .filter_map(|i| shown.get(i))
-                .map(|b| branch_row(&t, b, sel.as_deref() == Some(b.name.as_str()), budget, now, &model))
+                .map(|b| {
+                    branch_row(
+                        &t,
+                        b,
+                        sel.as_deref() == Some(b.name.as_str()),
+                        budget,
+                        now,
+                        &model,
+                    )
+                })
                 .collect()
         })
         .theme(&theme)
@@ -965,7 +999,11 @@ impl GitPanel {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(div().w_full().child(self.input_box_plain(&self.new_branch, cx)))
+            .child(
+                div()
+                    .w_full()
+                    .child(self.input_box_plain(&self.new_branch, cx)),
+            )
             .when_some(problem, |d, p| d.child(muted_text(&theme, p)))
             .child(
                 ui_kit::Button::tonal(
@@ -993,11 +1031,7 @@ impl GitPanel {
     ) -> AnyElement {
         let theme = self.ctx.theme;
         let busy = self.model.read(cx).gate().is_busy();
-        let (m1, m2, m3) = (
-            self.model.clone(),
-            self.model.clone(),
-            self.model.clone(),
-        );
+        let (m1, m2, m3) = (self.model.clone(), self.model.clone(), self.model.clone());
         let (b1, name2, name3) = (b.clone(), b.name.clone(), b.name.clone());
         let base = current.unwrap_or("HEAD").to_string();
         let same = current == Some(b.name.as_str());
@@ -1045,10 +1079,14 @@ impl GitPanel {
                         }),
                     )
                     .child(
-                        GhostButton::new("git-branch-wt", &theme, "Comparar con el árbol de trabajo")
-                            .on_click(move |_, _, cx| {
-                                m3.update(cx, |m, cx| m.compare(&name3, None, mode, cx))
-                            }),
+                        GhostButton::new(
+                            "git-branch-wt",
+                            &theme,
+                            "Comparar con el árbol de trabajo",
+                        )
+                        .on_click(move |_, _, cx| {
+                            m3.update(cx, |m, cx| m.compare(&name3, None, mode, cx))
+                        }),
                     ),
             )
             .into_any_element()
@@ -1074,7 +1112,10 @@ impl GitPanel {
                     .on_click(move |_, _, cx| model.update(cx, |m, cx| m.close_compare(cx))),
             ),
         );
-        let target_label = c.target.clone().unwrap_or_else(|| "árbol de trabajo".into());
+        let target_label = c
+            .target
+            .clone()
+            .unwrap_or_else(|| "árbol de trabajo".into());
         col = col.child(
             div()
                 .px(px(4.0))
@@ -1266,10 +1307,7 @@ impl GitPanel {
                         "{} de {} → {}",
                         plural(cmp.commits.len(), "commit", "commits"),
                         truncate_end(&cmp.base, 20),
-                        truncate_end(
-                            cmp.target.as_deref().unwrap_or("HEAD"),
-                            20
-                        )
+                        truncate_end(cmp.target.as_deref().unwrap_or("HEAD"), 20)
                     ))
                     .into_any_element(),
             );
@@ -1346,11 +1384,7 @@ impl GitPanel {
     }
 
     /// A text field inside the tone box, same look as the commit box fields.
-    fn input_box_plain(
-        &self,
-        field: &Entity<ui_kit::TextField>,
-        _cx: &App,
-    ) -> gpui::Div {
+    fn input_box_plain(&self, field: &Entity<ui_kit::TextField>, _cx: &App) -> gpui::Div {
         let c = self.ctx.theme.colors;
         div()
             .w_full()
@@ -1572,7 +1606,11 @@ fn branch_row(
         .when(!selected, |d| d.hover(move |s| s.bg(c.surface_2)))
         .on_click(move |_, _, cx| model.update(cx, |m, cx| m.select_branch(&name, cx)))
         .child(icon(
-            if b.remote { Icon::Upload } else { Icon::GitBranch },
+            if b.remote {
+                Icon::Upload
+            } else {
+                Icon::GitBranch
+            },
             16.0,
             if b.current { c.accent } else { c.muted },
         ))
@@ -1659,10 +1697,16 @@ mod tests {
         ]);
         // The merge forks a new lane: a diagonal from the dot to column 1 at the bottom.
         let (segs, _) = graph_segments(&rows[0], 44.0);
-        assert!(segs.iter().any(|(_, p)| p == &vec![(COL_W / 2.0, 22.0), (COL_W * 1.5, 44.0)]));
+        assert!(
+            segs.iter()
+                .any(|(_, p)| p == &vec![(COL_W / 2.0, 22.0), (COL_W * 1.5, 44.0)])
+        );
         // `base` takes lane 0 and the other lane merges into it from above.
         let (segs, _) = graph_segments(&rows[3], 44.0);
-        assert!(segs.iter().any(|(_, p)| p == &vec![(COL_W * 1.5, 0.0), (COL_W / 2.0, 22.0)]));
+        assert!(
+            segs.iter()
+                .any(|(_, p)| p == &vec![(COL_W * 1.5, 0.0), (COL_W / 2.0, 22.0)])
+        );
     }
 
     #[test]
@@ -1670,7 +1714,10 @@ mod tests {
         let rows = layout(&[e("m", &["a", "f"]), e("f", &["base"]), e("a", &["base"])]);
         let (segs, _) = graph_segments(&rows[1], 44.0);
         // Lane 0 (waiting for `a`) passes through the whole row.
-        assert!(segs.iter().any(|(_, p)| p == &vec![(COL_W / 2.0, 0.0), (COL_W / 2.0, 44.0)]));
+        assert!(
+            segs.iter()
+                .any(|(_, p)| p == &vec![(COL_W / 2.0, 0.0), (COL_W / 2.0, 44.0)])
+        );
     }
 
     #[test]

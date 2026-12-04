@@ -701,7 +701,9 @@ impl AppShell {
                 &theme,
                 &h,
                 bar_height(l.bottom_bar) + m.margin + 8.0,
-                move |action, _, cx| a.update(cx, |s, cx| s.run_hint_action(action, cx)),
+                move |action, window, cx| {
+                    a.update(cx, |s, cx| s.run_hint_action(action, window, cx))
+                },
                 move |_, cx| b.update(cx, |s, cx| s.dismiss_hint(cx)),
             )
         });
@@ -864,6 +866,13 @@ impl AppShell {
             )
             .children(self.project_overlays(window, cx))
             .children(whats_new_el)
+            .children(
+                self.sched
+                    .dialog
+                    .as_ref()
+                    .map(|d| self.schedule_overlay(d, cx)),
+            )
+            .children(self.sched.list.then(|| self.schedule_list_overlay(cx)))
             // The palette is the last child: an absolute full-window overlay (nothing while closed).
             .child(self.palette.clone())
             .children(frame_stats.map(ui_doctor::frame_end))

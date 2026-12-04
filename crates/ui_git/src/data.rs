@@ -123,8 +123,14 @@ pub fn load_worktrees_dirty(repo: &Repo) -> Result<Vec<Worktree>, String> {
 /// Which diff the panel shows inline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiffTarget {
-    Working { section: Section, path: PathBuf },
-    Checkpoint { id: String, path: PathBuf },
+    Working {
+        section: Section,
+        path: PathBuf,
+    },
+    Checkpoint {
+        id: String,
+        path: PathBuf,
+    },
     /// One file of a commit (against its first parent).
     Commit {
         hash: String,

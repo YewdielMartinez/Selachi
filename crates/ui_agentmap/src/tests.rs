@@ -898,6 +898,99 @@ fn external_procs_stay_after_exit_redact_secrets_cap_at_200_and_prune_with_paren
 }
 
 #[gpui::test]
+fn cleanup_terminated_and_show_terminated_operate_on_the_session(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    let parent = NodeKey::Thread(ThreadId(1));
+
+    // feed a running external agy, then an empty snapshot: it ends
+    let ext = make_ext(7777, 5_000, "agy -p check");
+    let key = ext.key();
+    m.update(cx, |m, cx| {
+        m.set_external_at(parent.clone(), vec![ext.clone()], 6_000, cx)
+    });
+    settle(cx);
+    m.update(cx, |m, cx| {
+        m.set_external_at(parent.clone(), vec![], 100_000, cx)
+    });
+    settle(cx);
+    cx.read_entity(&m, |m, _| {
+        let idx = m.forest().index_of(&key).unwrap();
+        assert!(m.forest().nodes[idx].status.is_terminated());
+        assert!(!m.session().show_terminated);
+        assert!(!m.session().cleaned.contains(&key));
+    });
+
+    // «Limpiar terminados» marks it (and only it: the running child 3 is untouched)
+    m.update(cx, |m, cx| m.cleanup_terminated(cx));
+    cx.read_entity(&m, |m, _| {
+        assert!(m.session().cleaned.contains(&key));
+        assert!(!m.session().cleaned.contains(&NodeKey::Thread(ThreadId(3))));
+    });
+
+    // «Mostrar terminados» is a session toggle, off by default
+    m.update(cx, |m, cx| m.set_show_terminated(true, cx));
+    cx.read_entity(&m, |m, _| assert!(m.session().show_terminated));
+    m.update(cx, |m, cx| m.set_show_terminated(false, cx));
+    cx.read_entity(&m, |m, _| assert!(!m.session().show_terminated));
+}
+
+#[gpui::test]
+fn one_timer_waits_for_the_next_expiration_and_none_runs_when_nothing_is_due(
+    cx: &mut TestAppContext,
+) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    // hidden map: nothing is scheduled
+    cx.read_entity(&m, |m, _| assert!(!m.cleanup_timer_armed()));
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    // the registry's finished run is long past its grace and the rest is running: nothing is due
+    cx.read_entity(&m, |m, _| assert!(!m.cleanup_timer_armed()));
+
+    // an external agent that ended just now: one timer, due a grace (2 min by default) later
+    let parent = NodeKey::Thread(ThreadId(1));
+    let now = store::now_ms();
+    let ext = make_ext(8888, now - 20_000, "opencode run x");
+    m.update(cx, |m, cx| {
+        m.set_external_at(parent.clone(), vec![ext.clone()], now - 10_000, cx)
+    });
+    settle(cx);
+    m.update(cx, |m, cx| {
+        m.set_external_at(parent.clone(), vec![], now, cx)
+    });
+    settle(cx);
+    cx.read_entity(&m, |m, _| {
+        assert!(m.cleanup_timer_armed());
+        assert_eq!(m.next_cleanup_due(now), Some(now + 120_000));
+    });
+
+    // «nunca», «mostrar terminados» and «limpiar terminados» all leave nothing to wait for
+    m.update(cx, |m, cx| {
+        m.update_prefs(|p| p.cleanup_grace_min = None, cx)
+    });
+    cx.read_entity(&m, |m, _| assert!(!m.cleanup_timer_armed()));
+    m.update(cx, |m, cx| {
+        m.update_prefs(|p| p.cleanup_grace_min = Some(2), cx)
+    });
+    cx.read_entity(&m, |m, _| assert!(m.cleanup_timer_armed()));
+    m.update(cx, |m, cx| m.set_show_terminated(true, cx));
+    cx.read_entity(&m, |m, _| assert!(!m.cleanup_timer_armed()));
+    m.update(cx, |m, cx| m.set_show_terminated(false, cx));
+    cx.read_entity(&m, |m, _| assert!(m.cleanup_timer_armed()));
+    // a map that goes away drops the timer
+    m.update(cx, |m, cx| m.detach(cx));
+    cx.read_entity(&m, |m, _| assert!(!m.cleanup_timer_armed()));
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    cx.read_entity(&m, |m, _| assert!(m.cleanup_timer_armed()));
+    m.update(cx, |m, cx| m.cleanup_terminated(cx));
+    cx.read_entity(&m, |m, _| assert!(!m.cleanup_timer_armed()));
+}
+
+#[gpui::test]
 fn external_node_renders_in_all_views_and_inspector_emits_events(cx: &mut TestAppContext) {
     let rig = rig();
     let m = model(cx, &rig);

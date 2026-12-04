@@ -26,9 +26,7 @@ pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 /// Rejects what git would read as an option or what is not a revision at all.
 pub fn check_rev(rev: &str) -> Result<&str> {
     let r = rev.trim();
-    if r.is_empty()
-        || r.starts_with('-')
-        || r.chars().any(|c| c.is_whitespace() || c.is_control())
+    if r.is_empty() || r.starts_with('-') || r.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(Error::InvalidArgument(format!("{rev:?} is not a revision")));
     }
@@ -135,7 +133,15 @@ pub fn parse_log_entries(text: &str) -> Result<Vec<LogEntry>> {
             continue;
         }
         let mut f = rec.splitn(8, '\u{1f}');
-        let (Some(hash), Some(short), Some(parents), Some(author), Some(email), Some(ts), Some(refs)) = (
+        let (
+            Some(hash),
+            Some(short),
+            Some(parents),
+            Some(author),
+            Some(email),
+            Some(ts),
+            Some(refs),
+        ) = (
             f.next(),
             f.next(),
             f.next(),
@@ -143,7 +149,8 @@ pub fn parse_log_entries(text: &str) -> Result<Vec<LogEntry>> {
             f.next(),
             f.next(),
             f.next(),
-        ) else {
+        )
+        else {
             return Err(Error::Parse(format!("bad log record: {rec:?}")));
         };
         out.push(LogEntry {
@@ -615,9 +622,16 @@ impl Repo {
 
     fn commit_files(&self, entry: &LogEntry) -> Result<Vec<CommitFile>> {
         let trees = Self::commit_tree_args(entry);
-        let mut ns: Vec<String> = ["diff-tree", "-r", "-M", "-z", "--no-commit-id", "--name-status"]
-            .map(String::from)
-            .into();
+        let mut ns: Vec<String> = [
+            "diff-tree",
+            "-r",
+            "-M",
+            "-z",
+            "--no-commit-id",
+            "--name-status",
+        ]
+        .map(String::from)
+        .into();
         ns.extend(trees.iter().cloned());
         let mut files = parse_name_status(&run_git_ok(&self.root, &ns)?.stdout);
         let mut num: Vec<String> = ["diff-tree", "-r", "-M", "-z", "--no-commit-id", "--numstat"]
@@ -726,7 +740,9 @@ impl Repo {
         mode: CompareMode,
     ) -> Result<Comparison> {
         let base = check_rev(base)?.to_string();
-        let target = target.map(|t| check_rev(t).map(str::to_owned)).transpose()?;
+        let target = target
+            .map(|t| check_rev(t).map(str::to_owned))
+            .transpose()?;
         let tip = target.clone().unwrap_or_else(|| "HEAD".to_string());
         let merge_base = run_git(&self.root, &["merge-base", &base, &tip], LOCAL_TIMEOUT)
             .ok()
@@ -736,7 +752,9 @@ impl Repo {
         let range = format!("{base}...{tip}");
         let counts = run_git_ok(&self.root, &["rev-list", "--left-right", "--count", &range])?
             .stdout_string();
-        let mut n = counts.split_whitespace().map(|t| t.parse::<u32>().unwrap_or(0));
+        let mut n = counts
+            .split_whitespace()
+            .map(|t| t.parse::<u32>().unwrap_or(0));
         let (behind, ahead) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
 
         let mut files = self.compare_files(&base, target.as_deref(), mode)?;
@@ -902,7 +920,10 @@ mod tests {
         let r = parse_refs(
             "HEAD -> refs/heads/main, tag: refs/tags/v1.0, refs/remotes/origin/main, refs/remotes/origin/HEAD, refs/selachi/checkpoints/1-a",
         );
-        let names: Vec<_> = r.iter().map(|l| (l.name.as_str(), l.kind, l.current)).collect();
+        let names: Vec<_> = r
+            .iter()
+            .map(|l| (l.name.as_str(), l.kind, l.current))
+            .collect();
         assert_eq!(
             names,
             [
@@ -967,7 +988,7 @@ mod tests {
         assert!(check_rev("--output=x").is_err());
         assert!(check_rev("a b").is_err());
         assert!(check_rev(" ").is_err());
-            }
+    }
 
     #[test]
     fn remote_branch_switch_name() {

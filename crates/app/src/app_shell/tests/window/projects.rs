@@ -87,7 +87,11 @@ pub(super) fn rig_db(
     (shell, vcx)
 }
 
-pub(super) fn add_cwd_tab(shell: &Entity<AppShell>, vcx: &mut VisualTestContext, cwd: &Path) -> TabId {
+pub(super) fn add_cwd_tab(
+    shell: &Entity<AppShell>,
+    vcx: &mut VisualTestContext,
+    cwd: &Path,
+) -> TabId {
     let id = vcx.update(|window, cx| {
         shell.update(cx, |s, cx| {
             let body = cx.new(|cx| Body {

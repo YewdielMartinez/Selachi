@@ -5,10 +5,11 @@
 //! in its state database. [`MapSession`] is what only lasts while the app runs (the search text,
 //! «Ocultar terminados de hace más de X»). Pure data, unit-tested.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{Value, json};
 
+use crate::tree::NodeKey;
 use crate::view::MapMode;
 
 /// Most collapsed ids kept (a long-lived install must not grow this forever).
@@ -171,6 +172,8 @@ pub struct MapPrefs {
     pub placement: Placement,
     /// Collapsed nodes (`n:<node id>`) and groups (`g:<grouping>:<group>`).
     pub collapsed: BTreeSet<String>,
+    /// After how many minutes a finished subagent disappears by itself (`None` = never).
+    pub cleanup_grace_min: Option<u32>,
 }
 
 impl Default for MapPrefs {
@@ -183,6 +186,7 @@ impl Default for MapPrefs {
             all_sessions: false,
             placement: Placement::Dock,
             collapsed: BTreeSet::new(),
+            cleanup_grace_min: Some(2),
         }
     }
 }
@@ -219,6 +223,11 @@ impl MapPrefs {
         }
     }
 
+    /// The cleanup grace in milliseconds, `None` = never.
+    pub fn cleanup_grace_ms(&self) -> Option<i64> {
+        self.cleanup_grace_min.map(|m| i64::from(m) * 60_000)
+    }
+
     pub fn to_json(&self) -> String {
         json!({
             "v": 1,
@@ -232,6 +241,7 @@ impl MapPrefs {
             "filter": self.filter.word(),
             "all_sessions": self.all_sessions,
             "placement": self.placement.word(),
+            "cleanup_grace": self.cleanup_grace_min,
             "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
         })
         .to_string()
@@ -263,6 +273,11 @@ impl MapPrefs {
             Some("tab") => Placement::Tab,
             _ => Placement::Dock,
         };
+        p.cleanup_grace_min = match v.get("cleanup_grace") {
+            Some(Value::Number(n)) => n.as_u64().map(|m| m as u32),
+            Some(Value::Null) => None,
+            _ => Some(2),
+        };
         if let Some(list) = v.get("collapsed").and_then(Value::as_array) {
             p.collapsed = list
                 .iter()
@@ -289,6 +304,20 @@ pub fn hide_older_label(minutes: Option<u32>) -> &'static str {
     }
 }
 
+/// Choices of «Quitar terminados tras…» (minutes; `None` = never auto-clean).
+pub const CLEANUP_GRACE_CHOICES: [Option<u32>; 5] = [Some(1), Some(2), Some(5), Some(10), None];
+
+pub fn cleanup_grace_label(minutes: Option<u32>) -> &'static str {
+    match minutes {
+        None => "Nunca",
+        Some(1) => "1 min",
+        Some(2) => "2 min",
+        Some(5) => "5 min",
+        Some(10) => "10 min",
+        Some(_) => "…",
+    }
+}
+
 /// What only lasts while the app runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MapSession {
@@ -296,6 +325,10 @@ pub struct MapSession {
     pub query: String,
     /// «Ocultar terminados de hace más de X minutos».
     pub hide_older_min: Option<u32>,
+    /// Show finished subagents again (the cleanup hides them by default after the grace).
+    pub show_terminated: bool,
+    /// Nodes the user asked to remove right away with «Limpiar terminados».
+    pub cleaned: HashSet<NodeKey>,
 }
 
 impl MapSession {
@@ -321,8 +354,27 @@ mod tests {
         };
         p.toggle_collapsed("n:t:7");
         p.toggle_collapsed("g:agent:codex");
+        p.cleanup_grace_min = Some(10);
         let back = MapPrefs::from_json(&p.to_json());
         assert_eq!(back, p);
+
+        // `None` = never auto-clean round-trips as an explicit null.
+        p.cleanup_grace_min = None;
+        assert_eq!(MapPrefs::from_json(&p.to_json()).cleanup_grace_min, None);
+    }
+
+    #[test]
+    fn cleanup_grace_choices_and_labels() {
+        assert_eq!(MapPrefs::default().cleanup_grace_min, Some(2));
+        assert_eq!(MapPrefs::default().cleanup_grace_ms(), Some(120_000));
+        let never = MapPrefs {
+            cleanup_grace_min: None,
+            ..MapPrefs::default()
+        };
+        assert_eq!(never.cleanup_grace_ms(), None);
+        assert_eq!(cleanup_grace_label(None), "Nunca");
+        assert_eq!(cleanup_grace_label(Some(2)), "2 min");
+        assert_eq!(cleanup_grace_label(Some(10)), "10 min");
     }
 
     #[test]

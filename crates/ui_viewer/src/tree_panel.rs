@@ -18,12 +18,13 @@ use panel_api::{PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::{Radius, Theme};
 use ui_kit::text_field::act as text_act;
 use ui_kit::{
-    FocusNext, FocusPrev, Icon, InputModality, TextField, TextFieldEvent, UniformListScrollHandle,
-    VirtualList, icon, input_modality,
+    ContextMenu, FocusNext, FocusPrev, Icon, InputModality, MenuItem, TextField, TextFieldEvent,
+    UniformListScrollHandle, VirtualList, icon, input_modality,
 };
 
 use crate::event::ViewerEvent;
 use crate::file_icon::FileGlyph;
+use crate::reveal::{relative_path, reveal_in_explorer};
 use crate::tree_model::{
     FileTree, FilterHit, GitMark, Toggle, dirty_dirs, filter_files, list_dir, normalize_marks,
 };
@@ -613,6 +614,55 @@ impl FileTreePanel {
 
     // ---- painting ----------------------------------------------------------------------------
 
+    /// Right-click / Shift+F10 over a tree row or a filter hit: open it in Explorer and copy its
+    /// path. The absolute path and its project-relative form are fixed when the menu is built.
+    fn context_items(&self, path: PathBuf, is_dir: bool, this: &Entity<Self>) -> Vec<MenuItem> {
+        let reveal = this.clone();
+        let reveal_path = path.clone();
+        let full = path.display().to_string();
+        let rel = self.root().and_then(|root| relative_path(root, &path));
+        let rel_value = rel.clone();
+        vec![
+            MenuItem::action("tree-reveal", "Abrir en el Explorador de archivos")
+                .icon(Icon::FolderOpen)
+                .on_select(move |_, cx| {
+                    let path = reveal_path.clone();
+                    reveal.update(cx, |panel, cx| {
+                        panel.reveal_path_in_explorer(path, is_dir, cx)
+                    });
+                }),
+            MenuItem::separator(),
+            MenuItem::action("tree-copy-path", "Copiar ruta")
+                .icon(Icon::Copy)
+                .on_select(move |_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(full.clone()));
+                }),
+            MenuItem::action("tree-copy-relative", "Copiar ruta relativa")
+                .icon(Icon::Copy)
+                .disabled(rel.is_none())
+                .on_select(move |_, cx| {
+                    if let Some(rel) = rel_value.clone() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(rel));
+                    }
+                }),
+        ]
+    }
+
+    /// Selects a row without activating it (the right press that opens its menu).
+    fn select_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.selected = Some(path);
+        cx.notify();
+    }
+
+    /// "Abrir en el Explorador de archivos": a file is selected in its folder, a folder is opened.
+    fn reveal_path_in_explorer(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
+        if let Err(e) = reveal_in_explorer(&path, is_dir) {
+            cx.emit(ViewerEvent::Hint {
+                message: format!("No se pudo abrir el Explorador de archivos: {e}"),
+            });
+        }
+    }
+
     fn mark_color(theme: &Theme, mark: GitMark) -> gpui::Rgba {
         let c = theme.colors;
         match mark {
@@ -626,7 +676,8 @@ impl FileTreePanel {
     /// `ring`: the keyboard cursor is on this row and the tree has keyboard focus.
     fn tree_row(&self, row: usize, ring: bool, this: &Entity<Self>) -> Option<AnyElement> {
         let tree = self.tree.as_ref()?;
-        let node = tree.node(*tree.rows().get(row)?)?;
+        let idx = *tree.rows().get(row)?;
+        let node = tree.node(idx)?;
         let theme = self.ctx.theme;
         let c = theme.colors;
         let compact = self.ctx.width_class == WidthClass::Compact;
@@ -665,68 +716,82 @@ impl FileTreePanel {
             Some(GitMark::Deleted) => c.muted,
             _ => c.text,
         };
-        let this = this.clone();
-        Some(
-            div()
-                // Keyed by path: expanding a folder above does not hand this row's hover to another.
-                .id(SharedString::from(format!(
-                    "tree-row-{}",
-                    node.path.display()
-                )))
-                .w_full()
-                .h(px(ROW_H))
-                .pl(px(4.0 + f32::from(node.depth) * indent))
-                .pr(px(6.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .rounded(px(Radius::CONTROL))
-                .border_2()
-                .border_color(if ring {
-                    c.accent.into()
-                } else {
-                    transparent_black()
-                })
-                .cursor_pointer()
-                .when(selected, |d| d.bg(c.surface_3))
-                .when(!selected, |d| d.hover(move |s| s.bg(c.surface_2)))
-                .child(lead)
-                .child(glyph)
-                .child(
+        let path = node.path.clone();
+        let is_dir = node.is_dir;
+        let items = self.context_items(path.clone(), is_dir, this);
+        let select_this = this.clone();
+        let select_path = path.clone();
+        let click_this = this.clone();
+        let row_selector = format!("tree-row-{}", path.display());
+        let row_el = div()
+            // Keyed by path: expanding a folder above does not hand this row's hover to another.
+            .id(SharedString::from(row_selector.clone()))
+            .debug_selector(move || row_selector)
+            .w_full()
+            .h(px(ROW_H))
+            .pl(px(4.0 + f32::from(node.depth) * indent))
+            .pr(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .rounded(px(Radius::CONTROL))
+            .border_2()
+            .border_color(if ring {
+                c.accent.into()
+            } else {
+                transparent_black()
+            })
+            .cursor_pointer()
+            .when(selected, |d| d.bg(c.surface_3))
+            .when(!selected, |d| d.hover(move |s| s.bg(c.surface_2)))
+            .child(lead)
+            .child(glyph)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(px(theme.typography.ui_size_md))
+                    .text_color(name_color)
+                    .child(SharedString::from(node.name.clone())),
+            )
+            .when_some(mark, |d, m| {
+                d.child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_size(px(theme.typography.ui_size_md))
-                        .text_color(name_color)
-                        .child(SharedString::from(node.name.clone())),
+                        .flex_none()
+                        .w(px(12.0))
+                        .text_size(px(theme.typography.ui_size_xs))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(Self::mark_color(&theme, m))
+                        .child(m.letter()),
                 )
-                .when_some(mark, |d, m| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .w(px(12.0))
-                            .text_size(px(theme.typography.ui_size_xs))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(Self::mark_color(&theme, m))
-                            .child(m.letter()),
-                    )
-                })
-                .when(dirty_dir && mark.is_none(), |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .size(px(5.0))
-                            .rounded_full()
-                            .bg(Self::mark_color(&theme, GitMark::Modified))
-                            .opacity(0.7),
-                    )
-                })
-                .on_click(move |_, _, cx| this.update(cx, |p, cx| p.click_row(row, cx)))
-                .into_any_element(),
+            })
+            .when(dirty_dir && mark.is_none(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(px(5.0))
+                        .rounded_full()
+                        .bg(Self::mark_color(&theme, GitMark::Modified))
+                        .opacity(0.7),
+                )
+            })
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                select_this.update(cx, |p, cx| p.select_path(select_path.clone(), cx));
+            })
+            .on_click(move |_, _, cx| click_this.update(cx, |p, cx| p.click_row(row, cx)));
+        Some(
+            ContextMenu::new(
+                SharedString::from(format!("tree-ctx-{}", path.display())),
+                &theme,
+            )
+            .fill(true)
+            .items(items)
+            .target(row_el)
+            .into_any_element(),
         )
     }
 
@@ -749,12 +814,14 @@ impl FileTreePanel {
             .unwrap_or_default();
         let selected = self.selected.as_deref() == Some(hit.path.as_path());
         let path = hit.path.clone();
-        let this = this.clone();
-        div()
-            .id(SharedString::from(format!(
-                "hit-row-{}",
-                hit.path.display()
-            )))
+        let items = self.context_items(path.clone(), false, this);
+        let select_this = this.clone();
+        let select_path = path.clone();
+        let click_this = this.clone();
+        let row_selector = format!("hit-row-{}", path.display());
+        let row_el = div()
+            .id(SharedString::from(row_selector.clone()))
+            .debug_selector(move || row_selector)
             .w_full()
             .h(px(ROW_H))
             .px(px(6.0))
@@ -801,11 +868,21 @@ impl FileTreePanel {
                         .child(SharedString::from(dir)),
                 )
             })
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                select_this.update(cx, |p, cx| p.select_path(select_path.clone(), cx));
+            })
             .on_click(move |_, _, cx| {
                 let path = path.clone();
-                this.update(cx, |p, cx| p.activate_file(path, cx));
-            })
-            .into_any_element()
+                click_this.update(cx, |p, cx| p.activate_file(path, cx));
+            });
+        ContextMenu::new(
+            SharedString::from(format!("hit-ctx-{}", hit.path.display())),
+            &theme,
+        )
+        .fill(true)
+        .items(items)
+        .target(row_el)
+        .into_any_element()
     }
 
     fn message(&self, text: &str) -> AnyElement {
@@ -1176,6 +1253,54 @@ mod tests {
             ui_kit::testing::is_focused(vcx, &list),
             "Tab moved focus from the field to the list"
         );
+    }
+
+    #[gpui::test]
+    async fn right_click_opens_the_context_menu_and_copies_paths(cx: &mut TestAppContext) {
+        use ui_kit::motion::testing::{reduced_motion_override, render_frame};
+        use ui_kit::testing::bounds_of;
+        let _r = reduced_motion_override(true);
+        let p = project();
+        let root = p.path().to_path_buf();
+        let (panel, vcx, _events) = window_panel(cx, &root);
+        let path = root.join("README.md");
+        let ctx = format!("tree-ctx-{}", path.display());
+        let right_click = |vcx: &mut gpui::VisualTestContext| {
+            let row = bounds_of(vcx, &format!("tree-row-{}", path.display()))
+                .expect("the README row is on screen");
+            vcx.simulate_mouse_down(row.center(), MouseButton::Right, gpui::Modifiers::none());
+            vcx.simulate_mouse_up(row.center(), MouseButton::Right, gpui::Modifiers::none());
+            vcx.run_until_parked();
+            render_frame(vcx);
+        };
+
+        right_click(vcx);
+        let item = |vcx: &mut gpui::VisualTestContext, id: &str| {
+            bounds_of(vcx, &format!("{ctx}-menu-{id}"))
+        };
+        assert!(
+            item(vcx, "tree-reveal").is_some(),
+            "Abrir en el Explorador de archivos is in the menu"
+        );
+        assert!(item(vcx, "tree-copy-path").is_some(), "Copiar ruta");
+        assert!(
+            item(vcx, "tree-copy-relative").is_some(),
+            "Copiar ruta relativa"
+        );
+        assert_eq!(
+            selected(&panel, vcx),
+            Some(path.clone()),
+            "right press selects"
+        );
+
+        ui_kit::testing::click_id(vcx, &format!("{ctx}-menu-tree-copy-path"));
+        let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(copied.as_deref(), Some(path.display().to_string().as_str()));
+
+        right_click(vcx);
+        ui_kit::testing::click_id(vcx, &format!("{ctx}-menu-tree-copy-relative"));
+        let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(copied.as_deref(), Some("README.md"));
     }
 
     #[gpui::test]

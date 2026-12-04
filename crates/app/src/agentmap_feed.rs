@@ -479,6 +479,50 @@ mod tests {
     }
 
     #[test]
+    fn opencode_is_an_external_agent_in_every_shape_it_runs_in_and_counts_once() {
+        // terminal tab: pwsh -> node (opencode-ai launcher) -> opencode.exe is the user's own session
+        // (one agent, so nothing nested below another agent); a `claude` there that ran
+        // `opencode run` through bash does have an external opencode.
+        let procs = vec![
+            p(10, 4, "pwsh.exe", "pwsh", 1),
+            p(
+                11,
+                10,
+                "node.exe",
+                r"node C:\u\npm\node_modules\opencode-ai\bin\opencode",
+                2,
+            ),
+            p(12, 11, "opencode.exe", "opencode", 3),
+            p(20, 4, "pwsh.exe", "pwsh", 1),
+            p(21, 20, "claude.exe", "claude", 2),
+            p(22, 21, "bash.exe", "bash", 3),
+            p(23, 22, "opencode.exe", r#"opencode run "resume" -m anthropic/x"#, 4),
+        ];
+        let rows = externals_by_parent(
+            &[report(7, &procs[0]), report(8, &procs[3])],
+            &procs,
+            &HashMap::new(),
+            &[],
+        );
+        let of = |tab: &str| {
+            rows.iter()
+                .find(|(k, _)| *k == NodeKey::Tab(tab.into()))
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        assert!(
+            of("7").is_empty(),
+            "the launcher and its native binary are the user's session, not a subagent"
+        );
+        let nested = of("8");
+        assert_eq!(nested.iter().map(|e| e.pid).collect::<Vec<_>>(), [23]);
+        assert_eq!(nested[0].agent, "opencode");
+        assert_eq!(nested[0].model.as_deref(), Some("anthropic/x"));
+        // its usage is looked up like claude's and codex's
+        assert!(usage_agent("opencode").is_some());
+    }
+
+    #[test]
     fn owners_without_a_root_are_skipped_and_other_owners_roots_are_not_walked() {
         let procs = vec![
             p(10, 4, "pwsh.exe", "pwsh", 1),

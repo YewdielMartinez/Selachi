@@ -133,6 +133,8 @@ pub struct AgentMapModel {
     /// The orchestrator the host asked for (always present in the forest).
     wanted: Option<NodeKey>,
     tab_titles: HashMap<String, String>,
+    /// The project folder of each terminal tab (`tab id -> folder`): how a terminal parent is grouped.
+    tab_projects: HashMap<String, PathBuf>,
     /// External (non-harness) agent processes fed by the host from `proc_svc` snapshots.
     external: HashMap<NodeKey, Vec<ExternalProc>>,
     /// Tokens and estimated cost of external nodes, matched by the host from the ingested usage logs.
@@ -177,6 +179,8 @@ pub struct AgentMapModel {
     pass_again: bool,
     pass_debounce: Option<Task<()>>,
     sig_task: Option<Task<()>>,
+    /// The single cleanup timer: wakes at the next expiration, never polls.
+    cleanup_task: Option<Task<()>>,
     /// Fingerprint of the registry files the last forest was built from.
     reg_sig: Option<u64>,
     passes: usize,
@@ -321,6 +325,7 @@ impl AgentMapModel {
             forest: Arc::new(Forest::default()),
             wanted: None,
             tab_titles: HashMap::new(),
+            tab_projects: HashMap::new(),
             external: HashMap::new(),
             ext_usage: HashMap::new(),
             seen_threads: HashSet::new(),
@@ -351,6 +356,7 @@ impl AgentMapModel {
             pass_again: false,
             pass_debounce: None,
             sig_task: None,
+            cleanup_task: None,
             reg_sig: None,
             passes: 0,
         }
@@ -514,6 +520,7 @@ impl AgentMapModel {
         if next != self.prefs {
             self.prefs = next;
             cx.emit(PrefsChanged(self.prefs.to_json()));
+            self.schedule_cleanup(cx);
             cx.notify();
         }
     }
@@ -524,6 +531,7 @@ impl AgentMapModel {
         f(&mut next);
         if next != self.session {
             self.session = next;
+            self.schedule_cleanup(cx);
             cx.notify();
         }
     }
@@ -561,6 +569,7 @@ impl AgentMapModel {
             if self.sync_activity(cx) {
                 self.run_pass(cx);
             }
+            self.schedule_cleanup(cx);
             cx.notify();
         }
     }
@@ -610,6 +619,15 @@ impl AgentMapModel {
         }
     }
 
+    /// The project folder of the terminal tabs (`tab id -> folder`), so the map groups a terminal
+    /// session with the project it works in.
+    pub fn set_tab_projects(&mut self, projects: HashMap<String, PathBuf>, cx: &mut Context<Self>) {
+        if self.tab_projects != projects {
+            self.tab_projects = projects;
+            self.refresh(cx);
+        }
+    }
+
     /// Feeds the live external (non-harness) agent processes descending from `parent` (obtained by
     /// the host from `proc_svc` snapshots). The map never polls on its own.
     ///
@@ -650,6 +668,91 @@ impl AgentMapModel {
         if self.external.remove(parent).is_some() {
             self.refresh(cx);
         }
+    }
+
+    /// «Mostrar terminados»: when off (default) finished subagents disappear after the grace; when
+    /// on they are shown again. Session-only, not remembered between runs.
+    pub fn set_show_terminated(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.session.show_terminated != show {
+            self.session.show_terminated = show;
+            self.schedule_cleanup(cx);
+            cx.notify();
+        }
+    }
+
+    /// «Limpiar terminados»: hide every finished subagent right away (the selected one and the ones
+    /// with unapplied changes stay). The registry and the events are untouched.
+    pub fn cleanup_terminated(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected.clone();
+        let keys: Vec<NodeKey> = self
+            .forest
+            .nodes
+            .iter()
+            .filter(|n| !n.is_root())
+            .filter(|n| n.status.is_terminated())
+            .filter(|n| selected.as_ref() != Some(&n.key))
+            .filter(|n| !n.has_pending_changes())
+            .map(|n| n.key.clone())
+            .collect();
+        let mut changed = false;
+        for k in keys {
+            changed |= self.session.cleaned.insert(k);
+        }
+        if changed {
+            self.schedule_cleanup(cx);
+            cx.notify();
+        }
+    }
+
+    /// The next time a finished subagent should hide itself, `None` when nothing is due (no grace,
+    /// «mostrar terminados» on, or nothing finished that is not already cleaned / protected).
+    pub fn next_cleanup_due(&self, now: i64) -> Option<i64> {
+        let grace = self.prefs.cleanup_grace_ms()?;
+        if self.session.show_terminated {
+            return None;
+        }
+        let selected = self.selected.as_ref();
+        self.forest
+            .nodes
+            .iter()
+            .filter(|n| !n.is_root() && n.status.is_terminated())
+            .filter(|n| selected != Some(&n.key))
+            .filter(|n| !n.has_pending_changes())
+            .filter(|n| !self.session.cleaned.contains(&n.key))
+            .filter_map(|n| n.finished_ms.or(n.started_ms).map(|f| f + grace))
+            .filter(|due| *due > now)
+            .min()
+    }
+
+    /// Whether the single cleanup timer is armed right now (tests use it to prove nothing is
+    /// scheduled when there is nothing to clean).
+    pub fn cleanup_timer_armed(&self) -> bool {
+        self.cleanup_task.is_some()
+    }
+
+    /// (Re)arms the single cleanup timer to the next expiration. No timer while the map is hidden.
+    fn schedule_cleanup(&mut self, cx: &mut Context<Self>) {
+        self.cleanup_task = None;
+        if self.viewers == 0 {
+            return;
+        }
+        let now = store::now_ms();
+        let Some(due) = self.next_cleanup_due(now) else {
+            return;
+        };
+        let delay = (due - now).max(0);
+        self.cleanup_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(delay as u64))
+                .await;
+            this.update(cx, |m, cx| m.on_cleanup_tick(cx)).ok();
+        }));
+    }
+
+    fn on_cleanup_tick(&mut self, cx: &mut Context<Self>) {
+        self.cleanup_task = None;
+        cx.notify();
+        self.schedule_cleanup(cx);
     }
 
     /// Feeds the live **child processes** of an external agent (what `agy` started: `cargo`, `git`...),
@@ -808,6 +911,7 @@ impl AgentMapModel {
         self.pass_task = None;
         self.pass_debounce = None;
         self.sig_task = None;
+        self.cleanup_task = None;
         self.pass_loading = false;
         self.pass_again = false;
         self.tails.clear();
@@ -892,6 +996,7 @@ impl AgentMapModel {
         let dir = self.runs_dir.clone();
         let wanted = self.wanted.clone();
         let titles = self.tab_titles.clone();
+        let tab_projects = self.tab_projects.clone();
         let external = self.external.clone();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let (forest, live_threads, sig) = cx
@@ -911,6 +1016,7 @@ impl AgentMapModel {
                     });
                     // team runs (ola 11): a group node over the role runs
                     forest.apply_teams(&crate::teams::read_teams(&dir), &titles);
+                    forest.apply_tab_projects(&tab_projects);
                     (forest, live_threads, sig)
                 })
                 .await;
@@ -992,6 +1098,7 @@ impl AgentMapModel {
         }
         self.sync_activity(cx);
         self.run_pass(cx);
+        self.schedule_cleanup(cx);
         cx.emit(MapChanged);
         cx.notify();
         if std::mem::take(&mut self.again) {

@@ -10,14 +10,23 @@ use crate::exec::{LOCAL_TIMEOUT, NETWORK_TIMEOUT};
 pub enum GitAction {
     Status,
     AddAll,
-    Commit { message: String },
+    Commit {
+        message: String,
+    },
     Push,
     Pull,
     Fetch,
-    Switch { branch: String },
+    Switch {
+        branch: String,
+    },
     /// `git switch -c <name> [start]`: a new branch, from `start` (a commit or branch) or HEAD.
-    CreateBranch { name: String, start: Option<String> },
-    Checkout { target: String },
+    CreateBranch {
+        name: String,
+        start: Option<String>,
+    },
+    Checkout {
+        target: String,
+    },
     Log,
     Diff,
 }

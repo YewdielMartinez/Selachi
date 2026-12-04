@@ -785,6 +785,12 @@ impl TerminalView {
         self.send(bytes, cx);
     }
 
+    /// Bytes typed before the shell started (tests).
+    #[cfg(test)]
+    pub(crate) fn queued_input(&self) -> &[u8] {
+        &self.queued
+    }
+
     /// Files dropped from Explorer: their paths, quoted for this shell and space-separated, typed
     /// at the prompt **without Enter**.
     pub fn insert_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {

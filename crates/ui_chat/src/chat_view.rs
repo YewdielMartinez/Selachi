@@ -141,6 +141,8 @@ pub struct ChatView {
     pending_model: Option<Option<String>>,
     pending_effort: Option<Option<String>>,
     notice: Option<String>,
+    /// Pending schedules for this thread (the "1 programado · 14:30" chip), soonest first.
+    scheduled: Vec<store::Schedule>,
     project_menu_open: bool,
     /// Selection group of each selectable block, by `(row, block)` (see `copy_ui`).
     pub(crate) selections: HashMap<(RowKey, u8), ui_kit::SelectionGroup>,
@@ -189,6 +191,10 @@ impl ChatView {
                 this.cstate_dirty = true;
                 cx.notify();
             }),
+            cx.subscribe(&hub, |this, _h, _: &crate::hub::SchedulesChanged, cx| {
+                this.cstate_dirty = true;
+                cx.notify();
+            }),
         ];
         Self {
             hub,
@@ -216,6 +222,7 @@ impl ChatView {
             pending_model: None,
             pending_effort: None,
             notice: None,
+            scheduled: Vec::new(),
             project_menu_open: false,
             selections: HashMap::new(),
             frame_rows: HashSet::new(),
@@ -521,7 +528,9 @@ impl ChatView {
     /// to show before the agent process exists.
     fn refresh_discovered(&mut self, cx: &mut Context<Self>) {
         let key = match (&self.mode, &self.record) {
-            (ViewMode::Draft { spec, .. }, _) => spec.project.clone().map(|p| (spec.agent.clone(), p)),
+            (ViewMode::Draft { spec, .. }, _) => {
+                spec.project.clone().map(|p| (spec.agent.clone(), p))
+            }
             (_, Some(r)) => Some((r.agent.clone(), r.cwd().to_path_buf())),
             _ => None,
         };
@@ -532,7 +541,8 @@ impl ChatView {
         self.disc_key = Some(key.clone());
         self.discovered.clear();
         let (kind, cwd) = key;
-        let task = cx.background_spawn(async move { agents_driver::commands::discover(&kind, &cwd) });
+        let task =
+            cx.background_spawn(async move { agents_driver::commands::discover(&kind, &cwd) });
         cx.spawn(async move |this, cx| {
             let found = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -600,6 +610,16 @@ impl ChatView {
             }
         }
         self.refresh_discovered(cx);
+        // Read-only: the app owns the list. Hosts without the global (demos, tests) show no chip.
+        let scheduled = match (self.record.as_ref(), cx.try_global::<crate::hub::ScheduleGlobal>())
+        {
+            (Some(r), Some(global)) => crate::hub::pending_for_thread(&global.0, r.id),
+            _ => Vec::new(),
+        };
+        if scheduled != self.scheduled {
+            self.scheduled = scheduled;
+            cx.notify();
+        }
         if std::mem::take(&mut self.cstate_dirty) {
             let state = self.composer_state(cx);
             self.composer.update(cx, |c, cx| {
@@ -628,10 +648,11 @@ impl ChatView {
                 branch: None,
                 path: None,
                 plan: None,
-                placeholder: "¿Qué quieres construir?  (@ para mencionar archivos, / para comandos)"
-                    .into(),
+                placeholder:
+                    "¿Qué quieres construir?  (@ para mencionar archivos, / para comandos)".into(),
                 commands: palette(&spec.agent, &chat_core::AgentInfo::default()),
                 info: chat_core::AgentInfo::default(),
+                can_schedule: false,
             },
             (_, Some(r)) => ComposerState {
                 working: self.meta.status.is_busy(),
@@ -655,6 +676,7 @@ impl ChatView {
                 placeholder: "Escribe un mensaje…  (@ archivos, / comandos)".into(),
                 commands: palette(&r.agent, &self.meta.info),
                 info: self.meta.info.clone(),
+                can_schedule: true,
             },
             _ => ComposerState {
                 agents,
@@ -816,6 +838,13 @@ impl ChatView {
     fn on_composer(&mut self, ev: ComposerEvent, cx: &mut Context<Self>) {
         match ev {
             ComposerEvent::Send { text, attachments } => self.send(text, attachments, cx),
+            ComposerEvent::Schedule { text, at_ms } => {
+                if let Some(thread) = self.thread_id() {
+                    self.hub.update(cx, |h, cx| {
+                        h.emit_event(crate::hub::ChatEvent::Schedule { thread, text, at_ms }, cx);
+                    });
+                }
+            }
             ComposerEvent::Stop => self.stop(cx),
             ComposerEvent::Control(req) => {
                 if let Some(Err(e)) = self.runtime.as_ref().map(|rt| rt.control(req)) {
@@ -1164,6 +1193,64 @@ impl ChatView {
         )
     }
 
+    /// The "1 programado · 14:30" chip over the composer, when this thread has pending messages.
+    fn scheduled_chip(&self) -> Option<AnyElement> {
+        if self.scheduled.is_empty() {
+            return None;
+        }
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let count = self.scheduled.len();
+        let label = if count == 1 {
+            "1 programado".to_string()
+        } else {
+            format!("{count} programados")
+        };
+        let when = store::format_when(self.scheduled[0].at_ms, store::now_ms());
+        let text = if when.is_empty() {
+            label
+        } else {
+            format!("{label} · {when}")
+        };
+        let hub = self.hub.clone();
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .id("chat-scheduled")
+                        .debug_selector(|| "chat-scheduled".to_string())
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .mb(px(6.0))
+                        .rounded(px(Radius::PILL))
+                        .bg(c.surface_2)
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(c.muted)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(c.surface_3))
+                        .tooltip(ui_kit::Tooltip::text(&t, "Ver los mensajes programados"))
+                        .on_click(move |_, _, cx| {
+                            hub.update(cx, |h, cx| {
+                                h.emit_event(crate::hub::ChatEvent::OpenSchedules, cx)
+                            })
+                        })
+                        .child(icon(Icon::History, 14.0, c.muted))
+                        .child(SharedString::from(text)),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_thread(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let ty = self.theme.typography;
         self.sync(cx);
@@ -1197,6 +1284,7 @@ impl ChatView {
                     .children(deleg)
                     .children(self.notice_line(cx))
                     .children(self.toast_line())
+                    .children(self.scheduled_chip())
                     .child(self.composer.clone()),
             ),
         );

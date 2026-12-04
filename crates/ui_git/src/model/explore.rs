@@ -698,7 +698,10 @@ impl GitModel {
             let (b, t) = (base.clone(), target.clone());
             let result = cx
                 .background_executor()
-                .spawn(async move { repo.compare(&b, t.as_deref(), mode).map_err(|e| e.to_string()) })
+                .spawn(async move {
+                    repo.compare(&b, t.as_deref(), mode)
+                        .map_err(|e| e.to_string())
+                })
                 .await;
             let _ = this.update(cx, |m, cx| {
                 if epoch != m.epoch || seq != m.explore.compare_seq {

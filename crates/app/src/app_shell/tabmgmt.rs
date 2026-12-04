@@ -181,7 +181,10 @@ impl AppShell {
     ) {
         let ids = self.close_scope_ids(anchor, scope, cx);
         if ids.is_empty() {
-            self.show_hint(Hint::text("No hay pestañas que cerrar (las fijadas se quedan)"), cx);
+            self.show_hint(
+                Hint::text("No hay pestañas que cerrar (las fijadas se quedan)"),
+                cx,
+            );
             return;
         }
         let title = match scope {
@@ -304,7 +307,10 @@ impl AppShell {
     /// ([`Self::end_mru_walk`]) or something else selects a tab.
     pub(super) fn mru_step(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) {
         let live = self.tab_ids();
-        let Some(id) = self.tabstate.cycle(dir, self.active_id(), &live, Instant::now()) else {
+        let Some(id) = self
+            .tabstate
+            .cycle(dir, self.active_id(), &live, Instant::now())
+        else {
             return;
         };
         self.select_tab_in_walk(id, window, cx);
@@ -340,7 +346,8 @@ impl AppShell {
     /// A click on a file that is (or becomes) a preview: a second one within the double-click time
     /// keeps it.
     pub(super) fn preview_clicked(&mut self, id: TabId) -> bool {
-        self.tabstate.preview_click(id, Instant::now(), DOUBLE_CLICK)
+        self.tabstate
+            .preview_click(id, Instant::now(), DOUBLE_CLICK)
     }
 
     /// `[tabs] max_file_tabs`: closes the least recently used unpinned file tabs of `keep`'s
@@ -444,7 +451,9 @@ impl AppShell {
                             .icon(ui_kit::Icon::FolderPlus)
                             .on_click(move |e, window, cx| {
                                 let at = e.position();
-                                add.update(cx, |s, cx| s.open_add_project_menu(Some(at), window, cx));
+                                add.update(cx, |s, cx| {
+                                    s.open_add_project_menu(Some(at), window, cx)
+                                });
                             }),
                     )
                     .child(
@@ -646,7 +655,9 @@ impl AppShell {
             "tabs-list" => {
                 self.show_all_tabs(window, cx);
                 if let Ok(q) = std::env::var("SELACHI_DEMO_QUERY") {
-                    self.chrome.titlebar.update(cx, |t, cx| t.set_demo_query(&q, cx));
+                    self.chrome
+                        .titlebar
+                        .update(cx, |t, cx| t.set_demo_query(&q, cx));
                 }
             }
             "tabs-menu" => {

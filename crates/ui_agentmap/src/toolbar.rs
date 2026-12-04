@@ -12,7 +12,10 @@ use ui_kit::{Button, Icon, IconButton, SegmentedControl, icon};
 use crate::events::AgentMapEvent;
 use crate::fmt;
 use crate::organize::{filter_counts, scope_totals};
-use crate::prefs::{GroupBy, HIDE_OLDER_CHOICES, SortBy, StatusFilter, hide_older_label};
+use crate::prefs::{
+    CLEANUP_GRACE_CHOICES, GroupBy, HIDE_OLDER_CHOICES, SortBy, StatusFilter, cleanup_grace_label,
+    hide_older_label,
+};
 use crate::view::{AgentMapView, MAP_ICON, MapMode, Shown};
 
 /// A small pill that toggles (status filters, «Todas las sesiones», fold all).
@@ -244,6 +247,36 @@ impl AgentMapView {
                 },
             ));
         }
+        // «Limpiar terminados» (a one-shot action, not a filter) and «Mostrar terminados».
+        {
+            let this = this.clone();
+            chips = chips.child(pill_toggle(
+                "agentmap-cleanup",
+                &t,
+                "Limpiar terminados",
+                false,
+                move |_, cx| {
+                    this.update(cx, |v, cx| {
+                        v.model.update(cx, |m, cx| m.cleanup_terminated(cx));
+                    })
+                },
+            ));
+        }
+        {
+            let this = this.clone();
+            chips = chips.child(pill_toggle(
+                "agentmap-show-terminated",
+                &t,
+                "Mostrar terminados",
+                shown.session.show_terminated,
+                move |_, cx| {
+                    this.update(cx, |v, cx| {
+                        let show = !v.model.read(cx).session().show_terminated;
+                        v.model.update(cx, |m, cx| m.set_show_terminated(show, cx));
+                    })
+                },
+            ));
+        }
 
         // The view switch and the totals. Wide: side by side, the totals take what is left of the
         // row (basis 0, so they never size themselves from their own text). Narrow: the totals sit
@@ -305,12 +338,7 @@ impl AgentMapView {
     }
 
     /// Grouping, order, hide old, all sessions and fold all.
-    fn options_panel(
-        &mut self,
-        shown: &Shown,
-        _narrow: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn options_panel(&mut self, shown: &Shown, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let c = t.colors;
         let prefs = &shown.prefs;
@@ -319,6 +347,9 @@ impl AgentMapView {
             SegmentedControl::new(id, &t, labels.into_iter().map(SharedString::from))
                 .selected(sel)
                 .track(c.surface_3)
+                // The 16 px sides of the normal segments need more width than the dock has at
+                // 240 px: the smallest option was squeezed below its own ellipsis.
+                .compact(narrow)
         };
         let group = {
             let this = this.clone();
@@ -377,6 +408,28 @@ impl AgentMapView {
                 });
             })
         };
+        let cleanup = {
+            let this = this.clone();
+            seg(
+                "agentmap-cleanup-grace",
+                CLEANUP_GRACE_CHOICES
+                    .iter()
+                    .map(|m| cleanup_grace_label(*m))
+                    .collect(),
+                CLEANUP_GRACE_CHOICES
+                    .iter()
+                    .position(|m| *m == prefs.cleanup_grace_min)
+                    .unwrap_or(0),
+            )
+            .on_change(move |ix, _, cx| {
+                let m = CLEANUP_GRACE_CHOICES.get(ix).copied().flatten();
+                this.update(cx, |v, cx| {
+                    v.model.update(cx, |md, cx| {
+                        md.update_prefs(|p| p.cleanup_grace_min = m, cx)
+                    })
+                });
+            })
+        };
         let line = |label: &'static str, body: AnyElement| {
             div()
                 .flex()
@@ -428,11 +481,12 @@ impl AgentMapView {
             })
             .child(line("Ordenar por", sort.into_any_element()))
             .child(line("Ocultar terminados", hide.into_any_element()))
+            .child(line("Quitar terminados tras", cleanup.into_any_element()))
             .child(
                 div()
                     .text_size(px(t.typography.ui_size_xs))
                     .text_color(c.muted)
-                    .child("«Ocultar terminados» quita los que acabaron hace más de ese tiempo; vale solo hasta cerrar Selachi."),
+                    .child("«Quitar terminados tras» esconde a los subagentes que acabaron hace ese tiempo (los seleccionados o con cambios sin aplicar se quedan); usa «Limpiar terminados» para quitarlos ya."),
             )
             .child(actions)
             .into_any_element()

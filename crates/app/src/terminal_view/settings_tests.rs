@@ -613,7 +613,7 @@ fn dragging_past_the_top_scrolls_the_history_and_grows_the_selection(cx: &mut Te
     assert!(offset >= 4, "scrolled into the history: {offset}");
     let text = selected(vcx, &view).expect("a selection");
     assert!(
-        text.contains("wline299") && text.lines().count() > 3,
+        text.contains("rowline298") && text.lines().count() > 3,
         "the selection grew while scrolling:\n{text}"
     );
     // pointer back inside the grid, or the button up: the timer stops

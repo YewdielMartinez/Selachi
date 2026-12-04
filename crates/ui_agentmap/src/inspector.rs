@@ -899,8 +899,23 @@ impl AgentMapView {
                 rows.extend(summary);
                 rows.extend(changes);
                 rows.push(approvals);
-                rows.push(actions.into_any_element());
-                self.scroll_tab("agentmap-inspector-summary", rows)
+                // The actions stay pinned under the scrolling facts: a long summary must not push
+                // the last of them (`Duplicar como perfil`) past the bottom of the panel.
+                let scroll = self.scroll_tab("agentmap-inspector-summary", rows);
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(scroll)
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(self.inspector_pad()))
+                            .pb(px(self.inspector_pad()))
+                            .child(actions),
+                    )
+                    .into_any_element()
             }
             InspectorTab::Prompt => self.scroll_tab("agentmap-inspector-prompt", vec![prompt]),
             InspectorTab::Activity => self.activity_panel(&key, &node, cx),

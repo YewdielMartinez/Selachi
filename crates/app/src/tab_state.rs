@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::SharedString;
 use panel_api::{TabId, TabInfo};
 use store::GroupBy;
 
@@ -111,10 +110,6 @@ impl TabsState {
         }
     }
 
-    pub fn cycling(&self) -> bool {
-        self.cycle.is_some()
-    }
-
     /// Ctrl+Tab (`dir = 1`) / Ctrl+Shift+Tab (`-1`): the next tab in most-recently-used order.
     /// The first step goes to the tab used before this one; further steps (the chord is still
     /// held) go back through the history. `live` are the open tabs (their list order), `current`
@@ -177,10 +172,10 @@ impl TabsState {
     /// The chord was released (or something else was selected): the tab the walk ended on becomes
     /// the most recent one.
     pub fn end_cycle(&mut self) {
-        if let Some(c) = self.cycle.take() {
-            if let Some(id) = c.order.get(c.pos).copied() {
-                self.touch(id);
-            }
+        if let Some(c) = self.cycle.take()
+            && let Some(id) = c.order.get(c.pos).copied()
+        {
+            self.touch(id);
         }
     }
 
@@ -356,11 +351,6 @@ fn haystack(i: &TabInfo) -> String {
     s
 }
 
-/// "3" next to a project's name; the active tab's folded group says so too.
-pub fn count_label(n: usize) -> SharedString {
-    n.to_string().into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,7 +390,6 @@ mod tests {
         // a step back with shift
         assert_eq!(s.cycle(-1, Some(id(2)), &live, t0), Some(id(3)));
         s.end_cycle();
-        assert!(!s.cycling());
         // 3 is now the most recent and 4 the one before it: Ctrl+Tab toggles between them
         assert_eq!(s.cycle(1, Some(id(3)), &live, t0), Some(id(4)));
         s.end_cycle();
@@ -502,11 +491,7 @@ mod tests {
 
     #[test]
     fn the_strip_groups_by_project_with_pinned_first_and_only_when_there_are_several() {
-        let infos = [
-            info(1, "a1", "a"),
-            info(2, "b1", "b"),
-            info(3, "a2", "a"),
-        ];
+        let infos = [info(1, "a1", "a"), info(2, "b1", "b"), info(3, "a2", "a")];
         let mut s = TabsState::default();
         s.set_pinned(id(3), true);
         let g = strip_groups(&infos, |t| s.is_pinned(t));

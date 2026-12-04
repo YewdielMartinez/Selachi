@@ -57,8 +57,6 @@
 mod chat_view;
 mod composer;
 pub mod copy;
-mod slash;
-pub mod tint;
 mod copy_ui;
 mod hub;
 mod lineage;
@@ -68,9 +66,11 @@ mod options;
 mod panel;
 mod row_view;
 pub mod rows;
+mod slash;
 mod tab;
 mod thread_list;
 mod thumb;
+pub mod tint;
 mod util;
 mod widgets;
 
@@ -83,7 +83,10 @@ pub use chat_view::{ChatView, ChatViewEvent, DraftSpec, READING_WIDTH_XL, ViewMo
 pub use composer::{
     ButtonMode, Composer, ComposerEvent, ComposerState, Popup, Preview, button_mode, is_image_path,
 };
-pub use hub::{ChatEvent, ChatHub, FilesReady, ModelsReady, OpenFile};
+pub use hub::{
+    ChatEvent, ChatHub, FilesReady, ModelsReady, OpenFile, ScheduleGlobal, SchedulesChanged,
+    pending_for_thread,
+};
 pub use lineage::{
     COLLAPSE_AFTER, DelegationRun, ExternalNote, MAX_NEST_DEPTH, RunState, children_of,
     delegation_cost, delegation_line, external_note_line, files_label, nest, run_state_label,

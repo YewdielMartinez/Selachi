@@ -90,12 +90,7 @@ pub(super) fn add_items() -> Vec<MenuItem> {
 }
 
 /// The menu of a project. `full` adds «Quitar de la lista»; a vanished folder only offers that.
-pub(super) fn space_items(
-    root: &Path,
-    full: bool,
-    missing: bool,
-    has_tabs: bool,
-) -> Vec<MenuItem> {
+pub(super) fn space_items(root: &Path, full: bool, missing: bool, has_tabs: bool) -> Vec<MenuItem> {
     let mut items = Vec::new();
     if !missing {
         items.push(MenuItem {

@@ -64,13 +64,13 @@ pub use model::{
     PrefsChanged, ProfileSeed, PromptInfo, PromptSource, WATCH_DEBOUNCE,
 };
 pub use organize::{
-    Dir, GroupHeader, LaneRow, ListRow, Query, Scope, filter_counts, group_collapse_id, keep_flags,
-    list_rows, nav_target, node_collapse_id, node_matches, scope_nodes, scope_totals,
-    timeline_lanes,
+    Dir, GroupHeader, LaneRow, ListRow, Query, Scope, cleanup_mask, combine_masks, filter_counts,
+    group_collapse_id, keep_flags, list_rows, nav_target, node_collapse_id, node_matches,
+    project_groups, project_sections, scope_nodes, scope_totals, timeline_lanes,
 };
 pub use prefs::{
-    GroupBy, HIDE_OLDER_CHOICES, MAX_COLLAPSED, MapPrefs, MapSession, Placement as MapPlacement,
-    SortBy, StatusFilter, hide_older_label,
+    CLEANUP_GRACE_CHOICES, GroupBy, HIDE_OLDER_CHOICES, MAX_COLLAPSED, MapPrefs, MapSession,
+    Placement as MapPlacement, SortBy, StatusFilter, cleanup_grace_label, hide_older_label,
 };
 pub use registry::{ApprovalEntry, DiffStatInfo, ResultInfo, RunInfo, RunStatus, read_runs};
 pub use source::{ChatStoreSource, SessionSource};
@@ -84,8 +84,8 @@ pub use title::{
 pub use tree::{
     Bar, ExternalProc, Forest, ForestInput, GraphLayout, MAX_EXTERNAL_PER_SESSION, MapNode,
     NodeKey, NodeKind, NodeStatus, Placed, Row, Timeline, Totals, agent_display, agent_id,
-    build_forest, derive_status, graph_layout, graph_layout_of, timeline, timeline_of,
-    visible_rows,
+    build_forest, derive_status, graph_layout, graph_layout_of, graph_layout_sections,
+    resolve_project, timeline, timeline_of, visible_rows,
 };
 pub use view::{
     AgentMapPanelProvider, AgentMapView, INSPECTOR_WIDTH, MAP_ICON, MapMode, PANEL_ID, SPLIT_FROM,

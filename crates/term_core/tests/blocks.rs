@@ -349,7 +349,11 @@ fn check_theme_colors_in(program: &str) {
     // Stock colours become the theme's, in 24 bit.
     let (s, _rx) = integrated_in(program, &[("SELACHI_PSRL_COLORS", THEME_COLORS)], "");
     assert_eq!(psrl_color(&s, "Command"), "E[38;2;17;34;51m", "{program}");
-    assert_eq!(psrl_color(&s, "Parameter"), "E[38;2;68;85;102m", "{program}");
+    assert_eq!(
+        psrl_color(&s, "Parameter"),
+        "E[38;2;68;85;102m",
+        "{program}"
+    );
     assert_eq!(psrl_color(&s, "Member"), "E[38;2;10;11;12m", "{program}");
     assert_eq!(psrl_color(&s, "Comment"), "E[38;2;1;2;3m", "{program}");
 
@@ -359,12 +363,28 @@ fn check_theme_colors_in(program: &str) {
         &[("SELACHI_PSRL_COLORS", THEME_COLORS)],
         "Set-PSReadLineOption -Colors @{ Command = 'Cyan'; String = \"$([char]27)[38;5;208m\" }",
     );
-    assert_eq!(psrl_color(&s, "Command"), "E[96m", "{program}: user colour kept");
-    assert_eq!(psrl_color(&s, "String"), "E[38;5;208m", "{program}: user colour kept");
-    assert_eq!(psrl_color(&s, "Variable"), "E[38;2;170;187;204m", "{program}");
+    assert_eq!(
+        psrl_color(&s, "Command"),
+        "E[96m",
+        "{program}: user colour kept"
+    );
+    assert_eq!(
+        psrl_color(&s, "String"),
+        "E[38;5;208m",
+        "{program}: user colour kept"
+    );
+    assert_eq!(
+        psrl_color(&s, "Variable"),
+        "E[38;2;170;187;204m",
+        "{program}"
+    );
 
     // Absent, `off` and `native`: PSReadLine's own colours.
-    for env in [&[][..], &[("SELACHI_PSRL_COLORS", "off")][..], &[("SELACHI_PSRL_COLORS", "native")][..]] {
+    for env in [
+        &[][..],
+        &[("SELACHI_PSRL_COLORS", "off")][..],
+        &[("SELACHI_PSRL_COLORS", "native")][..],
+    ] {
         let (s, _rx) = integrated_in(program, env, "");
         assert_eq!(psrl_color(&s, "Command"), "E[93m", "{program} {env:?}");
     }

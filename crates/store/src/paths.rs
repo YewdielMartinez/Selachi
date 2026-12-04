@@ -50,6 +50,15 @@ pub fn state_db_path_in(dir: &Path) -> PathBuf {
     dir.join("state.db")
 }
 
+/// `%APPDATA%\Selachi\scheduled.json` (parent directory created, file not).
+pub fn scheduled_path() -> Result<PathBuf> {
+    Ok(scheduled_path_in(&app_data_dir()?))
+}
+
+pub fn scheduled_path_in(dir: &Path) -> PathBuf {
+    dir.join("scheduled.json")
+}
+
 /// Folder with the global subagent profiles (`*.toml`) of a data dir: `<data dir>\agents`
 /// (PLAN section 21.3). Not created here.
 pub fn agent_profiles_dir_in(dir: &Path) -> PathBuf {

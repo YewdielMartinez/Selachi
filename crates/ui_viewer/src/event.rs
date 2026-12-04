@@ -17,4 +17,6 @@ pub enum ViewerEvent {
     OpenInEditor { path: PathBuf, line: Option<usize> },
     /// "Instala el plugin de ...": the host downloads the grammar plugin `id` (see PLAN section 18).
     InstallGrammar { id: String },
+    /// A panel action failed and the host should surface it as a hint / toast.
+    Hint { message: String },
 }

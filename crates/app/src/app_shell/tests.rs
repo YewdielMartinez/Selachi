@@ -866,6 +866,7 @@ mod window {
     mod agentmap_layout;
     mod keys;
     mod projects;
+    mod scheduler;
     mod settings;
     mod settings_layout;
     mod tabs;

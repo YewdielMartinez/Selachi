@@ -367,6 +367,10 @@ impl AppShell {
             ChatEvent::RestoreCheckpoint { thread, id } => self.request_restore(thread, id, cx),
             ChatEvent::OpenAgentMap(child) => self.open_agentmap_for_run(child, cx),
             ChatEvent::CopySettingsChanged(s) => self.save_copy_settings(s, cx),
+            ChatEvent::Schedule { thread, text, at_ms } => {
+                self.schedule_chat(thread, text, at_ms, cx)
+            }
+            ChatEvent::OpenSchedules => self.open_schedule_list(window, cx),
             ChatEvent::ThreadRemoved(id) => {
                 if let Some((tab, _)) = self.chat_tab_of(id, cx) {
                     self.close_tab(tab, window, cx);

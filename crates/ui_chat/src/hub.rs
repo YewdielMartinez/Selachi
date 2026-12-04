@@ -54,6 +54,14 @@ pub enum ChatEvent {
     OpenAgentMap(ThreadId),
     /// The user flipped "Ocultar secretos al copiar" in a chat menu: the host saves it to `[chat]`.
     CopySettingsChanged(CopySettings),
+    /// The "N programados" chip was clicked: the host opens the "Mensajes programados" list.
+    OpenSchedules,
+    /// The user scheduled a message in a chat thread; the host persists it and arms the timer.
+    Schedule {
+        thread: ThreadId,
+        text: String,
+        at_ms: i64,
+    },
 }
 
 /// A file path in a message or in a command's output was clicked (`src/x.ts:12`): open `path`
@@ -66,6 +74,33 @@ pub struct OpenFile {
     pub path: String,
     pub line: Option<u32>,
     pub cwd: PathBuf,
+}
+
+/// The schedule list changed (added, fired, cancelled); chat views re-read it for their chip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulesChanged;
+
+/// The gpui global that holds the app's schedule list (`store::Schedules`). The app sets it once
+/// at startup; chat views read it and the app is the single writer.
+#[derive(Clone)]
+pub struct ScheduleGlobal(pub store::Schedules);
+
+impl gpui::Global for ScheduleGlobal {}
+
+/// Pending schedules targeting `thread`, soonest first.
+pub fn pending_for_thread(schedules: &store::Schedules, thread: ThreadId) -> Vec<store::Schedule> {
+    let mut v: Vec<store::Schedule> = schedules
+        .lock()
+        .schedules()
+        .iter()
+        .filter(|s| {
+            s.destination.thread_id() == Some(thread.0)
+                && s.state == store::ScheduleState::Pending
+        })
+        .cloned()
+        .collect();
+    v.sort_by_key(|s| s.at_ms);
+    v
 }
 
 /// The file list of a project finished loading (for the `@` picker).
@@ -115,6 +150,7 @@ impl EventEmitter<ThreadUpdate> for ChatHub {}
 impl EventEmitter<FilesReady> for ChatHub {}
 impl EventEmitter<OpenFile> for ChatHub {}
 impl EventEmitter<ModelsReady> for ChatHub {}
+impl EventEmitter<SchedulesChanged> for ChatHub {}
 
 /// Fired when [`ChatHub::ensure_models`] learned the models of an agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -465,6 +501,12 @@ impl ChatHub {
     /// Emits a [`ChatEvent`] to the host.
     pub fn emit_event(&mut self, ev: ChatEvent, cx: &mut Context<Self>) {
         cx.emit(ev);
+    }
+
+    /// Tells every chat view that the schedule list changed (their chip re-reads it). The app
+    /// calls this after it mutates the schedule list (add, fire, cancel, ...).
+    pub fn notify_schedules(&mut self, cx: &mut Context<Self>) {
+        cx.emit(SchedulesChanged);
     }
 
     // ----- thread list ---------------------------------------------------------------------

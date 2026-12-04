@@ -1225,9 +1225,9 @@ impl GitPanel {
                     cx.listener(move |this, _, _, cx| this.toggle(key, cx)),
                     Some((
                         "Explorar",
-                        Box::new(cx.listener(|this, _, _, cx| {
-                            this.open_explorer(Tab::History, cx)
-                        })),
+                        Box::new(
+                            cx.listener(|this, _, _, cx| this.open_explorer(Tab::History, cx)),
+                        ),
                     )),
                 )
                 .into_any_element(),

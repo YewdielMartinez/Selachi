@@ -17,12 +17,20 @@ pub enum HintAction {
     Cd(PathBuf),
     /// Stop the processes a closed chat thread left running (tracker owner id).
     StopThreadProcs(u64),
+    /// Open the "Mensajes programados" list.
+    OpenSchedules,
+    /// "Enviar ahora": deliver the scheduled messages that came due while the app was closed.
+    SendExpiredSchedules,
+    /// "Descartar": drop the scheduled messages that came due while the app was closed.
+    DiscardExpiredSchedules,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hint {
     pub text: SharedString,
     pub action: Option<(SharedString, HintAction)>,
+    /// A second, quieter button next to the first one ("Descartar").
+    pub secondary: Option<(SharedString, HintAction)>,
 }
 
 impl Hint {
@@ -30,11 +38,17 @@ impl Hint {
         Self {
             text: text.into(),
             action: None,
+            secondary: None,
         }
     }
 
     pub fn with_action(mut self, label: impl Into<SharedString>, action: HintAction) -> Self {
         self.action = Some((label.into(), action));
+        self
+    }
+
+    pub fn with_secondary(mut self, label: impl Into<SharedString>, action: HintAction) -> Self {
+        self.secondary = Some((label.into(), action));
         self
     }
 }
@@ -67,10 +81,19 @@ pub fn hint_card(
         .text_color(c.text)
         .max_w(px(640.0))
         .child(div().min_w_0().child(hint.text.clone()));
+    let on_action = std::rc::Rc::new(on_action);
     if let Some((label, action)) = hint.action.clone() {
+        let run = on_action.clone();
         card = card.child(
             Button::tonal("hint-action", theme, label)
-                .on_click(move |_, window, cx| on_action(action.clone(), window, cx)),
+                .on_click(move |_, window, cx| run(action.clone(), window, cx)),
+        );
+    }
+    if let Some((label, action)) = hint.secondary.clone() {
+        let run = on_action.clone();
+        card = card.child(
+            Button::ghost("hint-secondary", theme, label)
+                .on_click(move |_, window, cx| run(action.clone(), window, cx)),
         );
     }
     card = card.child(

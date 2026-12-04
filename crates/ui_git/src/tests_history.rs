@@ -31,13 +31,12 @@ fn visible_model(cx: &mut TestAppContext, dir: &Path) -> Entity<GitModel> {
     model
 }
 
+type Seen<T> = Rc<RefCell<Vec<T>>>;
+
 fn panel_events(
     cx: &mut TestAppContext,
     model: &Entity<GitModel>,
-) -> (
-    Rc<RefCell<Vec<GitPanelEvent>>>,
-    Rc<RefCell<Vec<HistoryEvent>>>,
-) {
+) -> (Seen<GitPanelEvent>, Seen<HistoryEvent>) {
     let a = Rc::new(RefCell::new(Vec::new()));
     let b = Rc::new(RefCell::new(Vec::new()));
     let (sa, sb) = (a.clone(), b.clone());
@@ -82,7 +81,10 @@ async fn history_is_lazy_paged_and_never_polls(cx: &mut TestAppContext) {
     let model = visible_model(cx, dir.path());
     // The panel is visible but nobody asked for the history: no `git log` ran.
     assert_eq!(model.read_with(cx, |m, _| m.log_reads()), 0);
-    assert_eq!(model.read_with(cx, |m, _| m.history().fetch.clone()), Fetch::NotLoaded);
+    assert_eq!(
+        model.read_with(cx, |m, _| m.history().fetch.clone()),
+        Fetch::NotLoaded
+    );
 
     model.update(cx, |m, cx| m.ensure_history(cx));
     model.update(cx, |m, cx| m.ensure_history(cx)); // idempotent
@@ -143,7 +145,11 @@ async fn search_by_message_author_and_path(cx: &mut TestAppContext) {
 
     let subjects = |cx: &mut TestAppContext| -> Vec<String> {
         model.read_with(cx, |m, _| {
-            m.history().entries.iter().map(|e| e.subject.clone()).collect()
+            m.history()
+                .entries
+                .iter()
+                .map(|e| e.subject.clone())
+                .collect()
         })
     };
     model.update(cx, |m, cx| m.set_history_query("PARSER", cx));
@@ -158,7 +164,11 @@ async fn search_by_message_author_and_path(cx: &mut TestAppContext) {
     assert_eq!(subjects(cx), ["docs: readme"]);
     model.update(cx, |m, cx| m.set_history_query("ruta:src/lib.rs", cx));
     cx.run_until_parked();
-    assert_eq!(subjects(cx), ["fix(parser): lib", "init"], "both touched the file");
+    assert_eq!(
+        subjects(cx),
+        ["fix(parser): lib", "init"],
+        "both touched the file"
+    );
     // Same text again is a no-op (no new read).
     let reads = model.read_with(cx, |m, _| m.log_reads());
     model.update(cx, |m, cx| m.set_history_query(" ruta:src/lib.rs ", cx));
@@ -220,7 +230,10 @@ async fn commit_detail_diff_open_in_version_and_events(cx: &mut TestAppContext) 
     std::fs::write(d.join("a.txt"), "one\nTWO\nthree\nfour\n").unwrap();
     std::fs::write(d.join("new.rs"), "fn x() {}\n").unwrap();
     git(d, &["add", "-A"]);
-    git(d, &["commit", "-q", "-m", "feat: change", "-m", "Body text."]);
+    git(
+        d,
+        &["commit", "-q", "-m", "feat: change", "-m", "Body text."],
+    );
     let hash = head(d);
     let first = {
         let out = std::process::Command::new("git")
@@ -241,9 +254,11 @@ async fn commit_detail_diff_open_in_version_and_events(cx: &mut TestAppContext) 
         CommitState::Loading
     ));
     cx.run_until_parked();
-    let detail = model.read_with(cx, |m, _| match m.history().selected.clone().unwrap().state {
-        CommitState::Ready(d) => d,
-        other => panic!("{other:?}"),
+    let detail = model.read_with(cx, |m, _| {
+        match m.history().selected.clone().unwrap().state {
+            CommitState::Ready(d) => d,
+            other => panic!("{other:?}"),
+        }
     });
     assert_eq!(detail.entry.subject, "feat: change");
     assert_eq!(detail.body, "Body text.");
@@ -251,7 +266,11 @@ async fn commit_detail_diff_open_in_version_and_events(cx: &mut TestAppContext) 
     assert_eq!(detail.totals(), (3, 1));
 
     // Click a file: the inline diff of that file in that commit, highlighted from that version.
-    let a = detail.files.iter().find(|f| f.path == Path::new("a.txt")).unwrap();
+    let a = detail
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("a.txt"))
+        .unwrap();
     let target = DiffTarget::commit(&hash, a);
     model.update(cx, |m, cx| m.toggle_diff(target.clone(), cx));
     cx.run_until_parked();
@@ -334,9 +353,7 @@ fn current_branch(model: &Entity<GitModel>, cx: &mut TestAppContext) -> Option<S
 }
 
 #[gpui::test]
-async fn switching_branches_goes_through_the_confirmation_and_the_setting(
-    cx: &mut TestAppContext,
-) {
+async fn switching_branches_goes_through_the_confirmation_and_the_setting(cx: &mut TestAppContext) {
     let dir = temp_repo();
     let d = dir.path();
     git(d, &["switch", "-q", "-c", "feature/x"]);
@@ -346,7 +363,10 @@ async fn switching_branches_goes_through_the_confirmation_and_the_setting(
     model.update(cx, |m, cx| m.ensure_branches(cx));
     cx.run_until_parked();
     let list = model.read_with(cx, |m, _| m.branches().list.clone());
-    assert_eq!(model.read_with(cx, |m, _| m.branches().fetch.clone()), Fetch::Ready);
+    assert_eq!(
+        model.read_with(cx, |m, _| m.branches().fetch.clone()),
+        Fetch::Ready
+    );
     assert!(list[0].current && list[0].name == "main");
     let feature = list.iter().find(|b| b.name == "feature/x").unwrap().clone();
 
@@ -387,12 +407,18 @@ async fn a_remote_branch_is_switched_to_by_its_local_name(cx: &mut TestAppContex
     let origin = td.path().join("origin.git");
     let work = td.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
-    git(td.path(), &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+    git(
+        td.path(),
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
     git(&work, &["init", "-q", "-b", "main"]);
     std::fs::write(work.join("a"), "a").unwrap();
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-q", "-m", "init"]);
-    git(&work, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(
+        &work,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
     git(&work, &["push", "-q", "origin", "main"]);
     git(&work, &["switch", "-q", "-c", "topic"]);
     commit_empty(&work, "topic work");
@@ -461,22 +487,31 @@ async fn compare_branches_and_the_working_tree(cx: &mut TestAppContext) {
     let model = visible_model(cx, d);
     let (panel_ev, hist_ev) = panel_events(cx, &model);
 
-    model.update(cx, |m, cx| m.compare("main", Some("feature"), CompareMode::MergeBase, cx));
+    model.update(cx, |m, cx| {
+        m.compare("main", Some("feature"), CompareMode::MergeBase, cx)
+    });
     assert!(matches!(
         model.read_with(cx, |m, _| m.branches().compare.clone().unwrap().state),
         CompareState::Loading
     ));
     cx.run_until_parked();
-    let cmp = model.read_with(cx, |m, _| match m.branches().compare.clone().unwrap().state {
-        CompareState::Ready(c) => c,
-        other => panic!("{other:?}"),
+    let cmp = model.read_with(cx, |m, _| {
+        match m.branches().compare.clone().unwrap().state {
+            CompareState::Ready(c) => c,
+            other => panic!("{other:?}"),
+        }
     });
     assert_eq!((cmp.ahead, cmp.behind), (1, 0));
     assert_eq!(cmp.files.len(), 1);
     assert_eq!(cmp.commits.len(), 1);
 
     // A file's diff inline, and the review tab for the whole comparison.
-    let t = DiffTarget::compare("main", Some("feature"), CompareMode::MergeBase, &cmp.files[0]);
+    let t = DiffTarget::compare(
+        "main",
+        Some("feature"),
+        CompareMode::MergeBase,
+        &cmp.files[0],
+    );
     model.update(cx, |m, cx| m.toggle_diff(t, cx));
     cx.run_until_parked();
     let p = model.read_with(cx, |m, _| match &m.diff().unwrap().state {
@@ -498,21 +533,36 @@ async fn compare_branches_and_the_working_tree(cx: &mut TestAppContext) {
     cx.run_until_parked();
     model.read_with(cx, |m, _| {
         let c = m.branches().compare.clone().unwrap();
-        assert_eq!((c.base.as_str(), c.target.as_deref()), ("feature", Some("main")));
+        assert_eq!(
+            (c.base.as_str(), c.target.as_deref()),
+            ("feature", Some("main"))
+        );
         assert_eq!(c.mode, CompareMode::Direct);
         assert!(m.diff().is_none(), "the old comparison's diff is gone");
     });
 
     // The branch against the working tree: tracked edits and untracked files.
     std::fs::write(d.join("fresh.txt"), "x\n").unwrap();
-    model.update(cx, |m, cx| m.compare("feature", None, CompareMode::MergeBase, cx));
-    cx.run_until_parked();
-    let wt = model.read_with(cx, |m, _| match m.branches().compare.clone().unwrap().state {
-        CompareState::Ready(c) => c,
-        other => panic!("{other:?}"),
+    model.update(cx, |m, cx| {
+        m.compare("feature", None, CompareMode::MergeBase, cx)
     });
-    assert!(wt.files.iter().any(|f| f.status == CommitFileStatus::Untracked));
-    let a = wt.files.iter().find(|f| f.path == Path::new("a.txt")).unwrap();
+    cx.run_until_parked();
+    let wt = model.read_with(cx, |m, _| {
+        match m.branches().compare.clone().unwrap().state {
+            CompareState::Ready(c) => c,
+            other => panic!("{other:?}"),
+        }
+    });
+    assert!(
+        wt.files
+            .iter()
+            .any(|f| f.status == CommitFileStatus::Untracked)
+    );
+    let a = wt
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("a.txt"))
+        .unwrap();
     let t = DiffTarget::compare("feature", None, CompareMode::MergeBase, a);
     model.update(cx, |m, cx| m.toggle_diff(t, cx));
     cx.run_until_parked();
@@ -585,11 +635,15 @@ async fn every_explorer_state_paints_in_compact_and_regular(cx: &mut TestAppCont
         panel.update(vcx, |p, cx| p.open_explorer(Tab::History, cx));
         vcx.run_until_parked();
         // Open the first file's diff and a branch's actions, then compare.
-        let file = model.read_with(vcx, |m, _| match m.history().selected.clone().unwrap().state {
-            CommitState::Ready(d) => d.files[0].clone(),
-            other => panic!("{other:?}"),
+        let file = model.read_with(vcx, |m, _| {
+            match m.history().selected.clone().unwrap().state {
+                CommitState::Ready(d) => d.files[0].clone(),
+                other => panic!("{other:?}"),
+            }
         });
-        model.update(vcx, |m, cx| m.toggle_diff(DiffTarget::commit(&hash, &file), cx));
+        model.update(vcx, |m, cx| {
+            m.toggle_diff(DiffTarget::commit(&hash, &file), cx)
+        });
         vcx.run_until_parked();
         panel.update(vcx, |p, cx| p.open_explorer(Tab::Branches, cx));
         model.update(vcx, |m, cx| {

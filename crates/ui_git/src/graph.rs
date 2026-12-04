@@ -196,7 +196,12 @@ mod tests {
     #[test]
     fn a_second_parent_that_already_has_a_lane_joins_it() {
         // x merges (p, q); y (earlier in the list) already waits for q.
-        let rows = layout(&[e("y", &["q"]), e("x", &["p", "q"]), e("p", &[]), e("q", &[])]);
+        let rows = layout(&[
+            e("y", &["q"]),
+            e("x", &["p", "q"]),
+            e("p", &[]),
+            e("q", &[]),
+        ]);
         assert_eq!(rows[0].down, vec![Some(rows[0].color)]);
         // x is a new head in lane 1; q is already waited for in lane 0: x forks into lane 0.
         assert_eq!(rows[1].col, 1);

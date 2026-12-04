@@ -3,7 +3,7 @@
 //! (tree rows, graph columns, timeline bars). No gpui here: everything is unit-tested.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chat_core::{ThreadId, ThreadRecord, ThreadStatus, agent_label};
 use ui_kit::{AgentMark, RowStatus};
@@ -191,6 +191,20 @@ impl NodeStatus {
                 | NodeStatus::Refused
         )
     }
+
+    /// Finished for good (done, failed, cancelled, timed out, over budget, refused): eligible for
+    /// the «Limpiar terminados» cleanup. Idle (an orchestrator with no run) is not.
+    pub fn is_terminated(self) -> bool {
+        matches!(
+            self,
+            NodeStatus::Done
+                | NodeStatus::Failed
+                | NodeStatus::Cancelled
+                | NodeStatus::TimedOut
+                | NodeStatus::OverBudget
+                | NodeStatus::Refused
+        )
+    }
 }
 
 /// Merges the registry status with the live thread status.
@@ -320,6 +334,17 @@ impl MapNode {
     /// The run id (child thread id as text), when the node is a thread.
     pub fn run_id(&self) -> Option<String> {
         self.key.run_id()
+    }
+
+    /// Finished with changes that were never applied: the cleanup keeps it so the user can review
+    /// or apply them.
+    pub fn has_pending_changes(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| {
+            r.applied_ms.is_none()
+                && r.result
+                    .as_ref()
+                    .is_some_and(|res| !res.files_changed.is_empty())
+        })
     }
 }
 
@@ -476,7 +501,7 @@ pub(crate) fn make_node(
     }
 }
 
-fn make_external_node(ext: &ExternalProc) -> MapNode {
+fn make_external_node(ext: &ExternalProc, project_roots: &[PathBuf]) -> MapNode {
     let agent = agent_id(&ext.agent);
     let display = if agent.is_empty() {
         "Agente".to_string()
@@ -504,7 +529,7 @@ fn make_external_node(ext: &ExternalProc) -> MapNode {
         cost_usd: None,
         files: 0,
         worktree: None,
-        project: ext.cwd.clone(),
+        project: resolve_project(ext.cwd.as_deref(), project_roots),
         launcher: None,
         profile: None,
         permission: None,
@@ -512,6 +537,29 @@ fn make_external_node(ext: &ExternalProc) -> MapNode {
         thread: None,
         team: None,
     }
+}
+
+/// The project a folder belongs to: the deepest project root among `roots` that contains `cwd`
+/// (path-aware, case-insensitive on Windows). Without a containing root it falls back to `cwd`.
+pub fn resolve_project(cwd: Option<&Path>, roots: &[PathBuf]) -> Option<PathBuf> {
+    let cwd = cwd?;
+    let mut best: Option<&PathBuf> = None;
+    for r in roots {
+        if path_contains(r, cwd)
+            && best.is_none_or(|b| r.components().count() > b.components().count())
+        {
+            best = Some(r);
+        }
+    }
+    Some(best.cloned().unwrap_or_else(|| cwd.to_path_buf()))
+}
+
+/// Case-insensitive, component-aware containment (`C:\repo` contains `C:\repo\src\a`).
+fn path_contains(root: &Path, path: &Path) -> bool {
+    let r = root.to_string_lossy().replace('\\', "/").to_lowercase();
+    let p = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let r = r.trim_end_matches('/');
+    p == r || p.strip_prefix(r).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Cap a session's external processes at [`MAX_EXTERNAL_PER_SESSION`], evicting oldest finished
@@ -553,6 +601,7 @@ struct Builder<'a> {
     by_thread: &'a HashMap<ThreadId, &'a ThreadRecord>,
     by_run: &'a HashMap<ThreadId, &'a RunInfo>,
     tab_titles: &'a HashMap<String, String>,
+    project_roots: Vec<PathBuf>,
 }
 
 impl Builder<'_> {
@@ -579,7 +628,8 @@ impl Builder<'_> {
             return;
         }
         self.index.insert(key, self.nodes.len());
-        self.nodes.push(make_external_node(ext));
+        self.nodes
+            .push(make_external_node(ext, &self.project_roots));
         self.parents.push(Some(parent));
     }
 }
@@ -612,6 +662,17 @@ pub fn build_forest(input: &ForestInput<'_>) -> Forest {
     delegated.sort();
     delegated.dedup();
 
+    // Project roots known to the session: what a process cwd is resolved against.
+    let mut project_roots: Vec<PathBuf> = input
+        .threads
+        .iter()
+        .map(|t| t.project_root.clone())
+        .chain(input.runs.iter().filter_map(|r| r.project_root.clone()))
+        .collect();
+    project_roots.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    project_roots
+        .dedup_by(|a, b| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase());
+
     let mut b = Builder {
         nodes: Vec::new(),
         index: HashMap::new(),
@@ -619,6 +680,7 @@ pub fn build_forest(input: &ForestInput<'_>) -> Forest {
         by_thread: &by_thread,
         by_run: &by_run,
         tab_titles: input.tab_titles,
+        project_roots,
     };
     for id in &delegated {
         let parent = parent_key(by_thread.get(id).copied(), by_run.get(id).copied(), *id);
@@ -715,6 +777,22 @@ pub fn build_forest(input: &ForestInput<'_>) -> Forest {
 }
 
 impl Forest {
+    /// Gives the terminal tabs (which have no thread) the project they live in, so the map can group
+    /// them by project like the chat sessions. `tab id -> project folder`; tabs already holding a
+    /// project are left alone.
+    pub fn apply_tab_projects(&mut self, projects: &HashMap<String, PathBuf>) {
+        if projects.is_empty() {
+            return;
+        }
+        for node in &mut self.nodes {
+            if let NodeKey::Tab(id) = &node.key
+                && node.project.is_none()
+            {
+                node.project = projects.get(id).cloned();
+            }
+        }
+    }
+
     pub fn index_of(&self, key: &NodeKey) -> Option<usize> {
         self.index.get(key).copied()
     }
@@ -879,6 +957,19 @@ pub struct GraphLayout {
     pub edges: Vec<(usize, usize)>,
     pub cols: usize,
     pub rows: f32,
+    /// Project headers (only when the sessions are split by project): each sits on its own strip of
+    /// [`BAND_ROWS`] rows above the project's sessions.
+    pub bands: Vec<GraphBand>,
+}
+
+/// The strip a project header takes in the graph, in card rows.
+pub const BAND_ROWS: f32 = 0.6;
+
+/// A project header of the graph and the row it sits on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphBand {
+    pub header: crate::organize::GroupHeader,
+    pub row: f32,
 }
 
 /// Columns by depth, leaves on consecutive rows, parents centered on their children.
@@ -898,6 +989,41 @@ pub fn graph_layout(forest: &Forest, root: usize, collapsed: &HashSet<NodeKey>) 
 pub fn graph_layout_of(
     forest: &Forest,
     roots: &[usize],
+    is_collapsed: &dyn Fn(&NodeKey) -> bool,
+    keep: Option<&[bool]>,
+    sort: crate::prefs::SortBy,
+    now_ms: i64,
+) -> GraphLayout {
+    layout_sections(
+        forest,
+        &[(None, roots.to_vec())],
+        is_collapsed,
+        keep,
+        sort,
+        now_ms,
+    )
+}
+
+/// [`graph_layout_of`] with the sessions split in project sections: each one starts with a header
+/// strip ([`GraphLayout::bands`]); a folded section keeps only its header.
+pub fn graph_layout_sections(
+    forest: &Forest,
+    sections: &[(crate::organize::GroupHeader, Vec<usize>)],
+    is_collapsed: &dyn Fn(&NodeKey) -> bool,
+    keep: Option<&[bool]>,
+    sort: crate::prefs::SortBy,
+    now_ms: i64,
+) -> GraphLayout {
+    let sections: Vec<(Option<crate::organize::GroupHeader>, Vec<usize>)> = sections
+        .iter()
+        .map(|(h, r)| (Some(h.clone()), r.clone()))
+        .collect();
+    layout_sections(forest, &sections, is_collapsed, keep, sort, now_ms)
+}
+
+fn layout_sections(
+    forest: &Forest,
+    sections: &[(Option<crate::organize::GroupHeader>, Vec<usize>)],
     is_collapsed: &dyn Fn(&NodeKey) -> bool,
     keep: Option<&[bool]>,
     sort: crate::prefs::SortBy,
@@ -959,8 +1085,20 @@ pub fn graph_layout_of(
         sort,
         now_ms,
     };
-    for root in roots {
-        place(&cx, *root, 0, &mut next_leaf, &mut layout);
+    for (header, roots) in sections {
+        if let Some(h) = header {
+            layout.bands.push(GraphBand {
+                header: h.clone(),
+                row: next_leaf,
+            });
+            next_leaf += BAND_ROWS;
+            if h.collapsed {
+                continue;
+            }
+        }
+        for root in roots {
+            place(&cx, *root, 0, &mut next_leaf, &mut layout);
+        }
     }
     layout.rows = next_leaf;
     layout
@@ -1554,5 +1692,58 @@ mod tests {
             })
             .is_some()
         );
+    }
+
+    #[test]
+    fn a_process_folder_resolves_to_the_deepest_project_that_contains_it() {
+        let roots = vec![
+            PathBuf::from(r"C:\Work\App"),
+            PathBuf::from(r"C:\Work\App\tools"),
+            PathBuf::from(r"C:\Work\Other"),
+        ];
+        let at = |p: &str| resolve_project(Some(Path::new(p)), &roots);
+        // inside a project (case-insensitive, either slash)
+        assert_eq!(
+            at(r"c:\work\app\src\ui"),
+            Some(PathBuf::from(r"C:\Work\App"))
+        );
+        assert_eq!(at("C:/Work/App"), Some(PathBuf::from(r"C:\Work\App")));
+        // the deepest of two nested projects wins
+        assert_eq!(
+            at(r"C:\Work\App\tools\gen"),
+            Some(PathBuf::from(r"C:\Work\App\tools"))
+        );
+        // a sibling that only shares the prefix is not inside it
+        assert_eq!(
+            at(r"C:\Work\Application"),
+            Some(PathBuf::from(r"C:\Work\Application"))
+        );
+        // outside every project: its own folder; without a folder: nothing
+        assert_eq!(at(r"D:\x"), Some(PathBuf::from(r"D:\x")));
+        assert_eq!(resolve_project(None, &roots), None);
+    }
+
+    #[test]
+    fn terminal_tabs_take_the_project_they_live_in() {
+        let titles = HashMap::new();
+        let mut external = HashMap::new();
+        external.insert(
+            NodeKey::Tab("7".into()),
+            vec![ext_proc("agy", 4100, 10_000, None, None)],
+        );
+        let mut f = build_forest(&ForestInput {
+            threads: &[],
+            runs: &[],
+            wanted: None,
+            now_ms: 30_000,
+            tab_titles: &titles,
+            external: &external,
+        });
+        let tab = f.index_of(&NodeKey::Tab("7".into())).unwrap();
+        assert_eq!(f.nodes[tab].project, None);
+        let mut projects = HashMap::new();
+        projects.insert("7".to_string(), PathBuf::from(r"C:\Work\App"));
+        f.apply_tab_projects(&projects);
+        assert_eq!(f.nodes[tab].project, Some(PathBuf::from(r"C:\Work\App")));
     }
 }

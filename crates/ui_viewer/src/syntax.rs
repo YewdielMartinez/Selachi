@@ -13,6 +13,9 @@ pub fn color_for(kind: HighlightKind, theme: &Theme) -> Option<Rgba> {
     Some(match kind {
         HighlightKind::Keyword => pick(5, 5),
         HighlightKind::String => pick(2, 2),
+        // OLED's outline is just below the 4:1 floor on the near-black code surface; the bright
+        // black of the terminal palette reads as an aside and clears the threshold there.
+        HighlightKind::Comment if theme.mode == Mode::Oled => a(8),
         HighlightKind::Comment => theme.colors.outline,
         HighlightKind::Function => pick(12, 4),
         HighlightKind::Type => pick(3, 3),
