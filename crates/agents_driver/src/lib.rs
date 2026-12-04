@@ -27,6 +27,7 @@ pub mod catalog;
 pub mod claude;
 pub mod coalesce;
 pub mod codex;
+pub mod commands;
 pub mod detect;
 pub mod images;
 #[cfg(windows)]

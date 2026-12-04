@@ -75,22 +75,41 @@ pub(crate) fn plugin_id_for_extension(ext: &str) -> Option<String> {
     }
 }
 
+/// Id of the grammar to use for a file by its whole name (`Dockerfile`, `Makefile`, `.env`),
+/// as declared by installed plugin manifests.
+pub(crate) fn plugin_id_for_file_name(name: &str) -> Option<String> {
+    #[cfg(feature = "plugins")]
+    {
+        crate::grammars::plugin_registry()?.id_for_file_name(name)
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
 /// Why the plugin for a document is not highlighting (installed but failed to load):
 /// by language id, or by file extension for languages [`Lang`] does not know.
-pub(crate) fn plugin_failure(id: Option<&str>, ext: Option<&str>) -> Option<String> {
+pub(crate) fn plugin_failure(
+    id: Option<&str>,
+    ext: Option<&str>,
+    file_name: Option<&str>,
+) -> Option<String> {
     #[cfg(feature = "plugins")]
     {
         let registry = crate::grammars::plugin_registry()?;
-        let err = match (id, ext) {
-            (Some(id), _) => registry.failure(id),
-            (None, Some(ext)) => registry.failure_for_extension(ext),
-            (None, None) => None,
+        let err = match id {
+            Some(id) => registry.failure(id),
+            None => ext
+                .and_then(|e| registry.failure_for_extension(e))
+                .or_else(|| file_name.and_then(|n| registry.failure_for_file_name(n))),
         };
         err.map(|e| e.to_string())
     }
     #[cfg(not(feature = "plugins"))]
     {
-        let _ = (id, ext);
+        let _ = (id, ext, file_name);
         None
     }
 }

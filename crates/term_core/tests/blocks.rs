@@ -57,7 +57,15 @@ fn wait_for(session: &Session, needle: &str) -> bool {
 /// Starts the integrated pwsh with `env`; `pre` runs before the integration loads (it plays the
 /// part of the user's profile).
 fn integrated(env: &[(&str, &str)], pre: &str) -> (Session, UnboundedReceiver<SessionEvent>) {
-    let (program, _) = default_shell();
+    integrated_in(&default_shell().0, env, pre)
+}
+
+/// Like [`integrated`] in a given PowerShell (`pwsh.exe` or `powershell.exe`).
+fn integrated_in(
+    program: &str,
+    env: &[(&str, &str)],
+    pre: &str,
+) -> (Session, UnboundedReceiver<SessionEvent>) {
     let script = install_pwsh_integration().expect("write integration script");
     let mut args = pwsh_integration_args(&script);
     args.insert(1, "-NoProfile".to_string());
@@ -65,7 +73,7 @@ fn integrated(env: &[(&str, &str)], pre: &str) -> (Session, UnboundedReceiver<Se
         let load = args.pop().expect("command");
         args.push(format!("{pre}; {load}"));
     }
-    let mut cfg = config(&program);
+    let mut cfg = config(program);
     cfg.args = args;
     let env = env
         .iter()
@@ -325,4 +333,59 @@ fn prediction_options_and_accept_word_key_follow_the_environment() {
 
     let (s, _rx) = integrated(&[("SELACHI_ACCEPT_WORD_KEY", "Alt+j")], "");
     assert_eq!(bound(&s, "Alt+j"), "SelachiAcceptWord");
+}
+
+const THEME_COLORS: &str = "Command=112233;Parameter=445566;String=778899;Variable=AABBCC;Operator=DDEEFF;Comment=010203;Number=040506;Type=070809;Member=0A0B0C;InlinePrediction=0D0E0F";
+
+/// The colour PSReadLine reports for `name`, with the ESC replaced by `E`.
+fn psrl_color(s: &Session, name: &str) -> String {
+    run_command(
+        s,
+        &format!("(Get-PSReadLineOption).{name}Color.Replace([string][char]27, 'E')"),
+    )
+}
+
+fn check_theme_colors_in(program: &str) {
+    // Stock colours become the theme's, in 24 bit.
+    let (s, _rx) = integrated_in(program, &[("SELACHI_PSRL_COLORS", THEME_COLORS)], "");
+    assert_eq!(psrl_color(&s, "Command"), "E[38;2;17;34;51m", "{program}");
+    assert_eq!(psrl_color(&s, "Parameter"), "E[38;2;68;85;102m", "{program}");
+    assert_eq!(psrl_color(&s, "Member"), "E[38;2;10;11;12m", "{program}");
+    assert_eq!(psrl_color(&s, "Comment"), "E[38;2;1;2;3m", "{program}");
+
+    // A colour the user chose (profile) is kept; the stock ones still follow the theme.
+    let (s, _rx) = integrated_in(
+        program,
+        &[("SELACHI_PSRL_COLORS", THEME_COLORS)],
+        "Set-PSReadLineOption -Colors @{ Command = 'Cyan'; String = \"$([char]27)[38;5;208m\" }",
+    );
+    assert_eq!(psrl_color(&s, "Command"), "E[96m", "{program}: user colour kept");
+    assert_eq!(psrl_color(&s, "String"), "E[38;5;208m", "{program}: user colour kept");
+    assert_eq!(psrl_color(&s, "Variable"), "E[38;2;170;187;204m", "{program}");
+
+    // Absent, `off` and `native`: PSReadLine's own colours.
+    for env in [&[][..], &[("SELACHI_PSRL_COLORS", "off")][..], &[("SELACHI_PSRL_COLORS", "native")][..]] {
+        let (s, _rx) = integrated_in(program, env, "");
+        assert_eq!(psrl_color(&s, "Command"), "E[93m", "{program} {env:?}");
+    }
+    // Garbage is ignored, never breaks the prompt.
+    let (s, _rx) = integrated_in(
+        program,
+        &[("SELACHI_PSRL_COLORS", "Command=zzz;Nope=112233;;=")],
+        "",
+    );
+    assert_eq!(psrl_color(&s, "Command"), "E[93m", "{program}");
+}
+
+#[test]
+fn psreadline_colors_follow_the_theme_only_when_they_are_stock() {
+    check_theme_colors_in(&default_shell().0);
+}
+
+#[test]
+fn psreadline_colors_work_in_windows_powershell_5_1() {
+    if !term_core::program_exists("powershell.exe") {
+        return;
+    }
+    check_theme_colors_in("powershell.exe");
 }

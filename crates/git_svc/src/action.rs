@@ -15,6 +15,8 @@ pub enum GitAction {
     Pull,
     Fetch,
     Switch { branch: String },
+    /// `git switch -c <name> [start]`: a new branch, from `start` (a commit or branch) or HEAD.
+    CreateBranch { name: String, start: Option<String> },
     Checkout { target: String },
     Log,
     Diff,
@@ -33,6 +35,13 @@ impl GitAction {
             Self::Fetch => vec!["git", "fetch", "--prune"],
             Self::Switch { branch } => vec!["git", "switch", branch],
             Self::Checkout { target } => vec!["git", "checkout", target],
+            Self::CreateBranch { name, start } => {
+                let mut v = vec!["git", "switch", "-c", name];
+                if let Some(s) = start {
+                    v.push(s);
+                }
+                v
+            }
             Self::Log => vec![
                 "git",
                 "log",
@@ -58,6 +67,7 @@ impl GitAction {
                 | Self::Push
                 | Self::Pull
                 | Self::Switch { .. }
+                | Self::CreateBranch { .. }
                 | Self::Checkout { .. }
         )
     }
@@ -79,6 +89,17 @@ impl GitAction {
                     Ok(())
                 }
             }
+            Self::CreateBranch { name, start } => {
+                if let Err(why) = valid_branch_name(name) {
+                    return Err(Error::InvalidArgument(why.into()));
+                }
+                match start.as_deref() {
+                    Some(s) if s.trim().is_empty() || s.starts_with('-') => Err(
+                        Error::InvalidArgument(format!("{s:?} is not a valid start point")),
+                    ),
+                    _ => Ok(()),
+                }
+            }
             _ => Ok(()),
         }
     }
@@ -88,6 +109,27 @@ impl GitAction {
             Self::Push | Self::Pull | Self::Fetch => NETWORK_TIMEOUT,
             _ => LOCAL_TIMEOUT,
         }
+    }
+}
+
+/// Cheap, static checks of a branch name (git has the last word via `check-ref-format`).
+pub fn valid_branch_name(name: &str) -> std::result::Result<(), &'static str> {
+    let n = name.trim();
+    if n.is_empty() {
+        Err("empty branch name")
+    } else if n != name || n.starts_with('-') || n.starts_with('/') || n.starts_with('.') {
+        Err("branch name cannot start with - . / or contain surrounding spaces")
+    } else if n.ends_with('/') || n.ends_with('.') || n.ends_with(".lock") {
+        Err("branch name cannot end with / . or .lock")
+    } else if n.contains("..") || n.contains("//") || n.contains("@{") || n == "@" {
+        Err("branch name cannot contain .. // or @{")
+    } else if n
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
+    {
+        Err("branch name has a character git does not allow")
+    } else {
+        Ok(())
     }
 }
 

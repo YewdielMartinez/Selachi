@@ -107,6 +107,7 @@ pub struct Rec {
     pub sent: Vec<String>,
     pub approvals: Vec<(String, ApprovalDecision)>,
     pub interrupts: usize,
+    pub controls: Vec<agents_driver::ControlRequest>,
     pub shutdowns: usize,
     txs: Vec<UnboundedSender<AgentEvent>>,
 }
@@ -119,6 +120,8 @@ pub struct FakeFactory {
     pub fail_spawn: AtomicBool,
     /// Emit these when `interrupt` is called.
     pub on_interrupt: Mutex<Vec<AgentEvent>>,
+    /// Emit these when a control request arrives.
+    pub on_control: Mutex<Vec<AgentEvent>>,
 }
 
 impl FakeFactory {
@@ -130,6 +133,7 @@ impl FakeFactory {
             script: Arc::new(Box::new(script)),
             fail_spawn: AtomicBool::new(false),
             on_interrupt: Mutex::new(Vec::new()),
+            on_control: Mutex::new(Vec::new()),
         })
     }
 
@@ -188,6 +192,22 @@ impl AgentControl for FakeControl {
 
     fn approve(&mut self, id: &str, decision: ApprovalDecision) -> agents_driver::Result<()> {
         self.rec.lock().approvals.push((id.to_string(), decision));
+        Ok(())
+    }
+
+    fn caps(&self) -> agents_driver::AgentCaps {
+        agents_driver::AgentCaps {
+            context_usage: true,
+            mcp: true,
+            live_mode: true,
+        }
+    }
+
+    fn control(&mut self, req: agents_driver::ControlRequest) -> agents_driver::Result<()> {
+        self.rec.lock().controls.push(req);
+        for e in self.owner.on_control.lock().clone() {
+            let _ = self.tx.unbounded_send(e);
+        }
         Ok(())
     }
 

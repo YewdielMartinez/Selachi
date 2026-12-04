@@ -2,7 +2,7 @@
 //! ranking them. Pure (the walk is blocking: run it on the background executor).
 
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 
@@ -29,7 +29,65 @@ pub fn mention_for(root: &Path, path: &Path) -> Option<String> {
     // `to_lowercase` can change byte lengths: slice the original by chars instead.
     let skip = r.chars().count() + 1;
     let rel: String = f.chars().skip(skip).collect();
-    Some(format!("@{rel}"))
+    Some(format_mention(&rel))
+}
+
+/// `@rel`, or `@"rel with spaces"` when the path has whitespace (Claude Code reads both forms).
+pub fn format_mention(rel: &str) -> String {
+    if rel.chars().any(char::is_whitespace) {
+        format!("@\"{rel}\"")
+    } else {
+        format!("@{rel}")
+    }
+}
+
+/// What dropping `paths` on a chat does: the `@` mentions to type and the paths to attach.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DropPlan {
+    /// In drop order, folders end with `/`.
+    pub mentions: Vec<String>,
+    /// Images (always: the model needs the pixels) and anything outside the project.
+    pub attach: Vec<PathBuf>,
+}
+
+/// Plans a drop. Inside the project (`root`) files and folders become `@relative/path` mentions,
+/// quoted when they contain spaces; images are attached instead (so the agent sees them), and so
+/// is everything that lies outside the project. `is_dir` tells folders apart (injected for tests).
+pub fn plan_drop(
+    root: Option<&Path>,
+    paths: &[PathBuf],
+    is_dir: impl Fn(&Path) -> bool,
+    is_image: impl Fn(&Path) -> bool,
+) -> DropPlan {
+    let mut plan = DropPlan::default();
+    for p in paths {
+        let dir = is_dir(p);
+        let inside = root
+            .filter(|_| !dir || !is_image(p))
+            .and_then(|r| mention_for(r, p));
+        match inside {
+            Some(m) if !is_image(p) => {
+                let m = if dir {
+                    // `@dir/`: the closing quote of a quoted path goes after the slash.
+                    match m.strip_suffix('"') {
+                        Some(q) => format!("{q}/\""),
+                        None => format!("{m}/"),
+                    }
+                } else {
+                    m
+                };
+                if !plan.mentions.contains(&m) {
+                    plan.mentions.push(m);
+                }
+            }
+            _ => {
+                if !plan.attach.contains(p) {
+                    plan.attach.push(p.clone());
+                }
+            }
+        }
+    }
+    plan
 }
 
 /// The `@query` token the caret is in.
@@ -48,6 +106,17 @@ pub fn mention_at(text: &str, caret: usize) -> Option<MentionQuery> {
         return None;
     }
     let head = &text[..caret];
+    // `@"quoted path with spaces` still open at the caret.
+    if let Some(i) = head.rfind("@\"") {
+        let starts_word = head[..i].chars().next_back().is_none_or(char::is_whitespace);
+        let rest = &head[i + 2..];
+        if starts_word && !rest.contains('"') && !rest.contains('\n') {
+            return Some(MentionQuery {
+                range: i..caret,
+                query: rest.to_string(),
+            });
+        }
+    }
     let start = head.rfind(char::is_whitespace).map_or(0, |i| {
         i + head[i..].chars().next().map_or(1, char::len_utf8)
     });
@@ -263,7 +332,55 @@ mod tests {
         assert_eq!(mention_for(root, root), None);
         assert_eq!(
             mention_for(Path::new("/home/u/p"), Path::new("/home/u/p/src/a b.rs")).as_deref(),
-            Some("@src/a b.rs")
+            Some("@\"src/a b.rs\"")
         );
+    }
+
+    fn img(p: &Path) -> bool {
+        p.extension().is_some_and(|e| e == "png")
+    }
+
+    #[test]
+    fn drop_plan_mentions_inside_attaches_images_and_outsiders() {
+        let root = Path::new("/p");
+        let paths: Vec<PathBuf> = [
+            "/p/src/a.rs",
+            "/p/my docs/x y.md",
+            "/p/src",
+            "/p/my docs",
+            "/p/shot.png",
+            "/other/z.txt",
+            "/p/src/a.rs",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        let dirs = |p: &Path| matches!(p.to_str(), Some("/p/src" | "/p/my docs"));
+        let plan = plan_drop(Some(root), &paths, dirs, img);
+        assert_eq!(
+            plan.mentions,
+            vec![
+                "@src/a.rs".to_string(),
+                "@\"my docs/x y.md\"".into(),
+                "@src/".into(),
+                "@\"my docs/\"".into(),
+            ]
+        );
+        assert_eq!(
+            plan.attach,
+            vec![PathBuf::from("/p/shot.png"), PathBuf::from("/other/z.txt")]
+        );
+        // no project: everything is attached
+        let plan = plan_drop(None, &paths[..2], dirs, img);
+        assert!(plan.mentions.is_empty());
+        assert_eq!(plan.attach.len(), 2);
+    }
+
+    #[test]
+    fn quoted_mentions_are_parsed_while_open() {
+        let q = mention_at("mira @\"my docs/x", 16).unwrap();
+        assert_eq!((q.range, q.query.as_str()), (5..16, "my docs/x"));
+        assert!(mention_at("mira @\"a b\" y", 14).is_none(), "closed quote");
+        assert_eq!(mention_at("a@\"x", 4), None, "not at the start of a word");
     }
 }

@@ -84,6 +84,8 @@ enum Req {
     OpenSession,
     Setup,
     Prompt,
+    /// `session/set_mode` / `session/set_config_option(mode)` asked by the user.
+    Mode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,7 +337,10 @@ pub struct AcpSession {
     current_thought: Option<String>,
     model_values: Vec<String>,
     modes: Vec<String>,
+    mode_infos: Vec<ModeInfo>,
     current_mode: Option<String>,
+    /// The mode of the `Req::Mode` in flight.
+    mode_asked: Option<String>,
     setup: VecDeque<(&'static str, Value)>,
     queue: VecDeque<String>,
     tools: HashMap<String, bool>,
@@ -383,6 +388,8 @@ impl AcpSession {
             model_values: Vec::new(),
             modes: Vec::new(),
             current_mode: None,
+            mode_infos: Vec::new(),
+            mode_asked: None,
             setup: VecDeque::new(),
             queue: VecDeque::new(),
             tools: HashMap::new(),
@@ -596,6 +603,13 @@ impl AcpSession {
                     log::warn!("acp: session setup request failed: {msg}");
                     self.next_setup(step);
                 }
+                Req::Mode => {
+                    self.mode_asked = None;
+                    step.events.push(AgentEvent::ControlFailed {
+                        what: "mode".into(),
+                        reason: truncate(&msg, 300),
+                    });
+                }
                 Req::Prompt => {
                     self.busy = false;
                     self.queue.clear();
@@ -628,7 +642,45 @@ impl AcpSession {
             Req::OpenSession => self.on_session_opened(result, step),
             Req::Setup => self.next_setup(step),
             Req::Prompt => self.on_prompt_done(result, step),
+            Req::Mode => {
+                if let Some(m) = self.mode_asked.take() {
+                    self.current_mode = Some(m.clone());
+                    step.events.push(AgentEvent::Modes {
+                        modes: Vec::new(),
+                        current: Some(m),
+                    });
+                }
+            }
         }
+    }
+
+    /// Switch the agent's mode now (`session/set_mode`, or the `mode` config option when that is
+    /// how the agent exposes it). Only modes the agent listed are accepted.
+    pub fn set_mode(&mut self, id: &str) -> Result<Step> {
+        let Some(sid) = self.session_id.clone() else {
+            return Err(DriverError::Protocol("the session is not open yet".into()));
+        };
+        if !self.modes.iter().any(|m| m == id) {
+            return Err(DriverError::Unsupported(format!(
+                "the agent has no mode `{id}`"
+            )));
+        }
+        let (method, params) = if self.has_mode_option {
+            (
+                "session/set_config_option",
+                json!({ "sessionId": sid, "configId": "mode", "value": id }),
+            )
+        } else {
+            (
+                "session/set_mode",
+                json!({ "sessionId": sid, "modeId": id }),
+            )
+        };
+        self.mode_asked = Some(id.to_string());
+        let mut step = Step::default();
+        let m = self.request(Req::Mode, method, params);
+        step.outgoing.push(m);
+        Ok(step)
     }
 
     fn on_initialized(&mut self, result: &Value, step: &mut Step) {
@@ -728,11 +780,28 @@ impl AcpSession {
                 })
                 .unwrap_or_default();
             self.current_mode = s(modes, "currentModeId").map(str::to_string);
+            self.mode_infos = modes
+                .get("availableModes")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|m| {
+                            let id = s(m, "id")?.to_string();
+                            Some(ModeInfo {
+                                label: s(m, "name").unwrap_or(&id).to_string(),
+                                description: s(m, "description").map(str::to_string),
+                                id,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
         }
         step.events.push(AgentEvent::SessionStarted {
             session_id: sid.clone(),
             model: self.current_model.clone(),
         });
+
         let models = parse_models(result);
 
         let (want_model, mut want_effort) = (self.model.clone(), self.effort.clone());
@@ -763,6 +832,12 @@ impl AcpSession {
             step.events.push(AgentEvent::Models {
                 models,
                 current: self.current_model.clone(),
+            });
+        }
+        if !self.mode_infos.is_empty() {
+            step.events.push(AgentEvent::Modes {
+                modes: self.mode_infos.clone(),
+                current: self.current_mode.clone(),
             });
         }
         if let Some(want) = want_model {
@@ -938,9 +1013,51 @@ impl AcpSession {
                     .unwrap_or_default();
                 step.events.push(AgentEvent::Plan { tasks });
             }
+            Some("available_commands_update") => {
+                let commands = u
+                    .get("availableCommands")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| {
+                                let name = s(c, "name")?.trim_start_matches('/').to_string();
+                                Some(SlashCommand {
+                                    description: s(c, "description").unwrap_or("").to_string(),
+                                    hint: c
+                                        .pointer("/input/hint")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
+                                    origin: CommandOrigin::Custom,
+                                    name,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                step.events.push(AgentEvent::Commands {
+                    commands,
+                    terminal_only: Vec::new(),
+                });
+            }
+            Some("current_mode_update") => {
+                if let Some(m) = s(u, "currentModeId") {
+                    self.current_mode = Some(m.to_string());
+                    step.events.push(AgentEvent::Modes {
+                        modes: Vec::new(),
+                        current: Some(m.to_string()),
+                    });
+                }
+            }
             Some("usage_update") => {
                 if let Some(size) = u.get("size").and_then(Value::as_u64) {
                     self.context_size = Some(size);
+                    if let Some(used) = u.get("used").and_then(Value::as_u64) {
+                        step.events.push(AgentEvent::Context(ContextReport {
+                            used,
+                            max: size,
+                            categories: Vec::new(),
+                        }));
+                    }
                 }
                 let amount = u.pointer("/cost/amount").and_then(Value::as_f64);
                 let usd = u
@@ -1666,6 +1783,26 @@ impl AgentDriver for AcpDriver {
         Some(self.pid)
     }
 
+    fn caps(&self) -> AgentCaps {
+        AgentCaps {
+            context_usage: false,
+            mcp: false,
+            live_mode: !self.session.lock().modes.is_empty(),
+        }
+    }
+
+    fn control(&mut self, req: ControlRequest) -> Result<()> {
+        match req {
+            ControlRequest::SetMode(id) => {
+                let step = self.session.lock().set_mode(&id)?;
+                self.apply(step)
+            }
+            _ => Err(DriverError::Unsupported(
+                "ACP has no such request (the agent reports usage and commands by itself)".into(),
+            )),
+        }
+    }
+
     fn shutdown(&mut self) {
         self.stdin.lock().take();
         let deadline = Instant::now() + Duration::from_millis(1500);
@@ -1791,7 +1928,9 @@ mod tests {
             }
         );
         assert!(matches!(&b.events[1], AgentEvent::Models { models, .. } if models.len() == 2));
-        assert_eq!(b.events.len(), 2);
+        assert!(matches!(&b.events[2], AgentEvent::Modes { modes, current }
+            if modes.len() == 2 && current.as_deref() == Some("build")));
+        assert_eq!(b.events.len(), 3);
         assert_eq!(sess.session_id(), Some("ses_e048338a7ffeMneVXo2TD5D85l"));
         assert_eq!(sess.modes, vec!["build", "plan"]);
         assert!(sess.has_model_option && sess.has_models && sess.has_mode_option);
@@ -2542,9 +2681,12 @@ mod tests {
             ));
             step = sess.on_message(&json!({"jsonrpc":"2.0","id":m["id"],"result":{}}));
         }
-        // the informational notifications that follow are ignored without a trace
+        // the notifications that follow only report commands, modes and context, nothing else
         for m in &msgs[2..] {
-            assert!(sess.on_message(m).events.is_empty());
+            assert!(sess.on_message(m).events.iter().all(|e| matches!(
+                e,
+                AgentEvent::Commands { .. } | AgentEvent::Modes { .. } | AgentEvent::Context(_)
+            )));
         }
         (sess, events, sent)
     }

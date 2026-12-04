@@ -49,6 +49,7 @@ use polling::{Event, PollMode, Poller};
 use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE, INVALID_HANDLE_VALUE, S_OK};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+    SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -443,6 +444,14 @@ fn create_process(
     let mut cmdline = wide(&command_line(spec.program, spec.args));
     let cwd = spec.cwd.map(|p| wide(p.as_os_str()));
     let env = environment_block(spec.env);
+    // A process started by something that ignores Ctrl+C (a shell launched with it disabled, some
+    // runners and IDEs) passes that on to its children, and then the shell would never see the
+    // `^C` the terminal sends. Clear the flag in this process (it is inherited at creation).
+    static CTRL_C_RESET: std::sync::Once = std::sync::Once::new();
+    CTRL_C_RESET.call_once(|| {
+        // SAFETY: a null handler with FALSE only clears the process's "ignore Ctrl+C" flag.
+        unsafe { SetConsoleCtrlHandler(None, FALSE) };
+    });
     let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
     if suspended {
         flags |= CREATE_SUSPENDED;

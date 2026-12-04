@@ -73,8 +73,32 @@ impl ChatView {
         g.on_copy(move |text, _, cx| {
             this.update(cx, |v, cx| v.copy_out(text, kind, cx)).ok();
         });
+        // Paths in messages and outputs (`selachi-file:src/a.rs:12`) open in the viewer; web
+        // links open in the browser.
+        let this = cx.entity().downgrade();
+        g.on_link(move |url, _, cx| {
+            if let Some((path, line)) = crate::tint::parse_file_url(url) {
+                this.update(cx, |v, cx| v.open_file(path, line, cx)).ok();
+            } else if crate::md::is_openable(url) {
+                cx.open_url(url);
+            }
+        });
         self.selections.insert((key.clone(), sub), g.clone());
         g
+    }
+
+    /// A file path of the conversation was clicked: the host opens it (with `line` when known).
+    pub(crate) fn open_file(&mut self, path: String, line: Option<u32>, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread_id() else {
+            return;
+        };
+        let ev = crate::hub::OpenFile {
+            thread,
+            path,
+            line,
+            cwd: self.cwd(),
+        };
+        self.hub.update(cx, |_, cx| cx.emit(ev));
     }
 
     /// Drops the selection groups of rows the list did not ask for since the last frame (they

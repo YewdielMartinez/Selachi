@@ -38,6 +38,9 @@ cursor_style = "block"
 copy_on_select = false
 # Ctrl+V pastes instead of sending ^V to the running program.
 paste_ctrl_v = true
+# Tinte inteligente de la salida: errores, avisos, éxitos, rutas y URLs con un color sutil del
+# tema, solo en el texto que el programa no coloreó (nunca pisa los colores ANSI).
+smart_tint = true
 
 [terminal.completion]
 # Autocompletado de PowerShell (PSReadLine). Selachi lo aplica al abrir el shell sin tocar tu perfil.
@@ -290,3 +293,13 @@ preset = "espacios_unificados"
 # Example:
 #   "terminal.new_tab" = "ctrl+shift+t"
 [keybindings]
+
+[tabs]
+# Un archivo abierto con un clic es una pestaña de vista previa (cursiva): el siguiente archivo
+# la reemplaza. Doble clic, o fijarla, la conserva.
+preview = true
+# Máximo de pestañas de archivo por proyecto (0 = sin límite). Al pasarse se cierra la que se usó
+# hace más tiempo y no está fijada.
+max_file_tabs = 0
+# La barra de pestañas agrupa por proyecto (grupos plegables con contador) cuando hay más de uno.
+group_by_project = true

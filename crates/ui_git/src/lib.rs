@@ -8,6 +8,11 @@
 //!   zones. Compact widths collapse to tabs (Cambios | Historial | Checkpoints).
 //! * [`GitPanelEvent`]: what the panel asks of the host (run a command in a terminal, open a
 //!   file or a diff, send a diff to an agent, a worktree was picked).
+//! * [`HistoryEvent`]: a second event type of the model (subscribe next to `GitPanelEvent`) with
+//!   what the history browser and the branch explorer ask that `GitPanelEvent` has no variant for:
+//!   open a commit or a comparison in a review tab (`ui_review::ReviewSource::{Commit, Compare}`).
+//!   Opening a file "as it was in that commit" needs no host code: a copy is written under
+//!   [`rev_dir`] and the host receives the usual `GitPanelEvent::OpenFile`.
 //! * [`thumbnail`]: the 1-bit wireframe for the layout panel.
 //!
 //! # Integration
@@ -23,6 +28,10 @@
 //!     GitPanelEvent::AskAgent { context_markdown } => { /* agent composer (redact secrets) */ }
 //!     GitPanelEvent::WorktreeSelected { path } => { /* optional: cd the terminal */ }
 //! }).detach();
+//! cx.subscribe(&git, |_, ev: &ui_git::HistoryEvent, cx| match ev {
+//!     HistoryEvent::OpenCommitDiff { root, hash, path } => { /* ReviewSource::Commit, select `path` */ }
+//!     HistoryEvent::OpenCompareDiff { root, base, target, mode, path } => { /* ReviewSource::Compare */ }
+//! }).detach();
 //! ```
 //!
 //! The model follows the project root the shell passes in `PanelCtx` (`project_root`, else
@@ -35,6 +44,7 @@ mod data;
 mod diffview;
 mod fmt;
 mod gate;
+mod graph;
 mod model;
 mod pr;
 mod sections;
@@ -42,12 +52,15 @@ mod view;
 mod widgets;
 
 pub use cmd::{GitOp, Slot, commit_message, stage_argv, unstage_argv};
-pub use data::{DiffTarget, GitData, HISTORY_LEN};
+pub use data::{DiffTarget, GitData, HISTORY_LEN, rev_dir, revision_to_open};
+pub use graph::{GraphRow, Lane};
 pub use diffview::{DiffPreview, DiffRow, FileDiff, PreviewLine, parse_unified};
 pub use gate::{Gate, Outcome, Review, ReviewLine, translate_warning};
 pub use model::{
-    CheckpointFiles, CheckpointView, DiffSlot, DiffState, DraftReady, ExecMode, GitModel,
-    GitPanelEvent, Load, OpFinished, Stats, WATCH_DEBOUNCE,
+    BranchesState, CheckpointFiles, CheckpointView, CommitState, CommitView, CompareState,
+    CompareView, DiffSlot, DiffState, DraftReady, ExecMode, Fetch, GitModel, GitPanelEvent,
+    HistoryEvent, HistoryState, Load, MAX_LOADED, OpFinished, PAGE, RefsSig, Stats,
+    WATCH_DEBOUNCE,
 };
 pub use pr::{
     FOCUS_STALE, MAX_FAILED_SENT, PrCreate, PrCreated, PrQuery, PrSnapshot, PrSummary, PrTone,
@@ -66,3 +79,6 @@ pub use view::{
 mod tests;
 #[cfg(test)]
 mod tests_pr;
+
+#[cfg(test)]
+mod tests_history;

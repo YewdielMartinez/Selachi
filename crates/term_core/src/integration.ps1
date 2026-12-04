@@ -24,6 +24,11 @@
 #   SELACHI_ACCEPT_WORD_KEY  chord, default Ctrl+RightArrow; accepts the next word of the
 #                            suggestion (falls back to ForwardWord when there is none).
 #                            Empty or `native` leaves the key alone.
+#   SELACHI_PSRL_COLORS      `Name=RRGGBB;...` for Command, Parameter, String, Variable, Operator,
+#                            Comment, Number, Type, Member, InlinePrediction (24-bit colours taken
+#                            from the theme). An option is replaced only while it holds PSReadLine's
+#                            stock colour, so colours you chose yourself are kept. Absent, empty,
+#                            `off` or `native` leaves every colour alone.
 # Bindings you set in your own profile are respected when the variable is absent (implicit
 # default): Tab / the accept-word key are only replaced if they still have the stock PSReadLine
 # binding. When the variable is set explicitly (anything but `native`) Selachi's choice wins.
@@ -203,6 +208,44 @@ if ($rl) {
                         }
                 } catch { }
             }
+        }
+
+        # --- Syntax colours from the theme ---
+        # Only the options that still hold PSReadLine's stock colour are replaced: a colour you set
+        # yourself (profile, oh-my-posh, ...) never differs from the stock table below, so it stays.
+        $spec = "$env:SELACHI_PSRL_COLORS".Trim()
+        if ($spec -and $spec -ne 'native' -and $spec -ne 'off' -and $setOpt.Parameters.ContainsKey('Colors')) {
+            try {
+                $stock = @{
+                    Command = @('93'); Parameter = @('90'); String = @('36'); Variable = @('92')
+                    Operator = @('90'); Comment = @('32'); Number = @('97'); Type = @('37')
+                    Member = @('37', '97'); InlinePrediction = @('97;2;3', '38;5;238')
+                }
+                $opts = Get-PSReadLineOption
+                $esc = [char]27
+                $colors = @{}
+                foreach ($pair in $spec -split ';') {
+                    $kv = $pair -split '=', 2
+                    if ($kv.Count -ne 2) { continue }
+                    $name = $kv[0].Trim()
+                    $hex = $kv[1].Trim()
+                    if (-not $stock.ContainsKey($name) -or $hex -notmatch '^[0-9A-Fa-f]{6}$') { continue }
+                    $prop = $opts.PSObject.Properties["${name}Color"]
+                    if (-not $prop) { continue }
+                    $cur = ("$($prop.Value)" -replace [string]$esc, '').Trim()
+                    $isStock = $true
+                    if ($cur) {
+                        $isStock = $false
+                        foreach ($code in $stock[$name]) { if ($cur -eq "[${code}m") { $isStock = $true } }
+                    }
+                    if (-not $isStock) { continue }
+                    $r = [Convert]::ToInt32($hex.Substring(0, 2), 16)
+                    $g = [Convert]::ToInt32($hex.Substring(2, 2), 16)
+                    $b = [Convert]::ToInt32($hex.Substring(4, 2), 16)
+                    $colors[$name] = "$esc[38;2;$r;$g;${b}m"
+                }
+                if ($colors.Count -gt 0) { Set-PSReadLineOption -Colors $colors }
+            } catch { }
         }
     }
 }

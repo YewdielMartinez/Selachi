@@ -71,6 +71,9 @@ pub struct StatusBar {
     procs_sub: Option<Subscription>,
     on_orphans: Option<OrphanClick>,
     on_usage: Option<OrphanClick>,
+    /// Open tabs and the projects they belong to (the pill opens the list of all tabs).
+    tabs: (usize, usize),
+    on_tabs: Option<OrphanClick>,
     /// Attention queue: its count feeds the badge; `on_attention` opens the panel.
     attention: Option<Entity<ui_review::AttentionModel>>,
     attention_sub: Option<Subscription>,
@@ -108,6 +111,8 @@ impl StatusBar {
             procs_sub: None,
             on_orphans: None,
             on_usage: None,
+            tabs: (0, 0),
+            on_tabs: None,
             attention: None,
             attention_sub: None,
             pr: None,
@@ -143,6 +148,41 @@ impl StatusBar {
     ) {
         self.on_usage = Some(Rc::new(on_click));
         cx.notify();
+    }
+
+    /// How many tabs are open and in how many projects (repaints only when it changes).
+    pub fn set_tabs(&mut self, tabs: usize, projects: usize, cx: &mut Context<Self>) {
+        if self.tabs != (tabs, projects) {
+            self.tabs = (tabs, projects);
+            cx.notify();
+        }
+    }
+
+    /// Clicking the tabs pill opens the searchable list of all tabs.
+    pub fn set_on_tabs(
+        &mut self,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_tabs = Some(Rc::new(on_click));
+        cx.notify();
+    }
+
+    /// "12 pestañas · 3 proyectos": hidden below two tabs (the sidebar / strip say it already).
+    fn tabs_pill(&self) -> Option<Pill> {
+        let (tabs, projects) = self.tabs;
+        if tabs < 2 {
+            return None;
+        }
+        let mut label = format!("{tabs} pestañas");
+        if projects > 1 {
+            label.push_str(&format!(" · {projects} proyectos"));
+        }
+        let mut pill = Pill::compact("tabs-pill", &self.theme).label(label);
+        if let Some(f) = self.on_tabs.clone() {
+            pill = pill.on_click(move |_, window, cx| f(window, cx));
+        }
+        Some(pill)
     }
 
     /// Follows the git model for the PR / CI pill (it shows nothing while the model has no PR).
@@ -461,6 +501,7 @@ impl Render for StatusBar {
                 .children(orphans)
                 .children(attention)
                 .child(div().flex_1())
+                .children(self.tabs_pill())
                 .children(
                     ram_fits.then(|| {
                         Pill::compact("ram-pill", &self.theme).label(self.mem_label.clone())
@@ -491,6 +532,7 @@ impl Render for StatusBar {
                     .map(|u| self.usage_pill(&u)),
             )
             .child(div().flex_1())
+            .children(self.tabs_pill())
             .children(
                 ram_fits
                     .then(|| Pill::compact("ram-pill", &self.theme).label(self.mem_label.clone())),

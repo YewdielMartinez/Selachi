@@ -413,6 +413,290 @@ fn the_grid_follows_the_font_size_and_leading_live(cx: &mut TestAppContext) {
     assert_eq!(grid_of(vcx, &view), (cols0, rows0, cw0, ch0));
 }
 
+// ---- natural copy and paste (12C) --------------------------------------------------------
+
+/// Clicks column `col` of the screen line `line` (a double or triple click with `count`).
+fn click_cell(
+    vcx: &mut VisualTestContext,
+    view: &Entity<TerminalView>,
+    line: &str,
+    col: usize,
+    count: usize,
+) {
+    let (row, base, origin, cw, ch) = vcx.update(|_, cx| {
+        let v = view.read(cx);
+        let snap = v.session.as_ref().unwrap().snapshot();
+        let row = (0..snap.rows)
+            .find(|r| snap.line_text(*r).trim() == line)
+            .expect("the line is on screen");
+        let base = snap.line_text(row).find(line).unwrap();
+        let (cw, ch) = v.block_ui.cell.get();
+        (row, base, v.block_ui.origin.get(), cw, ch)
+    });
+    let at = gpui::point(
+        origin.x + px(cw * ((base + col) as f32 + 0.25)),
+        origin.y + px(ch * (row as f32 + 0.5)),
+    );
+    for n in 1..=count {
+        vcx.simulate_event(gpui::MouseDownEvent {
+            position: at,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: n,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: at,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: n,
+        });
+    }
+    vcx.run_until_parked();
+}
+
+fn echo_line(vcx: &mut VisualTestContext, view: &Entity<TerminalView>, text: &str) {
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.send_text(&format!("echo {text}"), true, cx)));
+    wait_for(vcx, view, |t| t.lines().any(|l| l.trim() == text));
+    draw(vcx);
+}
+
+fn display_offset(vcx: &mut VisualTestContext, view: &Entity<TerminalView>) -> usize {
+    vcx.update(|_, cx| {
+        view.read(cx)
+            .session
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .display_offset
+    })
+}
+
+#[gpui::test]
+fn ctrl_c_copies_a_selection_and_clears_it_else_it_is_the_programs_ctrl_c(cx: &mut TestAppContext) {
+    let (view, vcx) = open(cx, plain_cmd(), false);
+    wait_for(vcx, &view, |t| t.contains('>'));
+    echo_line(vcx, &view, "selachi-pick");
+    vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("before".into())));
+
+    // with a selection: copies it and drops the highlight; the program gets nothing
+    drag_over(vcx, &view, "selachi-pick", 0, 7);
+    assert_eq!(selected(vcx, &view).as_deref(), Some("selachi"));
+    testing::press(vcx, "ctrl-c");
+    assert_eq!(clipboard(vcx).as_deref(), Some("selachi"));
+    assert_eq!(selected(vcx, &view), None, "Ctrl+C clears the selection");
+    assert!(
+        !screen(vcx, &view).contains("^C"),
+        "no ^C was sent:\n{}",
+        screen(vcx, &view)
+    );
+
+    // without one: ^C interrupts the running program and the clipboard is left alone
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.send_text("ping -n 30 127.0.0.1", true, cx)));
+    wait_for(vcx, &view, |t| t.contains("TTL="));
+    vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("keep".into())));
+    testing::press(vcx, "ctrl-c");
+    let text = wait_for(vcx, &view, |t| t.contains("^C"));
+    assert!(text.contains("^C"), "^C did not reach ping:\n{text}");
+    assert_eq!(clipboard(vcx).as_deref(), Some("keep"));
+}
+
+#[gpui::test]
+fn ctrl_shift_c_and_ctrl_shift_v_always_copy_and_paste(cx: &mut TestAppContext) {
+    let (view, vcx) = open(cx, plain_cmd(), false);
+    wait_for(vcx, &view, |t| t.contains('>'));
+    // even with Ctrl+V turned off
+    set_settings(vcx, &view, |s| s.paste_ctrl_v = false);
+    echo_line(vcx, &view, "chord-check");
+    drag_over(vcx, &view, "chord-check", 0, 5);
+    testing::press(vcx, "ctrl-shift-c");
+    assert_eq!(clipboard(vcx).as_deref(), Some("chord"));
+    assert_eq!(
+        selected(vcx, &view).as_deref(),
+        Some("chord"),
+        "Ctrl+Shift+C keeps the selection"
+    );
+    vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("PASTED".into())));
+    testing::press(vcx, "ctrl-shift-v");
+    let text = wait_for(vcx, &view, |t| t.contains("PASTED"));
+    assert!(text.contains("PASTED"), "{text}");
+    // Shift+Insert pastes
+    vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("INSERTED".into())));
+    testing::press(vcx, "shift-insert");
+    let text = wait_for(vcx, &view, |t| t.contains("INSERTED"));
+    assert!(text.contains("INSERTED"), "{text}");
+}
+
+#[gpui::test]
+fn double_click_selects_a_word_and_triple_click_the_line(cx: &mut TestAppContext) {
+    let (view, vcx) = open(cx, plain_cmd(), false);
+    wait_for(vcx, &view, |t| t.contains('>'));
+    let line = r"alpha beta-gamma C:\dir\file.rs:12 omega";
+    echo_line(vcx, &view, line);
+
+    click_cell(vcx, &view, line, line.find("gamma").unwrap() + 2, 2);
+    assert_eq!(selected(vcx, &view).as_deref(), Some("beta-gamma"));
+    click_cell(vcx, &view, line, line.find("file").unwrap() + 1, 2);
+    assert_eq!(
+        selected(vcx, &view).as_deref(),
+        Some(r"C:\dir\file.rs:12"),
+        "a path with its line number stays whole"
+    );
+    click_cell(vcx, &view, line, 2, 3);
+    assert_eq!(selected(vcx, &view).as_deref(), Some(line));
+    // a single click selects nothing
+    click_cell(vcx, &view, line, 2, 1);
+    assert_eq!(selected(vcx, &view), None);
+}
+
+#[gpui::test]
+fn copying_trims_trailing_spaces_and_joins_wrapped_lines(cx: &mut TestAppContext) {
+    let (view, vcx) = open(cx, plain_cmd(), false);
+    wait_for(vcx, &view, |t| t.contains('>'));
+    draw(vcx);
+    let (cols, ..) = grid_of(vcx, &view);
+    // one logical line longer than two screen rows
+    let token: String = "abcdefghij".chars().cycle().take(cols * 2 + 7).collect();
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.send_text(&format!("echo {token}"), true, cx)));
+    wait_for(vcx, &view, |t| {
+        t.replace('\n', "").matches(&token).count() >= 2
+    });
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.select_all(cx)));
+    let text = selected(vcx, &view).expect("everything is selected");
+    assert!(
+        text.contains(&token),
+        "the wrapped line is copied as one line:\n{text}"
+    );
+    assert!(
+        text.lines().all(|l| l == l.trim_end()),
+        "no trailing spaces:\n{text:?}"
+    );
+}
+
+#[gpui::test]
+fn dragging_past_the_top_scrolls_the_history_and_grows_the_selection(cx: &mut TestAppContext) {
+    let (view, vcx) = open(cx, plain_cmd(), false);
+    wait_for(vcx, &view, |t| t.contains('>'));
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.send_text("for /L %i in (1,1,300) do @echo rowline%i", true, cx)
+        })
+    });
+    wait_for(vcx, &view, |t| t.contains("rowline300"));
+    draw(vcx);
+    // press on a visible row near the bottom, then hold the pointer above the grid
+    let start = "rowline299";
+    let (row, origin, cw, ch) = vcx.update(|_, cx| {
+        let v = view.read(cx);
+        let snap = v.session.as_ref().unwrap().snapshot();
+        let row = (0..snap.rows)
+            .find(|r| snap.line_text(*r).trim() == start)
+            .expect("on screen");
+        let (cw, ch) = v.block_ui.cell.get();
+        (row, v.block_ui.origin.get(), cw, ch)
+    });
+    let press = gpui::point(
+        origin.x + px(cw * 2.0),
+        origin.y + px(ch * (row as f32 + 0.5)),
+    );
+    vcx.simulate_mouse_down(press, MouseButton::Left, Modifiers::none());
+    let above = gpui::point(origin.x + px(cw * 2.0), origin.y - px(6.0));
+    assert_eq!(display_offset(vcx, &view), 0);
+    for _ in 0..4 {
+        let more = vcx.update(|_, cx| view.update(cx, |v, cx| v.autoscroll_tick(above, cx)));
+        assert!(
+            more,
+            "the timer keeps going while the pointer is past the edge"
+        );
+    }
+    let offset = display_offset(vcx, &view);
+    assert!(offset >= 4, "scrolled into the history: {offset}");
+    let text = selected(vcx, &view).expect("a selection");
+    assert!(
+        text.contains("wline299") && text.lines().count() > 3,
+        "the selection grew while scrolling:\n{text}"
+    );
+    // pointer back inside the grid, or the button up: the timer stops
+    let inside = gpui::point(origin.x + px(cw * 2.0), origin.y + px(ch * 3.0));
+    assert!(!vcx.update(|_, cx| view.update(cx, |v, cx| v.autoscroll_tick(inside, cx))));
+    vcx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+    assert!(!vcx.update(|_, cx| view.update(cx, |v, cx| v.autoscroll_tick(above, cx))));
+}
+
+#[gpui::test]
+fn the_right_click_menu_copies_pastes_selects_all_and_clears(cx: &mut TestAppContext) {
+    let (view, vcx) = open(cx, plain_cmd(), false);
+    wait_for(vcx, &view, |t| t.contains('>'));
+    echo_line(vcx, &view, "menu-target");
+    let n = view.entity_id().as_u64();
+    let id = move |name: &str| format!("terminal-ctx-{n}-menu-{name}");
+    let right_click = |vcx: &mut VisualTestContext| {
+        let origin = vcx.update(|_, cx| view.read(cx).block_ui.origin.get());
+        let at = gpui::point(origin.x + px(40.0), origin.y + px(60.0));
+        vcx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        vcx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        draw(vcx);
+    };
+
+    // Copiar is disabled without a selection
+    right_click(vcx);
+    assert!(
+        testing::bounds_of(vcx, &id("term-copy")).is_some(),
+        "the menu opened"
+    );
+    assert!(testing::bounds_of(vcx, &id("term-paste")).is_some());
+    assert!(testing::bounds_of(vcx, &id("term-select-all")).is_some());
+    assert!(testing::bounds_of(vcx, &id("term-clear")).is_some());
+    vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("untouched".into())));
+    testing::click_id(vcx, &id("term-copy"));
+    assert_eq!(
+        clipboard(vcx).as_deref(),
+        Some("untouched"),
+        "a disabled row does nothing"
+    );
+
+    // with a selection it copies
+    drag_over(vcx, &view, "menu-target", 0, 4);
+    right_click(vcx);
+    testing::click_id(vcx, &id("term-copy"));
+    assert_eq!(clipboard(vcx).as_deref(), Some("menu"));
+
+    // Pegar
+    vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("FROMMENU".into())));
+    right_click(vcx);
+    testing::click_id(vcx, &id("term-paste"));
+    let text = wait_for(vcx, &view, |t| t.contains("FROMMENU"));
+    assert!(text.contains("FROMMENU"), "{text}");
+
+    // Seleccionar todo
+    right_click(vcx);
+    testing::click_id(vcx, &id("term-select-all"));
+    let all = selected(vcx, &view).expect("all selected");
+    assert!(all.contains("menu-target"), "{all}");
+
+    // Limpiar drops the selection
+    right_click(vcx);
+    testing::click_id(vcx, &id("term-clear"));
+    assert_eq!(selected(vcx, &view), None);
+}
+
+#[gpui::test]
+fn the_smart_tint_setting_applies_live(cx: &mut TestAppContext) {
+    let (view, vcx) = open(cx, plain_cmd(), false);
+    wait_for(vcx, &view, |t| t.contains('>'));
+    echo_line(vcx, &view, "error: something broke in src/main.rs:4:5");
+    let on = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| view.read(cx).paint_state.borrow().tint_enabled())
+    };
+    assert!(on(vcx), "on by default");
+    set_settings(vcx, &view, |s| s.smart_tint = false);
+    draw(vcx);
+    assert!(!on(vcx), "turned off without reopening the terminal");
+    set_settings(vcx, &view, |s| s.smart_tint = true);
+    draw(vcx);
+    assert!(on(vcx));
+}
+
 // ---- helpers -----------------------------------------------------------------------------
 
 fn plain_cmd() -> TermSettings {

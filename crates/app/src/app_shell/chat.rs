@@ -86,6 +86,11 @@ impl AppShell {
             }
             ChatHostEvent::Chat(ev) => self.on_chat_event(ev.clone(), window, cx),
             ChatHostEvent::Thread(u) => self.on_thread_update(u, cx),
+            ChatHostEvent::OpenFile(f) => {
+                let p = PathBuf::from(&f.path);
+                let abs = if p.is_absolute() { p } else { f.cwd.join(p) };
+                self.open_viewer(abs, f.line.map(|l| l as usize), false, None, window, cx);
+            }
             ChatHostEvent::OwnerClosed(owner) => {
                 self.closed_owners.push(*owner);
                 self.prune_closed_owners(cx);
@@ -310,6 +315,12 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.docked_thread(cx) == Some(thread) {
+            if let Some(d) = &self.dock {
+                d.slot.handle.focus(window, cx);
+            }
+            return;
+        }
         if let Some((id, _)) = self.chat_tab_of(thread, cx) {
             self.select_tab(id, window, cx);
             return;
@@ -500,6 +511,7 @@ impl AppShell {
             Ok("chat") if chat_host::fake_requested() => {
                 self.run_chat_intent(ChatIntent::Demo, window, cx)
             }
+            Ok(name) if self.run_tabs_demo(name, window, cx) => {}
             Ok(name) if self.run_projects_demo(name, window, cx) => {}
             Ok(other) => {
                 self.run_delegation_demo(other, window, cx);

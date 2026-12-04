@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use git_svc::{ChangeKind, DeltaKind, Repo};
+use git_svc::{ChangeKind, CommitFile, CommitFileStatus, CompareMode, DeltaKind, Repo};
 use viewer_svc::{DiffLine, GitBase, Hunk, LineKind, diff_against_git};
 
 use crate::note::{Side, SideLines};
@@ -25,6 +25,16 @@ pub enum ReviewSource {
     Worktree { root: PathBuf },
     /// What changed since a checkpoint (A10): "Qué tocó el agente".
     SinceCheckpoint { root: PathBuf, id: String },
+    /// What one commit changed (against its first parent): the history browser's "Abrir
+    /// diff completo".
+    Commit { root: PathBuf, hash: String },
+    /// Two revisions compared, or a revision against the working tree (`target: None`).
+    Compare {
+        root: PathBuf,
+        base: String,
+        target: Option<String>,
+        mode: CompareMode,
+    },
     /// Specific files against `base`.
     Files {
         root: PathBuf,
@@ -38,6 +48,8 @@ impl ReviewSource {
         match self {
             ReviewSource::Worktree { root }
             | ReviewSource::SinceCheckpoint { root, .. }
+            | ReviewSource::Commit { root, .. }
+            | ReviewSource::Compare { root, .. }
             | ReviewSource::Files { root, .. } => root,
         }
     }
@@ -47,6 +59,20 @@ impl ReviewSource {
         match self {
             ReviewSource::Worktree { .. } => "worktree".to_string(),
             ReviewSource::SinceCheckpoint { id, .. } => format!("checkpoint:{id}"),
+            ReviewSource::Commit { hash, .. } => format!("commit:{hash}"),
+            ReviewSource::Compare {
+                base,
+                target,
+                mode,
+                ..
+            } => format!(
+                "compare:{base}:{}:{}",
+                target.as_deref().unwrap_or("worktree"),
+                match mode {
+                    CompareMode::MergeBase => "merge-base",
+                    CompareMode::Direct => "direct",
+                }
+            ),
             ReviewSource::Files { base, paths, .. } => {
                 let base = match base {
                     GitBase::Head => "HEAD".to_string(),
@@ -70,6 +96,13 @@ impl ReviewSource {
         match self {
             ReviewSource::Worktree { .. } => "los cambios del worktree".to_string(),
             ReviewSource::SinceCheckpoint { .. } => "lo que cambió desde el checkpoint".to_string(),
+            ReviewSource::Commit { hash, .. } => {
+                format!("los cambios del commit {}", short(hash))
+            }
+            ReviewSource::Compare { base, target, .. } => format!(
+                "la comparación de {base} con {}",
+                target.as_deref().unwrap_or("el árbol de trabajo")
+            ),
             ReviewSource::Files { paths, .. } => format!("{} archivo(s) concretos", paths.len()),
         }
     }
@@ -79,6 +112,11 @@ impl ReviewSource {
         match self {
             ReviewSource::Worktree { .. } => "Cambios del worktree".to_string(),
             ReviewSource::SinceCheckpoint { .. } => "Qué tocó el agente".to_string(),
+            ReviewSource::Commit { hash, .. } => format!("Commit {}", short(hash)),
+            ReviewSource::Compare { base, target, .. } => format!(
+                "{base} ↔ {}",
+                target.as_deref().unwrap_or("árbol de trabajo")
+            ),
             ReviewSource::Files { base, .. } => match base {
                 GitBase::Head => "Archivos contra HEAD".to_string(),
                 GitBase::Commit(c) => {
@@ -87,6 +125,10 @@ impl ReviewSource {
             },
         }
     }
+}
+
+fn short(hash: &str) -> String {
+    hash.chars().take(8).collect()
 }
 
 /// Kind of change of a file.
@@ -314,6 +356,78 @@ fn expand_untracked(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn open_repo(root: &Path) -> Result<Repo, String> {
+    Repo::discover(root)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{} no es un repositorio git", root.display()))
+}
+
+/// Where the new text of a file comes from.
+enum NewSide<'a> {
+    Rev(&'a str),
+    /// The file in the working tree.
+    Disk,
+}
+
+fn file_status(s: CommitFileStatus) -> FileStatus {
+    match s {
+        CommitFileStatus::Added | CommitFileStatus::Untracked | CommitFileStatus::Copied => {
+            FileStatus::Added
+        }
+        CommitFileStatus::Deleted => FileStatus::Deleted,
+        CommitFileStatus::Modified | CommitFileStatus::Renamed | CommitFileStatus::TypeChanged => {
+            FileStatus::Modified
+        }
+    }
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8192)].contains(&0)
+}
+
+/// The diff of one file between two revisions (or a revision and the disk), from the file
+/// contents themselves: `old` is `(revision, path)`, `None` when the file did not exist.
+fn diff_revs(
+    repo: &Repo,
+    file: &CommitFile,
+    old: Option<(&str, &Path)>,
+    new: NewSide<'_>,
+) -> FileDiff {
+    let name = rel_string(&file.path);
+    let status = file_status(file.status);
+    let old_bytes = old.and_then(|(rev, p)| {
+        if file.status == CommitFileStatus::Added {
+            return None;
+        }
+        repo.file_at(rev, p).ok()
+    });
+    let new_bytes = if file.status == CommitFileStatus::Deleted {
+        None
+    } else {
+        match new {
+            NewSide::Rev(rev) => repo.file_at(rev, &file.path).ok(),
+            NewSide::Disk => std::fs::read(repo.root.join(&file.path)).ok(),
+        }
+    };
+    let too_big = |b: &Option<Vec<u8>>| b.as_ref().is_some_and(|b| b.len() as u64 > MAX_DIFF_BYTES);
+    if file.binary
+        || old_bytes.as_deref().is_some_and(is_binary)
+        || new_bytes.as_deref().is_some_and(is_binary)
+    {
+        return FileDiff::new(&name, status, FileBody::Binary, &[]);
+    }
+    if too_big(&old_bytes) || too_big(&new_bytes) {
+        return FileDiff::new(&name, status, FileBody::TooLarge, &[]);
+    }
+    let text = |b: Option<Vec<u8>>| String::from_utf8_lossy(&b.unwrap_or_default()).into_owned();
+    FileDiff::new(
+        &name,
+        status,
+        FileBody::Text,
+        &viewer_svc::diff_text(&text(old_bytes), &text(new_bytes)),
+    )
+}
+
 /// Loads the diff of `source`. Blocking: call it from a background executor.
 pub fn load_source(source: &ReviewSource) -> Result<Vec<FileDiff>, String> {
     let root = source.root();
@@ -374,6 +488,44 @@ pub fn load_source(source: &ReviewSource) -> Result<Vec<FileDiff>, String> {
                         status,
                         GitBase::Commit(cp.commit.clone()),
                     )
+                })
+                .collect()
+        }
+        ReviewSource::Commit { hash, .. } => {
+            let repo = open_repo(root)?;
+            let detail = repo.commit_detail(hash).map_err(|e| e.to_string())?;
+            let parent = detail.entry.parents.first().cloned();
+            detail
+                .files
+                .iter()
+                .map(|f| {
+                    let old = parent.as_deref().map(|p| (p, f.old_path.as_deref().unwrap_or(&f.path)));
+                    diff_revs(&repo, f, old, NewSide::Rev(&detail.entry.hash))
+                })
+                .collect()
+        }
+        ReviewSource::Compare {
+            base, target, mode, ..
+        } => {
+            let repo = open_repo(root)?;
+            let cmp = repo
+                .compare(base, target.as_deref(), *mode)
+                .map_err(|e| e.to_string())?;
+            // The old side of a pull-request style comparison is where the branches met.
+            let old_rev = match (mode, &cmp.merge_base, target) {
+                (CompareMode::MergeBase, Some(mb), Some(_)) => mb.clone(),
+                _ => base.clone(),
+            };
+            cmp.files
+                .iter()
+                .map(|f| {
+                    let old = (f.status != CommitFileStatus::Untracked)
+                        .then(|| (old_rev.as_str(), f.old_path.as_deref().unwrap_or(&f.path)));
+                    let new = match target {
+                        Some(t) => NewSide::Rev(t),
+                        None => NewSide::Disk,
+                    };
+                    diff_revs(&repo, f, old, new)
                 })
                 .collect()
         }
@@ -597,5 +749,137 @@ mod tests {
         .unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].added, 1);
+    }
+
+    #[test]
+    fn commit_source_diffs_a_commit_against_its_first_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "uno
+dos
+").unwrap();
+        std::fs::write(root.join("gone.txt"), "adios
+").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("a.txt"), "uno
+DOS
+tres
+").unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        std::fs::write(root.join("new.txt"), "hola
+").unwrap();
+        std::fs::write(root.join("blob.bin"), [0u8, 1, 0]).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "second"]);
+        let hash = Repo::discover(root).unwrap().unwrap().resolve("HEAD").unwrap();
+
+        let source = ReviewSource::Commit {
+            root: root.to_path_buf(),
+            hash: hash.clone(),
+        };
+        assert_eq!(source.key(), format!("commit:{hash}"));
+        assert!(source.title().starts_with("Commit "));
+        let files = load_source(&source).unwrap();
+        let by: HashMap<&str, &FileDiff> = files.iter().map(|f| (f.path.as_str(), f)).collect();
+        assert_eq!(by["a.txt"].status, FileStatus::Modified);
+        assert_eq!((by["a.txt"].added, by["a.txt"].removed), (2, 1));
+        assert_eq!(by["gone.txt"].status, FileStatus::Deleted);
+        assert_eq!(by["gone.txt"].removed, 1);
+        assert_eq!(by["new.txt"].status, FileStatus::Added);
+        assert_eq!(by["blob.bin"].body, FileBody::Binary);
+
+        // The first commit has no parent: everything is added.
+        let first = Repo::discover(root).unwrap().unwrap().resolve("HEAD~1").unwrap();
+        let files = load_source(&ReviewSource::Commit {
+            root: root.to_path_buf(),
+            hash: first,
+        })
+        .unwrap();
+        assert!(files.iter().all(|f| f.status == FileStatus::Added), "{files:?}");
+        assert!(load_source(&ReviewSource::Commit {
+            root: root.to_path_buf(),
+            hash: "nope".into(),
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn compare_source_between_branches_and_against_the_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("base.txt"), "base
+").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "base"]);
+        git(root, &["switch", "-q", "-c", "feature"]);
+        std::fs::write(root.join("feat.txt"), "f1
+f2
+").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "feat"]);
+        git(root, &["switch", "-q", "main"]);
+        std::fs::write(root.join("main_only.txt"), "m
+").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "main"]);
+
+        let pr = load_source(&ReviewSource::Compare {
+            root: root.to_path_buf(),
+            base: "main".into(),
+            target: Some("feature".into()),
+            mode: CompareMode::MergeBase,
+        })
+        .unwrap();
+        assert_eq!(pr.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["feat.txt"]);
+        assert_eq!(pr[0].added, 2);
+
+        let direct = load_source(&ReviewSource::Compare {
+            root: root.to_path_buf(),
+            base: "main".into(),
+            target: Some("feature".into()),
+            mode: CompareMode::Direct,
+        })
+        .unwrap();
+        let by: HashMap<&str, &FileDiff> = direct.iter().map(|f| (f.path.as_str(), f)).collect();
+        assert_eq!(by["main_only.txt"].status, FileStatus::Deleted);
+        assert_eq!(by["feat.txt"].status, FileStatus::Added);
+
+        // Working tree against feature: an edit, and an untracked file.
+        std::fs::write(root.join("base.txt"), "base
+edit
+").unwrap();
+        std::fs::write(root.join("fresh.txt"), "x
+y
+z
+").unwrap();
+        let wt = load_source(&ReviewSource::Compare {
+            root: root.to_path_buf(),
+            base: "feature".into(),
+            target: None,
+            mode: CompareMode::MergeBase,
+        })
+        .unwrap();
+        let by: HashMap<&str, &FileDiff> = wt.iter().map(|f| (f.path.as_str(), f)).collect();
+        assert_eq!(by["base.txt"].added, 1);
+        assert_eq!(by["fresh.txt"].status, FileStatus::Added);
+        assert_eq!(by["fresh.txt"].added, 3);
+        assert_eq!(by["main_only.txt"].status, FileStatus::Added);
+
+        let a = ReviewSource::Compare {
+            root: root.to_path_buf(),
+            base: "main".into(),
+            target: None,
+            mode: CompareMode::Direct,
+        };
+        let b = ReviewSource::Compare {
+            root: root.to_path_buf(),
+            base: "main".into(),
+            target: Some("feature".into()),
+            mode: CompareMode::Direct,
+        };
+        assert_ne!(a.key(), b.key());
     }
 }

@@ -71,6 +71,7 @@ impl AppShell {
     fn saved_tabs(&self, cx: &App) -> Vec<(TabId, SavedTab)> {
         self.tabs
             .iter()
+            .chain(self.dock.as_ref().map(|d| &d.slot))
             .filter_map(|t| {
                 let info = t.handle.info(cx);
                 if t.handle.downcast::<TerminalTab>().is_some() {
@@ -112,7 +113,12 @@ impl AppShell {
 
     /// Writes the session if it differs from the last one written; `flush` waits for the writer.
     pub(super) fn save_session_now(&mut self, flush: bool, cx: &mut Context<Self>) {
-        if !self.session.read(cx).enabled() || self.saved_tabs(cx).is_empty() {
+        // No tabs at all (the last one was closed on purpose) is a state worth saving; only a window
+        // of views that never reopen (viewers, settings) keeps the previous session.
+        if !self.session.read(cx).enabled()
+            || self.session.read(cx).restore_pending()
+            || (self.saved_tabs(cx).is_empty() && !self.tabs.is_empty())
+        {
             return;
         }
         let json = self.capture_session(cx).to_json();
@@ -132,7 +138,10 @@ impl AppShell {
     }
 
     pub(super) fn slot(&self, id: TabId) -> Option<&TabSlot> {
-        self.tabs.iter().find(|t| t.handle.id() == id)
+        self.tabs
+            .iter()
+            .chain(self.dock.as_ref().map(|d| &d.slot))
+            .find(|t| t.handle.id() == id)
     }
 
     pub(super) fn active_id(&self) -> Option<TabId> {
@@ -328,6 +337,18 @@ impl AppShell {
     }
 
     pub fn select_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        // Choosing a tab any other way than the Ctrl+Tab walk ends that walk.
+        self.end_mru_walk();
+        self.select_tab_in_walk(id, window, cx);
+    }
+
+    /// [`Self::select_tab`] for a step of the MRU walk (the history stays frozen).
+    pub(super) fn select_tab_in_walk(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.slot(id).is_none() {
             return;
         }
@@ -354,6 +375,9 @@ impl AppShell {
     /// The focused tab changed: point the status bar at its git monitor, re-resolve the layout
     /// and give its content the keyboard focus.
     pub(super) fn after_active_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self.active_id() {
+            self.tabstate.touch(active);
+        }
         let git: Option<Entity<GitMonitor>> = self
             .active_id()
             .and_then(|id| self.slot(id))
@@ -393,8 +417,14 @@ impl AppShell {
     }
 
     /// Closes the tab now: the model releases its resources (PTY session, watchers, tasks) and the
-    /// handle is dropped. The last tab closes the window.
+    /// handle is dropped. The last tab leaves the empty state (the app keeps running).
     pub(super) fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        // A docked chat closes like a tab: bring it back to the list, then the usual path.
+        if self.is_docked(id)
+            && let Some(d) = self.dock.take()
+        {
+            self.tabs.push(d.slot);
+        }
         let Some(ix) = self.tabs.iter().position(|t| t.handle.id() == id) else {
             return;
         };
@@ -421,12 +451,15 @@ impl AppShell {
         slot.handle.close(cx);
         drop(slot);
         self.prompts.confirm_close = None;
-        if self.tabs.is_empty() {
-            window.remove_window();
+        self.tabstate.forget(id);
+        let remaining = self.tab_ids();
+        // Closing the last tab does not quit: the main zone shows the empty state
+        // ([`AppShell::empty_state`]) with the ways to start again.
+        self.splits.panes.remove(id, &remaining, ix);
+        if remaining.is_empty() {
+            self.after_active_changed(window, cx);
             return;
         }
-        let remaining = self.tab_ids();
-        self.splits.panes.remove(id, &remaining, ix);
         // The focused pane must show something.
         if self.splits.panes.focused_tab().is_none() {
             let next = remaining.get(ix).or_else(|| remaining.last()).copied();

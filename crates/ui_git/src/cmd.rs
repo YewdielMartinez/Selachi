@@ -120,6 +120,7 @@ impl GitOp {
                     | git_svc::GitAction::Push
                     | git_svc::GitAction::Pull
                     | git_svc::GitAction::Switch { .. }
+                    | git_svc::GitAction::CreateBranch { .. }
             ),
             GitOp::CommitAndPush { .. } | GitOp::PublishBranch { .. } => true,
             _ => false,
@@ -164,6 +165,9 @@ impl GitOp {
             GitOp::Action(GitAction::Push) => "Push",
             GitOp::Action(GitAction::Pull) => "Pull",
             GitOp::Action(GitAction::Fetch) => "Fetch",
+            GitOp::Action(GitAction::Switch { .. }) => "Cambiar de rama",
+            GitOp::Action(GitAction::CreateBranch { .. }) => "Crear rama",
+            GitOp::Action(GitAction::Checkout { .. }) => "Checkout",
             GitOp::Action(_) => "Git",
             GitOp::CommitAndPush { .. } => "Commit y push",
             GitOp::PublishBranch { .. } => "Publicar rama",

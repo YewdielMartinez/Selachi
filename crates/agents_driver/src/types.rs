@@ -185,6 +185,100 @@ pub struct RateWindow {
     pub resets_at: Option<i64>,
 }
 
+/// Where a slash command comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CommandOrigin {
+    /// Built into the agent (`/compact`, `/context`...).
+    #[default]
+    Builtin,
+    /// A skill (`.claude/skills/<name>/SKILL.md`, Codex skills).
+    Skill,
+    /// A custom command (`.claude/commands/*.md`, an ACP agent's `available_commands`).
+    Custom,
+    /// A plugin or MCP prompt (`/plugin:cmd`, `/mcp__server__prompt`).
+    Plugin,
+}
+
+/// One slash command the agent reports (or that was discovered on disk before it starts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommand {
+    /// Without the leading `/`.
+    pub name: String,
+    pub description: String,
+    /// What the argument looks like (`<file>`), when the agent says.
+    pub hint: Option<String>,
+    pub origin: CommandOrigin,
+}
+
+impl SlashCommand {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        origin: CommandOrigin,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            hint: None,
+            origin,
+        }
+    }
+}
+
+/// One MCP server of the agent session and how its connection stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerInfo {
+    pub name: String,
+    /// What the agent reports: `connected`, `failed`, `pending`, `needs-auth`, `disabled`...
+    pub status: String,
+    pub tools: Vec<String>,
+    /// Failure text when the agent gives one.
+    pub error: Option<String>,
+}
+
+/// A mode the agent offers (ACP `availableModes`, Claude's permission modes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeInfo {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// Context window occupancy as the agent reports it (not an estimate of ours).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextReport {
+    pub used: u64,
+    pub max: u64,
+    /// Per category (`System prompt`, `Messages`...), largest first, when the agent breaks it down.
+    pub categories: Vec<(String, u64)>,
+}
+
+/// What a driver can do on request (the UI disables what is not here and says why).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AgentCaps {
+    /// Ask for the exact context window usage ([`ControlRequest::ContextUsage`]).
+    pub context_usage: bool,
+    /// MCP status / reconnect / toggle.
+    pub mcp: bool,
+    /// Change the mode of the running session without restarting it ([`ControlRequest::SetMode`]).
+    pub live_mode: bool,
+}
+
+/// A request to the running agent that is not a user message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlRequest {
+    /// Claude `get_context_usage`.
+    ContextUsage,
+    /// Claude `mcp_status`.
+    McpStatus,
+    /// Claude `mcp_reconnect`.
+    McpReconnect(String),
+    /// Claude `mcp_toggle`.
+    McpToggle { server: String, enabled: bool },
+    /// Claude `set_permission_mode` (the CLI's own mode name), ACP `session/set_mode` (mode id).
+    SetMode(String),
+}
+
 /// Normalized event stream, identical for every backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentEvent {
@@ -256,6 +350,33 @@ pub enum AgentEvent {
         /// A hard block (credentials), not just "this mode does not do that".
         blocked: bool,
     },
+    /// The slash commands and skills the agent has (Claude `init` / `commands_changed`, ACP
+    /// `available_commands_update`). Replaces the previous list.
+    Commands {
+        commands: Vec<SlashCommand>,
+        /// Commands that only work in the agent's own terminal (Claude `terminal_slash_commands`).
+        terminal_only: Vec<String>,
+    },
+    /// The MCP servers of the session (Claude `init.mcp_servers`, answer of `mcp_status`).
+    McpServers {
+        servers: Vec<McpServerInfo>,
+    },
+    /// The modes the agent offers and the current one. `modes` empty = unchanged list.
+    Modes {
+        modes: Vec<ModeInfo>,
+        current: Option<String>,
+    },
+    /// Exact context window usage (Claude `get_context_usage`, ACP `usage_update`).
+    Context(ContextReport),
+    /// Text a local slash command printed (Claude `system/local_command`, e.g. `/cost`).
+    CommandOutput {
+        text: String,
+    },
+    /// A request that [`AgentDriver::control`] sent was refused by the agent.
+    ControlFailed {
+        what: String,
+        reason: String,
+    },
     /// A turn ended for a reason other than a normal end: the ACP `stopReason` `cancelled` (when we
     /// did not ask for it), `max_tokens` or `max_turn_requests`. Sent right before `Status(Done)`.
     TurnEnded {
@@ -303,6 +424,19 @@ pub trait AgentDriver: Send {
     /// `None`; every driver in this crate returns `Some`.
     fn pid(&self) -> Option<u32> {
         None
+    }
+    /// What [`control`](Self::control) can do for this agent.
+    fn caps(&self) -> AgentCaps {
+        AgentCaps::default()
+    }
+    /// A request that is not a user message (context usage, MCP, live mode switch). The answer
+    /// arrives as an event ([`AgentEvent::Context`], [`AgentEvent::McpServers`], ...). Default:
+    /// `Unsupported`.
+    fn control(&mut self, req: ControlRequest) -> Result<()> {
+        let _ = req;
+        Err(DriverError::Unsupported(
+            "this agent does not support that request".into(),
+        ))
     }
     /// Stop the process (close stdin, then kill the process tree). Idempotent.
     fn shutdown(&mut self);

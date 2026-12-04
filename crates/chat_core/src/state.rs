@@ -19,7 +19,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agents_driver::{AgentEvent, AgentKind, AgentStatus, RateWindow, TaskState, ToolKind};
+use agents_driver::{
+    AgentCaps, AgentEvent, AgentKind, AgentStatus, ContextReport, McpServerInfo, ModeInfo,
+    RateWindow, SlashCommand, TaskState, ToolKind,
+};
 use agents_svc::{Agent as PriceAgent, PricingTable, TokenCounts};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -401,6 +404,24 @@ impl UsageTotals {
     }
 }
 
+/// What the live agent says about itself: commands, MCP servers, modes, exact context usage.
+/// Empty until the agent reports it (the Claude process starts with the first message).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentInfo {
+    /// Slash commands and skills (replaced by every report).
+    pub commands: Vec<SlashCommand>,
+    /// Commands that only work in the agent's own terminal.
+    pub terminal_only: Vec<String>,
+    /// `None` = the agent has not reported its MCP servers.
+    pub mcp: Option<Vec<McpServerInfo>>,
+    pub modes: Vec<ModeInfo>,
+    pub current_mode: Option<String>,
+    /// Exact usage and breakdown when the agent gave one.
+    pub context: Option<ContextReport>,
+    /// What the running driver can do (all false while no process runs).
+    pub caps: AgentCaps,
+}
+
 /// Context window occupancy of the last turn (approximate: prompt + output tokens of the last
 /// usage event over the window the agent reported).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -424,6 +445,8 @@ pub struct Changed {
     pub approvals: bool,
     pub usage: bool,
     pub rate_limits: bool,
+    /// Commands / MCP servers / modes / exact context report.
+    pub info: bool,
     /// Thread list metadata (title, archived, created, deleted).
     pub list: bool,
 }
@@ -436,6 +459,7 @@ impl Changed {
             || self.approvals
             || self.usage
             || self.rate_limits
+            || self.info
             || self.list
     }
 
@@ -446,6 +470,7 @@ impl Changed {
         self.approvals |= o.approvals;
         self.usage |= o.usage;
         self.rate_limits |= o.rate_limits;
+        self.info |= o.info;
         self.list |= o.list;
     }
 }
@@ -571,6 +596,8 @@ pub struct ThreadState {
     pub plan: Option<Plan>,
     pub usage: UsageTotals,
     pub context: Option<ContextUsage>,
+    /// Commands, MCP servers and modes the live agent reported.
+    pub info: AgentInfo,
     /// Latest windows pushed by the CLI, merged by name.
     pub rate_limits: Vec<RateWindow>,
     pub session_id: Option<String>,
@@ -614,6 +641,7 @@ impl ThreadState {
             plan: None,
             usage: UsageTotals::default(),
             context: None,
+            info: AgentInfo::default(),
             rate_limits: Vec::new(),
             session_id: None,
             model,
@@ -1117,6 +1145,53 @@ impl ThreadState {
             }
             // The model catalogue is for the picker, not for the transcript.
             AgentEvent::Models { .. } => {}
+            AgentEvent::Commands {
+                commands,
+                terminal_only,
+            } => {
+                self.info.commands = commands;
+                self.info.terminal_only = terminal_only;
+                fx.changed.info = true;
+            }
+            AgentEvent::McpServers { servers } => {
+                self.info.mcp = Some(servers);
+                fx.changed.info = true;
+            }
+            AgentEvent::Modes { modes, current } => {
+                if !modes.is_empty() {
+                    self.info.modes = modes;
+                }
+                if current.is_some() {
+                    self.info.current_mode = current;
+                }
+                fx.changed.info = true;
+            }
+            AgentEvent::Context(report) => {
+                // The agent's own number beats the approximation from the last usage event.
+                if report.max > 0 {
+                    self.context = Some(ContextUsage {
+                        used_tokens: report.used,
+                        window_tokens: report.max,
+                        percent: (report.used as f64 / report.max as f64 * 100.0).min(100.0) as f32,
+                    });
+                    self.context_window = Some(report.max);
+                    fx.changed.usage = true;
+                }
+                self.info.context = Some(report);
+                fx.changed.info = true;
+            }
+            AgentEvent::CommandOutput { text } => {
+                fx.merge(self.add_system_message(&text, now_ms));
+            }
+            AgentEvent::ControlFailed { what, reason } => {
+                let what = match what.as_str() {
+                    "mcp" => "consultar los servidores MCP",
+                    "context" => "consultar el contexto",
+                    "mode" => "cambiar el modo",
+                    other => other,
+                };
+                fx.merge(self.add_system_message(&format!("No se pudo {what}: {reason}"), now_ms));
+            }
             AgentEvent::Exited { code } => {
                 fx.merge(self.finalize_open(now_ms));
                 if self.status.is_busy() {

@@ -334,6 +334,21 @@ mod tests {
     }
 
     #[test]
+    fn smart_tint_is_on_by_default_and_can_be_turned_off() {
+        assert!(Config::default().terminal.smart_tint);
+        assert!(Config::parse("[terminal]").unwrap().config.terminal.smart_tint);
+        let off = Config::parse("[terminal]\nsmart_tint = false\n").unwrap();
+        assert!(off.warnings.is_empty(), "{:?}", off.warnings);
+        assert!(!off.config.terminal.smart_tint);
+        // survives a save / load round trip
+        let text = toml::to_string(&off.config).unwrap();
+        assert!(!Config::parse(&text).unwrap().config.terminal.smart_tint);
+        // not a bool: rejected, not silently ignored
+        assert!(Config::parse("[terminal]\nsmart_tint = \"yes\"\n").is_err());
+        assert!(TEMPLATE.contains("smart_tint = true"));
+    }
+
+    #[test]
     fn completion_defaults_and_env() {
         let c = Config::default();
         assert_eq!(c.terminal.completion.tab, TabMode::Smart);

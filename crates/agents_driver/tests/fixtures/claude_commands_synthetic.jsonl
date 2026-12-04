@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","cwd":"C:/tmp/p","session_id":"s-1","tools":["Bash"],"mcp_servers":[{"name":"github","status":"connected"},{"name":"db","status":"failed"}],"model":"claude-sonnet-5-5","permissionMode":"default","slash_commands":["compact","context","cost","pdf","review"],"terminal_slash_commands":["doctor","mcp"],"skills":["pdf"],"plugins":[]}
+{"type":"system","subtype":"commands_changed","commands":[{"name":"compact","description":"Compact","argumentHint":"[instructions]"},{"name":"deploy","description":"Ship it"}]}
+{"type":"system","subtype":"local_command","content":"<local-command-stdout>Total cost: $0.01</local-command-stdout>","level":"info"}

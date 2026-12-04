@@ -26,7 +26,7 @@ pub use config::{
     ConfigEvent, ConfigLoad, ConfigWatcher, CustomPreset, Delegation, Density, General, GroupBy,
     LayoutConfig, LayoutOverrides, PanelId, Plugins, PresetId, ProjectLayoutOverride,
     RailVisibility, ResolvedLayout, RetentionConfig, SidebarLayout, SidebarOverrides,
-    SidebarSection, SidebarSide, Splits, TabsPosition, TitlebarLayout, TitlebarOverrides, Updates,
+    SidebarSection, SidebarSide, Splits, TabsConfig, TabsPosition, TitlebarLayout, TitlebarOverrides, Updates,
     WireRect, WorktreeLocation, Zone,
 };
 pub use db::{

@@ -13,6 +13,7 @@ use theme::{Radius, Theme};
 use ui_kit::{Icon, IconButton, Pill, StatusGlyph, icon};
 
 use crate::paths;
+use crate::tab_state::TabFlags;
 
 /// Height of the titlebar.
 pub const TITLEBAR_H: f32 = 40.0;
@@ -97,29 +98,57 @@ pub fn breadcrumb(theme: &Theme, detail: SharedString, last_only: bool) -> impl 
         .child(segment(theme, detail, true))
 }
 
-/// Top pill of a tab: icon, title, a status glyph while it has one, and a close mark on the
-/// active one. `on_select` / `on_close` get the tab's own handlers.
+/// Top pill of a tab: icon, title (italic while it is a preview), a status glyph while it has one,
+/// and at the end a pin (pinned tabs: click to unpin) or a close mark on the active one.
+/// `on_select` / `on_close` / `on_pin` get the tab's own handlers.
 pub fn tab_pill(
     theme: &Theme,
     info: &TabInfo,
     active: bool,
+    flags: TabFlags,
     on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_pin: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let c = theme.colors;
     let id = info.id.as_u64();
+    let title = paths::middle_truncate(&info.title, 24);
     let mut pill = Pill::new(format!("tab-{id}"), theme)
         .icon(info.icon.icon())
         .when_some(crate::agents::agent_of(&info.icon), |p, m| {
             p.brand(m.path())
         })
-        .label(paths::middle_truncate(&info.title, 24))
+        .child(
+            div()
+                .whitespace_nowrap()
+                .when(flags.preview, |d| d.italic())
+                .child(SharedString::from(title)),
+        )
         .active(active)
         .on_click(on_select);
     if let Some(status) = info.status {
         pill = pill.child(StatusGlyph::new(theme, status));
     }
-    if active {
+    if flags.pinned {
+        pill = pill.child(
+            div()
+                .id(SharedString::from(format!("tab-pin-{id}")))
+                .size(px(18.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(Radius::CHIP))
+                .cursor_pointer()
+                .hover(move |s| s.bg(c.surface_4))
+                .tooltip(ui_kit::Tooltip::text(theme, "Desfijar"))
+                .on_click(move |e, w, cx| {
+                    cx.stop_propagation();
+                    on_pin(e, w, cx);
+                })
+                .child(icon(Icon::Pin, 12.0, c.muted)),
+        );
+    } else if active {
         pill = pill.child(
             div()
                 .id(SharedString::from(format!("tab-close-{id}")))
@@ -139,6 +168,74 @@ pub fn tab_pill(
         );
     }
     pill
+}
+
+/// The header of a project's group in the tab strip: fold arrow, name and how many tabs it has.
+/// `has_active`: the active tab is in it (it matters while the group is folded).
+pub fn group_chip(
+    theme: &Theme,
+    key: &str,
+    name: &str,
+    count: usize,
+    folded: bool,
+    has_active: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let c = theme.colors;
+    let ty = theme.typography;
+    let glyph = icon(Icon::ChevronRight, 10.0, c.muted);
+    let glyph = if folded {
+        glyph
+    } else {
+        glyph.with_transformation(gpui::Transformation::rotate(gpui::radians(
+            std::f32::consts::FRAC_PI_2,
+        )))
+    };
+    div()
+        .id(SharedString::from(format!("tab-group-{key}")))
+        .debug_selector({
+            let k = key.to_string();
+            move || format!("tab-group-{k}")
+        })
+        .occlude()
+        .h(px(24.0))
+        .flex_none()
+        .px(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(Radius::CONTROL))
+        .cursor_pointer()
+        .bg(if has_active { c.surface_2 } else { c.surface_1 })
+        .hover(move |s| s.bg(c.surface_3))
+        .tooltip(ui_kit::Tooltip::text(
+            theme,
+            if folded {
+                "Desplegar el grupo"
+            } else {
+                "Plegar el grupo"
+            },
+        ))
+        .on_click(on_toggle)
+        .child(glyph)
+        .child(
+            div()
+                .max_w(px(140.0))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_size(px(ty.ui_size_sm))
+                .text_color(if has_active { c.text } else { c.muted })
+                .child(SharedString::from(name.to_string())),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.outline)
+                .child(SharedString::from(count.to_string())),
+        )
 }
 
 pub fn new_tab_button(

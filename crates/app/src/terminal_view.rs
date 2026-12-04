@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use futures::StreamExt;
 use gpui::{
@@ -15,8 +16,8 @@ use gpui::{
 };
 use store::config::{Config, CursorStyle, Profile};
 use term_core::{
-    Block, JobAttachment, KeyInput, Palette, Rgb8, Session, SessionConfig, SessionEvent,
-    SpawnOptions, encode_key,
+    Block, JobAttachment, KeyInput, Palette, Rgb8, SelectionKind, Session, SessionConfig,
+    SessionEvent, SpawnOptions, encode_key,
 };
 use theme::{Radius, TerminalColors, Theme, Typography};
 
@@ -79,6 +80,8 @@ pub struct TermSettings {
     pub cursor_style: CursorStyle,
     pub copy_on_select: bool,
     pub paste_ctrl_v: bool,
+    /// `terminal.smart_tint`: subtle theme colours on uncoloured output (read live by the painter).
+    pub smart_tint: bool,
 }
 
 impl Default for TermSettings {
@@ -102,6 +105,7 @@ impl TermSettings {
             cursor_style: t.cursor_style,
             copy_on_select: t.copy_on_select,
             paste_ctrl_v: t.paste_ctrl_v,
+            smart_tint: t.smart_tint,
         }
     }
 
@@ -259,6 +263,29 @@ pub fn hsla(c: Rgb8) -> Hsla {
     gpui::rgb((u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)).into()
 }
 
+/// `SELACHI_PSRL_COLORS`: the syntax colours PSReadLine should use at the prompt, taken from the
+/// theme (`integration.ps1` only applies them to options still on PSReadLine's stock colour).
+pub fn psrl_colors(theme: &Theme) -> String {
+    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let hex = |c: theme::Rgba| (to8(c.r) << 16) | (to8(c.g) << 8) | to8(c.b);
+    let t = &theme.terminal;
+    let c = theme.colors;
+    [
+        ("Command", hex(c.accent)),
+        ("Parameter", t.ansi[6]),
+        ("String", t.ansi[2]),
+        ("Variable", t.ansi[5]),
+        ("Operator", hex(c.muted)),
+        ("Comment", hex(c.muted)),
+        ("Number", t.ansi[3]),
+        ("Type", t.ansi[4]),
+        ("Member", t.foreground),
+        ("InlinePrediction", hex(c.muted)),
+    ]
+    .map(|(name, rgb)| format!("{name}={:06X}", rgb & 0xFF_FFFF))
+    .join(";")
+}
+
 /// `SELACHI_PARENT_PERMISSION` of a terminal's shell: a delegation started from a terminal never has
 /// more than "ask" (the user is at the keyboard and the approvals go to the attention queue).
 const PARENT_PERMISSION: &str = "ask";
@@ -330,6 +357,9 @@ pub struct TerminalView {
     selecting: bool,
     /// Something is selected (so typing clears it).
     has_selection: bool,
+    /// The selection drag is past the top or bottom edge and the auto-scroll timer runs.
+    autoscroll_active: bool,
+    _autoscroll: Option<Task<()>>,
 }
 
 impl TerminalView {
@@ -474,6 +504,8 @@ impl TerminalView {
             hint: hint.map(Into::into),
             selecting: false,
             has_selection: false,
+            autoscroll_active: false,
+            _autoscroll: None,
         };
 
         if defer {
@@ -513,6 +545,9 @@ impl TerminalView {
             .try_global::<TermEnv>()
             .map(|e| e.0.clone())
             .unwrap_or_default();
+        if !env.iter().any(|(k, _)| k == "SELACHI_PSRL_COLORS") {
+            env.push(("SELACHI_PSRL_COLORS".to_string(), psrl_colors(&self.theme)));
+        }
         // The profile's variables win over the app's.
         for (k, v) in &self.profile_env {
             env.retain(|(name, _)| name != k);
@@ -777,7 +812,7 @@ impl TerminalView {
 
     /// Ctrl+V / Ctrl+Shift+V. Newlines become `\r`, as typed Enter would send.
     /// No bracketed paste yet (term_core does not expose the mode).
-    fn paste(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
@@ -786,10 +821,37 @@ impl TerminalView {
     }
 
     /// Ctrl+Shift+C: copies the selection (nothing happens without one).
-    fn copy(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.selection_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+    }
+
+    /// Ctrl+C: with a selection it copies and clears it (returns `true`); without one the key is
+    /// the program's `^C` (returns `false`, nothing was done).
+    fn copy_and_clear(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.selection_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.clear_selection(cx);
+        true
+    }
+
+    /// "Seleccionar todo": the whole scrollback and screen.
+    pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            session.selection_all();
+            self.has_selection = true;
+            cx.notify();
+        }
+    }
+
+    /// "Limpiar": drops the selection and asks the shell to clear the screen (`^L`, which PSReadLine
+    /// binds to ClearScreen; other shells ignore or redraw).
+    pub(crate) fn clear_screen(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection(cx);
+        self.send(vec![0x0c], cx);
     }
 
     /// The selected text, if any.
@@ -829,10 +891,12 @@ impl TerminalView {
         Some((row, col, right))
     }
 
-    /// Left button down on the grid: a new selection starts here.
+    /// Left button down on the grid: a new selection starts here. A double click selects the
+    /// word under the pointer, a triple click the line (dragging then grows it by words / lines).
     pub(crate) fn begin_selection(
         &mut self,
         position: gpui::Point<Pixels>,
+        click_count: usize,
         cx: &mut Context<Self>,
     ) {
         self.selecting = false;
@@ -840,29 +904,147 @@ impl TerminalView {
             self.clear_selection(cx);
             return;
         };
+        let kind = match click_count {
+            0 | 1 => SelectionKind::Chars,
+            2 => SelectionKind::Word,
+            _ => SelectionKind::Line,
+        };
         if let Some(session) = &self.session {
-            session.selection_start(row, col, right);
+            session.selection_start_kind(row, col, right, kind);
             self.selecting = true;
             self.has_selection = true;
             cx.notify();
         }
     }
 
-    /// The pointer moved with the button down: the selection grows to the cell under it.
+    /// The pointer moved with the button down: the selection grows to the cell under it. Past the
+    /// top or bottom edge the view scrolls (see [`TerminalView::autoscroll_tick`]).
     pub(crate) fn extend_selection(
         &mut self,
         position: gpui::Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.selecting {
             return;
         }
-        if let Some((row, col, right)) = self.selection_cell(position)
+        if self.edge_lines(position) != 0 {
+            self.start_autoscroll(window, cx);
+        }
+        if let Some((row, col, right)) = self.selection_cell_clamped(position)
             && let Some(session) = &self.session
         {
             session.selection_update(row, col, right);
             cx.notify();
         }
+    }
+
+    /// Like [`TerminalView::selection_cell`] for a drag: a pointer above the grid is on its first
+    /// row, below it on its last (the text it reaches is selected while the view scrolls).
+    fn selection_cell_clamped(
+        &self,
+        position: gpui::Point<Pixels>,
+    ) -> Option<(usize, usize, bool)> {
+        let ui = &self.block_ui;
+        let (cw, ch) = ui.cell.get();
+        let origin = ui.origin.get();
+        if cw <= 0.0 || ch <= 0.0 {
+            return None;
+        }
+        let x = f32::from(position.x) - f32::from(origin.x);
+        let y = f32::from(position.y) - f32::from(origin.y);
+        let rows = ui.rows.borrow();
+        let last = rows.len().checked_sub(1)?;
+        let below = y >= 0.0 && (y / ch) as usize > last;
+        let vis = if y < 0.0 {
+            0
+        } else {
+            ((y / ch) as usize).min(last)
+        };
+        // A fold summary has no terminal row: use the nearest real one toward the pointer.
+        let row = if y < 0.0 {
+            rows[vis..].iter().find_map(|v| v.term_row)?
+        } else {
+            rows[..=vis].iter().rev().find_map(|v| v.term_row)?
+        };
+        let (col, right) = if below {
+            (usize::MAX / 2, true) // past the last row: through the end of its line
+        } else if x < 0.0 {
+            (0, false)
+        } else {
+            ((x / cw) as usize, (x / cw).fract() >= 0.5)
+        };
+        Some((row, col, right))
+    }
+
+    /// Lines to scroll per tick for a drag at `position`: positive above the grid (into history),
+    /// negative below it, 0 inside. Faster the farther out the pointer is.
+    fn edge_lines(&self, position: gpui::Point<Pixels>) -> i32 {
+        let (_, ch) = self.block_ui.cell.get();
+        if ch <= 0.0 {
+            return 0;
+        }
+        let top = f32::from(self.block_ui.origin.get().y);
+        let rows = self.block_ui.rows.borrow().len() as f32;
+        let bottom = top + rows * ch;
+        let y = f32::from(position.y);
+        let speed = |d: f32| ((d / ch).ceil() as i32).clamp(1, 8);
+        if y < top {
+            speed(top - y)
+        } else if y > bottom {
+            -speed(y - bottom)
+        } else {
+            0
+        }
+    }
+
+    /// Starts the drag auto-scroll timer (once). It ticks only while a drag is past an edge, so an
+    /// idle terminal has no timer.
+    fn start_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.autoscroll_active {
+            return;
+        }
+        self.autoscroll_active = true;
+        self._autoscroll = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+                let go = this.update_in(cx, |view, window, cx| {
+                    let more = view.autoscroll_tick(window.mouse_position(), cx);
+                    if !more {
+                        view.autoscroll_active = false;
+                    }
+                    more
+                });
+                if !matches!(go, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// One auto-scroll step; `false` ends the timer (button released, pointer back inside).
+    pub(crate) fn autoscroll_tick(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.selecting {
+            return false;
+        }
+        let lines = self.edge_lines(position);
+        if lines == 0 {
+            return false;
+        }
+        if let Some(session) = &self.session {
+            session.scroll(lines);
+            if let Some((row, col, right)) = self.selection_cell_clamped(position) {
+                session.selection_update(row, col, right);
+            }
+            cx.notify();
+        }
+        true
     }
 
     /// Left button up: the selection is final; with `terminal.copy_on_select` it is copied now.
@@ -898,6 +1080,28 @@ impl TerminalView {
 
         // Clipboard shortcuts. Ctrl+V pastes too, like Windows Terminal (`terminal.paste_ctrl_v`;
         // off, the program gets ^V); Ctrl+Shift+V always pastes; Ctrl+Shift+C copies.
+        // Shift+Insert pastes and Ctrl+Insert copies, as in every Windows terminal.
+        if !m.alt && !m.platform && ks.key == "insert" && (m.shift != m.control) {
+            if m.shift {
+                self.paste(cx);
+            } else {
+                self.copy(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        // Ctrl+C copies when something is selected (and clears it); otherwise it is the program's
+        // `^C`. Ctrl+Shift+C always copies.
+        if m.control
+            && !m.shift
+            && !m.alt
+            && !m.platform
+            && ks.key == "c"
+            && self.copy_and_clear(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if m.control && !m.alt && !m.platform {
             match (ks.key.as_str(), m.shift) {
                 ("v", shift) if shift || TermSettings::current(cx).paste_ctrl_v => {
@@ -947,6 +1151,33 @@ impl TerminalView {
             session.scroll(whole as i32);
             cx.notify();
         }
+    }
+}
+
+impl TerminalView {
+    /// The right-click menu: Copiar (only with a selection), Pegar, Seleccionar todo, Limpiar.
+    fn context_items(&self, cx: &mut Context<Self>) -> Vec<ui_kit::MenuItem> {
+        use ui_kit::MenuItem;
+        let view = cx.entity();
+        let copy = view.clone();
+        let paste = view.clone();
+        let all = view.clone();
+        let clear = view;
+        vec![
+            MenuItem::action("term-copy", "Copiar")
+                .shortcut("Ctrl+Shift+C")
+                .disabled(!self.has_selection || self.selection_text().is_none())
+                .on_select(move |_, cx| copy.update(cx, |t, cx| t.copy(cx))),
+            MenuItem::action("term-paste", "Pegar")
+                .shortcut("Ctrl+Shift+V")
+                .on_select(move |_, cx| paste.update(cx, |t, cx| t.paste(cx))),
+            MenuItem::separator(),
+            MenuItem::action("term-select-all", "Seleccionar todo")
+                .on_select(move |_, cx| all.update(cx, |t, cx| t.select_all(cx))),
+            MenuItem::action("term-clear", "Limpiar")
+                .shortcut("Ctrl+L")
+                .on_select(move |_, cx| clear.update(cx, |t, cx| t.clear_screen(cx))),
+        ]
     }
 }
 
@@ -1062,10 +1293,10 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .when(self.block_ui.link.is_some(), |d| d.cursor_pointer())
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
                 this.on_pointer_move(e, cx);
                 if e.pressed_button == Some(MouseButton::Left) {
-                    this.extend_selection(e.position, cx);
+                    this.extend_selection(e.position, window, cx);
                 } else {
                     // The button was released outside the view: the drag is over.
                     this.end_selection(cx);
@@ -1084,7 +1315,7 @@ impl Render for TerminalView {
                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle);
                     if !this.click_special(e, cx) {
-                        this.begin_selection(e.position, cx);
+                        this.begin_selection(e.position, e.click_count, cx);
                     }
                 }),
             )
@@ -1097,10 +1328,18 @@ impl Render for TerminalView {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_selection(cx)),
             )
             .child(
-                div()
-                    .size_full()
-                    .p(px(TERM_PAD))
-                    .child(TerminalElement::new(cx.entity())),
+                ui_kit::ContextMenu::new(
+                    SharedString::from(format!("terminal-ctx-{}", cx.entity_id().as_u64())),
+                    &self.theme,
+                )
+                .fill(true)
+                .items(self.context_items(cx))
+                .target(
+                    div()
+                        .size_full()
+                        .p(px(TERM_PAD))
+                        .child(TerminalElement::new(cx.entity())),
+                ),
             )
             .children(self.block_bar(cx))
             .child({

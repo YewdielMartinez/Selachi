@@ -68,7 +68,9 @@ function Crate-Dir([string]$Name) {
 
 function Combine-Queries($Items) {
     $parts = foreach ($i in $Items) {
-        $f = Join-Path (Crate-Dir $i.crate) $i.file
+        # `local` items are query files kept in this folder (extra captures on top of upstream).
+        if ($i.PSObject.Properties.Name -contains 'local') { $f = Join-Path $PSScriptRoot $i.local }
+        else { $f = Join-Path (Crate-Dir $i.crate) $i.file }
         if (-not (Test-Path $f)) { throw "missing query $f" }
         Get-Content -Raw -LiteralPath $f
     }
@@ -107,8 +109,11 @@ foreach ($p in $plugins) {
     Write-Text (Join-Path $out 'highlights.scm') (Combine-Queries $p.highlights)
     if (@($p.injections).Count -gt 0) { Write-Text (Join-Path $out 'injections.scm') (Combine-Queries $p.injections) }
     if (@($p.locals).Count -gt 0) { Write-Text (Join-Path $out 'locals.scm') (Combine-Queries $p.locals) }
-    $lic = Join-Path (Crate-Dir $p.license_crate) 'LICENSE'
-    if (Test-Path $lic) { Copy-Item $lic (Join-Path $out 'LICENSE.txt') }
+    # Some upstream crates do not package their LICENSE: `license_file` points at a copy in licenses/.
+    if ($p.PSObject.Properties.Name -contains 'license_file') { $lic = Join-Path $PSScriptRoot $p.license_file }
+    else { $lic = Join-Path (Crate-Dir $p.license_crate) 'LICENSE' }
+    if (-not (Test-Path $lic)) { throw "no LICENSE for $id ($lic)" }
+    Copy-Item $lic (Join-Path $out 'LICENSE.txt')
 
     $files = Get-ChildItem $out -File | Sort-Object Name
     $size = ($files | Measure-Object Length -Sum).Sum
@@ -121,6 +126,10 @@ foreach ($p in $plugins) {
     [void]$sb.AppendLine("display_name = `"$($p.display_name)`"")
     [void]$sb.AppendLine("file_extensions = [$exts]")
     [void]$sb.AppendLine("names = [$names]")
+    if ($p.PSObject.Properties.Name -contains 'file_names' -and @($p.file_names).Count -gt 0) {
+        $fnames = ($p.file_names | ForEach-Object { '"' + $_ + '"' }) -join ', '
+        [void]$sb.AppendLine("file_names = [$fnames]")
+    }
     [void]$sb.AppendLine("tree_sitter_abi = $abi")
     [void]$sb.AppendLine("symbol = `"$($p.symbol)`"")
     [void]$sb.AppendLine("size_bytes = $size")

@@ -71,6 +71,47 @@ struct PendingRequest {
 
 type Pending = Arc<Mutex<HashMap<String, PendingRequest>>>;
 
+/// What a `control_request` of ours asked, to read its `control_response`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReqKind {
+    Context,
+    McpStatus,
+    McpAction,
+    SetMode,
+}
+
+type Reqs = Arc<Mutex<HashMap<String, ReqKind>>>;
+
+/// The permission modes the picker offers for Claude (`--permission-mode` names).
+pub const CLAUDE_MODES: [(&str, &str, &str); 3] = [
+    (
+        "default",
+        "Preguntar",
+        "Pide permiso antes de editar o ejecutar",
+    ),
+    (
+        "acceptEdits",
+        "Aceptar ediciones",
+        "Edita archivos sin preguntar",
+    ),
+    (
+        "plan",
+        "Solo lectura (plan)",
+        "Investiga y planea; no cambia nada",
+    ),
+];
+
+/// The `--permission-mode` name of a pill, `None` for `Full` (that is a launch flag, not a mode
+/// that can be switched to later).
+pub fn mode_name(mode: PermissionMode) -> Option<&'static str> {
+    match mode {
+        PermissionMode::Ask => Some("default"),
+        PermissionMode::AcceptEdits => Some("acceptEdits"),
+        PermissionMode::ReadOnly => Some("plan"),
+        PermissionMode::Full => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tool mapping
 // ---------------------------------------------------------------------------
@@ -153,6 +194,54 @@ fn result_summary(content: &Value) -> String {
     truncate(text.trim(), 300)
 }
 
+/// Names in an array of strings or of `{name}` objects.
+fn names_of(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|x| match x {
+            Value::String(s) => Some(s.trim_start_matches('/').to_string()),
+            _ => str_field(x, "name").map(|s| s.trim_start_matches('/').to_string()),
+        })
+        .collect()
+}
+
+/// `{name, status, tools?, error?}` of an MCP server row (`init.mcp_servers`, `mcp_status`).
+fn mcp_server(v: &Value) -> Option<McpServerInfo> {
+    let name = str_field(v, "name")?.to_string();
+    Some(McpServerInfo {
+        name,
+        status: str_field(v, "status").unwrap_or("unknown").to_string(),
+        tools: v
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| match t {
+                        Value::String(s) => Some(s.clone()),
+                        _ => str_field(t, "name").map(str::to_string),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        error: str_field(v, "error").map(|e| truncate(e, 200)),
+    })
+}
+
+/// `<local-command-stdout>..</local-command-stdout>` wrappers removed.
+fn strip_local_tags(s: &str) -> String {
+    let mut out = s.to_string();
+    for tag in [
+        "<local-command-stdout>",
+        "</local-command-stdout>",
+        "<local-command-stderr>",
+        "</local-command-stderr>",
+    ] {
+        out = out.replace(tag, "");
+    }
+    out.trim().to_string()
+}
+
 fn window_mins(name: &str) -> Option<u64> {
     match name {
         "five_hour" => Some(300),
@@ -175,6 +264,9 @@ pub struct ClaudeParser {
     session_announced: bool,
     pending: Pending,
     interrupted: Arc<AtomicBool>,
+    reqs: Reqs,
+    terminal_only: Vec<String>,
+    skills: HashSet<String>,
 }
 
 impl Default for ClaudeParser {
@@ -191,7 +283,15 @@ impl ClaudeParser {
             session_announced: false,
             pending,
             interrupted,
+            reqs: Reqs::default(),
+            terminal_only: Vec::new(),
+            skills: HashSet::new(),
         }
+    }
+
+    fn with_reqs(mut self, reqs: Reqs) -> Self {
+        self.reqs = reqs;
+        self
     }
 
     /// Parse one stdout line into zero or more events.
@@ -219,6 +319,7 @@ impl ClaudeParser {
             Some("result") => self.on_result(&v, &mut out),
             Some("rate_limit_event") => self.on_rate_limit(&v, &mut out),
             Some("control_request") => self.on_control_request(&v, &mut out),
+            Some("control_response") => self.on_control_response(&v, &mut out),
             Some("control_cancel_request") => {
                 if let Some(id) = str_field(&v, "request_id") {
                     self.pending.lock().remove(id);
@@ -230,14 +331,156 @@ impl ClaudeParser {
     }
 
     fn on_system(&mut self, v: &Value, out: &mut Vec<AgentEvent>) {
-        if str_field(v, "subtype") == Some("init") && !self.session_announced {
-            if let Some(id) = str_field(v, "session_id") {
+        match str_field(v, "subtype") {
+            Some("init") if !self.session_announced => {
+                let Some(id) = str_field(v, "session_id") else {
+                    return;
+                };
                 self.session_announced = true;
                 out.push(AgentEvent::SessionStarted {
                     session_id: id.to_string(),
                     model: str_field(v, "model").map(str::to_string),
                 });
+                self.skills = names_of(v.get("skills")).into_iter().collect();
+                self.terminal_only = names_of(v.get("terminal_slash_commands"));
+                out.push(self.commands_event(v.get("slash_commands")));
+                if let Some(arr) = v.get("mcp_servers").and_then(Value::as_array) {
+                    out.push(AgentEvent::McpServers {
+                        servers: arr.iter().filter_map(mcp_server).collect(),
+                    });
+                }
+                out.push(AgentEvent::Modes {
+                    modes: CLAUDE_MODES
+                        .iter()
+                        .map(|(id, label, d)| ModeInfo {
+                            id: (*id).into(),
+                            label: (*label).into(),
+                            description: Some((*d).into()),
+                        })
+                        .collect(),
+                    current: str_field(v, "permissionMode").map(str::to_string),
+                });
             }
+            Some("commands_changed") => out.push(self.commands_event(v.get("commands"))),
+            // What a local slash command (`/cost`, `/context`...) printed.
+            Some("local_command") => {
+                if let Some(t) = str_field(v, "content").map(strip_local_tags) {
+                    if !t.trim().is_empty() {
+                        out.push(AgentEvent::CommandOutput { text: t });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn commands_event(&self, list: Option<&Value>) -> AgentEvent {
+        let mut commands = Vec::new();
+        for item in list.and_then(Value::as_array).into_iter().flatten() {
+            let (name, desc, hint) = match item {
+                Value::String(n) => (n.clone(), String::new(), None),
+                Value::Object(_) => (
+                    str_field(item, "name").unwrap_or_default().to_string(),
+                    str_field(item, "description")
+                        .unwrap_or_default()
+                        .to_string(),
+                    str_field(item, "argumentHint")
+                        .or_else(|| str_field(item, "argument_hint"))
+                        .filter(|h| !h.is_empty())
+                        .map(str::to_string),
+                ),
+                _ => continue,
+            };
+            let name = name.trim_start_matches('/').to_string();
+            if name.is_empty() || commands.iter().any(|c: &SlashCommand| c.name == name) {
+                continue;
+            }
+            let origin = if self.skills.contains(&name) {
+                CommandOrigin::Skill
+            } else if name.contains(':') || name.starts_with("mcp__") {
+                CommandOrigin::Plugin
+            } else {
+                CommandOrigin::Custom
+            };
+            commands.push(SlashCommand {
+                name,
+                description: desc,
+                hint,
+                origin,
+            });
+        }
+        AgentEvent::Commands {
+            commands,
+            terminal_only: self.terminal_only.clone(),
+        }
+    }
+
+    fn on_control_response(&mut self, v: &Value, out: &mut Vec<AgentEvent>) {
+        let Some(resp) = v.get("response") else {
+            return;
+        };
+        let Some(id) = str_field(resp, "request_id") else {
+            return;
+        };
+        let Some(kind) = self.reqs.lock().remove(id) else {
+            return;
+        };
+        if str_field(resp, "subtype") == Some("error") {
+            let reason = str_field(resp, "error").unwrap_or("error").to_string();
+            let what = match kind {
+                ReqKind::Context => "context",
+                ReqKind::McpStatus | ReqKind::McpAction => "mcp",
+                ReqKind::SetMode => "mode",
+            };
+            out.push(AgentEvent::ControlFailed {
+                what: what.into(),
+                reason: truncate(&reason, 300),
+            });
+            return;
+        }
+        let body = resp.get("response").unwrap_or(&Value::Null);
+        match kind {
+            ReqKind::Context => {
+                let g =
+                    |a: &str, b: &str| body.get(a).or_else(|| body.get(b)).and_then(Value::as_u64);
+                if let (Some(used), Some(max)) = (
+                    g("totalTokens", "total_tokens"),
+                    g("maxTokens", "max_tokens"),
+                ) {
+                    let mut categories: Vec<(String, u64)> = body
+                        .get("categories")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| {
+                            Some((
+                                str_field(c, "name")?.to_string(),
+                                c.get("tokens")?.as_u64()?,
+                            ))
+                        })
+                        .filter(|(_, t)| *t > 0)
+                        .collect();
+                    categories.sort_by(|a, b| b.1.cmp(&a.1));
+                    out.push(AgentEvent::Context(ContextReport {
+                        used,
+                        max,
+                        categories,
+                    }));
+                }
+            }
+            ReqKind::McpStatus => {
+                if let Some(arr) = body.get("mcpServers").and_then(Value::as_array) {
+                    out.push(AgentEvent::McpServers {
+                        servers: arr.iter().filter_map(mcp_server).collect(),
+                    });
+                }
+            }
+            // Reconnect / toggle answer with an empty body; the host asks for the status again.
+            ReqKind::McpAction => {}
+            ReqKind::SetMode => out.push(AgentEvent::Modes {
+                modes: Vec::new(),
+                current: str_field(body, "mode").map(str::to_string),
+            }),
         }
     }
 
@@ -486,6 +729,7 @@ pub struct ClaudeDriver {
     tx: UnboundedSender<AgentEvent>,
     pending: Pending,
     interrupted: Arc<AtomicBool>,
+    reqs: Reqs,
     next_req: AtomicU64,
     pid: u32,
 }
@@ -518,6 +762,7 @@ impl ClaudeDriver {
 
         let pending = Pending::default();
         let interrupted = Arc::new(AtomicBool::new(false));
+        let reqs = Reqs::default();
         let child = Arc::new(Mutex::new(child));
 
         std::thread::Builder::new()
@@ -531,7 +776,8 @@ impl ClaudeDriver {
         {
             let tx = tx.clone();
             let child = child.clone();
-            let mut parser = ClaudeParser::new(pending.clone(), interrupted.clone());
+            let mut parser =
+                ClaudeParser::new(pending.clone(), interrupted.clone()).with_reqs(reqs.clone());
             let lines = coalesce::spawn_line_reader("claude-stdout-io", stdout)?;
             std::thread::Builder::new()
                 .name("claude-stdout".into())
@@ -551,6 +797,7 @@ impl ClaudeDriver {
             tx,
             pending,
             interrupted,
+            reqs,
             next_req: AtomicU64::new(1),
             pid,
         })
@@ -615,6 +862,31 @@ fn wait_exit(child: &Mutex<Child>, grace: Duration) -> Option<i32> {
             }
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The `request` object of a [`ControlRequest`] and what its answer is (subtypes and fields from
+/// the CLI's own control-request schema, 2.1.312).
+fn control_body(req: &ControlRequest) -> (ReqKind, Value) {
+    match req {
+        // `summary`: answered from the last response's usage, no token-count API calls.
+        ControlRequest::ContextUsage => (
+            ReqKind::Context,
+            json!({ "subtype": "get_context_usage", "detail": "summary" }),
+        ),
+        ControlRequest::McpStatus => (ReqKind::McpStatus, json!({ "subtype": "mcp_status" })),
+        ControlRequest::McpReconnect(name) => (
+            ReqKind::McpAction,
+            json!({ "subtype": "mcp_reconnect", "serverName": name }),
+        ),
+        ControlRequest::McpToggle { server, enabled } => (
+            ReqKind::McpAction,
+            json!({ "subtype": "mcp_toggle", "serverName": server, "enabled": enabled }),
+        ),
+        ControlRequest::SetMode(mode) => (
+            ReqKind::SetMode,
+            json!({ "subtype": "set_permission_mode", "mode": mode }),
+        ),
     }
 }
 
@@ -683,6 +955,30 @@ impl AgentDriver for ClaudeDriver {
 
     fn pid(&self) -> Option<u32> {
         Some(self.pid)
+    }
+
+    fn caps(&self) -> AgentCaps {
+        AgentCaps {
+            context_usage: true,
+            mcp: true,
+            live_mode: true,
+        }
+    }
+
+    fn control(&mut self, req: ControlRequest) -> Result<()> {
+        let (kind, body) = control_body(&req);
+        let n = self.next_req.fetch_add(1, Ordering::SeqCst);
+        let id = format!("selachi-{n}");
+        self.reqs.lock().insert(id.clone(), kind);
+        let r = self.write_json(&json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": body,
+        }));
+        if r.is_err() {
+            self.reqs.lock().remove(&id);
+        }
+        r
     }
 
     fn shutdown(&mut self) {
@@ -909,6 +1205,125 @@ mod tests {
         assert!(a.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(!a.contains(&"--permission-prompt-tool".to_string()));
         assert_eq!(a[0], "-p");
+    }
+
+    /// Hand-written from the shapes in the CLI's own schema (init fields recorded live, the rest
+    /// from the control-request schema in the binary): NOT a live recording.
+    #[test]
+    fn init_reports_commands_mcp_and_mode() {
+        let ev = parse_fixture("claude_commands_synthetic.jsonl");
+        let AgentEvent::Commands {
+            commands,
+            terminal_only,
+        } = &ev[1]
+        else {
+            panic!("{ev:?}")
+        };
+        assert_eq!(
+            terminal_only,
+            &vec!["doctor".to_string(), "mcp".to_string()]
+        );
+        let pdf = commands.iter().find(|c| c.name == "pdf").unwrap();
+        assert_eq!(pdf.origin, CommandOrigin::Skill);
+        assert_eq!(commands.len(), 5);
+        let AgentEvent::McpServers { servers } = &ev[2] else {
+            panic!()
+        };
+        assert_eq!(servers[1].name, "db");
+        assert_eq!(servers[1].status, "failed");
+        let AgentEvent::Modes { modes, current } = &ev[3] else {
+            panic!()
+        };
+        assert_eq!(current.as_deref(), Some("default"));
+        assert_eq!(modes.len(), 3);
+        // commands_changed: objects with descriptions and hints
+        let AgentEvent::Commands { commands, .. } = &ev[4] else {
+            panic!()
+        };
+        assert_eq!(commands[0].hint.as_deref(), Some("[instructions]"));
+        assert_eq!(commands[1].description, "Ship it");
+        assert_eq!(
+            ev[5],
+            AgentEvent::CommandOutput {
+                text: "Total cost: $0.01".into()
+            }
+        );
+    }
+
+    #[test]
+    fn control_responses_are_matched_to_their_requests() {
+        let reqs = Reqs::default();
+        let mut p = ClaudeParser::default().with_reqs(reqs.clone());
+        for (id, k) in [
+            ("a", ReqKind::Context),
+            ("b", ReqKind::McpStatus),
+            ("c", ReqKind::SetMode),
+            ("d", ReqKind::SetMode),
+        ] {
+            reqs.lock().insert(id.into(), k);
+        }
+        let r = |id: &str, body: &str| {
+            format!(
+                r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"{id}","response":{body}}}}}"#
+            )
+        };
+        let ev = p.parse_line(&r(
+            "a",
+            r#"{"totalTokens":52000,"maxTokens":1000000,"categories":[{"name":"Messages","tokens":10},{"name":"System prompt","tokens":9000},{"name":"Free","tokens":0}]}"#,
+        ));
+        assert_eq!(
+            ev,
+            vec![AgentEvent::Context(ContextReport {
+                used: 52000,
+                max: 1_000_000,
+                categories: vec![("System prompt".into(), 9000), ("Messages".into(), 10)],
+            })]
+        );
+        let ev = p.parse_line(&r(
+            "b",
+            r#"{"mcpServers":[{"name":"gh","status":"connected","tools":[{"name":"issues"}]}]}"#,
+        ));
+        assert!(matches!(&ev[0], AgentEvent::McpServers { servers }
+            if servers[0].tools == vec!["issues".to_string()]));
+        let ev = p.parse_line(&r("c", r#"{"mode":"plan"}"#));
+        assert_eq!(
+            ev,
+            vec![AgentEvent::Modes {
+                modes: vec![],
+                current: Some("plan".into())
+            }]
+        );
+        let ev = p.parse_line(
+            r#"{"type":"control_response","response":{"subtype":"error","request_id":"d","error":"nope"}}"#,
+        );
+        assert_eq!(
+            ev,
+            vec![AgentEvent::ControlFailed {
+                what: "mode".into(),
+                reason: "nope".into()
+            }]
+        );
+        // unknown ids (an approval answer echo, someone else's request) are ignored
+        assert!(p.parse_line(&r("zz", "{}")).is_empty());
+    }
+
+    #[test]
+    fn control_request_bodies() {
+        let (_, b) = control_body(&ControlRequest::McpToggle {
+            server: "gh".into(),
+            enabled: false,
+        });
+        assert_eq!(
+            b,
+            json!({"subtype":"mcp_toggle","serverName":"gh","enabled":false})
+        );
+        let (_, b) = control_body(&ControlRequest::SetMode("acceptEdits".into()));
+        assert_eq!(
+            b,
+            json!({"subtype":"set_permission_mode","mode":"acceptEdits"})
+        );
+        assert_eq!(mode_name(PermissionMode::Full), None);
+        assert_eq!(mode_name(PermissionMode::ReadOnly), Some("plan"));
     }
 
     #[test]

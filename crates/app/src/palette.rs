@@ -17,6 +17,16 @@ pub mod id {
     pub const TAB_CLOSE: &str = "tab.close";
     pub const TAB_NEXT: &str = "tab.next";
     pub const TAB_PREV: &str = "tab.prev";
+    pub const TAB_ORDER_NEXT: &str = "tab.order_next";
+    pub const TAB_ORDER_PREV: &str = "tab.order_prev";
+    pub const TAB_PIN: &str = "tab.pin";
+    pub const TAB_CLOSE_OTHERS: &str = "tab.close_others";
+    pub const TAB_CLOSE_RIGHT: &str = "tab.close_right";
+    pub const TAB_CLOSE_PROJECT: &str = "tab.close_project";
+    pub const TAB_LIST: &str = "tab.list";
+    pub const CHAT_DOCK_RIGHT: &str = "chat.dock_right";
+    pub const CHAT_DOCK_BOTTOM: &str = "chat.dock_bottom";
+    pub const CHAT_UNDOCK: &str = "chat.undock";
     pub const LAYOUT_TOGGLE: &str = "layout.toggle";
     pub const THEME_TOGGLE: &str = "theme.toggle";
     pub const FULLSCREEN: &str = "window.fullscreen";
@@ -46,11 +56,36 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(id::PROJECT_ADD, "Agregar proyecto…")
             .icon(Icon::Folder)
             .keywords("carpeta proyecto abrir crear nuevo espacio"),
+        ActionEntry::new(id::CHAT_DOCK_RIGHT, "Chat como panel a la derecha")
+            .icon(Icon::SidebarLeft)
+            .keywords("acoplar dock hilo conversación lateral"),
+        ActionEntry::new(id::CHAT_DOCK_BOTTOM, "Chat como panel abajo")
+            .icon(Icon::Layout)
+            .keywords("acoplar dock hilo conversación inferior"),
+        ActionEntry::new(id::CHAT_UNDOCK, "Volver el chat a pestañas")
+            .icon(Icon::Expand)
+            .keywords("acoplar dock panel desacoplar"),
         ActionEntry::new(id::TAB_CLOSE, "Cerrar pestaña")
             .icon(Icon::Close)
             .keywords("terminal"),
-        ActionEntry::new(id::TAB_NEXT, "Pestaña siguiente").icon(Icon::ChevronRight),
-        ActionEntry::new(id::TAB_PREV, "Pestaña anterior").icon(Icon::ChevronRight),
+        ActionEntry::new(id::TAB_NEXT, "Pestaña usada antes")
+            .icon(Icon::ChevronRight)
+            .keywords("reciente mru alternar anterior"),
+        ActionEntry::new(id::TAB_PREV, "Pestaña usada antes (al revés)").icon(Icon::ChevronRight),
+        ActionEntry::new(id::TAB_ORDER_NEXT, "Pestaña vecina a la derecha").icon(Icon::ChevronRight),
+        ActionEntry::new(id::TAB_ORDER_PREV, "Pestaña vecina a la izquierda")
+            .icon(Icon::ChevronRight),
+        ActionEntry::new(id::TAB_LIST, "Buscar entre las pestañas abiertas")
+            .icon(Icon::Search)
+            .keywords("lista todas pestañas archivos proyectos desbordamiento"),
+        ActionEntry::new(id::TAB_PIN, "Fijar o desfijar la pestaña")
+            .icon(Icon::Pin)
+            .keywords("anclar mantener"),
+        ActionEntry::new(id::TAB_CLOSE_OTHERS, "Cerrar las demás pestañas del proyecto")
+            .icon(Icon::Close),
+        ActionEntry::new(id::TAB_CLOSE_RIGHT, "Cerrar las pestañas de la derecha").icon(Icon::Close),
+        ActionEntry::new(id::TAB_CLOSE_PROJECT, "Cerrar todas las pestañas del proyecto")
+            .icon(Icon::Close),
         ActionEntry::new(id::LAYOUT_TOGGLE, "Panel de layout")
             .icon(Icon::Layout)
             .keywords("diseño preset"),

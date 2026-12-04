@@ -190,6 +190,8 @@ impl AppShell {
             }
             // While a session waits for the chat hub the panes stay blank (no "empty pane" prompt).
             None if self.session.read(cx).restore_pending() => card,
+            // The last tab was closed: the app stays and offers the ways to start again.
+            None if self.tabs.is_empty() && ix == 0 => card.child(self.empty_state(cx)),
             None => card.child(
                 div()
                     .flex_1()
@@ -631,7 +633,7 @@ impl AppShell {
                     .ml(px(if left_visible { 0.0 } else { m.margin }))
                     .mr(px(if right_visible { 0.0 } else { m.margin }))
                     .mt(px(if l.zen { m.margin + zen_push } else { 0.0 }))
-                    .child(panes),
+                    .child(self.with_dock(panes, window, cx)),
             );
 
         // ---- bottom bar (its mode follows the layout: see `sync_chrome`)
@@ -679,6 +681,7 @@ impl AppShell {
 
         let mut key_context = String::from("AppShell");
         if self.prompts.confirm_close.is_some()
+            || self.prompts.confirm_many.is_some()
             || self.prompts.restore.is_some()
             || self.prompts.apply.is_some()
         {
@@ -740,8 +743,33 @@ impl AppShell {
                     this.request_close(id, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(1, window, cx)))
-            .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle_tab(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.mru_step(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.mru_step(-1, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &NextTabInOrder, window, cx| this.cycle_tab(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PrevTabInOrder, window, cx| this.cycle_tab(-1, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &PinTab, _, cx| this.pin_active(cx)))
+            .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| {
+                this.close_scope_of_active(crate::tab_state::CloseScope::Others, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CloseTabsToRight, window, cx| {
+                this.close_scope_of_active(crate::tab_state::CloseScope::Right, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CloseProjectTabs, window, cx| {
+                this.close_scope_of_active(crate::tab_state::CloseScope::Project, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ShowAllTabs, window, cx| this.show_all_tabs(window, cx)),
+            )
+            .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, _| {
+                // Ctrl came up: the Ctrl+Tab walk is over.
+                if !e.modifiers.control {
+                    this.end_mru_walk();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleLayoutPanel, window, cx| {
                 this.toggle_layout_panel(window, cx)
             }))
@@ -772,12 +800,15 @@ impl AppShell {
             .on_action(cx.listener(|this, _: &ConfirmClose, window, cx| {
                 if let Some((id, _)) = this.prompts.confirm_close.clone() {
                     this.close_tab(id, window, cx);
+                } else if this.prompts.confirm_many.is_some() {
+                    this.confirm_many_accept(window, cx);
                 } else if this.prompts.restore.is_some() {
                     this.confirm_restore(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &CancelClose, _, cx| {
                 this.prompts.confirm_close = None;
+                this.prompts.confirm_many = None;
                 this.prompts.restore = None;
                 this.prompts.apply = None;
                 this.refresh(cx);
@@ -808,6 +839,12 @@ impl AppShell {
             .children(update_el)
             .children(approvals_el)
             .children(confirm.map(|why| self.confirm_overlay(&why, cx)))
+            .children(
+                self.prompts
+                    .confirm_many
+                    .as_ref()
+                    .map(|c| self.confirm_many_overlay(c, cx)),
+            )
             .children(
                 self.prompts
                     .restore

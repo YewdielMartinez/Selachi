@@ -479,7 +479,9 @@ impl AppShell {
 
     fn on_viewer_event(&mut self, event: ViewerEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            ViewerEvent::OpenFile { path } => self.open_viewer(path, None, false, None, window, cx),
+            ViewerEvent::OpenFile { path } => {
+                self.open_viewer_as(path, None, false, None, true, window, cx)
+            }
             ViewerEvent::OpenDiff { path, base } => {
                 self.open_viewer(path, None, true, base, window, cx)
             }
@@ -520,6 +522,24 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_viewer_as(path, line, diff, base, false, window, cx);
+    }
+
+    /// [`Self::open_viewer`]. `preview`: a single click in the file tree. The file opens as a
+    /// preview tab (italics) that the next preview of the same project replaces; a second click
+    /// on it right away, or opening it any other way, keeps it (`[tabs] preview`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_viewer_as(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
+        diff: bool,
+        base: Option<String>,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = preview && self.config.tabs.preview && !diff;
         let existing = self.tabs.iter().find_map(|t| {
             let tab = t.handle.downcast::<ViewerTab>()?;
             let same = tab.read(cx).path() == path.as_path()
@@ -533,11 +553,27 @@ impl AppShell {
                     .clone()
                     .update(cx, |v, cx| v.goto_line(line, cx));
             }
+            if self.tabstate.is_preview(id) {
+                // Opened on purpose (not a click in the tree), or clicked twice: keep it.
+                let double = preview && self.preview_clicked(id);
+                if !preview || double {
+                    self.tabstate.set_preview(id, false);
+                }
+            }
             self.select_tab(id, window, cx);
             return;
         }
         let root = ui_viewer::find_repo_root(&path)
             .or_else(|| self.active_info(cx).and_then(|i| i.project_root));
+        // The preview this one replaces (same project), and where it sits in the strip.
+        let replaced = preview
+            .then(|| {
+                let key = root
+                    .clone()
+                    .or_else(|| path.parent().map(|p| p.to_path_buf()));
+                self.preview_tab_of(key.as_ref(), cx)
+            })
+            .flatten();
         let mut cfg = ViewerConfig {
             project_root: root,
             line,
@@ -557,7 +593,22 @@ impl AppShell {
         });
         let id = handle.id();
         self.push_tab(handle, vec![events], cx);
+        if preview {
+            self.tabstate.set_preview(id, true);
+            self.preview_clicked(id);
+            // Takes the replaced preview's place in the list.
+            if let Some(old) = replaced
+                && let Some(ix) = self.tabs.iter().position(|t| t.handle.id() == old)
+                && let Some(slot) = self.tabs.pop()
+            {
+                self.tabs.insert(ix, slot);
+            }
+        }
         self.show_new_tab(id, window, cx);
+        if let Some(old) = replaced {
+            self.close_tab(old, window, cx);
+        }
+        self.enforce_file_limit(id, window, cx);
     }
 
     /// The drop target of the file tree / viewer: opens the dropped files in the viewer.
@@ -702,8 +753,32 @@ impl AppShell {
                     self.request_close(t, window, cx);
                 }
             }
-            action_id::TAB_NEXT => self.cycle_tab(1, window, cx),
-            action_id::TAB_PREV => self.cycle_tab(-1, window, cx),
+            action_id::TAB_NEXT | action_id::TAB_PREV => {
+                // From the palette nobody holds Ctrl: one step, then the walk is over.
+                let dir = if id == action_id::TAB_NEXT { 1 } else { -1 };
+                self.mru_step(dir, window, cx);
+                self.end_mru_walk();
+            }
+            action_id::TAB_ORDER_NEXT => self.cycle_tab(1, window, cx),
+            action_id::TAB_ORDER_PREV => self.cycle_tab(-1, window, cx),
+            action_id::TAB_PIN => self.pin_active(cx),
+            action_id::TAB_CLOSE_OTHERS => {
+                self.close_scope_of_active(crate::tab_state::CloseScope::Others, window, cx)
+            }
+            action_id::TAB_CLOSE_RIGHT => {
+                self.close_scope_of_active(crate::tab_state::CloseScope::Right, window, cx)
+            }
+            action_id::TAB_CLOSE_PROJECT => {
+                self.close_scope_of_active(crate::tab_state::CloseScope::Project, window, cx)
+            }
+            action_id::TAB_LIST => self.show_all_tabs(window, cx),
+            action_id::CHAT_DOCK_RIGHT => {
+                self.dock_active_chat(dock::DockPlace::Right, window, cx)
+            }
+            action_id::CHAT_DOCK_BOTTOM => {
+                self.dock_active_chat(dock::DockPlace::Bottom, window, cx)
+            }
+            action_id::CHAT_UNDOCK => self.undock_chat(true, window, cx),
             action_id::LAYOUT_TOGGLE => self.toggle_layout_panel(window, cx),
             action_id::THEME_TOGGLE => self.toggle_theme(&ToggleTheme, window, cx),
             action_id::FULLSCREEN => window.toggle_fullscreen(),

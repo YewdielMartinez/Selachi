@@ -14,6 +14,8 @@ use gpui::{
 };
 use theme::{Mode, Radius, Rgba, Theme, rgb};
 use ui_kit::{Gap, Icon, Segments, SelectableText, SelectionGroup, icon};
+
+use crate::tint::{self, Tone};
 use viewer_svc::{
     HighlightKind, Lang, MdAlign, MdBlock, MdInline, MdListItem, MdTable, highlight_text,
     markdown_blocks,
@@ -349,11 +351,226 @@ pub fn render_md_selectable(
         .into_any_element()
 }
 
-fn inline_styles(flat: &FlatInline, theme: &Theme) -> Vec<(Range<usize>, HighlightStyle)> {
-    let c = theme.colors;
-    flat.runs
+/// Tones found inside one flattened inline (commands in code spans, paths, diff statistics) and
+/// the `selachi-file:` links of the paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Enrich {
+    pub tones: Vec<(Range<usize>, Tone)>,
+    pub files: Vec<(Range<usize>, String)>,
+}
+
+/// What colours a message: shell commands (inline code that reads as one) by token, file paths
+/// (`src/x.ts:12`, clickable) and `+N -N` statistics. Markdown links are left alone.
+pub fn enrich(flat: &FlatInline) -> Enrich {
+    let mut out = Enrich::default();
+    let text = &flat.text;
+    let code: Vec<Range<usize>> = flat
+        .runs
         .iter()
-        .map(|(range, s)| {
+        .filter(|(_, s)| s.code && !s.link)
+        .map(|(r, _)| r.clone())
+        .collect();
+    let mut taken: Vec<Range<usize>> = flat.links.iter().map(|(r, _)| r.clone()).collect();
+    for r in &code {
+        let t = &text[r.clone()];
+        if tint::looks_like_command(t) {
+            for (rr, tone) in tint::tokenize_command(t) {
+                let abs = r.start + rr.start..r.start + rr.end;
+                if tone == Tone::Path {
+                    add_paths(&text[abs.clone()], abs.start, &mut out);
+                }
+                out.tones.push((abs, tone));
+            }
+        } else {
+            add_paths(t, r.start, &mut out);
+        }
+        taken.push(r.clone());
+    }
+    // prose: everything that is neither code nor a link
+    taken.sort_by_key(|r| r.start);
+    let mut at = 0;
+    let mut gaps = Vec::new();
+    for r in &taken {
+        if r.start > at {
+            gaps.push(at..r.start);
+        }
+        at = at.max(r.end);
+    }
+    if at < text.len() {
+        gaps.push(at..text.len());
+    }
+    for g in gaps {
+        let t = &text[g.clone()];
+        add_paths(t, g.start, &mut out);
+        for (rr, tone) in tint::find_diffstat(t) {
+            out.tones.push((g.start + rr.start..g.start + rr.end, tone));
+        }
+    }
+    out.tones.sort_by_key(|(r, _)| r.start);
+    // overlapping tones (a path found twice): the first wins
+    let mut end = 0;
+    out.tones.retain(|(r, _)| {
+        let keep = r.start >= end;
+        if keep {
+            end = r.end;
+        }
+        keep
+    });
+    out.files.sort_by_key(|(r, _)| r.start);
+    out
+}
+
+fn add_paths(t: &str, base: usize, out: &mut Enrich) {
+    for p in tint::find_paths(t) {
+        let r = base + p.range.start..base + p.range.end;
+        if !out.tones.iter().any(|(x, tn)| *tn == Tone::Path && x.start == r.start) {
+            out.tones.push((r.clone(), Tone::Path));
+        }
+        out.files.push((r, p.url()));
+    }
+}
+
+/// Color of a tone (the theme's palette; paths use the link accent).
+pub fn tone_color(tone: Tone, theme: &Theme) -> Rgba {
+    let k = |kind| color_for(kind, theme).unwrap_or(theme.colors.text);
+    match tone {
+        Tone::Command => k(HighlightKind::Function),
+        Tone::Subcommand => k(HighlightKind::Type),
+        Tone::Flag => k(HighlightKind::Property),
+        Tone::Str => k(HighlightKind::String),
+        Tone::Path => theme.colors.accent,
+        Tone::Operator => theme.colors.muted,
+        Tone::Var => k(HighlightKind::Constant),
+        Tone::Added => theme.colors.success,
+        Tone::Removed => theme.colors.error,
+    }
+}
+
+/// A command line (the "Ran" rows) coloured by token.
+pub fn command_text(cmd: &str, theme: &Theme) -> StyledText {
+    let hl = tint::tokenize_command(cmd)
+        .into_iter()
+        .map(|(r, t)| {
+            (
+                r,
+                HighlightStyle {
+                    color: Some(tone_color(t, theme).into()),
+                    ..HighlightStyle::default()
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    StyledText::new(SharedString::from(cmd.to_string())).with_highlights(hl)
+}
+
+/// Tones and clickable file links of a command's output (paths with lines, `+N -N`).
+pub fn output_tint(
+    text: &str,
+    theme: &Theme,
+) -> (Vec<(Range<usize>, HighlightStyle)>, Vec<(Range<usize>, String)>) {
+    const MAX: usize = 64 * 1024;
+    let head = &text[..text.floor_char_boundary(text.len().min(MAX))];
+    let mut spans: Vec<(Range<usize>, Tone)> = tint::find_diffstat(head);
+    let mut links = Vec::new();
+    for p in tint::find_paths(head) {
+        links.push((p.range.clone(), p.url()));
+        spans.push((p.range, Tone::Path));
+    }
+    spans.sort_by_key(|(r, _)| r.start);
+    let mut end = 0;
+    spans.retain(|(r, _)| {
+        let keep = r.start >= end;
+        if keep {
+            end = r.end;
+        }
+        keep
+    });
+    links.retain(|(r, _)| spans.iter().any(|(x, t)| *t == Tone::Path && x == r));
+    let hl = spans
+        .into_iter()
+        .map(|(r, t)| {
+            let mut h = HighlightStyle {
+                color: Some(tone_color(t, theme).into()),
+                ..HighlightStyle::default()
+            };
+            if t == Tone::Path {
+                h.underline = Some(gpui::UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.colors.accent.into()),
+                    wavy: false,
+                });
+            }
+            (r, h)
+        })
+        .collect();
+    (hl, links)
+}
+
+/// One stretch of an inline with a single look.
+#[derive(Clone, Debug)]
+struct Seg {
+    range: Range<usize>,
+    style: InlineStyle,
+    tone: Option<Tone>,
+    file: bool,
+}
+
+/// Splits the text where the markdown style, a tone or a file link changes.
+fn segments(flat: &FlatInline, en: &Enrich) -> Vec<Seg> {
+    let mut cuts = vec![0, flat.text.len()];
+    for (r, _) in &flat.runs {
+        cuts.extend([r.start, r.end]);
+    }
+    for (r, _) in &en.tones {
+        cuts.extend([r.start, r.end]);
+    }
+    for (r, _) in &en.files {
+        cuts.extend([r.start, r.end]);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2)
+        .filter(|w| w[0] < w[1])
+        .map(|w| {
+            let r = w[0]..w[1];
+            let style = flat
+                .runs
+                .iter()
+                .filter(|(x, _)| x.start <= r.start && r.end <= x.end)
+                .fold(InlineStyle::default(), |a, (_, s)| InlineStyle {
+                    bold: a.bold || s.bold,
+                    italic: a.italic || s.italic,
+                    strike: a.strike || s.strike,
+                    code: a.code || s.code,
+                    link: a.link || s.link,
+                });
+            let tone = en
+                .tones
+                .iter()
+                .find(|(x, _)| x.start <= r.start && r.end <= x.end)
+                .map(|(_, t)| *t);
+            let file = en.files.iter().any(|(x, _)| x.start <= r.start && r.end <= x.end);
+            Seg {
+                range: r,
+                style,
+                tone,
+                file,
+            }
+        })
+        .collect()
+}
+
+fn inline_styles(
+    flat: &FlatInline,
+    en: &Enrich,
+    theme: &Theme,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let c = theme.colors;
+    segments(flat, en)
+        .into_iter()
+        .filter(|g| !g.style.is_plain() || g.tone.is_some())
+        .map(|g| {
+            let s = g.style;
             let mut h = HighlightStyle::default();
             if s.bold {
                 h.font_weight = Some(FontWeight::SEMIBOLD);
@@ -372,7 +589,10 @@ fn inline_styles(flat: &FlatInline, theme: &Theme) -> Vec<(Range<usize>, Highlig
                 h.background_color = Some(c.surface_2.into());
                 h.color = Some(c.text.into());
             }
-            if s.link {
+            if let Some(t) = g.tone {
+                h.color = Some(tone_color(t, theme).into());
+            }
+            if s.link || g.file {
                 h.color = Some(c.accent.into());
                 h.underline = Some(gpui::UnderlineStyle {
                     thickness: px(1.0),
@@ -380,7 +600,7 @@ fn inline_styles(flat: &FlatInline, theme: &Theme) -> Vec<(Range<usize>, Highlig
                     wavy: false,
                 });
             }
-            (range.clone(), h)
+            (g.range, h)
         })
         .collect()
 }
@@ -388,52 +608,56 @@ fn inline_styles(flat: &FlatInline, theme: &Theme) -> Vec<(Range<usize>, Highlig
 /// Runs for text that contains inline code: `HighlightStyle` cannot switch the font family, so
 /// every span gets a full `TextRun` (UI font for prose, mono for code). `weight` / `color` are the
 /// block's own, since runs replace the parent's text style.
-fn code_runs(flat: &FlatInline, theme: &Theme, weight: FontWeight, color: Rgba) -> Vec<TextRun> {
+fn code_runs(
+    flat: &FlatInline,
+    en: &Enrich,
+    theme: &Theme,
+    weight: FontWeight,
+    color: Rgba,
+) -> Vec<TextRun> {
     let c = theme.colors;
-    let run = |range: Range<usize>, s: InlineStyle| {
-        let mut f = gpui::font(if s.code {
-            theme.typography.mono_family
-        } else {
-            theme.typography.ui_family
-        });
-        f.weight = if s.bold { FontWeight::SEMIBOLD } else { weight };
-        if s.italic {
-            f.style = FontStyle::Italic;
-        }
-        let (fg, bg) = match (s.code, s.link) {
-            (_, true) => (c.accent, None),
-            (true, false) => (c.text, Some(c.surface_2)),
-            (false, false) => (color, None),
-        };
-        TextRun {
-            len: range.len(),
-            font: f,
-            color: fg.into(),
-            background_color: bg.map(Into::into),
-            underline: s.link.then(|| gpui::UnderlineStyle {
-                thickness: px(1.0),
-                color: Some(c.accent.into()),
-                wavy: false,
-            }),
-            strikethrough: s.strike.then(|| StrikethroughStyle {
-                thickness: px(1.0),
-                color: Some(c.muted.into()),
-            }),
-        }
-    };
-    let mut out = Vec::new();
-    let mut at = 0;
-    for (range, style) in &flat.runs {
-        if range.start > at {
-            out.push(run(at..range.start, InlineStyle::default()));
-        }
-        out.push(run(range.clone(), *style));
-        at = range.end;
-    }
-    if at < flat.text.len() {
-        out.push(run(at..flat.text.len(), InlineStyle::default()));
-    }
-    out
+    segments(flat, en)
+        .into_iter()
+        .map(|g| {
+            let s = g.style;
+            let mut f = gpui::font(if s.code {
+                theme.typography.mono_family
+            } else {
+                theme.typography.ui_family
+            });
+            f.weight = if s.bold { FontWeight::SEMIBOLD } else { weight };
+            if s.italic {
+                f.style = FontStyle::Italic;
+            }
+            let (mut fg, bg) = match (s.code, s.link) {
+                (_, true) => (c.accent, None),
+                (true, false) => (c.text, Some(c.surface_2)),
+                (false, false) => (color, None),
+            };
+            if let Some(t) = g.tone {
+                fg = tone_color(t, theme);
+            }
+            let linky = s.link || g.file;
+            if g.file {
+                fg = c.accent;
+            }
+            TextRun {
+                len: g.range.len(),
+                font: f,
+                color: fg.into(),
+                background_color: bg.map(Into::into),
+                underline: linky.then(|| gpui::UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(c.accent.into()),
+                    wavy: false,
+                }),
+                strikethrough: s.strike.then(|| StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: Some(c.muted.into()),
+                }),
+            }
+        })
+        .collect()
 }
 
 fn inline_el(
@@ -442,22 +666,27 @@ fn inline_el(
     weight: FontWeight,
     color: Rgba,
 ) -> AnyElement {
-    let flat = flatten(inlines);
+    let mut flat = flatten(inlines);
+    let en = enrich(&flat);
     let has_code = flat.runs.iter().any(|(_, s)| s.code);
+    // Paths are clickable like links; the group's `on_link` hook routes `selachi-file:`.
+    flat.links
+        .extend(en.files.iter().map(|(r, u)| (r.clone(), u.clone())));
+    flat.links.sort_by_key(|(r, _)| r.start);
     if let (Some(group), Some(seg)) = (&r.group, r.seg(&flat.text)) {
         let sel = SelectableText::new(group, seg, SharedString::from(flat.text.clone()));
         let sel = if has_code {
-            sel.with_runs(code_runs(&flat, &r.theme, weight, color))
+            sel.with_runs(code_runs(&flat, &en, &r.theme, weight, color))
         } else {
-            sel.with_highlights(inline_styles(&flat, &r.theme))
+            sel.with_highlights(inline_styles(&flat, &en, &r.theme))
         };
         return sel.links(flat.links).into_any_element();
     }
     let text = if has_code {
-        let runs = code_runs(&flat, &r.theme, weight, color);
+        let runs = code_runs(&flat, &en, &r.theme, weight, color);
         StyledText::new(SharedString::from(flat.text)).with_runs(runs)
     } else {
-        let styles = inline_styles(&flat, &r.theme);
+        let styles = inline_styles(&flat, &en, &r.theme);
         StyledText::new(SharedString::from(flat.text)).with_highlights(styles)
     };
     if flat.links.is_empty() {
@@ -921,5 +1150,47 @@ mod tests {
             }
             assert!(color_for(HighlightKind::Plain, &theme).is_none());
         }
+    }
+
+    #[test]
+    fn commands_paths_and_diffstats_are_tinted_but_links_are_left_alone() {
+        let parsed = parse_markdown(
+            "Corre `cargo test -p ui_chat` y mira src/lib.rs:12 (+4 -1), luego [docs/a.md](https://x.dev) y `Foo`.",
+        );
+        let MdBlock::Paragraph(inl) = &parsed.blocks[0] else {
+            panic!("{:?}", parsed.blocks)
+        };
+        let flat = flatten(inl);
+        let en = enrich(&flat);
+        let at = |t: Tone| -> Vec<&str> {
+            en.tones
+                .iter()
+                .filter(|(_, x)| *x == t)
+                .map(|(r, _)| &flat.text[r.clone()])
+                .collect()
+        };
+        assert_eq!(at(Tone::Command), vec!["cargo"]);
+        assert_eq!(at(Tone::Subcommand), vec!["test"]);
+        assert_eq!(at(Tone::Flag), vec!["-p"]);
+        assert_eq!(at(Tone::Path), vec!["src/lib.rs:12"]);
+        assert_eq!(at(Tone::Added), vec!["+4"]);
+        assert_eq!(at(Tone::Removed), vec!["-1"]);
+        assert_eq!(en.files.len(), 1);
+        assert_eq!(en.files[0].1, "selachi-file:src/lib.rs:12");
+        // one look per stretch: the segments tile the text
+        let segs = segments(&flat, &en);
+        assert_eq!(segs.first().map(|s| s.range.start), Some(0));
+        assert_eq!(segs.last().map(|s| s.range.end), Some(flat.text.len()));
+        assert!(segs.windows(2).all(|w| w[0].range.end == w[1].range.start));
+    }
+
+    #[test]
+    fn output_tint_links_paths_and_colours_stats() {
+        let t = "error[E0308] at crates/a/src/x.rs:41:9
+ 2 files changed, +12 -3";
+        let (hl, links) = output_tint(t, &Theme::dark());
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].1, "selachi-file:crates/a/src/x.rs:41:9");
+        assert_eq!(hl.len(), 3, "the path and the two statistics");
     }
 }

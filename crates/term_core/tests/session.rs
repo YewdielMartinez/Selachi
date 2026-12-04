@@ -35,6 +35,48 @@ fn wait_for(session: &Session, needle: &str) -> bool {
     false
 }
 
+/// The byte Ctrl+C sends (0x03) interrupts a running program through ConPTY: this is what the
+/// terminal view relies on when Ctrl+C is pressed without a selection.
+#[test]
+fn ctrl_c_byte_interrupts_a_running_program() {
+    let (session, _rx) = Session::spawn(config("cmd.exe", &[])).expect("spawn cmd");
+    assert!(wait_for(&session, ">"), "{}", session.snapshot().text());
+    session.write(&b"ping -n 60 127.0.0.1\r"[..]);
+    assert!(
+        wait_for(&session, "TTL="),
+        "ping did not start:\n{}",
+        session.snapshot().text()
+    );
+    session.write(&[0x03u8][..]);
+    assert!(
+        wait_for(&session, "^C"),
+        "ping was not interrupted:\n{}",
+        session.snapshot().text()
+    );
+}
+
+#[test]
+fn ctrl_c_byte_interrupts_a_running_pwsh_command() {
+    // (a runner that ignores Ctrl+C must not make the shell ignore it: see conpty.rs)
+    let (session, _rx) =
+        Session::spawn(config("pwsh.exe", &["-NoLogo", "-NoProfile"])).expect("spawn pwsh");
+    assert!(wait_for(&session, ">"), "{}", session.snapshot().text());
+    session.write(&b"ping -n 60 127.0.0.1\r"[..]);
+    assert!(
+        wait_for(&session, "TTL="),
+        "ping did not start:\n{}",
+        session.snapshot().text()
+    );
+    session.write(&[0x03u8][..]);
+    std::thread::sleep(Duration::from_secs(2));
+    session.write(&b"echo back-$((1+1))\r"[..]);
+    assert!(
+        wait_for(&session, "back-2"),
+        "the prompt did not come back after ^C:\n{}",
+        session.snapshot().text()
+    );
+}
+
 #[test]
 fn cmd_echo_shows_output() {
     let (session, mut rx) =

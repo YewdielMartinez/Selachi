@@ -66,6 +66,11 @@ pub struct ComposerState {
     pub plan: Option<Plan>,
     /// Placeholder of the field.
     pub placeholder: SharedString,
+    /// The slash palette: what the agent reported (or what is on disk before it starts) plus
+    /// Selachi's native commands.
+    pub commands: Vec<agents_driver::SlashCommand>,
+    /// What the live agent reported (MCP servers, modes, exact context).
+    pub info: chat_core::AgentInfo,
 }
 
 impl Default for ComposerState {
@@ -84,6 +89,8 @@ impl Default for ComposerState {
             path: None,
             plan: None,
             placeholder: "Pide algo al agente…  (@ para mencionar archivos)".into(),
+            commands: Vec::new(),
+            info: chat_core::AgentInfo::default(),
         }
     }
 }
@@ -125,6 +132,10 @@ pub enum ComposerEvent {
     /// The user picked another agent in the menu: the owner decides (a draft just switches; a
     /// thread asks for the handoff preview and calls [`Composer::set_handoff_preview`]).
     PickAgent(AgentKind),
+    /// A request to the running agent (context usage, MCP status / reconnect / toggle).
+    Control(agents_driver::ControlRequest),
+    /// The user picked one of the modes the agent lists (ACP `session/set_mode`).
+    SetAgentMode(String),
     /// The user confirmed the handoff popover.
     ConfirmSwitch {
         agent: AgentKind,
@@ -149,6 +160,15 @@ pub enum Popup {
     Effort,
     Agent,
     Handoff { agent: AgentKind, preview: Preview },
+    /// Context, MCP, mode and Remote Control: what `/mcp` and `/context` open.
+    Info,
+}
+
+/// The slash palette being shown.
+struct Slash {
+    query: crate::slash::SlashQuery,
+    items: Vec<agents_driver::SlashCommand>,
+    selected: usize,
 }
 
 struct Mention {
@@ -157,8 +177,13 @@ struct Mention {
     selected: usize,
 }
 
+/// Rows of the slash palette.
+const SLASH_ROWS: usize = 8;
+
 /// The composer's own width below which its pills collapse to icons.
 const COMPACT_BELOW: f32 = 480.0;
+
+mod info;
 
 pub struct Composer {
     hub: Entity<ChatHub>,
@@ -171,6 +196,7 @@ pub struct Composer {
     thumbs: HashMap<PathBuf, Thumb>,
     popup: Option<Popup>,
     mention: Option<Mention>,
+    slash: Option<Slash>,
     plan_open: bool,
     /// Own width (the chat column), not the window's: compact pills below it.
     measured: ui_kit::MeasuredWidth,
@@ -227,6 +253,7 @@ impl Composer {
             thumbs: HashMap::new(),
             popup: None,
             mention: None,
+            slash: None,
             plan_open: false,
             measured: ui_kit::MeasuredWidth::new(COMPACT_BELOW),
             _subs: subs,
@@ -275,7 +302,10 @@ impl Composer {
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.field.update(cx, |f, cx| f.set_text(text, cx));
-        self.refresh_mention(cx);
+        self.refresh_slash(cx);
+        if self.slash.is_none() {
+            self.refresh_mention(cx);
+        }
         cx.notify();
     }
 
@@ -354,22 +384,27 @@ impl Composer {
     /// Files dropped from Explorer: attached to the message, and `@mentioned` in the text when
     /// they are files inside the project.
     pub fn add_dropped(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        let root = self.state.project_root.clone();
+        let plan = crate::mentions::plan_drop(
+            self.state.project_root.as_deref(),
+            paths,
+            |p| p.is_dir(),
+            is_image_path,
+        );
+        // Mentions already typed are not repeated.
+        let typed = self.field.read(cx).text().to_string();
         let mut mentions = String::new();
-        for p in paths {
-            if let Some(m) = root
-                .as_deref()
-                .filter(|_| p.is_file())
-                .and_then(|r| crate::mentions::mention_for(r, p))
-            {
-                mentions.push_str(&m);
-                mentions.push(' ');
-            }
+        for m in plan.mentions.iter().filter(|m| !typed.contains(m.as_str())) {
+            mentions.push_str(m);
+            mentions.push(' ');
         }
-        self.add_attachments(paths.iter().cloned(), cx);
+        self.add_attachments(plan.attach, cx);
         if !mentions.is_empty() {
-            self.field.update(cx, |f, cx| f.insert(&mentions, cx));
+            // Keep a space between what is typed and the first mention.
+            let lead = typed.chars().next_back().is_some_and(|c| !c.is_whitespace());
+            let text = if lead { format!(" {mentions}") } else { mentions };
+            self.field.update(cx, |f, cx| f.insert(&text, cx));
         }
+        cx.notify();
     }
 
     pub fn focus(&self, window: &mut Window, cx: &App) {
@@ -388,6 +423,7 @@ impl Composer {
             "effort" => Popup::Effort,
             "permission" => Popup::Permission,
             "agent" => Popup::Agent,
+            "info" => Popup::Info,
             _ => return,
         };
         self.popup = Some(p);
@@ -453,6 +489,7 @@ impl Composer {
             f.set_capture_nav(false);
         });
         self.mention = None;
+        self.slash = None;
         self.popup = None;
         cx.emit(ComposerEvent::Send { text, attachments });
         cx.notify();
@@ -469,17 +506,25 @@ impl Composer {
 
     fn on_field(&mut self, ev: TextFieldEvent, cx: &mut Context<Self>) {
         match ev {
-            TextFieldEvent::Changed => self.refresh_mention(cx),
+            TextFieldEvent::Changed => {
+                self.refresh_slash(cx);
+                if self.slash.is_none() {
+                    self.refresh_mention(cx);
+                }
+            }
             TextFieldEvent::Submit => {
-                if self.mention.as_ref().is_some_and(|m| !m.items.is_empty()) {
+                if self.slash_pending_choice(cx) {
+                    self.accept_slash(None, cx);
+                } else if self.mention.as_ref().is_some_and(|m| !m.items.is_empty()) {
                     self.accept_mention(None, cx);
                 } else {
                     self.submit(cx);
                 }
             }
             TextFieldEvent::Cancel => {
-                if self.mention.is_some() || self.popup.is_some() {
+                if self.mention.is_some() || self.slash.is_some() || self.popup.is_some() {
                     self.mention = None;
+                    self.slash = None;
                     self.popup = None;
                     self.field.update(cx, |f, _| f.set_capture_nav(false));
                     cx.notify();
@@ -488,7 +533,20 @@ impl Composer {
                 }
             }
             TextFieldEvent::Nav(nav) => {
-                if let Some(m) = &mut self.mention {
+                if let Some(sl) = &mut self.slash {
+                    let n = sl.items.len();
+                    if n > 0 {
+                        match nav {
+                            Nav::Up => sl.selected = (sl.selected + n - 1) % n,
+                            Nav::Down => sl.selected = (sl.selected + 1) % n,
+                            Nav::Tab => {
+                                self.accept_slash(None, cx);
+                                return;
+                            }
+                        }
+                        cx.notify();
+                    }
+                } else if let Some(m) = &mut self.mention {
                     let n = m.items.len();
                     if n > 0 {
                         match nav {
@@ -505,6 +563,88 @@ impl Composer {
             }
             TextFieldEvent::SubmitReverse | TextFieldEvent::Blur => {}
         }
+    }
+
+    /// Recomputes the slash palette: the message starts with `/` and the caret is in that word.
+    fn refresh_slash(&mut self, cx: &mut Context<Self>) {
+        let (text, caret) = {
+            let f = self.field.read(cx);
+            (f.text().to_string(), f.caret())
+        };
+        let Some(q) = crate::slash::slash_at(&text, caret) else {
+            if self.slash.take().is_some() {
+                self.field.update(cx, |f, _| f.set_capture_nav(false));
+                cx.notify();
+            }
+            return;
+        };
+        self.close_mention(cx);
+        let items = crate::slash::filter_commands(&self.state.commands, &q.query, SLASH_ROWS);
+        let selected = match &self.slash {
+            Some(s) if s.query.range.start == q.range.start && s.query.query == q.query => {
+                s.selected.min(items.len().saturating_sub(1))
+            }
+            _ => 0,
+        };
+        let capture = !items.is_empty();
+        self.slash = Some(Slash {
+            query: q,
+            items,
+            selected,
+        });
+        self.field.update(cx, |f, _| f.set_capture_nav(capture));
+        cx.notify();
+    }
+
+    /// `Enter` picks the highlighted command instead of sending, unless what is typed already is
+    /// exactly that command (then it runs).
+    fn slash_pending_choice(&self, cx: &App) -> bool {
+        let Some(sl) = &self.slash else { return false };
+        let Some(cmd) = sl.items.get(sl.selected) else {
+            return false;
+        };
+        let text = self.field.read(cx).text().trim().to_string();
+        text != format!("/{}", cmd.name)
+    }
+
+    /// Puts the chosen command (`index`, or the highlighted one) in place of the `/query`.
+    pub fn accept_slash(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let Some(sl) = self.slash.take() else { return };
+        let Some(cmd) = sl.items.get(index.unwrap_or(sl.selected)) else {
+            return;
+        };
+        let insert = format!("/{} ", cmd.name);
+        self.field.update(cx, |f, cx| {
+            f.set_capture_nav(false);
+            f.replace_range(sl.query.range.clone(), &insert, cx);
+        });
+        self.slash = None;
+        cx.notify();
+    }
+
+    /// The palette's entries and the highlighted one.
+    #[cfg(test)]
+    pub(crate) fn slash_state(&self) -> Option<(Vec<String>, usize)> {
+        self.slash
+            .as_ref()
+            .map(|s| (s.items.iter().map(|c| c.name.clone()).collect(), s.selected))
+    }
+
+    /// Opens the info popover (`/mcp`, `/context`) and asks the agent for fresh data.
+    pub fn open_info(&mut self, cx: &mut Context<Self>) {
+        self.popup = Some(Popup::Info);
+        let caps = self.state.info.caps;
+        if caps.context_usage {
+            cx.emit(ComposerEvent::Control(
+                agents_driver::ControlRequest::ContextUsage,
+            ));
+        }
+        if caps.mcp {
+            cx.emit(ComposerEvent::Control(
+                agents_driver::ControlRequest::McpStatus,
+            ));
+        }
+        cx.notify();
     }
 
     /// Recomputes the `@` picker from the text and the caret.
@@ -557,7 +697,7 @@ impl Composer {
         let Some(m) = self.mention.take() else { return };
         let ix = index.unwrap_or(m.selected);
         let Some(path) = m.items.get(ix) else { return };
-        let insert = format!("@{path} ");
+        let insert = format!("{} ", crate::mentions::format_mention(path));
         self.field.update(cx, |f, cx| {
             f.set_capture_nav(false);
             f.replace_range(m.query.range.clone(), &insert, cx);
@@ -1631,6 +1771,7 @@ impl Render for Composer {
                     .justify_end()
                     .gap(px(2.0))
                     .children(context_meter(&t, self.state.context, compact))
+                    .child(self.info_popover(matches!(popup, Some(Popup::Info)), cx))
                     .child(self.permission_popover(matches!(popup, Some(Popup::Permission)), cx))
                     .child(self.model_popover(matches!(popup, Some(Popup::Model)), cx))
                     .children(self.effort_popover(matches!(popup, Some(Popup::Effort)), cx))
@@ -1663,6 +1804,7 @@ impl Render for Composer {
             )
             .child(controls)
             .children(self.mention_overlay(cx))
+            .children(self.slash_overlay(cx))
             .child({
                 let this = cx.entity();
                 ui_kit::DropZone::new("composer-drop", &t, "Soltar para adjuntar")
@@ -1904,5 +2046,99 @@ mod tests {
 
         assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "hola selachi");
         assert!(c.read_with(vcx, |c, _| c.attachments().is_empty()));
+    }
+
+    fn state_with_commands() -> ComposerState {
+        use agents_driver::{CommandOrigin, SlashCommand};
+        ComposerState {
+            project_root: Some(PathBuf::from("/p")),
+            commands: crate::slash::palette(
+                &AgentKind::ClaudeCode,
+                &[
+                    SlashCommand::new("compact", "Compacta", CommandOrigin::Builtin),
+                    SlashCommand::new("pdf", "Lee PDFs", CommandOrigin::Skill),
+                ],
+                &[],
+            ),
+            ..ComposerState::default()
+        }
+    }
+
+    #[gpui::test]
+    fn typing_a_slash_opens_the_palette_and_tab_inserts_the_command(cx: &mut TestAppContext) {
+        use ui_kit::testing::{press, type_text};
+        let (_dir, c, vcx, _events) = setup_composer(cx);
+        c.update(vcx, |c, cx| {
+            c.set_state(state_with_commands(), cx);
+        });
+        type_text(vcx, "/");
+        let (items, sel) = c.read_with(vcx, |c, _| c.slash_state()).expect("palette open");
+        assert_eq!(sel, 0);
+        assert!(items.contains(&"compact".to_string()) && items.contains(&"mcp".to_string()));
+        type_text(vcx, "pd");
+        let (items, _) = c.read_with(vcx, |c, _| c.slash_state()).unwrap();
+        assert_eq!(items, vec!["pdf".to_string()]);
+        press(vcx, "tab");
+        assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "/pdf ");
+        assert!(c.read_with(vcx, |c, _| c.slash_state()).is_none());
+        // a path is not a command
+        c.update(vcx, |c, cx| c.set_text("", cx));
+        type_text(vcx, "/usr/b");
+        assert!(c.read_with(vcx, |c, _| c.slash_state()).is_none());
+    }
+
+    #[gpui::test]
+    fn enter_on_a_complete_command_sends_it(cx: &mut TestAppContext) {
+        use ui_kit::testing::press;
+        let (_dir, c, vcx, events) = setup_composer(cx);
+        c.update(vcx, |c, cx| {
+            c.set_state(state_with_commands(), cx);
+            c.set_text("/compact", cx);
+        });
+        press(vcx, "enter");
+        assert!(events
+            .borrow()
+            .iter()
+            .any(|e| matches!(e, ComposerEvent::Send { text, .. } if text == "/compact")));
+    }
+
+    #[gpui::test]
+    fn dropping_files_mentions_inside_the_project_and_attaches_the_rest(cx: &mut TestAppContext) {
+        let (dir, c, vcx, _events) = setup_composer(cx);
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join("my docs")).unwrap();
+        std::fs::write(root.join("a.rs"), "x").unwrap();
+        std::fs::write(root.join("my docs/b c.md"), "x").unwrap();
+        std::fs::write(root.join("shot.png"), "x").unwrap();
+        let outside = dir.path().join("elsewhere.txt");
+        std::fs::write(&outside, "x").unwrap();
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    project_root: Some(root.clone()),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.set_text("mira", cx);
+            c.add_dropped(
+                &[
+                    root.join("a.rs"),
+                    root.join("my docs"),
+                    root.join("my docs/b c.md"),
+                    root.join("shot.png"),
+                    outside.clone(),
+                ],
+                cx,
+            );
+        });
+        assert_eq!(
+            c.read_with(vcx, |c, cx| c.text(cx)),
+            "mira @a.rs @\"my docs/\" @\"my docs/b c.md\" "
+        );
+        assert_eq!(
+            c.read_with(vcx, |c, _| c.attachments().to_vec()),
+            vec![root.join("shot.png"), outside]
+        );
     }
 }

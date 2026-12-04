@@ -5,6 +5,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
 use crate::color::{Palette, Rgb8, dim, resolve_color};
 
@@ -25,6 +26,9 @@ pub struct CellFlags {
     pub wide: bool,
     /// Trailing spacer cell of a double-width character (draw nothing).
     pub wide_spacer: bool,
+    /// The program left the foreground uncoloured (default foreground, no SGR colour, no inverse
+    /// video, not dim, not hidden): the only cells the smart tint is allowed to recolour.
+    pub default_fg: bool,
 }
 
 /// One rendered terminal cell with colors fully resolved.
@@ -159,13 +163,18 @@ pub(crate) fn build_snapshot_into<L: EventListener>(
                 wide_spacer: cell
                     .flags
                     .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER),
+                default_fg: cell.fg == Color::Named(NamedColor::Foreground)
+                    && !cell
+                        .flags
+                        .intersects(Flags::INVERSE | Flags::DIM | Flags::HIDDEN),
             };
             let attrs = u64::from(flags.bold)
                 | u64::from(flags.italic) << 1
                 | u64::from(flags.underline) << 2
                 | u64::from(flags.strikethrough) << 3
                 | u64::from(flags.wide) << 4
-                | u64::from(flags.wide_spacer) << 5;
+                | u64::from(flags.wide_spacer) << 5
+                | u64::from(flags.default_fg) << 6;
             hash = mix(hash, u64::from(ch) | attrs << 32 | pack(fg) << 40);
             hash = mix(hash, pack(bg));
             line.push(CellView { ch, fg, bg, flags });
@@ -346,5 +355,45 @@ mod tests {
         assert_eq!(sel.cols_in(4, 10), None);
         let block = Selected { block: true, ..sel };
         assert_eq!(block.cols_in(2, 10), Some(2..4));
+    }
+
+    #[test]
+    fn default_fg_marks_only_cells_the_program_left_uncoloured() {
+        let palette = Palette::default();
+        let mut snap = Snapshot::default();
+        build_snapshot_into(
+            &term_with("a[31mb[39mc[7md[0m[38;2;1;2;3me[0m[2mf"),
+            &palette,
+            &mut snap,
+        );
+        let flags: Vec<bool> = snap.lines[0][..6].iter().map(|c| c.flags.default_fg).collect();
+        // a: plain, b: red, c: back to default (SGR 39), d: inverse, e: truecolor, f: dim
+        assert_eq!(flags, [true, false, true, false, false, false]);
+        // the flag is part of the row hash: a recoloured row never reuses a cached one
+        let mut other = Snapshot::default();
+        build_snapshot_into(&term_with("a[37mb"), &palette, &mut snap);
+        build_snapshot_into(&term_with("ab"), &palette, &mut other);
+        assert_ne!(snap.row_hash[0], other.row_hash[0]);
+    }
+
+    #[test]
+    fn copy_joins_soft_wrapped_lines_and_trims_trailing_spaces() {
+        use alacritty_terminal::index::{Column, Line, Point, Side};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+        // 10 columns: the first line wraps by itself, the next two end with a real newline.
+        let mut term = term_with("abcdefghijklmno\r\nhi   \r\nthere");
+        let mut sel = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        );
+        sel.update(Point::new(Line(3), Column(9)), Side::Right);
+        term.selection = Some(sel);
+        assert_eq!(
+            term.selection_to_string().as_deref(),
+            Some("abcdefghijklmno
+hi
+there")
+        );
     }
 }

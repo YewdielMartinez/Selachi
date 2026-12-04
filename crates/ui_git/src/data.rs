@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use git_svc::{
-    Checkpoint, Commit, GitAction, NewWorktree, Repo, RepoStatus, RestoreMode, Worktree,
+    Checkpoint, Commit, CommitFile, CommitFileStatus, CompareMode, GitAction, NewWorktree, Repo,
+    RepoStatus, RestoreMode, Worktree,
 };
 
 use crate::cmd::{GitOp, run_git};
@@ -124,13 +125,95 @@ pub fn load_worktrees_dirty(repo: &Repo) -> Result<Vec<Worktree>, String> {
 pub enum DiffTarget {
     Working { section: Section, path: PathBuf },
     Checkpoint { id: String, path: PathBuf },
+    /// One file of a commit (against its first parent).
+    Commit {
+        hash: String,
+        path: PathBuf,
+        old_path: Option<PathBuf>,
+        status: CommitFileStatus,
+    },
+    /// One file of a comparison (`target: None` = the working tree).
+    Compare {
+        base: String,
+        target: Option<String>,
+        mode: CompareMode,
+        path: PathBuf,
+        old_path: Option<PathBuf>,
+        status: CommitFileStatus,
+    },
 }
 
 impl DiffTarget {
     pub fn path(&self) -> &Path {
         match self {
-            DiffTarget::Working { path, .. } | DiffTarget::Checkpoint { path, .. } => path,
+            DiffTarget::Working { path, .. }
+            | DiffTarget::Checkpoint { path, .. }
+            | DiffTarget::Commit { path, .. }
+            | DiffTarget::Compare { path, .. } => path,
         }
+    }
+
+    /// The file of a commit row.
+    pub fn commit(hash: &str, f: &CommitFile) -> Self {
+        DiffTarget::Commit {
+            hash: hash.to_string(),
+            path: f.path.clone(),
+            old_path: f.old_path.clone(),
+            status: f.status,
+        }
+    }
+
+    /// The file of a comparison row.
+    pub fn compare(base: &str, target: Option<&str>, mode: CompareMode, f: &CommitFile) -> Self {
+        DiffTarget::Compare {
+            base: base.to_string(),
+            target: target.map(str::to_string),
+            mode,
+            path: f.path.clone(),
+            old_path: f.old_path.clone(),
+            status: f.status,
+        }
+    }
+}
+
+/// Where copies of files "as they were at a revision" are written (a folder per commit).
+pub fn rev_dir() -> PathBuf {
+    std::env::temp_dir().join("selachi-rev")
+}
+
+fn file_of(path: &Path, old_path: &Option<PathBuf>, status: CommitFileStatus) -> CommitFile {
+    CommitFile {
+        path: path.to_path_buf(),
+        old_path: old_path.clone(),
+        status,
+        added: 0,
+        removed: 0,
+        binary: false,
+    }
+}
+
+/// The revision whose copy of a file a row opens: the new side, or the old one when the file was
+/// deleted there. `None` = the file in the working tree.
+pub fn revision_to_open(target: &DiffTarget) -> Option<String> {
+    match target {
+        DiffTarget::Commit { hash, status, .. } => Some(if *status == CommitFileStatus::Deleted {
+            format!("{hash}^")
+        } else {
+            hash.clone()
+        }),
+        DiffTarget::Compare {
+            base,
+            target,
+            status,
+            ..
+        } => match (target, status) {
+            (Some(_), CommitFileStatus::Deleted) | (None, CommitFileStatus::Deleted) => {
+                Some(base.clone())
+            }
+            (Some(t), _) => Some(t.clone()),
+            (None, _) => None,
+        },
+        _ => None,
     }
 }
 
@@ -161,6 +244,58 @@ pub fn load_diff(repo: &Repo, target: &DiffTarget) -> Result<DiffPreview, String
             let raw = repo.diff_since_checkpoint(id).map_err(err)?;
             Ok(from_text(raw))
         }
+        DiffTarget::Commit {
+            hash,
+            path,
+            old_path,
+            status,
+        } => {
+            let raw = repo
+                .commit_diff(hash, &file_of(path, old_path, *status))
+                .map_err(err)?;
+            let copy = (*status != CommitFileStatus::Deleted)
+                .then(|| repo.materialize_at(hash, path, &rev_dir()).ok())
+                .flatten();
+            Ok(preview_from_raw(&raw, &text, copy.as_deref()))
+        }
+        DiffTarget::Compare {
+            base,
+            target,
+            mode,
+            path,
+            old_path,
+            status,
+        } => {
+            if *status == CommitFileStatus::Untracked {
+                return preview_untracked(&repo.root, rel);
+            }
+            let raw = repo
+                .compare_diff(
+                    base,
+                    target.as_deref(),
+                    *mode,
+                    &file_of(path, old_path, *status),
+                )
+                .map_err(err)?;
+            let copy = if *status == CommitFileStatus::Deleted {
+                None
+            } else {
+                match target {
+                    Some(t) => repo.materialize_at(t, path, &rev_dir()).ok(),
+                    None => Some(abs.clone()),
+                }
+            };
+            Ok(preview_from_raw(&raw, &text, copy.as_deref()))
+        }
+    }
+}
+
+/// The preview of the file a raw `git diff` shows, highlighted from `copy` (the new side).
+fn preview_from_raw(raw: &str, text: &str, copy: Option<&Path>) -> DiffPreview {
+    let files = parse_unified(raw);
+    match files.iter().find(|f| f.path == text).or(files.first()) {
+        Some(f) => preview_of(f, copy),
+        None => crate::diffview::build_preview(text, &[], false, None),
     }
 }
 

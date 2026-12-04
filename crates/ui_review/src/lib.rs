@@ -3,7 +3,7 @@
 //! | Piece | What it is |
 //! |---|---|
 //! | [`ReviewTab`] / [`ReviewView`] | `TabModel` + content for the Main zone: file list, unified diff per file, line notes (click the gutter, shift-click for a range), "Enviar al agente" |
-//! | [`ReviewSource`] | what is reviewed: the worktree, what changed since a checkpoint, or given files |
+//! | [`ReviewSource`] | what is reviewed: the worktree, what changed since a checkpoint, a commit, a comparison of two revisions, or given files |
 //! | [`Note`] / [`NoteSet`] | notes anchored by content hash (they follow their lines when the diff refreshes); states Borrador / Enviada / Resuelta |
 //! | [`build_markdown`] | the Spanish Markdown message, grouped by file, with `path:line` and a +-3 line excerpt, secrets redacted |
 //! | [`ReviewStore`] | in-memory drafts per `(root, source)` + JSON export / import for the host to persist |
@@ -73,6 +73,7 @@ pub use note::{
 pub use review::{ROW_PAGE, ReviewEvent, ReviewView};
 pub use store::{DraftKey, ReviewStore, draft_key, root_key};
 pub use tab::{ReviewTab, open_review_tab};
+pub use git_svc::CompareMode;
 pub use viewer_svc::GitBase;
 
 /// Registers the key bindings of the shared text field (`ui_kit::init`). Idempotent; call once at startup.

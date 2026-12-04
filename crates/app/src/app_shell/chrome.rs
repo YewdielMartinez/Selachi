@@ -248,6 +248,11 @@ impl AppShell {
             theme: self.theme,
             layout: sl.clone(),
             infos: shared.infos.clone(),
+            flags: if unified {
+                shared.flags.clone()
+            } else {
+                HashMap::new()
+            },
             active: shared.active,
             git: if unified {
                 shared.git.clone()
@@ -335,7 +340,14 @@ impl AppShell {
             git: self.space_git(cx),
             panel_items: self.panel_items(cx),
             lineage: self.compute_lineage(cx),
+            flags: self.tab_flags(),
         };
+        {
+            let groups = crate::tab_state::strip_groups(&shared.infos, |_| false);
+            let projects = groups.iter().filter(|g| !g.headless).count();
+            let tabs = shared.infos.len();
+            self.status.update(cx, |s, cx| s.set_tabs(tabs, projects, cx));
+        }
         let collapsed = |sl: &ResolvedLayout| sl.sidebar.width_px == COLLAPSED_SIDEBAR_W;
         if z.left_w > 0.0 || z.left_from > 0.0 {
             let sl = if z.left_w > 0.0 {
@@ -408,6 +420,10 @@ impl AppShell {
         let model = TitleBarModel {
             theme: self.theme,
             infos: shared.infos.clone(),
+            flags: shared.flags.clone(),
+            folded: self.tabstate.folded.clone(),
+            group_by_project: self.config.tabs.group_by_project,
+            known: self.spaces.known.clone(),
             active: shared.active,
             active_cwd: self.active_cwd(cx),
             unified_heading: Self::is_unified(&eff.layout) && !xs,
@@ -520,6 +536,9 @@ impl AppShell {
             SidebarEvent::ToggleCollapsed => self.toggle_sidebar_collapsed(cx),
             SidebarEvent::ExpandOverlay => self.toggle_overlay(Overlay::Left, cx),
             SidebarEvent::DropOnSpace(paths) => self.drop_on_sidebar(&paths, cx),
+            SidebarEvent::TabMenu { id, at } => self.open_tab_menu(id, at, window, cx),
+            SidebarEvent::KeepPreview(id) => self.keep_preview(id, cx),
+            SidebarEvent::Pin(id) => self.toggle_pin(id, cx),
             SidebarEvent::OpenThread(id) => {
                 self.open_chat_thread(chat_core::ThreadId(id), window, cx)
             }
@@ -541,6 +560,15 @@ impl AppShell {
             TitleBarEvent::Rail(action) => self.run_rail_action(action, window, cx),
             TitleBarEvent::ToggleDrawer => self.toggle_overlay(Overlay::Left, cx),
             TitleBarEvent::MenusChanged => self.refresh(cx),
+            TitleBarEvent::TabMenu { id, at } => self.open_tab_menu(id, at, window, cx),
+            TitleBarEvent::Pin(id) => self.toggle_pin(id, cx),
+            TitleBarEvent::KeepPreview(id) => self.keep_preview(id, cx),
+            TitleBarEvent::ToggleGroup(key) => self.toggle_strip_group(key, cx),
+            TitleBarEvent::GroupMenu { root, at } => {
+                self.open_space_menu(root, at, true, window, cx)
+            }
+            TitleBarEvent::OpenProject(root) => self.new_tab_in(root, window, cx),
+            TitleBarEvent::AddProject(at) => self.open_add_project_menu(Some(at), window, cx),
         }
     }
 
@@ -868,4 +896,5 @@ pub(super) struct Shared {
     git: HashMap<PathBuf, spaces::GitSummary>,
     panel_items: Vec<RailItem>,
     lineage: crate::sidebar_view::Lineage,
+    flags: HashMap<TabId, crate::tab_state::TabFlags>,
 }

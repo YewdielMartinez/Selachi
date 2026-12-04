@@ -50,6 +50,17 @@ pub trait AgentControl: Send {
     fn send(&mut self, text: &str) -> agents_driver::Result<()>;
     fn interrupt(&mut self) -> agents_driver::Result<()>;
     fn approve(&mut self, id: &str, decision: ApprovalDecision) -> agents_driver::Result<()>;
+    /// What [`control`](Self::control) can do.
+    fn caps(&self) -> agents_driver::AgentCaps {
+        agents_driver::AgentCaps::default()
+    }
+    /// Context usage, MCP and live mode requests (see [`agents_driver::ControlRequest`]).
+    fn control(&mut self, req: agents_driver::ControlRequest) -> agents_driver::Result<()> {
+        let _ = req;
+        Err(agents_driver::DriverError::Unsupported(
+            "this agent does not support that request".into(),
+        ))
+    }
     fn shutdown(&mut self);
 }
 
@@ -94,6 +105,12 @@ impl AgentControl for Driver {
     }
     fn approve(&mut self, id: &str, decision: ApprovalDecision) -> agents_driver::Result<()> {
         self.0.approve_with(id, native_decision(decision))
+    }
+    fn caps(&self) -> agents_driver::AgentCaps {
+        self.0.caps()
+    }
+    fn control(&mut self, req: agents_driver::ControlRequest) -> agents_driver::Result<()> {
+        self.0.control(req)
     }
     fn shutdown(&mut self) {
         self.0.shutdown()

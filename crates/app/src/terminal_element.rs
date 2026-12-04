@@ -23,7 +23,7 @@ use gpui::{
     SharedString, StrikethroughStyle, Style, TextRun, UnderlineStyle, Window, fill, font, outline,
     point, px, relative, size,
 };
-use term_core::{BlockState, CellFlags, CellView, Rgb8, Snapshot};
+use term_core::{BlockState, CellFlags, CellView, Rgb8, Snapshot, Tint, classify_tint};
 use theme::TerminalColors;
 
 use store::config::CursorStyle;
@@ -107,6 +107,56 @@ struct Epoch {
     colors: TerminalColors,
     family: &'static str,
     font_size: f32,
+    /// Smart tint colours (`None` = off): switching it, or a theme change, restyles every row.
+    tint: Option<TintColors>,
+}
+
+/// The theme colours the smart tint paints with.
+#[derive(Clone, Copy, PartialEq)]
+struct TintColors {
+    error: Rgb8,
+    warning: Rgb8,
+    success: Rgb8,
+    muted: Rgb8,
+    accent: Rgb8,
+}
+
+impl TintColors {
+    /// Semantic colours of the theme, pulled a little toward the terminal foreground so a tinted
+    /// word reads as part of the text, not as a highlighter.
+    fn of(theme: &theme::Theme) -> Self {
+        let fg = rgb8_of(theme.terminal.foreground);
+        let c = theme.colors;
+        let mix = |x: theme::Rgba, t: f32| blend(fg, rgba8(x), t);
+        Self {
+            error: mix(c.error, 0.85),
+            warning: mix(c.warning, 0.85),
+            success: mix(c.success, 0.80),
+            muted: mix(c.muted, 1.0),
+            accent: mix(c.accent, 0.80),
+        }
+    }
+
+    fn pick(&self, tint: Tint) -> Rgb8 {
+        match tint {
+            Tint::Error => self.error,
+            Tint::Warning => self.warning,
+            Tint::Success => self.success,
+            Tint::Muted => self.muted,
+            Tint::Accent => self.accent,
+        }
+    }
+}
+
+fn rgba8(c: theme::Rgba) -> Rgb8 {
+    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Rgb8::new(to8(c.r), to8(c.g), to8(c.b))
+}
+
+/// `from` moved `t` (0..=1) of the way to `to`.
+fn blend(from: Rgb8, to: Rgb8, t: f32) -> Rgb8 {
+    let m = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    Rgb8::new(m(from.r, to.r), m(from.g, to.g), m(from.b, to.b))
 }
 
 struct CacheEntry {
@@ -310,7 +360,12 @@ impl gpui::Element for TerminalElement {
             colors: theme.terminal,
             family: theme.typography.mono_family,
             font_size: theme.typography.mono_size,
+            tint: cx
+                .try_global::<TermSettings>()
+                .is_none_or(|s| s.smart_tint)
+                .then(|| TintColors::of(&theme)),
         };
+        let tint = epoch.tint;
         if state.epoch != Some(epoch) {
             state.rows.clear();
             state.fonts = Some(Fonts::new(epoch.family));
@@ -340,7 +395,7 @@ impl gpui::Element for TerminalElement {
                     CacheEntry {
                         last_used: 0,
                         row: Rc::new(build_row(
-                            &cells, None, default_bg, fonts, font_size, cw, window,
+                            &cells, None, None, default_bg, fonts, font_size, cw, window,
                         )),
                     }
                 });
@@ -367,7 +422,7 @@ impl gpui::Element for TerminalElement {
                 CacheEntry {
                     last_used: 0,
                     row: Rc::new(build_row(
-                        row, block_col, default_bg, fonts, font_size, cw, window,
+                        row, block_col, tint.as_ref(), default_bg, fonts, font_size, cw, window,
                     )),
                 }
             });
@@ -533,9 +588,11 @@ impl gpui::Element for TerminalElement {
 }
 
 /// Builds the paintable form of one row (backgrounds + shaped text segments).
+#[allow(clippy::too_many_arguments)]
 fn build_row(
     row: &[CellView],
     block_col: Option<usize>,
+    tint: Option<&TintColors>,
     default_bg: Rgb8,
     fonts: &Fonts,
     font_size: Pixels,
@@ -543,6 +600,7 @@ fn build_row(
     window: &mut Window,
 ) -> CachedRow {
     let mut out = CachedRow::default();
+    let tints = tint.and_then(|t| tint_colors_of(row, t));
 
     // Backgrounds: merge adjacent cells with the same non-default bg into one run.
     let mut run: Option<(usize, usize, Rgb8)> = None; // (start col, end col exclusive, bg)
@@ -582,7 +640,12 @@ fn build_row(
             continue;
         }
         let under_block_cursor = block_col == Some(c);
-        let style = run_style(cell, under_block_cursor.then_some(default_bg));
+        let fg_override = if under_block_cursor {
+            Some(default_bg)
+        } else {
+            tints.as_ref().and_then(|t| t[c])
+        };
+        let style = run_style(cell, fg_override);
         let ch_ = if cell.ch.is_control() { ' ' } else { cell.ch };
         if cell.flags.wide {
             flush(&mut seg, &mut out, window);
@@ -604,6 +667,42 @@ fn build_row(
     }
     flush(&mut seg, &mut out, window);
     out
+}
+
+/// The smart tint of a row: per cell, the colour to use instead of the default foreground.
+/// `None` when nothing in the row is eligible (no uncoloured text), which is the common case of
+/// coloured output and blank rows: then the classifier does not even run.
+fn tint_colors_of(row: &[CellView], colors: &TintColors) -> Option<Vec<Option<Rgb8>>> {
+    if !row
+        .iter()
+        .any(|c| c.flags.default_fg && c.ch != ' ' && !c.flags.wide_spacer)
+    {
+        return None;
+    }
+    let mut text = String::with_capacity(row.len());
+    let mut starts = Vec::with_capacity(row.len());
+    for cell in row {
+        starts.push(text.len());
+        if !cell.flags.wide_spacer {
+            text.push(if cell.ch.is_control() { ' ' } else { cell.ch });
+        }
+    }
+    let mut spans = Vec::new();
+    classify_tint(&text, &mut spans);
+    let mut any = false;
+    let out: Vec<Option<Rgb8>> = row
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| {
+            if !cell.flags.default_fg || cell.flags.wide_spacer || cell.ch == ' ' {
+                return None;
+            }
+            let t = spans.get(starts[i]).copied().flatten()?;
+            any = true;
+            Some(colors.pick(t))
+        })
+        .collect();
+    any.then_some(out)
 }
 
 /// Thickness of the bar and underline cursors, in logical pixels.
@@ -662,5 +761,148 @@ fn run_style(cell: &CellView, fg_override: Option<Rgb8>) -> RunStyle {
         italic: cell.flags.italic,
         underline: cell.flags.underline,
         strike: cell.flags.strikethrough,
+    }
+}
+
+impl PaintState {
+    /// Is the smart tint applied to the rows painted last? (Follows `terminal.smart_tint` live.)
+    pub(crate) fn tint_enabled(&self) -> bool {
+        self.epoch.is_some_and(|e| e.tint.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tint_tests {
+    use super::*;
+
+    const RED: Rgb8 = Rgb8::new(200, 0, 0);
+
+    fn colors() -> TintColors {
+        TintColors {
+            error: Rgb8::new(1, 1, 1),
+            warning: Rgb8::new(2, 2, 2),
+            success: Rgb8::new(3, 3, 3),
+            muted: Rgb8::new(4, 4, 4),
+            accent: Rgb8::new(5, 5, 5),
+        }
+    }
+
+    /// A row of cells; `colored` marks the characters in `colored_range` as set by the program.
+    fn row(text: &str, colored: std::ops::Range<usize>) -> Vec<CellView> {
+        text.chars()
+            .enumerate()
+            .map(|(i, ch)| CellView {
+                ch,
+                fg: if colored.contains(&i) { RED } else { Rgb8::new(230, 230, 230) },
+                bg: Rgb8::default(),
+                flags: CellFlags {
+                    default_fg: !colored.contains(&i),
+                    ..CellFlags::default()
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn uncoloured_error_text_gets_the_error_colour() {
+        let cells = row("error: could not compile src/main.rs:4:5", 0..0);
+        let t = tint_colors_of(&cells, &colors()).expect("tinted");
+        assert_eq!(t[0], Some(colors().error));
+        assert_eq!(t[8], Some(colors().error), "the whole message");
+        let path = "error: could not compile ".len();
+        assert_eq!(t[path], Some(colors().accent), "the path is accented");
+    }
+
+    #[test]
+    fn colours_set_by_the_program_are_never_overridden() {
+        // `error:` already red (SGR); the rest of the line is plain.
+        let cells = row("error: boom", 0..6);
+        let t = tint_colors_of(&cells, &colors()).expect("tinted");
+        for (i, c) in t.iter().take(6).enumerate() {
+            assert_eq!(*c, None, "cell {i} was coloured by the program");
+        }
+        assert_eq!(t[7], Some(colors().error), "plain text after it is tinted");
+        // a fully coloured row is not even classified
+        assert!(tint_colors_of(&row("error: boom", 0..11), &colors()).is_none());
+    }
+
+    #[test]
+    fn rows_without_anything_to_tint_return_nothing() {
+        for text in ["", "      ", "hello world", r"PS C:\Users\me>"] {
+            assert!(
+                tint_colors_of(&row(text, 0..0), &colors()).is_none(),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_characters_keep_their_columns() {
+        let mut cells = row("日 src/a.rs:3", 0..0);
+        // `日` is a wide cell followed by its spacer: insert the spacer like the snapshot does.
+        cells[0].flags.wide = true;
+        cells.insert(
+            1,
+            CellView {
+                ch: ' ',
+                flags: CellFlags {
+                    wide_spacer: true,
+                    ..CellFlags::default()
+                },
+                ..cells[0]
+            },
+        );
+        let t = tint_colors_of(&cells, &colors()).expect("tinted");
+        assert_eq!(t.len(), cells.len());
+        let e = cells.iter().position(|c| c.ch == 's').expect("s");
+        assert_eq!(t[e], Some(colors().accent));
+        assert_eq!(t[0], None);
+    }
+
+    /// 20 000 rows of mixed build output: the tint is a one-off cost per changed row (the painter
+    /// caches by row hash), and it must stay in the microseconds.
+    #[test]
+    fn tinting_a_large_buffer_stays_in_microseconds_per_row() {
+        let lines = [
+            r"   Compiling selachi v0.1.0 (C:\Users\me\Desktop\Terminal)",
+            "error[E0308]: mismatched types",
+            "  --> crates/app/src/terminal_view.rs:420:13",
+            "test terminal::tests::a ... ok",
+            "GET /api/users 200 12ms",
+            "plain output that has nothing special in it at all, just text",
+            "    at Object.<anonymous> (/app/x.js:10:5)",
+            "added 120 packages in 4s",
+        ];
+        let rows: Vec<Vec<CellView>> = (0..20_000)
+            .map(|i| {
+                let mut r = row(lines[i % lines.len()], 0..0);
+                r.resize(
+                    160,
+                    CellView {
+                        ch: ' ',
+                        fg: Rgb8::default(),
+                        bg: Rgb8::default(),
+                        flags: CellFlags {
+                            default_fg: true,
+                            ..CellFlags::default()
+                        },
+                    },
+                );
+                r
+            })
+            .collect();
+        let c = colors();
+        let start = std::time::Instant::now();
+        let tinted = rows
+            .iter()
+            .filter(|r| tint_colors_of(r, &c).is_some())
+            .count();
+        let per_row = start.elapsed() / rows.len() as u32;
+        assert!(tinted > rows.len() / 2, "{tinted} tinted");
+        assert!(
+            per_row < std::time::Duration::from_micros(150),
+            "{per_row:?} per row"
+        );
+        eprintln!("smart tint: {per_row:?} per 160-column row over {} rows", rows.len());
     }
 }

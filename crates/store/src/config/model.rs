@@ -39,6 +39,33 @@ pub struct Config {
     pub chat: ChatConfig,
     /// Automatic updates (`[updates]`, wave 6b.2).
     pub updates: Updates,
+    /// How the tabs scale with many projects and files (`[tabs]`, ola 12A).
+    pub tabs: TabsConfig,
+}
+
+/// `[tabs]`: preview tabs, the per-project limit of file tabs and the grouping of the tab strip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabsConfig {
+    /// A file opened with a single click is a preview tab that the next file replaces; a double
+    /// click (or pinning it) keeps it.
+    pub preview: bool,
+    /// Most file (viewer) tabs a project keeps open; opening one more closes the least recently
+    /// used file tab that is not pinned. 0 = no limit.
+    pub max_file_tabs: u32,
+    /// The tab strip groups the tabs by project (collapsible groups with a count) when more than
+    /// one project has tabs.
+    pub group_by_project: bool,
+}
+
+impl Default for TabsConfig {
+    fn default() -> Self {
+        Self {
+            preview: true,
+            max_file_tabs: 0,
+            group_by_project: true,
+        }
+    }
 }
 
 /// `[delegation]`: what other agents may do when a session delegates to them. The defaults equal
@@ -373,6 +400,9 @@ pub struct Terminal {
     pub copy_on_select: bool,
     /// Ctrl+V pastes (instead of sending ^V to the program).
     pub paste_ctrl_v: bool,
+    /// Smart tint: errors, warnings, successes, paths and URLs of the output get a subtle theme
+    /// colour, only on text the program left uncoloured (applied live).
+    pub smart_tint: bool,
     /// Tab completion and inline predictions of the shell (PSReadLine).
     pub completion: Completion,
 }
@@ -385,6 +415,7 @@ impl Default for Terminal {
             cursor_style: CursorStyle::Block,
             copy_on_select: false,
             paste_ctrl_v: true,
+            smart_tint: true,
             completion: Completion::default(),
         }
     }

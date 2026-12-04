@@ -868,4 +868,5 @@ mod window {
     mod projects;
     mod settings;
     mod settings_layout;
+    mod tabs;
 }

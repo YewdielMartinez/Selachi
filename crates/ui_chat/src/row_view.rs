@@ -358,8 +358,9 @@ impl ChatView {
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .child(SharedString::from(
-                                cmd.lines().next().unwrap_or("").to_string(),
+                            .child(crate::md::command_text(
+                                cmd.lines().next().unwrap_or(""),
+                                &t,
                             )),
                     )
                     .into_any_element();
@@ -406,6 +407,7 @@ impl ChatView {
                     let mut segs = Segments::new();
                     let seg = segs.push(out_text.clone(), Gap::Block);
                     g.set_segments(segs);
+                    let (out_hl, out_links) = crate::md::output_tint(&out_text, &t);
                     let out_el = g
                         .container(("cmd-sel", id), &t)
                         .w_full()
@@ -424,11 +426,15 @@ impl ChatView {
                                 .text_size(px(ty.ui_size_sm))
                                 .line_height(relative(1.45))
                                 .text_color(c.muted)
-                                .child(SelectableText::new(
-                                    &g,
-                                    seg,
-                                    SharedString::from(out_text.clone()),
-                                )),
+                                .child(
+                                    SelectableText::new(
+                                        &g,
+                                        seg,
+                                        SharedString::from(out_text.clone()),
+                                    )
+                                    .with_highlights(out_hl)
+                                    .links(out_links),
+                                ),
                         )
                         .into_any_element();
                     (out_el, self.command_copy_buttons(&key, id, cx))

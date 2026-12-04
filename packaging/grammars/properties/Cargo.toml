@@ -1,0 +1,15 @@
+[package]
+name = "selachi-grammar-properties"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Selachi grammar plugin: Properties (tree-sitter) as a loadable grammar.dll"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "selachi_grammar_properties"
+crate-type = ["cdylib"]
+
+[dependencies]
+tree-sitter-properties = "0.3"

@@ -55,6 +55,7 @@ pub fn copy_dist(dst: &Path, ids: &[&str]) {
 pub struct Fake<'a> {
     pub id: &'a str,
     pub extensions: &'a [&'a str],
+    pub file_names: &'a [&'a str],
     pub abi: u32,
     pub symbol: &'a str,
     pub dll: &'a [u8],
@@ -66,6 +67,7 @@ impl<'a> Fake<'a> {
         Fake {
             id,
             extensions: &[],
+            file_names: &[],
             abi: 14,
             symbol: "tree_sitter_fake",
             dll: b"this is not a dll",
@@ -85,6 +87,7 @@ impl<'a> Fake<'a> {
             display_name: self.id.to_uppercase(),
             file_extensions: self.extensions.iter().map(|s| (*s).to_owned()).collect(),
             names: vec![],
+            file_names: self.file_names.iter().map(|s| (*s).to_owned()).collect(),
             tree_sitter_abi: self.abi,
             symbol: self.symbol.to_owned(),
             files: [

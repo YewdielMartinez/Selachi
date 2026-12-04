@@ -108,6 +108,10 @@ enum Cmd {
         effort: Option<String>,
     },
     SetPermission(PermissionMode),
+    /// A request that is not a user message (context, MCP, live mode).
+    Control(agents_driver::ControlRequest),
+    /// Switch the pill on the running Claude session (`set_permission_mode`), no restart.
+    LiveMode(PermissionMode),
     /// The pump saw the agent process exit.
     DriverExited {
         gen: u64,
@@ -336,6 +340,62 @@ impl ThreadRuntime {
             ));
         }
         self.core.dispatch(Cmd::SetPermission(mode))
+    }
+
+    /// A local note in the transcript (a system message, nothing is sent to the agent): why a
+    /// command is not available, what a native command did.
+    pub fn note(&self, text: &str) {
+        self.core
+            .run_state(|st| (st.add_system_message(text, now_ms()), ()));
+    }
+
+    /// What the running agent can do (all false until its process runs).
+    pub fn caps(&self) -> agents_driver::AgentCaps {
+        self.core.state.read().info.caps
+    }
+
+    /// Ask the running agent for something that is not a message: exact context usage, MCP status,
+    /// reconnecting / toggling a server. The answer arrives as state (`ThreadState::info`) with a
+    /// `Changed::info` update. Errors when the agent is not running or does not support it.
+    pub fn control(&self, req: agents_driver::ControlRequest) -> Result<()> {
+        let caps = self.caps();
+        let ok = match &req {
+            agents_driver::ControlRequest::ContextUsage => caps.context_usage,
+            agents_driver::ControlRequest::McpStatus
+            | agents_driver::ControlRequest::McpReconnect(_)
+            | agents_driver::ControlRequest::McpToggle { .. } => caps.mcp,
+            agents_driver::ControlRequest::SetMode(_) => caps.live_mode,
+        };
+        if !ok {
+            return Err(ChatError::Invalid(
+                "the agent is not running or does not support this request".into(),
+            ));
+        }
+        self.core.dispatch(Cmd::Control(req))
+    }
+
+    /// The permission pill, applied to the running session when the agent can switch modes live
+    /// (Claude `set_permission_mode`), else by restarting it on the next message like
+    /// [`Self::set_permission_mode`]. `Full` is a launch flag: moving to or from it restarts.
+    pub fn set_permission_live(&self, mode: PermissionMode) -> Result<()> {
+        if self.status().is_busy() {
+            return Err(ChatError::Invalid(
+                "cannot change permissions during a turn".into(),
+            ));
+        }
+        let (agent, current) = {
+            let r = self.core.record.lock();
+            (r.agent.clone(), r.permission)
+        };
+        let live = self.caps().live_mode
+            && agent == AgentKind::ClaudeCode
+            && current != PermissionMode::Full
+            && agents_driver::claude::mode_name(mode).is_some();
+        if live {
+            self.core.dispatch(Cmd::LiveMode(mode))
+        } else {
+            self.core.dispatch(Cmd::SetPermission(mode))
+        }
     }
 
     /// Stop the agent, persist what is pending and release the process owner. Blocks until done
@@ -626,6 +686,8 @@ impl Worker {
                     effort,
                 } => self.on_switch(agent, model, effort),
                 Cmd::SetPermission(mode) => self.on_set_permission(mode),
+                Cmd::Control(req) => self.on_control(req),
+                Cmd::LiveMode(mode) => self.on_live_mode(mode),
                 Cmd::DriverExited { gen } => {
                     if self.driver.as_ref().is_some_and(|d| d.gen == gen) {
                         if let Some(mut d) = self.driver.take() {
@@ -659,6 +721,7 @@ impl Worker {
             // Bump first so the old pump drops whatever the dying process still says.
             self.core.gen.fetch_add(1, Ordering::SeqCst);
             d.control.shutdown();
+            self.core.state.write().info.caps = Default::default();
         }
     }
 
@@ -695,6 +758,7 @@ impl Worker {
         {
             let mut st = self.core.state.write();
             st.driver_restarted();
+            st.info.caps = spawned.control.caps();
         }
         if let (Some(pid), Some(h)) = (spawned.pid, &shared.hooks) {
             h.register_root(self.core.id, pid);
@@ -815,6 +879,43 @@ impl Worker {
             log::warn!("chat_core: approve failed: {e}");
             self.fail(format!("No se pudo responder a la aprobación: {e}"));
         }
+    }
+
+    fn on_control(&mut self, req: agents_driver::ControlRequest) {
+        let Some(d) = self.driver.as_mut() else {
+            return;
+        };
+        if let Err(e) = d.control.control(req) {
+            let msg = format!("No se pudo completar la petición al agente: {e}");
+            self.core
+                .run_state(|st| (st.add_system_message(&msg, now_ms()), ()));
+        }
+    }
+
+    fn on_live_mode(&mut self, mode: PermissionMode) {
+        let name = agents_driver::claude::mode_name(mode);
+        let (Some(name), Some(d)) = (name, self.driver.as_mut()) else {
+            return self.on_set_permission(mode);
+        };
+        if d.control
+            .control(agents_driver::ControlRequest::SetMode(name.into()))
+            .is_err()
+        {
+            return self.on_set_permission(mode);
+        }
+        let core = self.core.clone();
+        core.record.lock().permission = mode;
+        if let Err(e) = core.shared.db.set_permission(core.id, mode) {
+            log::warn!("chat_core: persisting permission failed: {e}");
+        }
+        // A tool the user allowed "always" under another mode is asked again.
+        core.always.lock().clear();
+        core.notify_waiters();
+        core.emit(Changed {
+            list: true,
+            status: true,
+            ..Changed::default()
+        });
     }
 
     fn on_set_permission(&mut self, mode: PermissionMode) {

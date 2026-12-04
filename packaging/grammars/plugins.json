@@ -60,6 +60,7 @@
     ],
     "crate": "tree-sitter-typescript",
     "license_crate": "tree-sitter-typescript",
+    "license_file": "licenses/typescript.txt",
     "highlights": [
       {
         "crate": "tree-sitter-javascript",
@@ -68,6 +69,9 @@
       {
         "crate": "tree-sitter-typescript",
         "file": "queries/highlights.scm"
+      },
+      {
+        "local": "queries/typescript-extra.scm"
       }
     ],
     "injections": [],
@@ -90,6 +94,7 @@
     ],
     "crate": "tree-sitter-typescript",
     "license_crate": "tree-sitter-typescript",
+    "license_file": "licenses/typescript.txt",
     "highlights": [
       {
         "crate": "tree-sitter-javascript",
@@ -102,6 +107,9 @@
       {
         "crate": "tree-sitter-typescript",
         "file": "queries/highlights.scm"
+      },
+      {
+        "local": "queries/typescript-extra.scm"
       }
     ],
     "injections": [],
@@ -243,6 +251,227 @@
     "highlights": [
       {
         "crate": "tree-sitter-powershell",
+        "file": "queries/highlights.scm"
+      }
+    ],
+    "injections": [],
+    "locals": []
+  },
+  {
+    "id": "php",
+    "symbol": "tree_sitter_php",
+    "display_name": "PHP",
+    "extensions": [
+      "php",
+      "phtml",
+      "php3",
+      "php4",
+      "php5",
+      "phps"
+    ],
+    "names": [
+      "php",
+      "phtml"
+    ],
+    "crate": "tree-sitter-php",
+    "license_crate": "tree-sitter-php",
+    "highlights": [
+      {
+        "crate": "tree-sitter-php",
+        "file": "queries/highlights.scm"
+      },
+      {
+        "local": "queries/php-extra.scm"
+      }
+    ],
+    "injections": [
+      {
+        "local": "queries/php-injections.scm"
+      },
+      {
+        "crate": "tree-sitter-php",
+        "file": "queries/injections-text.scm"
+      }
+    ],
+    "locals": []
+  },
+  {
+    "id": "dockerfile",
+    "symbol": "tree_sitter_dockerfile",
+    "display_name": "Dockerfile",
+    "extensions": [
+      "dockerfile",
+      "containerfile"
+    ],
+    "file_names": [
+      "dockerfile",
+      "containerfile"
+    ],
+    "names": [
+      "dockerfile",
+      "docker",
+      "containerfile"
+    ],
+    "crate": "tree-sitter-dockerfile",
+    "license_crate": "tree-sitter-dockerfile",
+    "license_file": "licenses/dockerfile.txt",
+    "highlights": [
+      {
+        "crate": "tree-sitter-dockerfile",
+        "file": "queries/highlights.scm"
+      },
+      {
+        "local": "queries/dockerfile-extra.scm"
+      }
+    ],
+    "injections": [
+      {
+        "local": "queries/dockerfile-injections.scm"
+      }
+    ],
+    "locals": []
+  },
+  {
+    "id": "make",
+    "symbol": "tree_sitter_make",
+    "display_name": "Makefile",
+    "extensions": [
+      "mk",
+      "mak",
+      "make"
+    ],
+    "file_names": [
+      "makefile",
+      "gnumakefile",
+      "bsdmakefile"
+    ],
+    "names": [
+      "make",
+      "makefile",
+      "mk"
+    ],
+    "crate": "tree-sitter-make",
+    "license_crate": "tree-sitter-make",
+    "license_file": "licenses/make.txt",
+    "highlights": [
+      {
+        "crate": "tree-sitter-make",
+        "file": "queries/highlights.scm"
+      }
+    ],
+    "injections": [],
+    "locals": []
+  },
+  {
+    "id": "batch",
+    "symbol": "tree_sitter_batch",
+    "display_name": "Batch",
+    "extensions": [
+      "bat",
+      "cmd"
+    ],
+    "names": [
+      "batch",
+      "bat",
+      "cmd",
+      "cmd.exe"
+    ],
+    "crate": "tree-sitter-batch",
+    "license_crate": "tree-sitter-batch",
+    "highlights": [
+      {
+        "crate": "tree-sitter-batch",
+        "file": "queries/highlights.scm"
+      }
+    ],
+    "injections": [],
+    "locals": []
+  },
+  {
+    "id": "ini",
+    "symbol": "tree_sitter_ini",
+    "display_name": "INI",
+    "extensions": [
+      "ini",
+      "cfg",
+      "inf",
+      "desktop"
+    ],
+    "file_names": [
+      ".editorconfig",
+      ".gitconfig",
+      ".gitmodules",
+      ".npmrc",
+      ".pylintrc"
+    ],
+    "names": [
+      "ini",
+      "cfg",
+      "conf",
+      "editorconfig"
+    ],
+    "crate": "tree-sitter-ini",
+    "license_crate": "tree-sitter-ini",
+    "highlights": [
+      {
+        "local": "queries/ini-highlights.scm"
+      }
+    ],
+    "injections": [],
+    "locals": []
+  },
+  {
+    "id": "properties",
+    "symbol": "tree_sitter_properties",
+    "display_name": "Properties / .env",
+    "extensions": [
+      "properties",
+      "env"
+    ],
+    "file_names": [
+      ".env",
+      ".flaskenv"
+    ],
+    "names": [
+      "properties",
+      "env",
+      "dotenv"
+    ],
+    "crate": "tree-sitter-properties",
+    "license_crate": "tree-sitter-properties",
+    "license_file": "licenses/properties.txt",
+    "highlights": [
+      {
+        "crate": "tree-sitter-properties",
+        "file": "queries/highlights.scm"
+      }
+    ],
+    "injections": [],
+    "locals": []
+  },
+  {
+    "id": "sql",
+    "symbol": "tree_sitter_sql",
+    "display_name": "SQL",
+    "extensions": [
+      "sql",
+      "psql",
+      "pgsql",
+      "mysql"
+    ],
+    "names": [
+      "sql",
+      "mysql",
+      "postgresql",
+      "pgsql",
+      "plpgsql",
+      "sqlite"
+    ],
+    "crate": "tree-sitter-sequel",
+    "license_crate": "tree-sitter-sequel",
+    "highlights": [
+      {
+        "crate": "tree-sitter-sequel",
         "file": "queries/highlights.scm"
       }
     ],

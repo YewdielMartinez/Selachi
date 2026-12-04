@@ -56,6 +56,18 @@ pub enum ChatEvent {
     CopySettingsChanged(CopySettings),
 }
 
+/// A file path in a message or in a command's output was clicked (`src/x.ts:12`): open `path`
+/// (relative to `cwd`, or absolute) in the viewer, at `line` when there is one. A separate event
+/// from [`ChatEvent`] so hosts that match `ChatEvent` exhaustively keep compiling: subscribe with
+/// `cx.subscribe(&hub, |_, ev: &ui_chat::OpenFile, cx| ...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenFile {
+    pub thread: ThreadId,
+    pub path: String,
+    pub line: Option<u32>,
+    pub cwd: PathBuf,
+}
+
 /// The file list of a project finished loading (for the `@` picker).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilesReady {
@@ -101,6 +113,7 @@ pub struct ChatHub {
 impl EventEmitter<ChatEvent> for ChatHub {}
 impl EventEmitter<ThreadUpdate> for ChatHub {}
 impl EventEmitter<FilesReady> for ChatHub {}
+impl EventEmitter<OpenFile> for ChatHub {}
 impl EventEmitter<ModelsReady> for ChatHub {}
 
 /// Fired when [`ChatHub::ensure_models`] learned the models of an agent.

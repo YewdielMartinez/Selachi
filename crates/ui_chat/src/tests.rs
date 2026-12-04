@@ -715,3 +715,100 @@ fn a_parent_chat_lists_its_delegations_and_sums_their_cost(cx: &mut TestAppConte
 mod copy_tests;
 mod layout_tests;
 mod mem_tests;
+
+// ---------------------------------------------------------------------------------------------
+// Slash commands, drops, file links and the panel
+// ---------------------------------------------------------------------------------------------
+
+#[gpui::test]
+fn interactive_only_slash_commands_never_reach_the_agent(cx: &mut TestAppContext) {
+    let e = env(cx, FakeFactory::silent());
+    let (view, vcx, rt) = thread_view(cx, &e);
+    // `/login` opens a panel in Claude Code's terminal: the chat says so instead of sending it
+    view.update(vcx, |v, cx| v.send("/login".into(), vec![], cx));
+    vcx.run_until_parked();
+    assert!(e.factory.sent().is_empty(), "nothing was sent to the agent");
+    assert!(rt.with_state(|s| s
+        .messages
+        .iter()
+        .any(|m| matches!(m.role, chat_core::Role::System))));
+    // Remote Control: a clear note, never a request
+    view.update(vcx, |v, cx| v.send("/remote-control".into(), vec![], cx));
+    vcx.run_until_parked();
+    assert!(e.factory.sent().is_empty());
+    // a command the agent runs is sent as written
+    view.update(vcx, |v, cx| v.send("/compact keep the plan".into(), vec![], cx));
+    settle(vcx, "sent", |_| !e.factory.sent().is_empty());
+    assert_eq!(e.factory.sent(), vec!["/compact keep the plan".to_string()]);
+}
+
+#[gpui::test]
+fn slash_mcp_and_context_open_the_info_popover_instead_of_being_sent(cx: &mut TestAppContext) {
+    let e = env(cx, FakeFactory::silent());
+    let (view, vcx, _rt) = thread_view(cx, &e);
+    view.update(vcx, |v, cx| v.send("/mcp".into(), vec![], cx));
+    vcx.run_until_parked();
+    let composer = view.read_with(vcx, |v, _| v.composer().clone());
+    assert!(matches!(
+        composer.read_with(vcx, |c, _| c.popup().cloned()),
+        Some(crate::composer::Popup::Info)
+    ));
+    assert!(e.factory.sent().is_empty());
+}
+
+#[gpui::test]
+fn a_drop_on_the_chat_mentions_project_files(cx: &mut TestAppContext) {
+    let e = env(cx, FakeFactory::silent());
+    let (view, vcx, _rt) = thread_view(cx, &e);
+    let paths = vec![e.project().join("src").join("main.rs"), e.project().join("src")];
+    view.update(vcx, |v, cx| v.drop_paths(&paths, cx));
+    vcx.run_until_parked();
+    let composer = view.read_with(vcx, |v, _| v.composer().clone());
+    assert_eq!(
+        composer.read_with(vcx, |c, cx| c.text(cx)),
+        "@src/main.rs @src/ "
+    );
+}
+
+#[gpui::test]
+fn clicking_a_path_in_the_conversation_asks_the_host_to_open_it(cx: &mut TestAppContext) {
+    let e = env(cx, FakeFactory::silent());
+    let (view, vcx, rt) = thread_view(cx, &e);
+    let got: Rc<RefCell<Vec<crate::hub::OpenFile>>> = Rc::default();
+    let log = got.clone();
+    let sub = vcx.update(|_, cx| {
+        cx.subscribe(&e.hub, move |_, ev: &crate::hub::OpenFile, _| {
+            log.borrow_mut().push(ev.clone())
+        })
+    });
+    view.update(vcx, |v, cx| v.open_file("src/lib.rs".into(), Some(12), cx));
+    let g = got.borrow().clone();
+    assert_eq!(g.len(), 1);
+    assert_eq!((g[0].path.as_str(), g[0].line, g[0].thread), ("src/lib.rs", Some(12), rt.id()));
+    assert_eq!(g[0].cwd, e.project());
+    drop(sub);
+}
+
+#[gpui::test]
+fn the_chat_panel_hosts_a_draft_then_a_thread_and_forwards_drops(cx: &mut TestAppContext) {
+    let e = env(cx, FakeFactory::silent());
+    let hub = e.hub.clone();
+    let project = e.project();
+    let (panel, vcx) = cx.add_window_view(move |_, cx| {
+        crate::panel::ChatPanel::new(hub, Theme::dark(), Some(project), cx)
+    });
+    assert!(panel.read_with(vcx, |p, cx| p.thread_id(cx)).is_none());
+    panel.update(vcx, |p, cx| p.drop_paths(&[e.project().join("README.md")], cx));
+    vcx.run_until_parked();
+    let composer = panel.read_with(vcx, |p, cx| p.view().read(cx).composer().clone());
+    assert_eq!(composer.read_with(vcx, |c, cx| c.text(cx)), "@README.md ");
+    // an existing thread loads in the background
+    let rec = e
+        .store
+        .create_thread(ThreadSpec::new(e.project(), AgentKind::ClaudeCode))
+        .unwrap();
+    panel.update(vcx, |p, cx| p.show_thread(rec.id, cx));
+    settle(vcx, "thread bound", |vcx| {
+        panel.read_with(vcx, |p, cx| p.thread_id(cx)) == Some(rec.id)
+    });
+}

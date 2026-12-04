@@ -107,6 +107,8 @@ struct Meta {
     model: Option<String>,
     context: Option<ContextUsage>,
     plan: Option<Plan>,
+    /// Commands, MCP servers, modes and caps the live agent reported.
+    info: chat_core::AgentInfo,
 }
 
 /// Where the hover action bar of a message is painted this frame, shared with its probe.
@@ -129,6 +131,9 @@ pub struct ChatView {
     dirty: bool,
     snap_bottom: bool,
     cstate_dirty: bool,
+    /// Commands found on disk for the agent and folder of this view (until the agent reports its own).
+    discovered: Vec<agents_driver::SlashCommand>,
+    disc_key: Option<(AgentKind, PathBuf)>,
     title_edit: Option<Entity<ui_kit::TextField>>,
     title_subs: Vec<Subscription>,
     branch: Option<String>,
@@ -202,6 +207,8 @@ impl ChatView {
             dirty: true,
             snap_bottom: false,
             cstate_dirty: true,
+            discovered: Vec::new(),
+            disc_key: None,
             title_edit: None,
             title_subs: Vec::new(),
             branch: None,
@@ -356,6 +363,11 @@ impl ChatView {
 
     /// Opens a composer menu by name (see `Composer::open_popup_named`): demos and screenshots.
     pub fn open_composer_popup(&mut self, name: &str, cx: &mut Context<Self>) {
+        if name == "slash" {
+            // Demos: the palette as if "/" had just been typed.
+            self.composer.update(cx, |c, cx| c.set_text("/", cx));
+            return;
+        }
         self.composer
             .update(cx, |c, cx| c.open_popup_named(name, cx));
     }
@@ -505,6 +517,33 @@ impl ChatView {
         .detach();
     }
 
+    /// Reads the commands and skills on disk once per (agent, folder): the palette has something
+    /// to show before the agent process exists.
+    fn refresh_discovered(&mut self, cx: &mut Context<Self>) {
+        let key = match (&self.mode, &self.record) {
+            (ViewMode::Draft { spec, .. }, _) => spec.project.clone().map(|p| (spec.agent.clone(), p)),
+            (_, Some(r)) => Some((r.agent.clone(), r.cwd().to_path_buf())),
+            _ => None,
+        };
+        let Some(key) = key else { return };
+        if self.disc_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.disc_key = Some(key.clone());
+        self.discovered.clear();
+        let (kind, cwd) = key;
+        let task = cx.background_spawn(async move { agents_driver::commands::discover(&kind, &cwd) });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.discovered = found;
+                this.cstate_dirty = true;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // ----- sync ----------------------------------------------------------------------------
 
     /// Brings rows, list and composer in line with the thread. Cheap when nothing changed.
@@ -523,6 +562,7 @@ impl ChatView {
                             model: st.model.clone(),
                             context: st.context,
                             plan: st.plan.clone(),
+                            info: st.info.clone(),
                         },
                     )
                 });
@@ -559,6 +599,7 @@ impl ChatView {
                 self.cstate_dirty = true;
             }
         }
+        self.refresh_discovered(cx);
         if std::mem::take(&mut self.cstate_dirty) {
             let state = self.composer_state(cx);
             self.composer.update(cx, |c, cx| {
@@ -570,6 +611,9 @@ impl ChatView {
     pub(crate) fn composer_state(&self, cx: &App) -> ComposerState {
         let hub = self.hub.read(cx);
         let agents = hub.agents().to_vec();
+        let palette = |agent: &AgentKind, info: &chat_core::AgentInfo| {
+            crate::slash::palette(agent, &info.commands, &self.discovered)
+        };
         match (&self.mode, &self.record) {
             (ViewMode::Draft { spec, .. }, _) => ComposerState {
                 working: false,
@@ -584,7 +628,10 @@ impl ChatView {
                 branch: None,
                 path: None,
                 plan: None,
-                placeholder: "¿Qué quieres construir?  (@ para mencionar archivos)".into(),
+                placeholder: "¿Qué quieres construir?  (@ para mencionar archivos, / para comandos)"
+                    .into(),
+                commands: palette(&spec.agent, &chat_core::AgentInfo::default()),
+                info: chat_core::AgentInfo::default(),
             },
             (_, Some(r)) => ComposerState {
                 working: self.meta.status.is_busy(),
@@ -605,7 +652,9 @@ impl ChatView {
                 branch: self.branch.clone(),
                 path: Some(r.cwd().to_path_buf()),
                 plan: self.meta.plan.clone(),
-                placeholder: "Escribe un mensaje…  (@ para mencionar archivos)".into(),
+                placeholder: "Escribe un mensaje…  (@ archivos, / comandos)".into(),
+                commands: palette(&r.agent, &self.meta.info),
+                info: self.meta.info.clone(),
             },
             _ => ComposerState {
                 agents,
@@ -649,6 +698,9 @@ impl ChatView {
     /// Sends a message to the thread (or creates it first, for a draft).
     pub fn send(&mut self, text: String, attachments: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.notice = None;
+        if self.handle_slash(&text, cx) {
+            return;
+        }
         if let Some(rt) = self.runtime.clone() {
             self.snap_bottom = true;
             if let Err(e) = rt.send(text, attachments) {
@@ -714,6 +766,45 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Native answers to slash commands the agent cannot run in the chat. `true` when the line
+    /// was consumed (nothing is sent to the agent).
+    fn handle_slash(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        use chat_core::slash::{Native, SlashAction, classify};
+        let agent = match (&self.mode, &self.record) {
+            (ViewMode::Draft { spec, .. }, _) => spec.agent.clone(),
+            (_, Some(r)) => r.agent.clone(),
+            _ => return false,
+        };
+        let action = classify(text, &agent, &self.meta.info);
+        match action {
+            SlashAction::Send | SlashAction::Agent => false,
+            SlashAction::Native(n) => {
+                self.composer.update(cx, |c, cx| match n {
+                    Native::Mcp | Native::Context => c.open_info(cx),
+                    Native::Mode => c.open_popup_named("permission", cx),
+                    Native::Model => c.open_popup_named("model", cx),
+                });
+                true
+            }
+            SlashAction::Unavailable(why) => {
+                match &self.runtime {
+                    Some(rt) => rt.note(&why),
+                    None => self.set_notice(why, cx),
+                }
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    /// Files or folders dropped on the chat (the conversation, the composer, or the app's file
+    /// tree through the shell): `@relative/path` mentions inside the project, images and outside
+    /// files attached. The shell calls this for tree drags.
+    pub fn drop_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let paths = paths.to_vec();
+        self.composer.update(cx, |c, cx| c.add_dropped(&paths, cx));
+    }
+
     /// Interrupts the running turn.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(Err(e)) = self.runtime.as_ref().map(ThreadRuntime::interrupt) {
@@ -726,13 +817,24 @@ impl ChatView {
         match ev {
             ComposerEvent::Send { text, attachments } => self.send(text, attachments, cx),
             ComposerEvent::Stop => self.stop(cx),
+            ComposerEvent::Control(req) => {
+                if let Some(Err(e)) = self.runtime.as_ref().map(|rt| rt.control(req)) {
+                    self.set_notice(format!("No se pudo consultar al agente: {e}"), cx);
+                }
+            }
+            ComposerEvent::SetAgentMode(id) => {
+                let req = agents_driver::ControlRequest::SetMode(id);
+                if let Some(Err(e)) = self.runtime.as_ref().map(|rt| rt.control(req)) {
+                    self.set_notice(format!("No se pudo cambiar el modo: {e}"), cx);
+                }
+            }
             ComposerEvent::SetPermission(mode) => match (&mut self.mode, self.runtime.clone()) {
                 (ViewMode::Draft { spec, .. }, _) => {
                     spec.permission = mode;
                     self.cstate_dirty = true;
                     cx.notify();
                 }
-                (_, Some(rt)) => match rt.set_permission_mode(mode) {
+                (_, Some(rt)) => match rt.set_permission_live(mode) {
                     Ok(()) => {
                         self.pending_perm = Some(mode);
                         self.cstate_dirty = true;
@@ -1111,7 +1213,16 @@ impl ChatView {
                     .w_full()
                     .min_w_0()
                     .min_h_0()
-                    .child(body),
+                    .relative()
+                    .child(body)
+                    .child({
+                        let this = cx.entity();
+                        ui_kit::DropZone::new("thread-drop", &t, "Soltar para mencionar en el chat")
+                            .radius(Radius::LG)
+                            .on_drop(move |paths, _, cx| {
+                                this.update(cx, |v, cx| v.drop_paths(paths, cx))
+                            })
+                    }),
             )
             .child(composer)
             .into_any_element()

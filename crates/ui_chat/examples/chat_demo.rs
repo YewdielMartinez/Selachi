@@ -9,7 +9,7 @@
 //!   --size WxH                                             window size (default 1280x800)
 //!   --no-sidebar                                           hide the thread list column
 //!   --width-class compact|regular                          class the sidebar list is built for
-//!   --popup model|effort|permission|agent                  open that composer menu (no clicks needed)
+//!   --popup model|effort|permission|agent|info|slash        open that composer menu (no clicks needed)
 //!   --select text|menu                                    force a text selection (and the copy menu) without input
 //!   --long N                                               a long synthetic thread of about N rows (thinking, explored,
 //!                                                          Markdown, 2 commands with big output, edit, footer per turn)
@@ -35,7 +35,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agents_driver::{AgentEvent, AgentKind, AgentStatus, PermissionMode, TaskState, ToolKind};
+use agents_driver::{
+    AgentEvent, AgentKind, AgentStatus, CommandOrigin, ContextReport, McpServerInfo, PermissionMode,
+    SlashCommand, TaskState, ToolKind,
+};
 use chat_core::{ChatStore, ThreadId, ThreadSpec, ThreadStatus};
 use fake::{FactoryHandle, FakeFactory, Step};
 use gpui::{
@@ -116,6 +119,32 @@ fn session(pace: u64, stop_at_approval: bool) -> Vec<Step> {
     let d = |ms: u64| ms * pace;
     let mut s = vec![
         Step::now(AgentEvent::SessionStarted { session_id: "demo-session".into(), model: Some(MODEL.into()) }),
+        Step::now(AgentEvent::Commands {
+            commands: vec![
+                SlashCommand::new("compact", "Compacta la conversación para liberar contexto", CommandOrigin::Builtin),
+                SlashCommand::new("review", "Revisa los cambios de la rama", CommandOrigin::Custom),
+                SlashCommand::new("pdf", "Lee y resume archivos PDF", CommandOrigin::Skill),
+                SlashCommand::new("deploy", "Publica a staging", CommandOrigin::Custom),
+            ],
+            terminal_only: vec!["doctor".into()],
+        }),
+        Step::now(AgentEvent::McpServers {
+            servers: vec![
+                McpServerInfo { name: "github".into(), status: "connected".into(), tools: vec!["issues".into(), "pulls".into(), "search".into()], error: None },
+                McpServerInfo { name: "postgres".into(), status: "failed".into(), tools: vec![], error: Some("connection refused".into()) },
+                McpServerInfo { name: "figma".into(), status: "needs-auth".into(), tools: vec![], error: None },
+            ],
+        }),
+        Step::now(AgentEvent::Context(ContextReport {
+            used: 84_000,
+            max: 1_000_000,
+            categories: vec![
+                ("Messages".into(), 52_000),
+                ("System prompt".into(), 14_000),
+                ("MCP tools".into(), 9_500),
+                ("Memory files".into(), 4_200),
+            ],
+        })),
         Step::now(AgentEvent::Status(AgentStatus::Working)),
         Step::after(d(500), AgentEvent::Thinking { text: "El usuario quiere comentarios anidados. Primero miro el lexer y cómo se cierran hoy los comentarios.".into(), delta: false }),
         Step::after(d(400), call("t1", ToolKind::Other("LS".into()), "crates/parser", json!({"path": "crates/parser"}))),

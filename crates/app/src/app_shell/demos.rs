@@ -13,6 +13,7 @@
 //! | `approval-team` | `approval` where the requests come from the roles of a team run: the cards say «Equipo X · Rol» (needs `SELACHI_CHAT_FAKE=1`) |
 //! | `settings:teams-templates` | Settings -> Agentes -> Equipos with the «Plantillas iniciales» confirmation open (its text names the folder: a long path) |
 //! | `settings:teams` | Settings -> Agentes -> Equipos with the starter roles and teams written to the (throwaway) data folder and the review team open with its dry run |
+//! | `tabs-many` / `tabs-list` / `tabs-menu` / `tabs-empty` | Three projects with terminals and files (one pinned, one preview) / the searchable list of all tabs open (`SELACHI_DEMO_QUERY` types in its box) / the menu of a tab / every tab closed (the empty state) |
 //! | `whatsnew` | The "Novedades" screen with sample release notes |
 //!
 //! The demo threads are written to the data folder like real delegations (chat.db + `agent-runs`),

@@ -496,6 +496,38 @@ impl AppShell {
                     self.refresh(cx);
                 }
             }
+            Drag::DockRight { start_x, start_w } => {
+                let total = f32::from(b.size.width) + self.dock.as_ref().map_or(0.0, |d| d.size);
+                let w = dock::dragged_dock_size(
+                    start_w,
+                    f32::from(e.position.x) - start_x,
+                    total,
+                    dock::DockPlace::Right,
+                );
+                if let Some(d) = &mut self.dock
+                    && d.size != w
+                {
+                    d.size = w;
+                    self.splits.drag_moved = true;
+                    self.refresh(cx);
+                }
+            }
+            Drag::DockBottom { start_y, start_h } => {
+                let total = f32::from(b.size.height) + self.dock.as_ref().map_or(0.0, |d| d.size);
+                let h = dock::dragged_dock_size(
+                    start_h,
+                    f32::from(e.position.y) - start_y,
+                    total,
+                    dock::DockPlace::Bottom,
+                );
+                if let Some(d) = &mut self.dock
+                    && d.size != h
+                {
+                    d.size = h;
+                    self.splits.drag_moved = true;
+                    self.refresh(cx);
+                }
+            }
             Drag::SplitX => {
                 self.splits.ratio_x = crate::splits::ratio_at(
                     f32::from(e.position.x),

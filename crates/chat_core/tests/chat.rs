@@ -1140,3 +1140,81 @@ fn a_policy_denial_reaches_the_state_and_the_database() {
     });
     rt.close();
 }
+
+// ---------------------------------------------------------------------------
+// Commands, MCP, modes and exact context (the agent's own reports)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn agent_reports_fold_into_info_and_control_requests_reach_the_driver() {
+    use agents_driver::{ContextReport, ControlRequest, PermissionMode};
+    let dir = tempfile::tempdir().unwrap();
+    let factory = done_script();
+    let store = store_at(dir.path(), &factory, None);
+    let rec = store
+        .create_thread(spec(dir.path(), AgentKind::ClaudeCode))
+        .unwrap();
+    let rt = store.open(rec.id).unwrap();
+    // Nothing runs yet: no capability, so the request is refused instead of spawning a process.
+    assert!(rt.control(ControlRequest::McpStatus).is_err());
+    rt.send("hola", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Done));
+    assert!(rt.caps().mcp);
+
+    // The real Claude parser turns the synthetic init into the events the state folds.
+    factory.push(common::claude_events("claude_commands_synthetic.jsonl"));
+    assert!(rt.wait_for(T, |s| s.info.current_mode.is_some()
+        && s.messages
+            .iter()
+            .any(|m| matches!(m.role, chat_core::Role::System))));
+    rt.with_state(|s| {
+        assert!(
+            s.info.commands.iter().any(|c| c.name == "deploy"),
+            "commands_changed replaces the list"
+        );
+        assert_eq!(s.info.mcp.as_ref().unwrap()[1].status, "failed");
+        assert_eq!(s.info.current_mode.as_deref(), Some("default"));
+        // `/cost` printed something: it is in the transcript as a system message
+        assert!(s
+            .messages
+            .iter()
+            .any(|m| matches!(m.role, chat_core::Role::System)));
+    });
+
+    // Exact context usage replaces the approximation.
+    *factory.on_control.lock() = vec![AgentEvent::Context(ContextReport {
+        used: 100_000,
+        max: 1_000_000,
+        categories: vec![("Messages".into(), 90_000)],
+    })];
+    rt.control(ControlRequest::ContextUsage).unwrap();
+    assert!(rt.wait_for(T, |s| s.info.context.is_some()));
+    rt.with_state(|s| {
+        let c = s.context.unwrap();
+        assert_eq!((c.used_tokens, c.window_tokens), (100_000, 1_000_000));
+        assert!((c.percent - 10.0).abs() < 0.01);
+    });
+    assert_eq!(
+        factory.rec.lock().controls,
+        vec![ControlRequest::ContextUsage]
+    );
+
+    // A permission change on the running session is a control request, not a restart.
+    *factory.on_control.lock() = vec![AgentEvent::Modes {
+        modes: vec![],
+        current: Some("acceptEdits".into()),
+    }];
+    rt.set_permission_live(PermissionMode::AcceptEdits).unwrap();
+    assert!(rt.wait_for(T, |s| s.info.current_mode.as_deref() == Some("acceptEdits")));
+    assert_eq!(
+        factory.rec.lock().controls.last(),
+        Some(&ControlRequest::SetMode("acceptEdits".into()))
+    );
+    assert_eq!(factory.rec.lock().spawns.len(), 1, "no restart");
+    assert_eq!(rt.record().permission, PermissionMode::AcceptEdits);
+    // `Full` is a launch flag: that one restarts the agent on the next message.
+    rt.set_permission_live(PermissionMode::Full).unwrap();
+    rt.send("otra", vec![]).unwrap();
+    factory.wait("second spawn", |r| r.spawns.len() == 2);
+    rt.close();
+}

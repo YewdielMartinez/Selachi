@@ -25,6 +25,7 @@ mod redact;
 mod session;
 mod shell;
 mod snapshot;
+mod tint;
 
 pub use agent::{AgentContext, LongCommandPolicy, agent_context, should_notify};
 pub use block::{AbsLine, Block, BlockId, BlockState, MAX_BLOCKS};
@@ -33,10 +34,11 @@ pub use keys::{KeyInput, encode_key};
 pub use redact::{REDACTED, redact};
 pub use session::{
     DEFAULT_PARENT_PERMISSION, ENV_PARENT_PERMISSION, ENV_PARENT_TAB, JobAttachment, Session,
-    SessionConfig, SessionEvent, SpawnOptions, TermError, parent_env,
+    SelectionKind, SessionConfig, SessionEvent, SpawnOptions, TermError, parent_env,
 };
 pub use shell::{
     PWSH_INTEGRATION, default_shell, install_pwsh_integration, program_exists,
     pwsh_integration_args,
 };
+pub use tint::{Tint, classify as classify_tint};
 pub use snapshot::{CellFlags, CellView, Selected, Snapshot};

@@ -15,7 +15,7 @@ use crate::projects::{self as proj, Dest, Known};
 use crate::spaces::build_spaces;
 
 /// A tab with a folder and no process.
-struct CwdTab {
+pub(super) struct CwdTab {
     cwd: PathBuf,
     body: Entity<Body>,
 }
@@ -37,14 +37,14 @@ impl TabModel for CwdTab {
     }
 }
 
-fn db() -> (tempfile::TempDir, StateDb) {
+pub(super) fn db() -> (tempfile::TempDir, StateDb) {
     let dir = tempfile::tempdir().unwrap();
     let db = StateDb::open(&dir.path().join("state.db")).unwrap();
     (dir, db)
 }
 
 /// The shell of `window::rig`, with the state database `db` and the sidebar's quick actions on.
-fn rig_db(
+pub(super) fn rig_db(
     cx: &mut TestAppContext,
     db: Option<StateDb>,
 ) -> (Entity<AppShell>, &mut VisualTestContext) {
@@ -87,7 +87,7 @@ fn rig_db(
     (shell, vcx)
 }
 
-fn add_cwd_tab(shell: &Entity<AppShell>, vcx: &mut VisualTestContext, cwd: &Path) -> TabId {
+pub(super) fn add_cwd_tab(shell: &Entity<AppShell>, vcx: &mut VisualTestContext, cwd: &Path) -> TabId {
     let id = vcx.update(|window, cx| {
         shell.update(cx, |s, cx| {
             let body = cx.new(|cx| Body {
@@ -108,21 +108,21 @@ fn add_cwd_tab(shell: &Entity<AppShell>, vcx: &mut VisualTestContext, cwd: &Path
     id
 }
 
-fn add_project(shell: &Entity<AppShell>, vcx: &mut VisualTestContext, path: &Path) {
+pub(super) fn add_project(shell: &Entity<AppShell>, vcx: &mut VisualTestContext, path: &Path) {
     let p = path.to_path_buf();
     vcx.update(|_, cx| shell.update(cx, |s, cx| s.add_project(p, cx)));
     vcx.run_until_parked();
 }
 
-fn selected(shell: &Entity<AppShell>, vcx: &mut VisualTestContext) -> Option<PathBuf> {
+pub(super) fn selected(shell: &Entity<AppShell>, vcx: &mut VisualTestContext) -> Option<PathBuf> {
     vcx.update(|_, cx| shell.read(cx).projects.selected.clone())
 }
 
-fn listed(shell: &Entity<AppShell>, vcx: &mut VisualTestContext) -> Vec<Known> {
+pub(super) fn listed(shell: &Entity<AppShell>, vcx: &mut VisualTestContext) -> Vec<Known> {
     vcx.update(|_, cx| shell.read(cx).spaces.known.clone())
 }
 
-fn hint(shell: &Entity<AppShell>, vcx: &mut VisualTestContext) -> String {
+pub(super) fn hint(shell: &Entity<AppShell>, vcx: &mut VisualTestContext) -> String {
     vcx.update(|_, cx| {
         shell
             .read(cx)
@@ -134,7 +134,7 @@ fn hint(shell: &Entity<AppShell>, vcx: &mut VisualTestContext) -> String {
     })
 }
 
-fn mkdir(parent: &Path, name: &str) -> PathBuf {
+pub(super) fn mkdir(parent: &Path, name: &str) -> PathBuf {
     let p = parent.join(name);
     std::fs::create_dir_all(&p).unwrap();
     proj::canonical(&p).unwrap()
@@ -355,7 +355,7 @@ fn removing_from_the_list_keeps_the_files(cx: &mut TestAppContext) {
     add_project(&shell, vcx, &p);
     assert_eq!(listed(&shell, vcx).len(), 1);
 
-    vcx.update(|_, cx| shell.update(cx, |s, cx| s.remove_project(p.clone(), cx)));
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.remove_project(p.clone(), window, cx)));
     vcx.run_until_parked();
     assert!(listed(&shell, vcx).is_empty());
     assert_eq!(
@@ -495,7 +495,7 @@ fn a_vanished_folder_is_muted_and_never_a_destination(cx: &mut TestAppContext) {
         })
     });
     assert_eq!(selected(&shell, vcx), None);
-    vcx.update(|_, cx| shell.update(cx, |s, cx| s.remove_project(gone.clone(), cx)));
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.remove_project(gone.clone(), window, cx)));
     vcx.run_until_parked();
     assert!(listed(&shell, vcx).is_empty());
 }

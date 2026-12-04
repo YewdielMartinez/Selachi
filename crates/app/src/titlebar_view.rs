@@ -1,23 +1,29 @@
 //! `TitleBarView`: the 40 px row at the top of the center column (or the zen top bar) as an entity
 //! of its own (docs/auditoria-gpui.md H4).
 //!
-//! It owns what only the bar cares about: the `...` and "all tabs" menus (open / closed) and the
-//! tab strip's scroll. Everything it paints comes from a [`TitleBarModel`] the shell pushes when
-//! something it shows changed; what the user does leaves as a [`TitleBarEvent`].
+//! It owns what only the bar cares about: the `...` and "all tabs" menus (open / closed), the
+//! search of that list and the tab strip's scroll. Everything it paints comes from a
+//! [`TitleBarModel`] the shell pushes when something it shows changed; what the user does leaves
+//! as a [`TitleBarEvent`].
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui::{
-    AnyView, Context, EventEmitter, IntoElement, Render, ScrollHandle, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, AnyView, Context, Entity, EventEmitter, MouseButton, Pixels, Point, IntoElement,
+    Render, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
 };
 use panel_api::{TabId, TabInfo};
 use theme::{Radius, Theme};
-use ui_kit::{Icon, IconButton, ListRow, Placement, Popover, icon};
+use ui_kit::{Icon, IconButton, ListRow, Placement, Popover, TextField, TextFieldEvent, icon};
 
 use crate::paths;
+use crate::projects::Known;
 use crate::rail::{RailAction, RailItem};
-use crate::titlebar::{breadcrumb, new_tab_button, tab_pill, title_row, window_controls};
+use crate::tab_state::{self, TabFlags};
+use crate::titlebar::{
+    breadcrumb, group_chip, new_tab_button, tab_pill, title_row, window_controls,
+};
 
 /// Narrowest a tab pill gets in the strip.
 const TAB_MIN_W: f32 = 96.0;
@@ -42,6 +48,14 @@ pub enum TitleButton {
 pub struct TitleBarModel {
     pub theme: Theme,
     pub infos: Vec<TabInfo>,
+    /// Pinned / preview flags of the tabs that have any.
+    pub flags: HashMap<TabId, TabFlags>,
+    /// Project groups of the strip that are folded (keys of [`tab_state::StripGroup`]).
+    pub folded: HashSet<PathBuf>,
+    /// `[tabs] group_by_project`.
+    pub group_by_project: bool,
+    /// The projects the user added and the recent ones: the list shows those without tabs.
+    pub known: Vec<Known>,
     pub active: Option<TabId>,
     pub active_cwd: Option<PathBuf>,
     /// Shell v2: the active tab's title replaces the breadcrumb.
@@ -79,6 +93,20 @@ pub enum TitleBarEvent {
     ToggleDrawer,
     /// A menu opened or closed (the zen bar stays while one is open).
     MenusChanged,
+    /// Right click on a tab pill: its menu.
+    TabMenu { id: TabId, at: Point<Pixels> },
+    /// The pin of a pinned pill: unpin it.
+    Pin(TabId),
+    /// Double click on a preview pill: keep it.
+    KeepPreview(TabId),
+    /// A project group of the strip folds or unfolds (its key).
+    ToggleGroup(PathBuf),
+    /// Right click on a project group: the project menu.
+    GroupMenu { root: PathBuf, at: Point<Pixels> },
+    /// A project without tabs in the list: a terminal there.
+    OpenProject(PathBuf),
+    /// The list's "Agregar proyecto".
+    AddProject(Point<Pixels>),
 }
 
 pub struct TitleBarView {
@@ -88,6 +116,9 @@ pub struct TitleBarView {
     tab_scroll: ScrollHandle,
     /// Scroll the strip to the active tab on the next paint (set when a tab opens or is selected).
     scroll_active: bool,
+    /// The search box of the "all tabs" list, created the first time the list opens.
+    search: Option<Entity<TextField>>,
+    _search_sub: Option<Subscription>,
 }
 
 impl EventEmitter<TitleBarEvent> for TitleBarView {}
@@ -100,6 +131,8 @@ impl TitleBarView {
             tabs_menu_open: false,
             tab_scroll: ScrollHandle::new(),
             scroll_active: false,
+            search: None,
+            _search_sub: None,
         }
     }
 
@@ -261,47 +294,221 @@ impl TitleBarView {
             .child(popover)
     }
 
-    /// The "all tabs" menu (the XS tab selector): every tab in a list.
+    /// Opens the "all tabs" list with the search box focused.
+    pub fn open_tabs_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let theme = self.model.theme;
+        let field = match &self.search {
+            Some(f) => f.clone(),
+            None => {
+                let field = cx.new(|cx| TextField::new(theme, cx).placeholder("Buscar pestañas…"));
+                self._search_sub = Some(cx.subscribe_in(
+                    &field,
+                    window,
+                    |this, field, ev: &TextFieldEvent, _window, cx| match ev {
+                        TextFieldEvent::Changed => cx.notify(),
+                        TextFieldEvent::Cancel => this.set_menus(false, false, cx),
+                        TextFieldEvent::Submit => {
+                            let q = field.read(cx).text().to_string();
+                            let first = tab_state::filter_tabs(&this.model.infos, &q)
+                                .first()
+                                .map(|ix| this.model.infos[*ix].id);
+                            if let Some(id) = first {
+                                this.tabs_menu_open = false;
+                                cx.emit(TitleBarEvent::Select(id));
+                                cx.emit(TitleBarEvent::MenusChanged);
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
+                    },
+                ));
+                self.search = Some(field.clone());
+                field
+            }
+        };
+        field.update(cx, |f, cx| f.set_text("", cx));
+        self.set_menus(false, true, cx);
+        field.read(cx).focus(window);
+    }
+
+    /// Screenshot demo: types `q` in the "all tabs" search box.
+    pub fn set_demo_query(&mut self, q: &str, cx: &mut Context<Self>) {
+        if let Some(f) = &self.search {
+            f.update(cx, |f, cx| f.set_text(q, cx));
+        }
+        cx.notify();
+    }
+
+    /// What is typed in the "all tabs" search box ("" while the list was never opened).
+    pub fn search_text(&self, cx: &gpui::App) -> String {
+        self.search
+            .as_ref()
+            .map(|f| f.read(cx).text().to_string())
+            .unwrap_or_default()
+    }
+
+    /// The text of the search box ("" while it does not exist).
+    fn query(&self, cx: &Context<Self>) -> String {
+        self.search
+            .as_ref()
+            .map(|f| f.read(cx).text().to_string())
+            .unwrap_or_default()
+    }
+
+    /// The "all tabs" list: a search box and every tab grouped by project (with its count), then
+    /// the listed projects that have no tab open. This is the chevron at the end of the strip.
     fn tabs_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let m = &self.model;
+        let c = m.theme.colors;
+        let ty = m.theme.typography;
         let me = cx.entity();
         let dismiss = me.clone();
-        let mut rows = div()
+        let query = self.query(cx);
+        let hits = tab_state::filter_tabs(&m.infos, &query);
+        let pinned = |id: TabId| m.flags.get(&id).is_some_and(|f| f.pinned);
+        let all_groups = tab_state::strip_groups(&m.infos, pinned);
+        let label = |text: String, count: Option<usize>| {
+            div()
+                .px(px(8.0))
+                .pt(px(8.0))
+                .pb(px(2.0))
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.muted)
+                .child(div().min_w_0().overflow_hidden().text_ellipsis().child(text))
+                .children(count.map(|n| div().text_color(c.outline).child(n.to_string())))
+        };
+        let mut list = div()
+            .id("tabs-menu-list")
             .flex()
             .flex_col()
             .w_full()
-            .max_h(px(360.0))
-            .overflow_hidden();
-        for info in &m.infos {
-            let id = info.id;
-            let v = me.clone();
-            let mut row = ListRow::new(("alltab", id), &m.theme)
-                .icon(info.icon.icon())
-                .when_some(crate::agents::agent_of(&info.icon), |r, mark| {
-                    r.brand(mark.path())
-                })
-                .title(info.title.clone())
-                .selected(Some(id) == m.active)
-                .on_click(move |_, _, cx| {
-                    v.update(cx, |t, cx| {
-                        t.tabs_menu_open = false;
-                        cx.emit(TitleBarEvent::Select(id));
-                        cx.emit(TitleBarEvent::MenusChanged);
+            .max_h(px(340.0))
+            .overflow_y_scroll();
+        let mut shown = 0usize;
+        for g in &all_groups {
+            let rows: Vec<usize> = g.tabs.iter().copied().filter(|t| hits.contains(t)).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            if !g.headless {
+                list = list.child(label(g.name.clone(), Some(g.tabs.len())));
+            }
+            for ti in rows {
+                shown += 1;
+                let info = &m.infos[ti];
+                let id = info.id;
+                let v = me.clone();
+                let flags = m.flags.get(&id).copied().unwrap_or_default();
+                let mut row = ListRow::new(("alltab", id), &m.theme)
+                    .icon(info.icon.icon())
+                    .when_some(crate::agents::agent_of(&info.icon), |r, mark| {
+                        r.brand(mark.path())
                     })
-                });
-            if let Some(sub) = info.subtitle.clone() {
-                row = row.subtitle(sub);
+                    .title(info.title.clone())
+                    .selected(Some(id) == m.active)
+                    .on_click(move |_, _, cx| {
+                        v.update(cx, |t, cx| {
+                            t.tabs_menu_open = false;
+                            cx.emit(TitleBarEvent::Select(id));
+                            cx.emit(TitleBarEvent::MenusChanged);
+                        })
+                    });
+                let mut sub: Vec<String> = Vec::new();
+                if flags.pinned {
+                    sub.push("Fijada".into());
+                }
+                if flags.preview {
+                    sub.push("Vista previa".into());
+                }
+                if let Some(s) = info.subtitle.clone() {
+                    sub.push(s.to_string());
+                }
+                if !sub.is_empty() {
+                    row = row.subtitle(sub.join(" · "));
+                }
+                if let Some(st) = info.status {
+                    row = row.status(st);
+                }
+                list = list.child(row);
             }
-            if let Some(st) = info.status {
-                row = row.status(st);
-            }
-            rows = rows.child(row);
         }
+        // Listed projects with no tab open (so an added project is always reachable from here).
+        let open_roots: Vec<PathBuf> = m
+            .infos
+            .iter()
+            .filter_map(crate::grouping::project_key)
+            .collect();
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let empty_projects: Vec<&Known> = m
+            .known
+            .iter()
+            .filter(|k| !open_roots.iter().any(|r| paths::same_path(r, &k.path)))
+            .filter(|k| {
+                let name = crate::grouping::project_name(&k.path).to_lowercase();
+                words.iter().all(|w| name.contains(w.as_str()))
+            })
+            .collect();
+        if !empty_projects.is_empty() {
+            list = list.child(label("Proyectos sin pestañas".into(), None));
+            for (i, k) in empty_projects.into_iter().enumerate() {
+                shown += 1;
+                let v = me.clone();
+                let path = k.path.clone();
+                let name = if k.label.trim().is_empty() {
+                    crate::grouping::project_name(&k.path)
+                } else {
+                    k.label.clone()
+                };
+                list = list.child(
+                    ListRow::new(("allproj", i), &m.theme)
+                        .icon(Icon::Folder)
+                        .title(name)
+                        .subtitle(paths::middle_truncate(&k.path.to_string_lossy(), 40))
+                        .on_click(move |_, _, cx| {
+                            let p = path.clone();
+                            v.update(cx, |t, cx| {
+                                t.tabs_menu_open = false;
+                                cx.emit(TitleBarEvent::OpenProject(p));
+                                cx.emit(TitleBarEvent::MenusChanged);
+                            })
+                        }),
+                );
+            }
+        }
+        if shown == 0 {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(12.0))
+                    .text_size(px(ty.ui_size_md))
+                    .text_color(c.muted)
+                    .child(if m.infos.is_empty() {
+                        "No hay pestañas abiertas"
+                    } else {
+                        "Sin resultados"
+                    }),
+            );
+        }
+        let total = m.infos.len();
+        let body = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(4.0))
+            .children(
+                self.search
+                    .clone()
+                    .map(|f| div().px(px(2.0)).pt(px(2.0)).child(f)),
+            )
+            .child(list);
         let popover = Popover::new("tabs-menu", &m.theme)
             .open(self.tabs_menu_open)
             .placement(Placement::BottomEnd)
             .padding(4.0)
-            .width(280.0)
+            .width(300.0)
             .sheet_when_narrow(true)
             .on_dismiss(move |_, cx| {
                 dismiss.update(cx, |t, cx| {
@@ -315,15 +522,18 @@ impl TitleBarView {
                     .size(28.0)
                     .active(self.tabs_menu_open)
                     .emphasize_on_hover(true)
-                    .tooltip("Todas las pestañas")
-                    .on_click(move |_, _, cx| {
+                    .tooltip(format!("Todas las pestañas ({total}) · Ctrl+Alt+O"))
+                    .on_click(move |_, window, cx| {
                         me.update(cx, |t, cx| {
-                            let open = !t.tabs_menu_open;
-                            t.set_menus(false, open, cx);
+                            if t.tabs_menu_open {
+                                t.set_menus(false, false, cx);
+                            } else {
+                                t.open_tabs_menu(window, cx);
+                            }
                         });
                     }),
             )
-            .child(rows);
+            .child(body);
         div()
             .h_full()
             .flex()
@@ -333,7 +543,9 @@ impl TitleBarView {
     }
 
     /// The tab pills in a horizontally scrolling strip (never narrower than [`TAB_MIN_W`] each),
-    /// with arrows that appear when the tabs overflow.
+    /// with arrows that appear when the tabs overflow. With more than one project the tabs are
+    /// grouped: a chip per project (name and count) that folds its tabs away; pinned tabs lead
+    /// their group and a preview tab is in italics.
     fn tab_strip(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let m = &self.model;
         let theme = m.theme;
@@ -341,15 +553,91 @@ impl TitleBarView {
         let me = cx.entity();
         let active = m.active;
         let handle = self.tab_scroll.clone();
+        let pinned = |id: TabId| m.flags.get(&id).is_some_and(|f| f.pinned);
+        let groups = tab_state::strip_groups(&m.infos, pinned);
+        let grouped = tab_state::strip_is_grouped(&groups, m.group_by_project);
+        let mut kids: Vec<AnyElement> = Vec::new();
+        let mut active_ix = None;
+        for g in &groups {
+            let key = g.key();
+            let folded = grouped && !g.headless && m.folded.contains(&key);
+            if grouped && !g.headless {
+                let (toggle, menu) = (me.clone(), me.clone());
+                let (tk, root) = (key.clone(), g.root.clone());
+                let has_active = g.tabs.iter().any(|t| Some(m.infos[*t].id) == active);
+                kids.push(
+                    div()
+                        .flex_none()
+                        .on_mouse_down(MouseButton::Right, move |e, _, cx| {
+                            cx.stop_propagation();
+                            let (root, at) = (root.clone(), e.position);
+                            menu.update(cx, |_, cx| cx.emit(TitleBarEvent::GroupMenu { root, at }));
+                        })
+                        .child(group_chip(
+                            &theme,
+                            &key.to_string_lossy(),
+                            &g.name,
+                            g.tabs.len(),
+                            folded,
+                            has_active,
+                            move |_, _, cx| {
+                                let k = tk.clone();
+                                toggle.update(cx, |_, cx| cx.emit(TitleBarEvent::ToggleGroup(k)))
+                            },
+                        ))
+                        .into_any_element(),
+                );
+            }
+            for &ti in &g.tabs {
+                let info = &m.infos[ti];
+                let id = info.id;
+                if folded && Some(id) != active {
+                    continue;
+                }
+                if Some(id) == active {
+                    active_ix = Some(kids.len());
+                }
+                let flags = m.flags.get(&id).copied().unwrap_or_default();
+                let (s1, s2, s3, s4) = (me.clone(), me.clone(), me.clone(), me.clone());
+                kids.push(
+                    div()
+                        .flex_none()
+                        .min_w(px(TAB_MIN_W))
+                        .on_mouse_down(MouseButton::Right, move |e, _, cx| {
+                            cx.stop_propagation();
+                            let at = e.position;
+                            s4.update(cx, |_, cx| cx.emit(TitleBarEvent::TabMenu { id, at }));
+                        })
+                        .child(tab_pill(
+                            &theme,
+                            info,
+                            Some(id) == active,
+                            flags,
+                            move |e, _, cx| {
+                                let keep = e.click_count() >= 2;
+                                s1.update(cx, |_, cx| {
+                                    cx.emit(TitleBarEvent::Select(id));
+                                    if keep {
+                                        cx.emit(TitleBarEvent::KeepPreview(id));
+                                    }
+                                })
+                            },
+                            move |_, _, cx| s2.update(cx, |_, cx| cx.emit(TitleBarEvent::Close(id))),
+                            move |_, _, cx| s3.update(cx, |_, cx| cx.emit(TitleBarEvent::Pin(id))),
+                        ))
+                        .into_any_element(),
+                );
+            }
+        }
         if std::mem::take(&mut self.scroll_active)
-            && let Some(ix) = m.infos.iter().position(|i| Some(i.id) == active)
+            && let Some(ix) = active_ix
         {
             handle.scroll_to_item(ix);
         }
         let max = f32::from(handle.max_offset().width);
         let offset = f32::from(handle.offset().x);
         let overflow = max > 0.5;
-        let mut pills = div()
+        let pills = div()
             .id("tab-strip")
             .min_w_0()
             .flex()
@@ -357,18 +645,8 @@ impl TitleBarView {
             .items_center()
             .gap(px(4.0))
             .overflow_x_scroll()
-            .track_scroll(&handle);
-        for info in &m.infos {
-            let id = info.id;
-            let (s1, s2) = (me.clone(), me.clone());
-            pills = pills.child(div().flex_none().min_w(px(TAB_MIN_W)).child(tab_pill(
-                &theme,
-                info,
-                Some(id) == active,
-                move |_, _, cx| s1.update(cx, |_, cx| cx.emit(TitleBarEvent::Select(id))),
-                move |_, _, cx| s2.update(cx, |_, cx| cx.emit(TitleBarEvent::Close(id))),
-            )));
-        }
+            .track_scroll(&handle)
+            .children(kids);
         // The chevron-right icon, turned half a circle for "previous".
         let arrow = |id: &'static str, left: bool, enabled: bool| {
             let h = handle.clone();
@@ -526,7 +804,7 @@ impl Render for TitleBarView {
         }
         if self.model.tab_strip {
             row = row.child(self.tab_strip(cx));
-            if self.model.xs || self.model.infos.len() > 1 {
+            if self.model.xs || self.model.infos.len() > 1 || !self.model.known.is_empty() {
                 row = row.child(self.tabs_menu(cx));
             }
             let v = me;
@@ -553,6 +831,10 @@ impl TitleBarModel {
         Self {
             theme,
             infos: Vec::new(),
+            flags: HashMap::new(),
+            folded: HashSet::new(),
+            group_by_project: true,
+            known: Vec::new(),
             active: None,
             active_cwd: None,
             unified_heading: false,

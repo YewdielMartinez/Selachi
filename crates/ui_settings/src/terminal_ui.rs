@@ -59,6 +59,9 @@ impl SettingsView {
         let paste = self.toggle(cx, "paste-ctrl-v", term.paste_ctrl_v, |s, on, cx| {
             s.edit_cfg(cx, |c| c.terminal.paste_ctrl_v = on);
         });
+        let smart_tint = self.toggle(cx, "smart-tint", term.smart_tint, |s, on, cx| {
+            s.edit_cfg(cx, |c| c.terminal.smart_tint = on);
+        });
 
         let comp = term.completion.clone();
         let tab_ix = match comp.tab {
@@ -164,6 +167,15 @@ impl SettingsView {
                         "Pegar con Ctrl+V",
                         Some("Si está apagado, Ctrl+V llega al programa (^V). Ctrl+Shift+V pega siempre.".into()),
                         paste,
+                        None,
+                    )
+                    .into_any_element(),
+                    row(
+                        &t,
+                        narrow,
+                        "Tinte inteligente de la salida",
+                        Some("Colorea con suavidad errores, avisos, éxitos, rutas y URLs del texto que el programa no coloreó. Nunca pisa los colores ANSI. Se aplica al instante.".into()),
+                        smart_tint,
                         None,
                     )
                     .into_any_element(),

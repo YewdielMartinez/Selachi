@@ -24,6 +24,20 @@ use crate::osc::{Mark, OscEvent};
 use crate::pty_loop::{self, Hooks, Msg, PtySender};
 use crate::snapshot::{Snapshot, build_snapshot_into};
 
+/// Characters that end a word on double click.
+const SEMANTIC_ESCAPE_CHARS: &str = ",│`|\"' ()[]{}<>\t";
+
+/// How much text a selection grows by.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SelectionKind {
+    /// Cell by cell (a plain drag).
+    Chars,
+    /// Word by word (double click).
+    Word,
+    /// Line by line (triple click).
+    Line,
+}
+
 /// Errors raised while creating or driving a [`Session`].
 #[derive(thiserror::Error, Debug)]
 pub enum TermError {
@@ -423,6 +437,9 @@ impl Session {
         // back after every parsed slice so absolute line numbers stay exact (see `block.rs`).
         let term_config = term::Config {
             scrolling_history: term_history_cap(cfg.scrollback),
+            // Double click selects a word: `:` is not a separator, so `C:\x\a.rs` and
+            // `https://host/p` stay whole (neither are `\` and `.`).
+            semantic_escape_chars: SEMANTIC_ESCAPE_CHARS.to_string(),
             ..Default::default()
         };
         let dims = TermSize {
@@ -594,10 +611,32 @@ impl Session {
     /// Starts a selection at viewport cell `(row, col)`; `right` is the right half of the cell.
     /// It follows the text when the output scrolls. Replaces the previous selection.
     pub fn selection_start(&self, row: usize, col: usize, right: bool) {
+        self.selection_start_kind(row, col, right, SelectionKind::Chars);
+    }
+
+    /// Like [`Session::selection_start`] with a granularity: a double click selects the word
+    /// under the pointer ([`SelectionKind::Word`]), a triple click the whole line
+    /// ([`SelectionKind::Line`]); dragging afterwards extends it by words / lines.
+    pub fn selection_start_kind(&self, row: usize, col: usize, right: bool, kind: SelectionKind) {
         let mut term = self.term.lock();
         let point = Self::viewport_point(&term, row, col);
         let side = if right { Side::Right } else { Side::Left };
-        term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+        let ty = match kind {
+            SelectionKind::Chars => SelectionType::Simple,
+            SelectionKind::Word => SelectionType::Semantic,
+            SelectionKind::Line => SelectionType::Lines,
+        };
+        term.selection = Some(Selection::new(ty, point, side));
+    }
+
+    /// Selects everything: the scrollback and the screen.
+    pub fn selection_all(&self) {
+        let mut term = self.term.lock();
+        let start = Point::new(term.topmost_line(), Column(0));
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(end, Side::Right);
+        term.selection = Some(selection);
     }
 
     /// Extends the selection to viewport cell `(row, col)` (no-op without a selection).
@@ -622,6 +661,9 @@ impl Session {
             .as_ref()
             .filter(|s| !s.is_empty())
             .and_then(|_| term.selection_to_string())
+            // A triple click (whole lines) ends with the line's newline: copying a line should
+            // not paste as "line + Enter".
+            .map(|t| t.strip_suffix('\n').map_or(t.clone(), str::to_string))
             .filter(|t| !t.is_empty())
     }
 

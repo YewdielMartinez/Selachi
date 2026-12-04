@@ -29,6 +29,7 @@ use crate::projects::{Dest, Known};
 use crate::rail::{RailAction, RailItem};
 use crate::sidebar::{SidebarProps, sidebar_collapsed, sidebar_content};
 use crate::spaces::{self, GitSummary};
+use crate::tab_state::TabFlags;
 use crate::titlebar::{TITLEBAR_H, new_tab_button, window_controls};
 use crate::unified_sidebar::{
     UnifiedProps, Usage, collapse_button, hover_transition, unified_collapsed, unified_content,
@@ -99,6 +100,8 @@ pub struct SidebarModel {
     /// The layout this placement draws (the docked one, the drawer's, the zen strip's).
     pub layout: ResolvedLayout,
     pub infos: Vec<TabInfo>,
+    /// Pinned / preview flags of the tabs that have any.
+    pub flags: HashMap<TabId, TabFlags>,
     pub active: Option<TabId>,
     /// Branch and dirty flag of the repositories the open terminals are in.
     pub git: HashMap<PathBuf, GitSummary>,
@@ -129,6 +132,7 @@ impl SidebarModel {
             theme,
             layout,
             infos: Vec::new(),
+            flags: HashMap::new(),
             active: None,
             git: HashMap::new(),
             known: Vec::new(),
@@ -177,6 +181,12 @@ pub enum SidebarEvent {
     DropOnSpace(Vec<PathBuf>),
     /// A delegated thread row that has no tab yet: open its thread.
     OpenThread(i64),
+    /// Right click on a tab row: its menu (pin, close, close others / to the right / the project's).
+    TabMenu { id: TabId, at: Point<Pixels> },
+    /// Double click on a preview row: keep it.
+    KeepPreview(TabId),
+    /// The pin of a pinned row: unpin it.
+    Pin(TabId),
     /// The map icon of a parent row: the subagent map on that tab's session.
     OpenAgentMap(TabId),
     /// Right click on a delegated row: its menu (Abrir hilo, Ver en el mapa, Cancelar, Archivar
@@ -417,6 +427,9 @@ impl Render for SidebarView {
         let body: AnyElement = if unified {
             let mut spaces = spaces::build_spaces(&m.infos, l.sidebar.group_by, &m.git, &m.known);
             for sp in &mut spaces {
+                // Pinned tabs lead their project (the rest keep their order).
+                sp.tabs
+                    .sort_by_key(|ix| !m.flags.get(&m.infos[*ix].id).is_some_and(|f| f.pinned));
                 sp.missing = !sp.root.as_os_str().is_empty()
                     && m.missing
                         .iter()
@@ -428,6 +441,7 @@ impl Render for SidebarView {
                 theme,
                 layout: l,
                 tabs: &m.infos,
+                flags: &m.flags,
                 active: m.active,
                 view: &me,
                 glass: tint.is_some(),

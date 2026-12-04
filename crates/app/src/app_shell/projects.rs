@@ -18,7 +18,7 @@ use gpui::{Point, point};
 use store::db::SELECTED_PROJECT;
 use ui_kit::{Button, Card, CardTone, Checkbox, Icon, ListRow, TextField, TextFieldEvent};
 
-use crate::grouping::{project_key, project_name};
+use crate::grouping::project_name;
 use crate::paths::same_path;
 use crate::projects::{self as proj, AddCheck, CreateError, Dest, Known};
 
@@ -35,6 +35,14 @@ pub(super) enum MenuAction {
     NewTerminal(PathBuf),
     NewChat(PathBuf),
     Remove(PathBuf),
+    /// Tab menu (ola 12A).
+    TogglePin(TabId),
+    CloseTabAt(TabId),
+    /// A chat tab becomes the dock (right or bottom).
+    DockChat(TabId, super::dock::DockPlace),
+    CloseScoped(TabId, crate::tab_state::CloseScope),
+    /// Closes every tab of a project without taking it off the list.
+    CloseProjectTabs(PathBuf),
     /// Right click on a delegated thread of the sidebar (PLAN section 21):
     /// «Abrir hilo», «Ver en el mapa», «Cancelar» and «Archivar terminados».
     OpenChild(i64),
@@ -82,7 +90,12 @@ pub(super) fn add_items() -> Vec<MenuItem> {
 }
 
 /// The menu of a project. `full` adds «Quitar de la lista»; a vanished folder only offers that.
-pub(super) fn space_items(root: &Path, full: bool, missing: bool) -> Vec<MenuItem> {
+pub(super) fn space_items(
+    root: &Path,
+    full: bool,
+    missing: bool,
+    has_tabs: bool,
+) -> Vec<MenuItem> {
     let mut items = Vec::new();
     if !missing {
         items.push(MenuItem {
@@ -100,11 +113,24 @@ pub(super) fn space_items(root: &Path, full: bool, missing: bool) -> Vec<MenuIte
             action: MenuAction::NewChat(root.to_path_buf()),
         });
     }
+    if has_tabs && full {
+        items.push(MenuItem {
+            icon: Icon::Close,
+            title: "Cerrar las pestañas del proyecto",
+            hint: "X · El proyecto sigue en la lista",
+            key: 'x',
+            action: MenuAction::CloseProjectTabs(root.to_path_buf()),
+        });
+    }
     if full || missing {
         items.push(MenuItem {
             icon: Icon::Close,
             title: "Quitar de la lista",
-            hint: "Q · No borra ningún archivo",
+            hint: if has_tabs {
+                "Q · También cierra sus pestañas · no borra archivos"
+            } else {
+                "Q · No borra ningún archivo"
+            },
             key: 'q',
             action: MenuAction::Remove(root.to_path_buf()),
         });
@@ -404,7 +430,7 @@ impl AppShell {
     }
 
     /// Lists `path` (a canonical folder) as a project: now in the sidebar, then in the database.
-    fn commit_add(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn commit_add(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let name = project_name(&path);
         match self
             .spaces
@@ -461,16 +487,31 @@ impl AppShell {
         self.refresh(cx);
     }
 
-    /// «Quitar de la lista»: forgets the project. Its files are never touched.
-    pub(crate) fn remove_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+    /// «Quitar de la lista»: forgets the project and closes its tabs (asking once when something
+    /// is running in them), so it really leaves the sidebar and the tab strip. Its files are never
+    /// touched.
+    pub(crate) fn remove_project(
+        &mut self,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs = self.tabs_within(&root, cx);
+        if tabs.is_empty() {
+            self.forget_project(root, 0, cx);
+            return;
+        }
+        let title = format!("¿Quitar «{}» y cerrar sus pestañas?", project_name(&root));
+        self.close_many(tabs, title.into(), Some(root), window, cx);
+    }
+
+    /// The bookkeeping of a removal: the list, the selection, the database and the hint.
+    /// `closed` is how many tabs of the project were just closed.
+    pub(super) fn forget_project(&mut self, root: PathBuf, closed: usize, cx: &mut Context<Self>) {
         let name = project_name(&root);
         self.spaces.known.retain(|k| !same_path(&k.path, &root));
         self.spaces.folded.remove(&root);
         self.projects.missing.retain(|m| !same_path(m, &root));
-        let has_tabs = self
-            .infos(cx)
-            .iter()
-            .any(|i| project_key(i).is_some_and(|k| same_path(&k, &root)));
         if self
             .projects
             .selected
@@ -489,10 +530,10 @@ impl AppShell {
                 .detach();
         }
         self.sync_chat_projects(cx);
-        let tail = if has_tabs {
-            " · sigue visible mientras tenga pestañas abiertas"
-        } else {
-            ""
+        let tail = match closed {
+            0 => String::new(),
+            1 => " · se cerró su pestaña".to_string(),
+            n => format!(" · se cerraron sus {n} pestañas"),
         };
         self.show_hint(
             Hint::text(format!(
@@ -578,7 +619,13 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let missing = self.projects.missing.iter().any(|m| same_path(m, &root));
-        self.open_menu(space_items(&root, full, missing), Some(at), window, cx);
+        let has_tabs = !self.tabs_within(&root, cx).is_empty();
+        self.open_menu(
+            space_items(&root, full, missing, has_tabs),
+            Some(at),
+            window,
+            cx,
+        );
     }
 
     pub(super) fn close_project_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -624,7 +671,16 @@ impl AppShell {
             }
             MenuAction::Remove(root) => {
                 self.refocus_active(window, cx);
-                self.remove_project(root, cx);
+                self.remove_project(root, window, cx);
+            }
+            MenuAction::TogglePin(id) => self.toggle_pin(id, cx),
+            MenuAction::CloseTabAt(id) => self.request_close(id, window, cx),
+            MenuAction::DockChat(id, place) => self.dock_chat(id, place, window, cx),
+            MenuAction::CloseScoped(id, scope) => self.close_scope(id, scope, window, cx),
+            MenuAction::CloseProjectTabs(root) => {
+                let tabs = self.tabs_within(&root, cx);
+                let title = format!("¿Cerrar las pestañas de «{}»?", project_name(&root));
+                self.close_many(tabs, title.into(), None, window, cx);
             }
             MenuAction::OpenChild(id) => self.open_chat_thread(ThreadId(id), window, cx),
             MenuAction::ViewChildInMap(id) => self.open_agentmap_for_run(ThreadId(id), cx),

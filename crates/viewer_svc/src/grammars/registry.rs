@@ -161,6 +161,14 @@ impl Drop for Staging {
     }
 }
 
+/// `name` is `pattern` or starts with `pattern.` (both already lowercase).
+fn file_name_matches(name: &str, pattern: &str) -> bool {
+    name == pattern
+        || name
+            .strip_prefix(pattern)
+            .is_some_and(|rest| rest.starts_with('.') && rest.len() > 1)
+}
+
 fn lower_ext(ext: &str) -> String {
     ext.trim().trim_start_matches('.').to_ascii_lowercase()
 }
@@ -269,6 +277,23 @@ impl GrammarRegistry {
         }
     }
 
+    /// The load error of the plugin that declares the file name `name`, if it failed.
+    pub fn failure_for_file_name(&self, name: &str) -> Option<GrammarError> {
+        let name = name.trim().to_ascii_lowercase();
+        let g = self.read();
+        g.plugins.values().find_map(|p| match &p.slot {
+            Slot::Failed(e)
+                if p.manifest
+                    .file_names
+                    .iter()
+                    .any(|f| file_name_matches(&name, f)) =>
+            {
+                Some(e.clone())
+            }
+            _ => None,
+        })
+    }
+
     /// The load error of the plugin that declares file extension `ext`, if it failed.
     pub fn failure_for_extension(&self, ext: &str) -> Option<GrammarError> {
         let ext = lower_ext(ext);
@@ -300,6 +325,27 @@ impl GrammarRegistry {
         g.plugins
             .iter()
             .find(|(_, p)| usable(p) && p.manifest.file_extensions.contains(&ext))
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Id of the plugin that declares the whole file name `name` (case-insensitive) in its
+    /// manifest `file_names`: `Dockerfile`, `Makefile`, `.env`. `name.suffix` matches the
+    /// entry `name` too (`Dockerfile.dev`, `Makefile.am`, `.env.local`).
+    pub fn id_for_file_name(&self, name: &str) -> Option<String> {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        let g = self.read();
+        g.plugins
+            .iter()
+            .find(|(_, p)| {
+                usable(p)
+                    && p.manifest
+                        .file_names
+                        .iter()
+                        .any(|f| file_name_matches(&name, f))
+            })
             .map(|(id, _)| id.clone())
     }
 

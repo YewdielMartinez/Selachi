@@ -253,6 +253,8 @@ pub enum ChatHostEvent {
     Chat(ChatEvent),
     /// A thread changed (status, approvals...).
     Thread(chat_core::ThreadUpdate),
+    /// A path clicked in the chat: open it in the viewer.
+    OpenFile(ui_chat::OpenFile),
     /// A thread runtime closed: its process owner can be pruned by the shell.
     OwnerClosed(u64),
 }
@@ -399,6 +401,11 @@ impl ChatHost {
         self.subs
             .push(cx.subscribe(&hub, |_, _, u: &chat_core::ThreadUpdate, cx| {
                 cx.emit(ChatHostEvent::Thread(u.clone()))
+            }));
+        // A file path clicked in a message or a command's output: the viewer opens it.
+        self.subs
+            .push(cx.subscribe(&hub, |_, _, f: &ui_chat::OpenFile, cx| {
+                cx.emit(ChatHostEvent::OpenFile(f.clone()))
             }));
         self.phase = ChatPhase::Ready(hub.clone());
         self.projects.clear();

@@ -14,9 +14,11 @@ use gpui::{App, Global, KeyBinding, Keystroke};
 use ui_settings::{default_catalog, effective, plan, to_gpui};
 
 use crate::app_shell::{
-    CancelClose, CancelOverlay, CloseTab, ConfirmClose, FocusSidebar, FocusTerminal, Jump1, Jump2,
+    CancelClose, CancelOverlay, CloseOtherTabs, CloseProjectTabs, CloseTab, CloseTabsToRight,
+    ConfirmClose, FocusSidebar, FocusTerminal, Jump1, Jump2,
     Jump3, Jump4, Jump5, Jump6, Jump7, Jump8, Jump9, NewTab, NewTerminalTab, NextAttention,
-    NextTab, NextZone, OpenSettings, PrevTab, PrevZone, ToggleFullscreen, ToggleLayoutPanel,
+    NextTab, NextTabInOrder, NextZone, OpenSettings, PinTab, PrevTab, PrevTabInOrder, PrevZone,
+    ShowAllTabs, ToggleFullscreen, ToggleLayoutPanel,
     ToggleSidebar, ToggleTheme,
 };
 use crate::sidebar_view;
@@ -36,6 +38,13 @@ fn action_binding(id: &str, k: &str) -> Option<KeyBinding> {
         "tab.close" => KeyBinding::new(k, CloseTab, None),
         "tab.next" => KeyBinding::new(k, NextTab, None),
         "tab.prev" => KeyBinding::new(k, PrevTab, None),
+        "tab.order_next" => KeyBinding::new(k, NextTabInOrder, None),
+        "tab.order_prev" => KeyBinding::new(k, PrevTabInOrder, None),
+        "tab.pin" => KeyBinding::new(k, PinTab, None),
+        "tab.close_others" => KeyBinding::new(k, CloseOtherTabs, None),
+        "tab.close_right" => KeyBinding::new(k, CloseTabsToRight, None),
+        "tab.close_project" => KeyBinding::new(k, CloseProjectTabs, None),
+        "tab.list" => KeyBinding::new(k, ShowAllTabs, None),
         "tab.jump.1" => KeyBinding::new(k, Jump1, None),
         "tab.jump.2" => KeyBinding::new(k, Jump2, None),
         "tab.jump.3" => KeyBinding::new(k, Jump3, None),
@@ -207,8 +216,12 @@ mod tests {
             let defaults = km.borrow().bindings().len();
             assert_eq!(
                 defaults,
-                default_catalog().len() - 2,
-                "block keys are hooks"
+                default_catalog()
+                    .iter()
+                    .filter(|a| !a.default.is_empty())
+                    .count()
+                    - 2,
+                "block keys are hooks; unbound defaults bind nothing"
             );
             let f11 = Keystroke::parse("f11").unwrap();
             assert_eq!(

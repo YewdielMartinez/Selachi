@@ -201,6 +201,18 @@ impl Repo {
                         self.stat(&["diff", "--stat", "--no-color", "HEAD...@{upstream}"]);
                 }
             }
+            GitAction::CreateBranch { start, .. } => {
+                // From HEAD a new branch carries the changes along harmlessly; from another commit
+                // git refuses when they would be overwritten, so say it before.
+                if dirty && start.is_some() {
+                    pf.requires_confirmation = true;
+                    pf.warnings.push(
+                        "working tree has uncommitted changes that may be overwritten or carried over"
+                            .into(),
+                    );
+                    pf.diff_stat = self.diff_stat().ok().filter(|s| !s.trim().is_empty());
+                }
+            }
             GitAction::Switch { .. } | GitAction::Checkout { .. } => {
                 if dirty {
                     pf.requires_confirmation = true;
@@ -220,7 +232,7 @@ impl Repo {
         Ok(pf)
     }
 
-    fn has_head(&self) -> bool {
+    pub(crate) fn has_head(&self) -> bool {
         run_git(
             &self.root,
             &["rev-parse", "--verify", "-q", "HEAD"],

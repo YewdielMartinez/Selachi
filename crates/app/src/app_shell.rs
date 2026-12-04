@@ -82,6 +82,7 @@ mod chat;
 mod chrome;
 mod delegation;
 mod demos;
+mod dock;
 mod integrations;
 mod layout;
 #[cfg(test)]
@@ -89,6 +90,7 @@ mod profile_parity;
 mod projects;
 mod render;
 mod shortcuts;
+mod tabmgmt;
 mod tabs;
 mod teams;
 mod updates;
@@ -124,8 +126,20 @@ actions!(
         NewTab,
         NewTerminalTab,
         CloseTab,
+        /// Ctrl+Tab: the previously used tab (most-recently-used order, like VS Code).
         NextTab,
         PrevTab,
+        /// Ctrl+PageDown / Ctrl+PageUp: the neighbour in the tab list.
+        NextTabInOrder,
+        PrevTabInOrder,
+        /// Pins / unpins the active tab.
+        PinTab,
+        CloseOtherTabs,
+        CloseTabsToRight,
+        /// Closes every tab of the active tab's project.
+        CloseProjectTabs,
+        /// Opens the searchable list of all tabs.
+        ShowAllTabs,
         ToggleLayoutPanel,
         ConfirmClose,
         CancelClose,
@@ -240,6 +254,15 @@ enum Drag {
         start_x: f32,
         start_w: f32,
     },
+    /// The chat dock: its inner edge (towards the panes) is dragged.
+    DockRight {
+        start_x: f32,
+        start_w: f32,
+    },
+    DockBottom {
+        start_y: f32,
+        start_h: f32,
+    },
     SplitX,
     SplitY,
 }
@@ -323,6 +346,8 @@ struct ConfigSave {
 /// Modal-ish things that sit over the window: confirmations, the hint and the "new tab" menu.
 struct Prompts {
     confirm_close: Option<(TabId, SharedString)>,
+    /// "Close these N tabs?": a bulk close, or removing a project whose tabs are running.
+    confirm_many: Option<tabmgmt::ConfirmMany>,
     restore: Option<RestoreConfirm>,
     /// "Aplicar cambios" of a subagent run, waiting for an explicit click.
     apply: Option<agentmap::ApplyPrompt>,
@@ -398,6 +423,10 @@ pub struct AppShell {
     drawer: DrawerState,
     anim: Anim,
     tabs: Vec<TabSlot>,
+    /// Pinned and preview tabs and the most-recently-used order (ola 12A).
+    tabstate: crate::tab_state::TabsState,
+    /// A chat thread docked right or bottom instead of being a tab (ola 12A).
+    dock: Option<dock::ChatDock>,
     splits: SplitState,
     status: Entity<StatusBar>,
     usage: Entity<UsageMonitor>,
@@ -647,6 +676,16 @@ impl AppShell {
                     cx,
                 );
             });
+            let weak = cx.weak_entity();
+            status.update(cx, |s, cx| {
+                s.set_on_tabs(
+                    move |window, cx| {
+                        weak.update(cx, |shell, cx| shell.show_all_tabs(window, cx))
+                            .ok();
+                    },
+                    cx,
+                );
+            });
             let mut paths = vec![];
             if let Ok(p) = store::paths::state_db_path() {
                 paths.push(("state.db".to_string(), p));
@@ -815,6 +854,8 @@ impl AppShell {
             },
             anim: Anim::default(),
             tabs: Vec::new(),
+            tabstate: crate::tab_state::TabsState::default(),
+            dock: None,
             splits: SplitState {
                 panes: PaneSet::new(pane_count(layout.splits)),
                 ratio_x: 0.5,
@@ -840,6 +881,7 @@ impl AppShell {
             modes: Modes::default(),
             prompts: Prompts {
                 confirm_close: None,
+                confirm_many: None,
                 restore: None,
                 apply: None,
                 new_tab_menu: false,

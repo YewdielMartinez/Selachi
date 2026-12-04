@@ -181,6 +181,33 @@ pub fn build_review(
                 );
             }
         }
+        GitOp::Action(git_svc::GitAction::Switch { branch }) => {
+            r.confirm_label = "Cambiar".into();
+            r.line(LineKind::Info, format!("Se cambiará a la rama {branch}"));
+        }
+        GitOp::Action(git_svc::GitAction::CreateBranch { name, start }) => {
+            r.confirm_label = "Crear y cambiar".into();
+            r.line(
+                LineKind::Info,
+                match start {
+                    Some(s) => format!(
+                        "Se creará {name} desde {} y se cambiará a ella",
+                        s.chars().take(10).collect::<String>()
+                    ),
+                    None => format!("Se creará {name} desde HEAD y se cambiará a ella"),
+                },
+            );
+        }
+        GitOp::Action(git_svc::GitAction::Checkout { target }) => {
+            r.confirm_label = "Checkout".into();
+            r.line(
+                LineKind::Info,
+                format!(
+                    "HEAD quedará separado en {}: los commits nuevos no estarán en una rama",
+                    target.chars().take(10).collect::<String>()
+                ),
+            );
+        }
         GitOp::PublishBranch { branch } => {
             r.confirm_label = "Publicar".into();
             r.line(

@@ -8,6 +8,9 @@
 //! | [`Composer`] | field (`Enter` sends, `Shift+Enter` newline, `@` mentions), `+`, context meter, permission / model / agent pills, send-stop |
 //! | [`rows`] | the pure view-model: `ThreadState` blocks to list rows, fingerprints, splices |
 //!
+//! | [`ChatPanel`] / [`ChatPanelProvider`] | the same chat body as a dock panel (`"chat"`: right, bottom or main zone) |
+//! | [`slash`](crate::slash) palette | `/` in the composer: the agent's real commands and skills, native `/mcp` `/context` modes |
+//!
 //! # Integration
 //!
 //! ```ignore
@@ -36,6 +39,9 @@
 //!     ChatEvent::CopySettingsChanged(s) => shell.save_chat_copy_settings(*s), // `[chat]` in config.toml
 //! }).detach();
 //!
+//! // 4b. A path clicked in a message or a command output (`src/x.ts:12`). Separate event type.
+//! cx.subscribe(&hub, |_, ev: &ui_chat::OpenFile, cx| viewer.open_at(ev.cwd.join(&ev.path), ev.line)).detach();
+//!
 //! // 5. Keep the list's highlight in step with the front tab.
 //! hub.update(cx, |h, cx| h.set_active_thread(Some(thread_id), cx));
 //! ```
@@ -51,12 +57,15 @@
 mod chat_view;
 mod composer;
 pub mod copy;
+mod slash;
+pub mod tint;
 mod copy_ui;
 mod hub;
 mod lineage;
 mod md;
 mod mentions;
 mod options;
+mod panel;
 mod row_view;
 pub mod rows;
 mod tab;
@@ -74,7 +83,7 @@ pub use chat_view::{ChatView, ChatViewEvent, DraftSpec, READING_WIDTH_XL, ViewMo
 pub use composer::{
     ButtonMode, Composer, ComposerEvent, ComposerState, Popup, Preview, button_mode, is_image_path,
 };
-pub use hub::{ChatEvent, ChatHub, FilesReady, ModelsReady};
+pub use hub::{ChatEvent, ChatHub, FilesReady, ModelsReady, OpenFile};
 pub use lineage::{
     COLLAPSE_AFTER, DelegationRun, ExternalNote, MAX_NEST_DEPTH, RunState, children_of,
     delegation_cost, delegation_line, external_note_line, files_label, nest, run_state_label,
@@ -87,6 +96,7 @@ pub use options::{
     efforts_for, model_effort_label, model_label, models_for, permission_hint, permission_label,
     pretty_model,
 };
+pub use panel::{CHAT_PANEL_ID, ChatPanel, ChatPanelEvent, ChatPanelProvider};
 pub use tab::ChatTab;
 pub use thread_list::{
     DeleteDialog, GroupKey, GroupMode, ListItem, PANEL_ID as THREADS_PANEL_ID, ThreadListView,

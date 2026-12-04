@@ -2,7 +2,9 @@
 //!
 //! ```text
 //! cargo run -p ui_git --example git_demo --release -- [dark|light] [--zone right|sidebar|main]
-//!     [--size WxH] [--repo PATH] [--demo] [--allow-write] [--tab changes|history|checkpoints]
+//!     [--size WxH] [--repo PATH] [--demo] [--allow-write]
+//!     [--tab changes|history|branches|checkpoints] [--explore history|branches] [--commit N]
+//!     [--commit-file K] [--search TEXT] [--branch NAME] [--compare OTHER|--compare-wt]
 //!     [--diff N] [--review commit|push|pull|restore|remove] [--worktrees] [--terminal-mode]
 //! ```
 //!
@@ -341,6 +343,60 @@ fn make_demo_repo() -> PathBuf {
     );
     git(&main, &["fetch", "-q"], None);
 
+    // A tag, a feature branch that diverged and a fix merged with a merge commit (graph lanes).
+    git(&main, &["tag", "v0.0.1", "HEAD~5"], None);
+    git(
+        &main,
+        &["switch", "-q", "-c", "feat/search-panel", "HEAD~1"],
+        None,
+    );
+    write(
+        &main,
+        "src/search.rs",
+        "pub fn search(q: &str) -> Vec<String> {\n    vec![q.to_string()]\n}\n",
+    );
+    git(&main, &["add", "-A"], None);
+    git(
+        &main,
+        &["commit", "-q", "-m", "feat(search): primera versión del buscador"],
+        Some(&ago(30 * 3600)),
+    );
+    write(&main, "docs/search.md", "# Búsqueda\n\nBusca en el historial.\n");
+    git(&main, &["add", "-A"], None);
+    git(
+        &main,
+        &["commit", "-q", "-m", "docs(search): cómo se usa"],
+        Some(&ago(28 * 3600)),
+    );
+    git(&main, &["switch", "-q", "main"], None);
+    git(&main, &["switch", "-q", "-c", "fix/empty-input", "HEAD~2"], None);
+    write(
+        &main,
+        "src/main.rs",
+        "fn main() {\n    let name = std::env::args().nth(1).unwrap_or_default();\n    println!(\"hola, {name}\");\n}\n",
+    );
+    git(&main, &["add", "-A"], None);
+    git(
+        &main,
+        &[
+            "commit",
+            "-q",
+            "--author",
+            "Luis Mora <luis@example.com>",
+            "-m",
+            "fix(cli): argumento vacío",
+            "-m",
+            "Antes entraba en pánico si no se pasaba ningún argumento.\n\nAhora usa una cadena vacía.",
+        ],
+        Some(&ago(20 * 3600)),
+    );
+    git(&main, &["switch", "-q", "main"], None);
+    git(
+        &main,
+        &["merge", "-q", "--no-ff", "fix/empty-input", "-m", "Merge rama fix/empty-input"],
+        Some(&ago(2 * 3600)),
+    );
+
     // A linked worktree.
     let wt = root.join("selachi-app.worktrees").join("feat-search");
     git(
@@ -441,11 +497,27 @@ fn main() {
     };
     let tab = match arg_value(&args, "--tab") {
         Some("history") => Some(Tab::History),
+        Some("branches") => Some(Tab::Branches),
         Some("checkpoints") => Some(Tab::Checkpoints),
         Some("changes") => Some(Tab::Changes),
         _ => None,
     };
     let diff_ix: Option<usize> = arg_value(&args, "--diff").and_then(|s| s.parse().ok());
+    // History / branches explorer: `--explore history|branches` opens it as a full view,
+    // `--commit N` opens the N-th commit (and `--commit-file K` the diff of its K-th file),
+    // `--search TEXT` types in the search box, `--branch NAME` picks a branch row and
+    // `--compare OTHER` / `--compare-wt` open a comparison.
+    let explore = match arg_value(&args, "--explore") {
+        Some("history") => Some(Tab::History),
+        Some("branches") => Some(Tab::Branches),
+        _ => None,
+    };
+    let commit_ix: Option<usize> = arg_value(&args, "--commit").and_then(|s| s.parse().ok());
+    let commit_file: Option<usize> = arg_value(&args, "--commit-file").and_then(|s| s.parse().ok());
+    let search = arg_value(&args, "--search").map(str::to_owned);
+    let pick_branch = arg_value(&args, "--branch").map(str::to_owned);
+    let compare = arg_value(&args, "--compare").map(str::to_owned);
+    let compare_wt = args.iter().any(|a| a == "--compare-wt");
     let review = arg_value(&args, "--review").map(str::to_owned);
     let worktrees = args.iter().any(|a| a == "--worktrees");
     let terminal_mode = args.iter().any(|a| a == "--terminal-mode");
@@ -567,6 +639,9 @@ Muestra el PR de la rama y sus checks.
                                     if let Some(t) = tab {
                                         p.select_tab(t, cx);
                                     }
+                                    if let Some(t) = explore {
+                                        p.open_explorer(t, cx);
+                                    }
                                     if worktrees {
                                         p.set_worktree_menu(true, cx);
                                     }
@@ -574,6 +649,67 @@ Muestra el PR de la rama y sus checks.
                                         p.open_pr_form(cx);
                                     }
                                 });
+                            }
+                            if let Some(q) = &search {
+                                m.update(cx, |m, cx| m.set_history_query(q, cx));
+                            }
+                            if let Some(name) = &pick_branch {
+                                m.update(cx, |m, cx| m.select_branch(name, cx));
+                            }
+                            if compare.is_some() || compare_wt {
+                                let cur = m
+                                    .read(cx)
+                                    .data()
+                                    .and_then(|d| d.status.branch.clone())
+                                    .unwrap_or_else(|| "HEAD".into());
+                                m.update(cx, |m, cx| match &compare {
+                                    Some(other) => m.compare(
+                                        &cur,
+                                        Some(other),
+                                        git_svc::CompareMode::MergeBase,
+                                        cx,
+                                    ),
+                                    None => m.compare(&cur, None, git_svc::CompareMode::MergeBase, cx),
+                                });
+                            }
+                            if let Some(ix) = commit_ix {
+                                // The history loads on its own while the panel paints; pick the
+                                // commit once it is there.
+                                let m2 = m.clone();
+                                cx.spawn(async move |cx| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(1200))
+                                        .await;
+                                    let _ = cx.update(|cx| {
+                                        let hash = m2
+                                            .read(cx)
+                                            .history()
+                                            .entries
+                                            .get(ix)
+                                            .map(|e| e.hash.clone());
+                                        if let Some(h) = hash {
+                                            m2.update(cx, |m, cx| m.select_commit(&h, cx));
+                                        }
+                                    });
+                                    if let Some(k) = commit_file {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(1200))
+                                            .await;
+                                        let _ = cx.update(|cx| {
+                                            let t = match m2.read(cx).history().selected.clone() {
+                                                Some(ui_git::CommitView {
+                                                    hash,
+                                                    state: ui_git::CommitState::Ready(d),
+                                                }) => d.files.get(k).map(|f| DiffTarget::commit(&hash, f)),
+                                                _ => None,
+                                            };
+                                            if let Some(t) = t {
+                                                m2.update(cx, |m, cx| m.toggle_diff(t, cx));
+                                            }
+                                        });
+                                    }
+                                })
+                                .detach();
                             }
                             if let Some(ix) = diff_ix {
                                 let target = m.read(cx).data().and_then(|d| {

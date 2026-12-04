@@ -14,13 +14,14 @@ mod draft;
 mod error;
 mod exec;
 mod gh;
+mod history;
 mod pathutil;
 mod repo;
 mod status;
 mod watch;
 mod worktree;
 
-pub use action::{CommandOutput, GitAction, Preflight};
+pub use action::{valid_branch_name, CommandOutput, GitAction, Preflight};
 pub use checkpoint::{
     Checkpoint, CheckpointChange, DeltaKind, RestoreMode, RestorePlan, RestoreReport,
 };
@@ -35,6 +36,11 @@ pub use gh::{
     parse_pr_list, parse_time, pick_pr, pr_for_branch, tail_lines, Check, CheckBucket,
     CheckConclusion, CheckStatus, CheckTotals, GhClient, Mergeable, NewPr, PrInfo, PrState,
     ReviewDecision, MAX_LOG_BYTES,
+};
+pub use history::{
+    check_rev, parse_log_entries, parse_name_status, parse_numstat_z, parse_refs, Branch,
+    CommitDetail, CommitFile, CommitFileStatus, CompareMode, Comparison, LogEntry, LogQuery,
+    RefKind, RefLabel, COMPARE_COMMITS, MAX_FILE_BYTES,
 };
 pub use repo::Repo;
 pub use status::{parse_status, ChangeKind, FileChange, RepoStatus};

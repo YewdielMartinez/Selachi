@@ -13,7 +13,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    App, Bounds, ClickEvent, Div, Entity, Hsla, IntoElement, Pixels, Point, SharedString, Stateful,
+    App, Bounds, ClickEvent, Div, Entity, Hsla, IntoElement, MouseButton, Pixels, Point, SharedString,
+    Stateful,
     Transformation, Window, canvas, div, point, prelude::*, px, radians,
 };
 use panel_api::{TabId, TabInfo};
@@ -32,12 +33,15 @@ use crate::sidebar_view::{
     focus_bg, send,
 };
 use crate::spaces::{Space, row_subtitle, row_time};
+use crate::tab_state::TabFlags;
 
 /// What the unified sidebar needs to paint, prepared by the shell.
 pub struct UnifiedProps<'a> {
     pub theme: &'a Theme,
     pub layout: &'a ResolvedLayout,
     pub tabs: &'a [TabInfo],
+    /// Pinned / preview flags of the tabs that have any.
+    pub flags: &'a HashMap<TabId, TabFlags>,
     pub active: Option<TabId>,
     pub view: &'a Entity<SidebarView>,
     /// The column is glass: pills are translucent.
@@ -212,6 +216,8 @@ fn tab_row(
         p.view.clone(),
         p.view.clone(),
     );
+    let view_menu = p.view.clone();
+    let flags = p.flags.get(&id).copied().unwrap_or_default();
     let has_children = p.lineage.children.contains_key(&id) || p.lineage.mapped.contains(&id);
     let show_close = close_visible(selected, p.hovered_row, id);
     let lead = crate::agents::lead_icon(&info.icon, 16.0, if selected { c.text } else { c.muted });
@@ -242,7 +248,23 @@ fn tab_row(
             .on_hover(move |hovered, _, cx| {
                 view_hover.update(cx, |v, cx| v.set_row_hover(id, *hovered, cx))
             })
-            .on_click(move |_, _, cx| send(&view_sel, cx, SidebarEvent::Select(id)))
+            .on_click(move |e, _, cx| {
+                send(&view_sel, cx, SidebarEvent::Select(id));
+                if e.click_count() >= 2 {
+                    send(&view_sel, cx, SidebarEvent::KeepPreview(id));
+                }
+            })
+            .on_mouse_down(MouseButton::Right, move |e, _, cx| {
+                cx.stop_propagation();
+                send(
+                    &view_menu,
+                    cx,
+                    SidebarEvent::TabMenu {
+                        id,
+                        at: e.position,
+                    },
+                );
+            })
             // Keyboard: a tab stop; Delete closes it (the shell asks first when it is running).
             .key_context("SidebarRow")
             .on_action(move |_: &CloseFocusedRow, _, cx| {
@@ -264,6 +286,7 @@ fn tab_row(
                             .whitespace_nowrap()
                             .text_size(px(ty.ui_size_md))
                             .text_color(c.text)
+                            .when(flags.preview, |d| d.italic())
                             .child(info.title.clone()),
                     )
                     .children(subtitle.map(|s| {
@@ -286,6 +309,7 @@ fn tab_row(
                     // Swap, not stack: the glyph and the time keep their space (no reflow of
                     // the title) but are not painted while the x takes their place.
                     .when(show_close, |d| d.invisible())
+                    .children(flags.pinned.then(|| icon(Icon::Pin, 12.0, c.muted)))
                     .children(info.status.map(|s| StatusGlyph::new(t, s)))
                     .children(time.map(|tm| {
                         div()
@@ -816,6 +840,14 @@ fn space_header(p: &UnifiedProps, s: &Space, folded: bool) -> impl IntoElement +
                 .text_color(name_color)
                 .child(SharedString::from(s.name.clone())),
         )
+        // How many tabs the project has (visible even while it is folded).
+        .children((open && !show_buttons).then(|| {
+            div()
+                .flex_none()
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.outline)
+                .child(SharedString::from(s.tabs.len().to_string()))
+        }))
         .children(missing.then(|| {
             div()
                 .text_size(px(ty.ui_size_sm))

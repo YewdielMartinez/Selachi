@@ -31,6 +31,12 @@ use crate::pr::{
     self, MAX_FAILED_SENT, PrCreate, PrCreated, PrQuery, PrSnapshot, PrSummary, PrTrigger, PrView,
 };
 
+mod explore;
+pub use explore::{
+    BranchesState, CommitState, CommitView, CompareState, CompareView, Fetch, HistoryEvent,
+    HistoryState, MAX_LOADED, PAGE, RefsSig,
+};
+
 /// Debounce of the file watcher.
 pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
@@ -210,6 +216,8 @@ pub struct GitModel {
     pr_create: PrCreate,
     drafting: Option<DraftKind>,
     drafts: Vec<(DraftKind, String)>,
+    /// History browser and branch explorer (see [`explore`]).
+    explore: explore::Explore,
 }
 
 impl Default for GitModel {
@@ -261,6 +269,7 @@ impl GitModel {
             pr_create: PrCreate::Idle,
             drafting: None,
             drafts: Vec::new(),
+            explore: explore::Explore::default(),
         }
     }
 
@@ -385,6 +394,7 @@ impl GitModel {
         self.reset_pr();
         self.drafting = None;
         self.drafts.clear();
+        self.explore = explore::Explore::default();
         self.load = if self.target_dir().is_some() {
             Load::Idle
         } else {
@@ -448,6 +458,7 @@ impl GitModel {
         self.refresh_task = None;
         self.refresh.reset();
         self.diff_task = None;
+        self.explore.cancel();
         if matches!(
             self.diff,
             Some(DiffSlot {
@@ -615,6 +626,7 @@ impl GitModel {
         if changed {
             self.data_changed(cx);
             self.branch_maybe_changed(cx);
+            self.explore_data_changed(cx);
             cx.notify();
         }
         match self.refresh.finish() {
@@ -795,6 +807,9 @@ impl GitModel {
             op,
             GitOp::Stage(_) | GitOp::Unstage { .. } | GitOp::StageAll | GitOp::UnstageAll { .. }
         );
+        if ok && full {
+            self.explore_stale(cx);
+        }
         self.refresh(full, cx);
         self.pump(cx);
         cx.notify();
@@ -902,6 +917,13 @@ impl GitModel {
                     .map_or_else(|| id.clone(), |c| c.label.clone());
                 format!("cambios desde el checkpoint «{label}»")
             }
+            DiffTarget::Commit { hash, .. } => {
+                format!("cambios del commit {}", hash.chars().take(8).collect::<String>())
+            }
+            DiffTarget::Compare { base, target, .. } => format!(
+                "comparación de {base} con {}",
+                target.as_deref().unwrap_or("el árbol de trabajo")
+            ),
         };
         cx.emit(GitPanelEvent::AskAgent {
             context_markdown: agent_markdown(&context, &preview),
@@ -910,6 +932,10 @@ impl GitModel {
 
     /// "Abrir": the file of the open diff, at its first change.
     pub fn open_file(&mut self, path: &Path, line: Option<usize>, cx: &mut Context<Self>) {
+        // A commit or comparison diff opens the file as it was at that revision.
+        if self.route_open_file(path, line, cx) {
+            return;
+        }
         if let Some(root) = self.root() {
             cx.emit(GitPanelEvent::OpenFile {
                 path: root.join(path),
@@ -920,6 +946,10 @@ impl GitModel {
 
     /// "Ampliar": the full diff in the host's viewer.
     pub fn open_diff(&mut self, path: &Path, cx: &mut Context<Self>) {
+        // A commit or comparison diff goes to a review tab ([`HistoryEvent`]).
+        if self.route_open_diff(path, cx) {
+            return;
+        }
         if let Some(root) = self.root() {
             cx.emit(GitPanelEvent::OpenDiff {
                 path: root.join(path),

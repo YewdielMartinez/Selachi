@@ -15,6 +15,13 @@ members = [
     "bash",
     "yaml",
     "powershell",
+    "php",
+    "dockerfile",
+    "make",
+    "batch",
+    "ini",
+    "properties",
+    "sql",
 ]
 
 [profile.release]

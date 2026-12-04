@@ -485,5 +485,10 @@ pub(crate) fn is_known_extension(ext: &str) -> bool {
         "cmd", "sln", "csproj", "props", "targets", "diff", "patch", "rst", "tex", "gradle",
         "proto", "graphql", "wasm", "dll", "exe", "pdb", "lnk", "db", "sqlite",
     ];
-    Lang::from_extension(ext).is_some() || EXTRA.contains(&ext.to_ascii_lowercase().as_str())
+    // Extensions that come with grammar plugins (see `grammars`).
+    const PLUGIN_EXTRA: &[&str] = &["phtml", "dockerfile", "containerfile", "mk", "properties"];
+    let lower = ext.to_ascii_lowercase();
+    Lang::from_extension(ext).is_some()
+        || EXTRA.contains(&lower.as_str())
+        || PLUGIN_EXTRA.contains(&lower.as_str())
 }

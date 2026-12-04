@@ -30,6 +30,7 @@ pub mod handoff;
 mod hooks;
 mod model;
 mod runtime;
+pub mod slash;
 pub mod state;
 
 pub use chat_store::{
@@ -51,8 +52,8 @@ pub use model::{
 };
 pub use runtime::{ThreadHandle, ThreadRuntime, ThreadUpdate, MIN_UPDATE_INTERVAL};
 pub use state::{
-    classify, ApprovalRow, ApprovalState, Block, Changed, CheckpointRef, ContextUsage, CostPolicy,
-    ExploreCounts, ExploreGroup, Message, MessageCost, MessageUsage, Plan, PlanItem, PolicyDenial,
-    ThinkingBlock, ThreadState, ToolClass, ToolRun, ToolStatus, UsageTotals, MAX_POLICY_DENIALS,
-    MAX_TOOL_INPUT_BYTES,
+    classify, AgentInfo, ApprovalRow, ApprovalState, Block, Changed, CheckpointRef, ContextUsage,
+    CostPolicy, ExploreCounts, ExploreGroup, Message, MessageCost, MessageUsage, Plan, PlanItem,
+    PolicyDenial, ThinkingBlock, ThreadState, ToolClass, ToolRun, ToolStatus, UsageTotals,
+    MAX_POLICY_DENIALS, MAX_TOOL_INPUT_BYTES,
 };

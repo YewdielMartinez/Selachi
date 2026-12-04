@@ -6,6 +6,7 @@
 //! display_name = "C#"
 //! file_extensions = ["cs", "csx"]
 //! names = ["c#", "cs"]            # optional: fenced-code info strings
+//! file_names = ["dockerfile"]     # optional: whole file names (case-insensitive; also `name.*`)
 //! tree_sitter_abi = 14
 //! symbol = "tree_sitter_c_sharp"  # exported by grammar.dll
 //! size_bytes = 5400000            # informational (UI)
@@ -50,6 +51,11 @@ pub struct Manifest {
     pub file_extensions: Vec<String>,
     #[serde(default)]
     pub names: Vec<String>,
+    /// Whole file names (lowercase) the plugin handles, for files without a telling
+    /// extension (`dockerfile`, `makefile`, `.env`). `name.suffix` matches too
+    /// (`Dockerfile.dev`, `.env.local`).
+    #[serde(default)]
+    pub file_names: Vec<String>,
     pub tree_sitter_abi: u32,
     pub symbol: String,
     /// File name -> lowercase hex sha256.
@@ -123,6 +129,10 @@ impl Manifest {
             *n = n.trim().to_ascii_lowercase();
         }
         self.names.retain(|n| !n.is_empty());
+        for n in &mut self.file_names {
+            *n = n.trim().to_ascii_lowercase();
+        }
+        self.file_names.retain(|n| !n.is_empty());
         for h in self.files.values_mut() {
             h.make_ascii_lowercase();
         }
@@ -147,6 +157,9 @@ impl Manifest {
         }
         if self.file_extensions.len() > 64 || self.names.len() > 64 {
             return bad("too many extensions or names".into());
+        }
+        if self.file_names.len() > 64 || !self.file_names.iter().all(|n| valid_file_name(n)) {
+            return bad("`file_names` has too many entries or an invalid file name".into());
         }
         for key in [DLL_FILE, HIGHLIGHTS_FILE] {
             if !self.files.contains_key(key) {

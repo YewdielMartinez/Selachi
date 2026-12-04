@@ -38,8 +38,15 @@ pub fn default_catalog() -> Vec<KeyAction> {
         KeyAction::new("tab.new", "Nueva pestaña (terminal o chat)", "ctrl+n"),
         KeyAction::new("tab.new_terminal", "Nueva terminal", "ctrl+shift+n"),
         KeyAction::new("tab.close", "Cerrar pestaña", "ctrl+w"),
-        KeyAction::new("tab.next", "Pestaña siguiente", "ctrl+tab"),
-        KeyAction::new("tab.prev", "Pestaña anterior", "ctrl+shift+tab"),
+        KeyAction::new("tab.next", "Pestaña usada antes (más reciente)", "ctrl+tab"),
+        KeyAction::new("tab.prev", "Pestaña usada antes, al revés", "ctrl+shift+tab"),
+        KeyAction::new("tab.order_next", "Pestaña vecina a la derecha", "ctrl+pagedown"),
+        KeyAction::new("tab.order_prev", "Pestaña vecina a la izquierda", "ctrl+pageup"),
+        KeyAction::new("tab.pin", "Fijar o desfijar la pestaña", "ctrl+alt+p"),
+        KeyAction::new("tab.close_others", "Cerrar las demás del proyecto", "ctrl+alt+w"),
+        KeyAction::new("tab.close_right", "Cerrar las pestañas de la derecha", ""),
+        KeyAction::new("tab.close_project", "Cerrar todas las del proyecto", ""),
+        KeyAction::new("tab.list", "Lista de todas las pestañas (búsqueda)", "ctrl+alt+o"),
     ];
     for n in 1..=9 {
         v.push(KeyAction::new(

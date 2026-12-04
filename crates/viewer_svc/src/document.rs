@@ -536,8 +536,17 @@ impl Document {
             // Languages the viewer does not know by name can still come from a plugin
             // that declares the extension in its manifest.
             None if matches!(self.inner.kind, FileKind::Text { .. }) => {
-                let ext = self.inner.path.extension()?.to_str()?;
-                highlight::plugin_id_for_extension(ext)
+                let by_ext = self
+                    .inner
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .and_then(highlight::plugin_id_for_extension);
+                // Then by whole file name: `Dockerfile`, `Makefile`, `.env`.
+                by_ext.or_else(|| {
+                    let name = self.inner.path.file_name()?.to_str()?;
+                    highlight::plugin_id_for_file_name(name)
+                })
             }
             None => None,
         }
@@ -548,10 +557,11 @@ impl Document {
     /// without colour; the UI can surface this as a warning.
     pub fn highlight_warning(&self) -> Option<String> {
         match self.inner.kind.lang() {
-            Some(lang) => highlight::plugin_failure(Some(lang.id()), None),
+            Some(lang) => highlight::plugin_failure(Some(lang.id()), None, None),
             None => {
-                let ext = self.inner.path.extension()?.to_str()?;
-                highlight::plugin_failure(None, Some(ext))
+                let ext = self.inner.path.extension().and_then(|e| e.to_str());
+                let name = self.inner.path.file_name().and_then(|n| n.to_str());
+                highlight::plugin_failure(None, ext, name)
             }
         }
     }

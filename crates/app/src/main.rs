@@ -42,6 +42,7 @@ mod single_instance;
 mod spaces;
 mod splits;
 mod status_bar;
+mod tab_state;
 mod terminal_element;
 mod terminal_tab;
 mod terminal_view;

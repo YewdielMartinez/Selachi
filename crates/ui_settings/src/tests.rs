@@ -85,6 +85,18 @@ fn edits_are_saved_after_the_debounce_and_keep_comments(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn the_smart_tint_toggle_is_saved_to_the_terminal_table(cx: &mut TestAppContext) {
+    let f = fixture(cx, TEMPLATE);
+    f.view.update(cx, |v, cx| {
+        v.edit_cfg(cx, |c| c.terminal.smart_tint = false);
+    });
+    settle(cx);
+    let saved = disk(&f);
+    assert!(saved.contains("smart_tint = false"), "{saved}");
+    assert!(!Config::parse(&saved).unwrap().config.terminal.smart_tint);
+}
+
+#[gpui::test]
 fn a_burst_of_edits_is_one_write(cx: &mut TestAppContext) {
     let f = fixture(cx, TEMPLATE);
     let saved = Arc::new(std::sync::atomic::AtomicUsize::new(0));

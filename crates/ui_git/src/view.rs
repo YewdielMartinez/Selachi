@@ -33,6 +33,8 @@ use crate::widgets::{
     tag, working_target,
 };
 
+mod explorer;
+pub use explorer::SPLIT_FROM_PX;
 mod pr_view;
 pub use pr_view::pr_pill;
 
@@ -151,18 +153,27 @@ pub fn layout_for(class: WidthClass, width_px: f32) -> Layout {
 pub enum Tab {
     Changes,
     History,
+    /// Branches: list, switch, create and compare.
+    Branches,
     Checkpoints,
     /// Pull request and CI; only listed while `gh` is available.
     Pr,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Changes, Tab::Pr, Tab::History, Tab::Checkpoints];
+    pub const ALL: [Tab; 5] = [
+        Tab::Changes,
+        Tab::Pr,
+        Tab::History,
+        Tab::Branches,
+        Tab::Checkpoints,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Tab::Changes => "Cambios",
             Tab::History => "Historial",
+            Tab::Branches => "Ramas",
             Tab::Checkpoints => "Checkpoints",
             Tab::Pr => "PR",
         }
@@ -193,6 +204,19 @@ pub struct GitPanel {
     pr_form: bool,
     pr_draft: bool,
     pr_all_checks: bool,
+    /// History browser: search box (applied after a short pause) and its pending task.
+    hist_search: Entity<TextField>,
+    hist_debounce: Option<gpui::Task<()>>,
+    /// Branch explorer: filter, "nueva rama" and "crear rama aquí" fields.
+    branch_filter: Entity<TextField>,
+    new_branch: Entity<TextField>,
+    commit_branch: Entity<TextField>,
+    branch_new_open: bool,
+    commit_branch_open: bool,
+    show_all_files: bool,
+    compare_mode: git_svc::CompareMode,
+    /// The history / branches as a full view (wide layouts).
+    full: Option<Tab>,
     tab: Tab,
     collapsed: HashSet<&'static str>,
     show_all: HashSet<Section>,
@@ -246,7 +270,39 @@ impl GitPanel {
                 .placeholder("Descripción (Markdown)")
         });
 
+        let hist_search = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("Buscar commits")
+        });
+        let branch_filter = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("Filtrar ramas")
+        });
+        let new_branch = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("nombre de la rama nueva")
+        });
+        let commit_branch = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("nombre de la rama nueva")
+        });
         let mut subs = vec![cx.observe(&model, |_, _, cx| cx.notify())];
+        subs.push(
+            cx.subscribe(&hist_search, |this, _, ev: &TextFieldEvent, cx| {
+                this.hist_search_event(ev, cx)
+            }),
+        );
+        for field in [&branch_filter, &new_branch, &commit_branch] {
+            subs.push(cx.subscribe(field, |_, _, ev: &TextFieldEvent, cx| {
+                if matches!(ev, TextFieldEvent::Changed) {
+                    cx.notify();
+                }
+            }));
+        }
         for field in [&pr_title, &pr_body] {
             subs.push(cx.subscribe(field, |_, _, ev: &TextFieldEvent, cx| {
                 if matches!(ev, TextFieldEvent::Changed) {
@@ -307,13 +363,23 @@ impl GitPanel {
             pr_form: false,
             pr_draft: false,
             pr_all_checks: false,
+            hist_search,
+            hist_debounce: None,
+            branch_filter,
+            new_branch,
+            commit_branch,
+            branch_new_open: false,
+            commit_branch_open: false,
+            show_all_files: false,
+            compare_mode: git_svc::CompareMode::MergeBase,
+            full: None,
             tab: Tab::Changes,
             collapsed: HashSet::new(),
             show_all: HashSet::new(),
             wt_open: false,
             wt_new: false,
             cp_new: false,
-            measure: MeasuredWidth::with_breaks(&[WIDE_FROM_PX]),
+            measure: MeasuredWidth::with_breaks(&[SPLIT_FROM_PX, WIDE_FROM_PX]),
             _subs: subs,
         };
         // A draft that arrived while no panel was open.
@@ -333,6 +399,10 @@ impl GitPanel {
                 &self.cp_label,
                 &self.pr_title,
                 &self.pr_body,
+                &self.hist_search,
+                &self.branch_filter,
+                &self.new_branch,
+                &self.commit_branch,
             ] {
                 let theme = ctx.theme;
                 f.update(cx, |f, cx| f.set_theme(theme, cx));
@@ -586,6 +656,8 @@ impl GitPanel {
             );
         }
         let this = cx.entity();
+        let this_branches = this.clone();
+        let in_tabs = self.layout() == Layout::Tabs;
         let wt_name = data
             .worktree_at(
                 self.model
@@ -668,6 +740,17 @@ impl GitPanel {
                     .disabled(busy)
                     .on_click(self.act(push_op)),
             )
+            .when(!in_tabs, |d| {
+                let this = this_branches;
+                d.child(
+                    Button::tonal("git-branches", &theme, "Ramas")
+                        .icon(Icon::GitBranch)
+                        .tooltip("Explorar ramas y compararlas")
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |p, cx| p.open_explorer(Tab::Branches, cx))
+                        }),
+                )
+            })
             .when_some(self.pr_header_pill(cx), |d, pill| d.child(pill));
 
         let mut col = div()
@@ -1140,7 +1223,12 @@ impl GitPanel {
                     Some(data.commits.len()),
                     collapsed,
                     cx.listener(move |this, _, _, cx| this.toggle(key, cx)),
-                    None,
+                    Some((
+                        "Explorar",
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.open_explorer(Tab::History, cx)
+                        })),
+                    )),
                 )
                 .into_any_element(),
             );
@@ -1487,6 +1575,9 @@ impl GitPanel {
 
     fn body(&mut self, data: &GitData, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.ctx.theme;
+        if let (Some(tab), false) = (self.full, self.layout() == Layout::Tabs) {
+            return self.explorer_full(tab, data, window, cx);
+        }
         match self.layout() {
             Layout::Tabs => {
                 let pr_on = self.pr_available(cx);
@@ -1530,17 +1621,8 @@ impl GitPanel {
                         let rows = self.pr_block(false, window, cx);
                         self.scroll("git-scroll-pr", rows)
                     }
-                    Tab::History => {
-                        let rows = self.history_block(data, true, cx);
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .children(rows)
-                            .into_any_element()
-                    }
+                    Tab::History => self.history_view(window, cx),
+                    Tab::Branches => self.branches_view(data, window, cx),
                     Tab::Checkpoints => {
                         let rows = self.checkpoints_block(data, false, window, cx);
                         self.scroll("git-scroll-cp", rows)
