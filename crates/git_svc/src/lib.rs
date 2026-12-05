@@ -17,6 +17,7 @@ mod gh;
 mod history;
 mod pathutil;
 mod repo;
+mod repos;
 mod status;
 mod watch;
 mod worktree;
@@ -43,6 +44,9 @@ pub use history::{
     RefKind, RefLabel, COMPARE_COMMITS, MAX_FILE_BYTES,
 };
 pub use repo::Repo;
+pub use repos::{
+    list_repos, scan_roots, summarize, RepoFilter, RepoSummary, ScanRoot, DEFAULT_SCAN_DEPTH,
+};
 pub use status::{parse_status, ChangeKind, FileChange, RepoStatus};
 pub use watch::WatchHandle;
 pub use worktree::{

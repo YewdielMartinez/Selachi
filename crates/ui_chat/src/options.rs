@@ -189,12 +189,172 @@ pub fn model_effort_label(model: Option<&str>, effort: Option<&str>) -> Option<S
     }
 }
 
-/// Label of a model slot (`None` = the agent's default).
+/// Label of a model (`Opus 5.5`, `glm-5.4`): the id without its provider, prettified when it is a
+/// Claude name. `opencode-go/claude-haiku-5-5` -> `Haiku 5.5`.
 pub fn model_label(model: Option<&str>) -> String {
     match model {
-        Some(m) if !m.trim().is_empty() => pretty_model(m),
+        Some(m) if !m.trim().is_empty() => pretty_model(model_name(m)),
         _ => "Modelo".to_string(),
     }
+}
+
+/// The model part of an id: `opencode-go/glm-5.4` -> `glm-5.4`. An id without a provider is returned
+/// whole.
+pub fn model_name(id: &str) -> &str {
+    id.split_once('/').map_or(id, |(_, m)| m)
+}
+
+/// The provider of an id: `opencode-go/glm-5.4` -> `opencode-go`; `None` without one.
+pub fn provider_of(id: &str) -> Option<&str> {
+    id.split_once('/').map(|(p, _)| p).filter(|p| !p.is_empty())
+}
+
+/// Heading of a provider group. OpenCode's two plans have their own names.
+pub fn provider_title(provider: &str) -> String {
+    match provider {
+        "opencode" => "OpenCode Zen".into(),
+        "opencode-go" => "OpenCode Go".into(),
+        p => p.to_string(),
+    }
+}
+
+/// `200000` -> `200K`, `1048576` -> `1M`, `131072` -> `131K`.
+pub fn fmt_context(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let m = tokens as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{}M", m.round() as u64)
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if tokens >= 1000 {
+        format!("{}K", (tokens as f64 / 1000.0).round() as u64)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// One model line of the picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickRow {
+    /// What the agent lists (`opencode-go/glm-5.4`); this is what gets passed back.
+    pub id: String,
+    /// The name without the provider (`glm-5.4`).
+    pub title: String,
+    /// What adds to the name: context, free or price, beta. `None` when there is nothing to add.
+    pub subtitle: Option<String>,
+    pub pinned: bool,
+    /// The agent's default for this agent, as the user set it.
+    pub default: bool,
+}
+
+/// A heading and its rows: `Fijados`, `Recientes`, or one provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickGroup {
+    pub header: String,
+    pub rows: Vec<PickRow>,
+}
+
+/// What a model line adds to its name, if anything.
+fn pick_subtitle(d: &agents_driver::ModelDetail) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(c) = d.context {
+        parts.push(format!("{} contexto", fmt_context(c)));
+    }
+    if d.free {
+        parts.push("gratis".into());
+    } else if let Some(p) = &d.price {
+        parts.push(p.clone());
+    }
+    if d.beta {
+        parts.push("beta".into());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// Providers in picker order: OpenCode Zen, OpenCode Go, then the rest by name.
+fn provider_order(p: &str) -> (u8, String) {
+    let rank = match p {
+        "opencode" => 0,
+        "opencode-go" => 1,
+        _ => 2,
+    };
+    (rank, p.to_string())
+}
+
+/// The picker's groups for `catalog` (what the agent listed), the user's `prefs` and the text typed
+/// in the search field.
+///
+/// With nothing typed: `Fijados` (starred, in the order they were starred), `Recientes` (the last
+/// used), then one group per provider with all the models. Typing keeps only the provider groups,
+/// with the matches ranked by [`ui_kit::fuzzy_match`] inside each group. A starred or recent id the
+/// agent no longer lists is left out.
+pub fn picker_groups(
+    catalog: &[ModelInfo],
+    prefs: &store::AgentModelPrefs,
+    query: &str,
+) -> Vec<PickGroup> {
+    let query = query.trim();
+    let row = |m: &ModelInfo| PickRow {
+        id: m.id.clone(),
+        title: model_name(&m.id).to_string(),
+        subtitle: pick_subtitle(&m.detail),
+        pinned: prefs.pinned.contains(&m.id),
+        default: prefs.default_model() == Some(m.id.as_str()),
+    };
+    let find = |id: &String| catalog.iter().find(|m| m.id == *id);
+    let mut groups = Vec::new();
+    if query.is_empty() {
+        let pinned: Vec<PickRow> = prefs.pinned.iter().filter_map(find).map(row).collect();
+        if !pinned.is_empty() {
+            groups.push(PickGroup {
+                header: "Fijados".into(),
+                rows: pinned,
+            });
+        }
+        let recent: Vec<PickRow> = prefs.recent.iter().filter_map(find).map(row).collect();
+        if !recent.is_empty() {
+            groups.push(PickGroup {
+                header: "Recientes".into(),
+                rows: recent,
+            });
+        }
+    }
+    // (score, model): the score ranks a search, and is 0 for the plain list
+    let mut hits: Vec<(i32, &ModelInfo)> = catalog
+        .iter()
+        .filter_map(|m| {
+            if query.is_empty() {
+                return Some((0, m));
+            }
+            ui_kit::fuzzy_match(query, &m.id).map(|f| (f.score, m))
+        })
+        .collect();
+    if !query.is_empty() {
+        hits.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+    }
+    let mut by_provider: std::collections::BTreeMap<(u8, String), Vec<&ModelInfo>> =
+        std::collections::BTreeMap::new();
+    for (_, m) in hits {
+        let p = provider_of(&m.id).unwrap_or("").to_string();
+        by_provider.entry(provider_order(&p)).or_default().push(m);
+    }
+    for ((_, p), models) in by_provider {
+        let all_free = models.iter().all(|m| m.detail.free);
+        let mut header = if p.is_empty() {
+            "Modelos".to_string()
+        } else {
+            provider_title(&p)
+        };
+        if all_free {
+            header.push_str(" · gratis");
+        }
+        groups.push(PickGroup {
+            header,
+            rows: models.into_iter().map(row).collect(),
+        });
+    }
+    groups
 }
 
 /// The permission pills in menu order.
@@ -228,6 +388,18 @@ pub fn permission_hint(mode: PermissionMode) -> &'static str {
 
 pub fn is_dangerous(mode: PermissionMode) -> bool {
     mode == PermissionMode::Full
+}
+
+/// How long ago, in words, for a time in Unix ms: `hace 20 s`, `hace 3 min`, `hace 2 h`.
+pub fn ago_label(ms: i64) -> String {
+    let s = (ms.max(0) / 1000) as u64;
+    if s < 60 {
+        format!("hace {s} s")
+    } else if s < 3600 {
+        format!("hace {} min", s / 60)
+    } else {
+        format!("hace {} h", s / 3600)
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +446,7 @@ mod tests {
             label: "GPT-5.6".into(),
             efforts: vec!["low".into(), "high".into()],
             default_effort: None,
+            detail: Default::default(),
         }];
         assert_eq!(models_for(&AgentKind::Codex, &cat)[0].label, "GPT-5.6");
         assert!(is_dangerous(PermissionMode::Full));
@@ -318,6 +491,7 @@ mod tests {
             label: "M".into(),
             efforts: vec!["low".into(), "high".into()],
             default_effort: None,
+            detail: Default::default(),
         }];
         let v: Vec<_> = efforts_for(&AgentKind::Codex, Some("m"), &cat)
             .iter()
@@ -339,5 +513,140 @@ mod tests {
         assert_eq!(model_effort_label(None, None), None);
         assert_eq!(effort_label("xhigh"), "Muy alto");
         assert_eq!(effort_label("max"), "Máx");
+    }
+
+    fn info(id: &str, free: bool, context: Option<u64>, price: Option<&str>) -> ModelInfo {
+        ModelInfo {
+            id: id.into(),
+            label: id.into(),
+            efforts: Vec::new(),
+            default_effort: None,
+            detail: agents_driver::ModelDetail {
+                context,
+                free,
+                price: price.map(str::to_string),
+                beta: false,
+            },
+        }
+    }
+
+    fn catalog() -> Vec<ModelInfo> {
+        vec![
+            info(
+                "opencode-go/glm-5.4",
+                false,
+                Some(200_000),
+                Some("$0.66 / $1.98 por M"),
+            ),
+            info("opencode/big-pickle", true, Some(200_000), None),
+            info(
+                "opencode/nemotron-3.5-lightning-free",
+                true,
+                Some(1_048_576),
+                None,
+            ),
+            info(
+                "opencode-go/deepseek-v4.1-flash",
+                false,
+                Some(1_048_576),
+                Some("$0.15 / $0.60 por M"),
+            ),
+            info("opencode-go/deepseek-v4-pro", false, None, None),
+        ]
+    }
+
+    #[test]
+    fn names_drop_the_provider_and_nothing_repeats_the_id() {
+        assert_eq!(
+            model_name("opencode-go/deepseek-v4.1-flash"),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(model_name("gpt-5.6"), "gpt-5.6");
+        assert_eq!(provider_of("opencode/big-pickle"), Some("opencode"));
+        assert_eq!(provider_of("gpt-5.6"), None);
+        assert_eq!(provider_title("opencode"), "OpenCode Zen");
+        assert_eq!(provider_title("opencode-go"), "OpenCode Go");
+        assert_eq!(
+            model_label(Some("opencode-go/deepseek-v4.1-flash")),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            model_label(Some("opencode-go/claude-haiku-5-5")),
+            "Haiku 5.5"
+        );
+        assert_eq!(fmt_context(200_000), "200K");
+        assert_eq!(fmt_context(1_048_576), "1M");
+        assert_eq!(fmt_context(131_072), "131K");
+        let groups = picker_groups(&catalog(), &store::AgentModelPrefs::default(), "");
+        for g in &groups {
+            for r in &g.rows {
+                assert_ne!(r.subtitle.as_deref(), Some(r.id.as_str()));
+                assert!(!r.title.contains('/'), "{}", r.title);
+            }
+        }
+        let first = &groups[0];
+        assert_eq!(first.header, "OpenCode Zen · gratis");
+        assert_eq!(first.rows[0].title, "big-pickle");
+        assert_eq!(
+            first.rows[0].subtitle.as_deref(),
+            Some("200K contexto · gratis")
+        );
+        let go = &groups[1];
+        assert_eq!(go.header, "OpenCode Go");
+        assert_eq!(
+            go.rows[0].subtitle.as_deref(),
+            Some("200K contexto · $0.66 / $1.98 por M")
+        );
+        // a model with nothing to add has no subtitle
+        assert_eq!(go.rows[2].subtitle, None);
+    }
+
+    #[test]
+    fn search_filters_by_name_and_provider_and_keeps_the_groups() {
+        let prefs = store::AgentModelPrefs::default();
+        let g = picker_groups(&catalog(), &prefs, "deepseek");
+        let mut titles: Vec<&str> = g
+            .iter()
+            .flat_map(|g| g.rows.iter())
+            .map(|r| r.title.as_str())
+            .collect();
+        titles.sort();
+        assert_eq!(titles, ["deepseek-v4-pro", "deepseek-v4.1-flash"]);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].header, "OpenCode Go");
+        // the provider name is searchable too
+        let g = picker_groups(&catalog(), &prefs, "zen");
+        assert!(g.is_empty(), "no model is named zen: {g:?}");
+        let g = picker_groups(&catalog(), &prefs, "opencode/big");
+        assert_eq!(g[0].rows[0].id, "opencode/big-pickle");
+        // nothing matches: no groups at all
+        assert!(picker_groups(&catalog(), &prefs, "zzz").is_empty());
+    }
+
+    #[test]
+    fn pinned_and_recent_lead_and_default_is_marked() {
+        let mut prefs = store::AgentModelPrefs::default();
+        prefs.toggle_pin("opencode-go/glm-5.4");
+        prefs.note_used("opencode/big-pickle");
+        prefs.note_used("opencode-go/deepseek-v4-pro");
+        prefs.default = "opencode-go/deepseek-v4.1-flash".into();
+        // an id that is no longer listed is left out
+        prefs.toggle_pin("gone/model");
+        let g = picker_groups(&catalog(), &prefs, "");
+        let headers: Vec<&str> = g.iter().map(|g| g.header.as_str()).collect();
+        assert_eq!(&headers[..2], ["Fijados", "Recientes"]);
+        assert_eq!(g[0].rows.len(), 1);
+        assert!(g[0].rows[0].pinned);
+        // the most recent first
+        assert_eq!(g[1].rows[0].id, "opencode-go/deepseek-v4-pro");
+        assert_eq!(g[1].rows[1].id, "opencode/big-pickle");
+        let flat = g.iter().flat_map(|g| g.rows.iter());
+        assert!(
+            flat.clone()
+                .any(|r| r.default && r.id == "opencode-go/deepseek-v4.1-flash")
+        );
+        // while typing the pinned and recent groups are gone
+        let typed = picker_groups(&catalog(), &prefs, "glm");
+        assert!(typed.iter().all(|g| g.header != "Fijados"));
     }
 }

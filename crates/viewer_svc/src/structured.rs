@@ -16,6 +16,9 @@ const PREVIEW_CHARS: usize = 120;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Json,
+    /// One JSON value per line (`.jsonl`, `.ndjson`). Blank lines are skipped; the tree's
+    /// root is the array of the lines, in order.
+    Ndjson,
     Toml,
     Yaml,
 }
@@ -96,6 +99,7 @@ impl Structured {
         let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         let root = match format {
             Format::Json => parse_json(bytes)?,
+            Format::Ndjson => parse_ndjson(bytes)?,
             Format::Toml => parse_toml(bytes)?,
             Format::Yaml => parse_yaml(bytes)?,
         };
@@ -137,6 +141,62 @@ impl Structured {
             _ => Vec::new(),
         }
     }
+}
+
+impl Structured {
+    /// The full value at `path` (child indices from the root) as pretty JSON text, for
+    /// "copy value". TOML dates and YAML non-JSON scalars come out as strings. `None` when
+    /// `path` does not lead to a value.
+    pub fn value_json(&self, path: &[usize]) -> Option<String> {
+        let mut cur = &self.root;
+        for &i in path {
+            cur = match cur {
+                Value::Arr(items) => items.get(i)?,
+                Value::Obj(fields) => &fields.get(i)?.1,
+                _ => return None,
+            };
+        }
+        serde_json::to_string_pretty(&to_serde(cur)).ok()
+    }
+}
+
+/// Converts the internal value into `serde_json` (numbers keep their source text when they are
+/// valid JSON numbers).
+fn to_serde(v: &Value) -> serde_json::Value {
+    use serde_json::Value as J;
+    match v {
+        Value::Null => J::Null,
+        Value::Bool(b) => J::Bool(*b),
+        Value::Num(n) => match n.parse::<serde_json::Number>() {
+            Ok(num) => J::Number(num),
+            Err(_) => J::String(n.clone()),
+        },
+        Value::Str(s) | Value::Date(s) => J::String(s.clone()),
+        Value::Arr(items) => J::Array(items.iter().map(to_serde).collect()),
+        Value::Obj(fields) => J::Object(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), to_serde(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// One JSON value per non-blank line, as an array. Errors name the 1-based line.
+fn parse_ndjson(bytes: &[u8]) -> Result<Value> {
+    let mut items = Vec::new();
+    for (n, line) in bytes.split(|&b| b == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let v = parse_json(line).map_err(|e| Error::Parse {
+            format: "NDJSON",
+            message: format!("línea {}: {e}", n + 1),
+        })?;
+        items.push(v);
+    }
+    Ok(Value::Arr(items))
 }
 
 fn slice_range(len: usize, range: &Range<usize>) -> Range<usize> {

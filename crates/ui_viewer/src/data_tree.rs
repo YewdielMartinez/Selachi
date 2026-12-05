@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use viewer_svc::{Format, MAX_CHILDREN, Node, NodeKind, Structured};
+use viewer_svc::{Format, MAX_CHILDREN, Node, NodeKind, PathSeg, Structured, format_path};
 
 /// One visible row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,11 +133,65 @@ impl DataTree {
         self.rebuild();
     }
 
+    /// Opens the containers down to `level`: 1 = the root (its keys show), 2 = also the containers
+    /// under it, and so on; 0 = nothing open. Closes the rest. Works on the children already loaded.
+    pub fn expand_to_level(&mut self, level: usize) {
+        self.expanded.clear();
+        collect_to_level(&self.root, &mut Vec::new(), 0, level, &mut self.expanded);
+        self.rebuild();
+    }
+
+    /// The row's place in the document as path segments (object keys and array indices).
+    pub fn path_segs(&self, row_path: &[usize]) -> Vec<PathSeg> {
+        let mut out = Vec::with_capacity(row_path.len());
+        let mut cur = &self.root;
+        for &i in row_path {
+            let Some(child) = cur.children.get(i) else {
+                break;
+            };
+            out.push(if cur.kind == NodeKind::Array {
+                PathSeg::Index(i)
+            } else {
+                PathSeg::Key(child.key.clone())
+            });
+            cur = child;
+        }
+        out
+    }
+
+    /// `1items[2].name` for the row at `row_path`.
+    pub fn path_text(&self, row_path: &[usize]) -> String {
+        format_path(&self.path_segs(row_path))
+    }
+
+    /// The full value under the row as pretty JSON (the rows only show a preview).
+    pub fn value_text(&self, row_path: &[usize]) -> Option<String> {
+        self.structured.value_json(row_path)
+    }
+
     fn rebuild(&mut self) {
         let mut rows = Vec::new();
         let mut path = Vec::new();
         flatten(&self.root, &mut path, 0, &self.expanded, &mut rows);
         self.rows = rows;
+    }
+}
+
+fn collect_to_level(
+    node: &Node,
+    path: &mut Vec<usize>,
+    depth: usize,
+    level: usize,
+    out: &mut HashSet<Vec<usize>>,
+) {
+    if depth >= level || !node.is_container() {
+        return;
+    }
+    out.insert(path.clone());
+    for (i, child) in node.children.iter().enumerate() {
+        path.push(i);
+        collect_to_level(child, path, depth + 1, level, out);
+        path.pop();
     }
 }
 
@@ -271,5 +325,63 @@ mod tests {
     #[test]
     fn invalid_input_is_an_error_not_a_panic() {
         assert!(DataTree::parse(Format::Json, b"{ nope").is_err());
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    const JSON: &str = r#"{"name":"selachi","deps":{"gpui":"0.2","ignore":"0.4"},"tags":["a","b"],"n":3,"ok":true,"nil":null}"#;
+
+    #[test]
+    fn node_paths_use_keys_and_indices() {
+        let t = DataTree::parse(Format::Json, JSON.as_bytes()).unwrap();
+        assert_eq!(t.path_text(&[]), "$");
+        assert_eq!(t.path_text(&[1, 0]), "$.deps.gpui");
+        assert_eq!(t.path_text(&[2, 1]), "$.tags[1]");
+        let odd = DataTree::parse(Format::Json, br#"{"a-b":[{"c d":1}]}"#).unwrap();
+        assert_eq!(odd.path_text(&[0, 0, 0]), "$[\"a-b\"][0][\"c d\"]");
+    }
+
+    #[test]
+    fn ndjson_rows_are_array_indices() {
+        let t = DataTree::parse(
+            Format::Ndjson,
+            b"{\"level\":\"error\"}\n{\"level\":\"info\"}\n",
+        )
+        .unwrap();
+        assert_eq!(t.path_text(&[]), "$");
+        assert_eq!(t.path_text(&[1, 0]), "$[1].level");
+    }
+
+    #[test]
+    fn a_row_past_the_loaded_tree_stops_the_walk() {
+        let t = DataTree::parse(Format::Json, JSON.as_bytes()).unwrap();
+        assert_eq!(t.path_segs(&[2, 9]).len(), 1);
+    }
+
+    #[test]
+    fn value_text_is_the_full_value_pretty_printed() {
+        let t = DataTree::parse(Format::Json, JSON.as_bytes()).unwrap();
+        let tags = t.value_text(&[2]).unwrap();
+        assert!(tags.starts_with('[') && tags.contains("\"a\"") && tags.contains("\"b\""));
+        assert_eq!(t.value_text(&[3]).unwrap(), "3");
+        assert_eq!(t.value_text(&[]).unwrap().matches("\"deps\"").count(), 1);
+    }
+
+    #[test]
+    fn levels_open_containers_down_to_the_level() {
+        let mut t = DataTree::parse(Format::Json, JSON.as_bytes()).unwrap();
+        t.expand_to_level(0);
+        assert_eq!(t.len(), 1, "only the root row");
+        t.expand_to_level(1);
+        assert_eq!(t.len(), 1 + 6, "the root open: its keys");
+        t.expand_to_level(2);
+        assert_eq!(t.len(), 1 + 6 + 2 + 2, "also the containers under the root");
+        t.expand_to_level(3);
+        assert_eq!(t.len(), 1 + 6 + 2 + 2, "no deeper containers");
+        t.expand_all();
+        assert_eq!(t.len(), 1 + 6 + 2 + 2);
     }
 }

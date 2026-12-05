@@ -159,7 +159,10 @@ pub fn parse_when(input: &str, now: i64) -> Option<i64> {
     let lower = input.to_lowercase();
     let lower = lower.trim();
 
-    if let Some(rest) = lower.strip_prefix("mañana").or_else(|| lower.strip_prefix("manana")) {
+    if let Some(rest) = lower
+        .strip_prefix("mañana")
+        .or_else(|| lower.strip_prefix("manana"))
+    {
         return parse_hhmm(rest.trim()).and_then(|(h, m)| tomorrow_at(h, m, now));
     }
     if let Some(rest) = lower.strip_prefix("en ") {
@@ -167,7 +170,7 @@ pub fn parse_when(input: &str, now: i64) -> Option<i64> {
             return Some(at);
         }
     }
-    if let Some((h, m)) = parse_hhmm(&lower) {
+    if let Some((h, m)) = parse_hhmm(lower) {
         return today_or_tomorrow_at(h, m, now);
     }
     None
@@ -496,7 +499,10 @@ mod tests {
             sched(4, 500_000, ScheduleState::Pending),
         ];
         assert_eq!(next_deadline(&list), Some(100_000));
-        assert_eq!(next_deadline(&[sched(1, 50_000, ScheduleState::Sent)]), None);
+        assert_eq!(
+            next_deadline(&[sched(1, 50_000, ScheduleState::Sent)]),
+            None
+        );
     }
 
     #[test]
@@ -513,12 +519,12 @@ mod tests {
             ..sched(id, at, state)
         };
         let mut list = vec![
-            chat(1, 100, ScheduleState::Pending),  // due while closed -> expired
+            chat(1, 100, ScheduleState::Pending), // due while closed -> expired
             chat(2, 9_000, ScheduleState::Pending), // future -> stays pending
-            chat(3, 100, ScheduleState::Sent),      // delivered earlier -> dropped
+            chat(3, 100, ScheduleState::Sent),    // delivered earlier -> dropped
             sched(4, 9_000, ScheduleState::Pending), // terminal, future -> orphan
-            sched(5, 100, ScheduleState::Pending),  // terminal, due -> orphan (not expired)
-            chat(6, 100, ScheduleState::Expired),   // already expired -> untouched
+            sched(5, 100, ScheduleState::Pending), // terminal, due -> orphan (not expired)
+            chat(6, 100, ScheduleState::Expired), // already expired -> untouched
         ];
         assert_eq!(reconcile_on_start(&mut list, 500), (1, 2));
         let states: Vec<_> = list.iter().map(|s| s.state).collect();
@@ -587,7 +593,10 @@ mod tests {
         // The local day of `at` is exactly one after the local day of `now`.
         let now_day = chrono::Local.timestamp_millis_opt(now).single().unwrap();
         let at_day = chrono::Local.timestamp_millis_opt(at).single().unwrap();
-        assert_eq!(at_day.date_naive(), now_day.date_naive() + chrono::Duration::days(1));
+        assert_eq!(
+            at_day.date_naive(),
+            now_day.date_naive() + chrono::Duration::days(1)
+        );
     }
 
     #[test]
@@ -596,7 +605,9 @@ mod tests {
         let today = today_or_tomorrow_at(23, 59, now).unwrap();
         let tomorrow = tomorrow_at(9, 5, now).unwrap();
         let later = tomorrow_at(8, 0, now + 3 * 86_400_000).unwrap();
-        assert!(format_when(today, now).ends_with("23:59") && !format_when(today, now).contains('/'));
+        assert!(
+            format_when(today, now).ends_with("23:59") && !format_when(today, now).contains('/')
+        );
         assert_eq!(format_when(tomorrow, now), "mañana 09:05");
         let l = format_when(later, now);
         assert!(l.contains('/') && l.ends_with(" 08:00"), "{l}");
@@ -659,8 +670,14 @@ mod tests {
             std::fs::read_to_string(dir.path().join("scheduled.json.bad")).unwrap(),
             "{not json"
         );
-        f.push(Schedule::new(1, Destination::Chat { thread_id: 1 }, "x", 5, 0))
-            .unwrap();
+        f.push(Schedule::new(
+            1,
+            Destination::Chat { thread_id: 1 },
+            "x",
+            5,
+            0,
+        ))
+        .unwrap();
         assert_eq!(ScheduledFile::open(&path).unwrap().schedules().len(), 1);
     }
 

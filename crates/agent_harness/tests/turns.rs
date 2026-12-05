@@ -330,6 +330,7 @@ fn only_agy_gets_the_preamble_and_a_profile_can_turn_it_off() {
 
 fn model(id: &str, label: &str, efforts: &[&str]) -> CatalogModel {
     CatalogModel {
+        detail: Default::default(),
         id: id.into(),
         label: label.into(),
         efforts: efforts.iter().map(|e| e.to_string()).collect(),

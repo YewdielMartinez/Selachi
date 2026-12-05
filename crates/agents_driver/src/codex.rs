@@ -134,6 +134,7 @@ fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
                 label,
                 efforts,
                 default_effort: s(m, "defaultReasoningEffort").map(str::to_string),
+                detail: Default::default(),
             })
         })
         .collect()

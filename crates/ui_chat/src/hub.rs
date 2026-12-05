@@ -27,6 +27,17 @@ use crate::mentions::{MAX_FILES, walk_files};
 use crate::options::{AgentOption, default_agents};
 use crate::tab::ChatTab;
 
+/// A draft moved from one composer into a new thread: the agent, model and project of the thread
+/// it came from, and the text and attachments not yet sent. Nothing is sent by it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftPrefill {
+    pub project: Option<PathBuf>,
+    pub agent: AgentKind,
+    pub model: Option<String>,
+    pub text: String,
+    pub attachments: Vec<PathBuf>,
+}
+
 /// What the chat UI asks the host to do. Subscribe once: `cx.subscribe(&hub, |_, ev: &ChatEvent, cx| ...)`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChatEvent {
@@ -34,6 +45,8 @@ pub enum ChatEvent {
     OpenThread(ThreadId),
     /// "Nuevo hilo": add `hub.new_thread_tab(project)` to the shell.
     NewThread { project: Option<PathBuf> },
+    /// "Nuevo hilo con este mensaje": a new thread tab whose composer gets the draft (not sent).
+    NewThreadFromDraft(DraftPrefill),
     /// The chat-terminal bridge: show this command, with its real output, in a terminal tab.
     OpenInTerminal {
         thread: ThreadId,
@@ -54,6 +67,12 @@ pub enum ChatEvent {
     OpenAgentMap(ThreadId),
     /// The user flipped "Ocultar secretos al copiar" in a chat menu: the host saves it to `[chat]`.
     CopySettingsChanged(CopySettings),
+    /// The picker's pins, default or recents of an agent changed (`key` = [`agent_key`]): the host
+    /// writes `[agents.models.<key>]` to the config.
+    ModelPrefsChanged {
+        key: String,
+        prefs: store::AgentModelPrefs,
+    },
     /// The "N programados" chip was clicked: the host opens the "Mensajes programados" list.
     OpenSchedules,
     /// The user scheduled a message in a chat thread; the host persists it and arms the timer.
@@ -94,8 +113,7 @@ pub fn pending_for_thread(schedules: &store::Schedules, thread: ThreadId) -> Vec
         .schedules()
         .iter()
         .filter(|s| {
-            s.destination.thread_id() == Some(thread.0)
-                && s.state == store::ScheduleState::Pending
+            s.destination.thread_id() == Some(thread.0) && s.state == store::ScheduleState::Pending
         })
         .cloned()
         .collect();
@@ -135,14 +153,27 @@ pub struct ChatHub {
     runs: HashMap<ThreadId, DelegationRun>,
     /// Agents a thread's session launched outside Selachi (fed by the host from the map's feed).
     externals: HashMap<ThreadId, crate::lineage::ExternalNote>,
-    /// Models each agent told us (`agents_driver::probe_models`), by [`agent_key`]. An entry
-    /// (even empty) means the agent was asked once: no retry this session.
+    /// Models each agent told us (`agents_driver::probe_models`), by [`agent_key`].
     models: HashMap<String, Vec<agents_driver::ModelInfo>>,
+    /// When the list of each agent was read, whether it is being read now, and why it failed.
+    model_status: HashMap<String, ModelsStatus>,
+    /// The model picker's pins, default and recents per agent ([`agent_key`]), from `[agents.models]`.
+    model_prefs: HashMap<String, store::AgentModelPrefs>,
     probe_models: bool,
     /// "Ocultar secretos al copiar" (`[chat]` in config.toml; the host loads it and hears changes).
     copy: CopySettings,
+    /// Automatic compaction per agent key ([`compact_key`]); missing = the defaults.
+    compact: HashMap<String, chat_core::compact::CompactSetting>,
     error: Option<String>,
     _pump: Task<()>,
+}
+
+/// Config key of an agent for `[agents.auto_compact.<key>]`.
+pub fn compact_key(kind: &AgentKind) -> String {
+    match kind {
+        AgentKind::Acp { .. } => "acp".to_string(),
+        other => crate::options::agent_name(other).to_string(),
+    }
 }
 
 impl EventEmitter<ChatEvent> for ChatHub {}
@@ -152,9 +183,26 @@ impl EventEmitter<OpenFile> for ChatHub {}
 impl EventEmitter<ModelsReady> for ChatHub {}
 impl EventEmitter<SchedulesChanged> for ChatHub {}
 
-/// Fired when [`ChatHub::ensure_models`] learned the models of an agent.
+/// Fired when [`ChatHub::ensure_models`] or [`ChatHub::refresh_models`] learned (or failed to learn)
+/// the models of an agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelsReady;
+
+/// How the list of one agent is doing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelsStatus {
+    /// Unix ms of the list the picker shows (0 = never read).
+    pub fetched_ms: i64,
+    /// The agent is being asked right now.
+    pub busy: bool,
+    /// Why the last attempt failed (the list shown is the previous one).
+    pub error: Option<String>,
+}
+
+/// How long the picker trusts the list it shows before asking again (in the background).
+const MODELS_SOFT_TTL: std::time::Duration = agents_driver::catalog::SOFT_TTL;
+/// Longest one ask of the agent may take.
+const MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// Cache key of an agent kind.
 fn agent_key(kind: &AgentKind) -> String {
@@ -208,8 +256,11 @@ impl ChatHub {
             runs: HashMap::new(),
             externals: HashMap::new(),
             models: HashMap::new(),
+            model_status: HashMap::new(),
+            model_prefs: HashMap::new(),
             probe_models: true,
             copy: CopySettings::default(),
+            compact: HashMap::new(),
             error: None,
             _pump: pump,
         };
@@ -434,52 +485,158 @@ impl ChatHub {
         self.probe_models = on;
     }
 
-    /// Asks the agent for its models once per session (started without a prompt, see
-    /// `agents_driver::probe_models`) and emits [`ModelsReady`]. Claude Code needs no probe.
+    /// Makes sure the picker's list of `kind` is no older than [`MODELS_SOFT_TTL`]: when it is, the
+    /// agent is asked in the background (the list shown meanwhile stays) and [`ModelsReady`] is
+    /// emitted. Nothing runs while the list is fresh or already being read. Claude Code needs no
+    /// probe (its models are fixed in `options`).
     pub fn ensure_models(
         &mut self,
         kind: &AgentKind,
         cwd: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.load_models(kind, cwd, false, cx);
+    }
+
+    /// The "Actualizar" button: asks the agent now (the agent rebuilds its own list first where it
+    /// can), in the background. The previous list stays if the ask fails.
+    pub fn refresh_models(
+        &mut self,
+        kind: &AgentKind,
+        cwd: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_models(kind, cwd, true, cx);
+    }
+
+    fn load_models(
+        &mut self,
+        kind: &AgentKind,
+        cwd: Option<PathBuf>,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.probe_models || *kind == AgentKind::ClaudeCode {
             return;
         }
         let key = agent_key(kind);
-        if self.models.contains_key(&key) {
+        let now = agents_driver::catalog::now_ms();
+        let status = self.model_status.entry(key.clone()).or_default();
+        if status.busy {
             return;
         }
-        self.models.insert(key.clone(), Vec::new());
+        let fresh = status.fetched_ms > 0
+            && now.saturating_sub(status.fetched_ms) < MODELS_SOFT_TTL.as_millis() as i64
+            && self.models.get(&key).is_some_and(|m| !m.is_empty());
+        if fresh && !force {
+            return;
+        }
+        status.busy = true;
         let (kind, cwd) = (
             kind.clone(),
             cwd.or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default(),
         );
-        // the shared catalog: cached on disk with a TTL, so a second launch (or the profile editor)
-        // does not start the agent again
+        // the shared catalog: cached on disk, so a second launch (or the profile editor) does not
+        // start the agent again while the cache is fresh
         let task = cx.background_spawn(async move {
             match store::paths::app_data_dir() {
-                Ok(dir) => agents_driver::catalog::models_for_kind(
-                    &dir,
-                    &kind,
-                    &cwd,
-                    std::time::Duration::from_secs(25),
-                ),
+                Ok(dir) => {
+                    agents_driver::catalog::picker_models(&dir, &kind, &cwd, MODELS_TIMEOUT, force)
+                        .map(|m| {
+                            let fetched = m.fetched_ms;
+                            (m.models.iter().map(|x| x.to_info()).collect(), fetched)
+                        })
+                        .map_err(|e| e.to_string())
+                }
                 Err(_) => {
                     agents_driver::probe_models(kind, cwd, std::time::Duration::from_secs(20))
+                        .map(|m| (m, now))
+                        .map_err(|e| e.to_string())
                 }
             }
         });
-        cx.spawn(async move |this, cx| match task.await {
-            Ok(models) => {
-                let _ = this.update(cx, |hub, cx| {
-                    hub.models.insert(key, models);
-                    cx.emit(ModelsReady);
-                });
-            }
-            Err(e) => log::debug!("chat: could not list the models of {key}: {e}"),
+        cx.spawn(async move |this, cx| {
+            let got: Result<(Vec<agents_driver::ModelInfo>, i64), String> = task.await;
+            let _ = this.update(cx, |hub, cx| {
+                let status = hub.model_status.entry(key.clone()).or_default();
+                status.busy = false;
+                match got {
+                    Ok((models, fetched)) => {
+                        status.fetched_ms = fetched;
+                        status.error = None;
+                        hub.models.insert(key, models);
+                    }
+                    Err(e) => {
+                        log::debug!("chat: could not list the models of {key}: {e}");
+                        status.error = Some(e);
+                    }
+                }
+                cx.emit(ModelsReady);
+                cx.notify();
+            });
         })
         .detach();
+    }
+
+    /// What the picker knows about the list of `kind` (busy, when read, why it failed).
+    pub fn models_status(&self, kind: &AgentKind) -> ModelsStatus {
+        self.model_status
+            .get(&agent_key(kind))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Hosts and demos: the list of `kind` as if the agent had just answered with it.
+    pub fn set_models(
+        &mut self,
+        kind: &AgentKind,
+        models: Vec<agents_driver::ModelInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = agent_key(kind);
+        self.model_status.insert(
+            key.clone(),
+            ModelsStatus {
+                fetched_ms: agents_driver::catalog::now_ms(),
+                busy: false,
+                error: None,
+            },
+        );
+        self.models.insert(key, models);
+        cx.emit(ModelsReady);
+        cx.notify();
+    }
+
+    /// `[agents.models]` as the config holds it (the host loads it and hears changes).
+    pub fn set_model_prefs(
+        &mut self,
+        config: &std::collections::BTreeMap<String, store::AgentModelPrefs>,
+    ) {
+        self.model_prefs = config.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    }
+
+    /// The picker's pins, default and recents of `kind`.
+    pub fn model_prefs(&self, kind: &AgentKind) -> store::AgentModelPrefs {
+        self.model_prefs
+            .get(&agent_key(kind))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Changes the picker's pins, default or recents of `kind` and tells the host, which saves them.
+    pub fn update_model_prefs(
+        &mut self,
+        kind: &AgentKind,
+        change: impl FnOnce(&mut store::AgentModelPrefs),
+        cx: &mut Context<Self>,
+    ) {
+        let key = agent_key(kind);
+        let prefs = self.model_prefs.entry(key.clone()).or_default();
+        change(prefs);
+        let prefs = prefs.clone();
+        self.emit_event(ChatEvent::ModelPrefsChanged { key, prefs }, cx);
+        cx.notify();
     }
 
     /// The open tab of `id`, if any (to focus it instead of opening a second one).
@@ -488,6 +645,31 @@ impl ChatHub {
             .get(&id)
             .and_then(WeakEntity::upgrade)
             .map(TabHandle::new)
+    }
+
+    /// The threads with a chat tab open (titles included), in the list's order: the targets of
+    /// "Enviar a otro chat…".
+    pub fn open_threads(&self, cx: &App) -> Vec<(ThreadId, String)> {
+        self.threads
+            .iter()
+            .filter(|t| {
+                self.tabs
+                    .get(&t.id)
+                    .and_then(WeakEntity::upgrade)
+                    .is_some_and(|tab| tab.read(cx).thread_id() == Some(t.id))
+            })
+            .map(|t| (t.id, t.display_title().to_owned()))
+            .collect()
+    }
+
+    /// The conversation view of an open chat tab (its composer receives quotes and mentions).
+    pub fn open_chat_view(
+        &self,
+        id: ThreadId,
+        cx: &App,
+    ) -> Option<Entity<crate::chat_view::ChatView>> {
+        let tab = self.tabs.get(&id).and_then(WeakEntity::upgrade)?;
+        Some(tab.read(cx).view().clone())
     }
 
     pub(crate) fn register_tab(&mut self, id: ThreadId, tab: WeakEntity<ChatTab>) {
@@ -540,10 +722,73 @@ impl ChatHub {
         .detach();
     }
 
+    /// Automatic compaction of `[agents.auto_compact]`, read from the config by the host.
+    pub fn set_auto_compact(
+        &mut self,
+        config: &std::collections::BTreeMap<String, store::config::AutoCompact>,
+    ) {
+        self.compact = config
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    chat_core::compact::CompactSetting {
+                        enabled: v.enabled,
+                        at_percent: v.at_percent,
+                    },
+                )
+            })
+            .collect();
+    }
+
+    /// The setting of `kind` (defaults when the config has none).
+    pub fn compact_setting(&self, kind: &AgentKind) -> chat_core::compact::CompactSetting {
+        self.compact
+            .get(&compact_key(kind))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// "Compactar ahora": asks the agent to compact the thread's context.
+    pub fn compact_thread(&self, id: ThreadId) -> chat_core::Result<()> {
+        self.store.open(id)?.compact()
+    }
+
+    /// Turns automatic compaction on or off for one thread (kept in the database).
+    pub fn set_thread_auto_compact(&self, id: ThreadId, on: bool) -> chat_core::Result<()> {
+        self.store.open(id)?.set_auto_compact_off(!on)
+    }
+
+    /// Runs the end-of-turn decision for one thread (see `chat_core::compact::decide`).
+    fn maybe_auto_compact(&self, id: ThreadId) {
+        let Ok(rt) = self.store.open(id) else {
+            return;
+        };
+        let agent = rt.record().agent;
+        let facts = rt.with_state(|st| {
+            st.compact_facts(
+                self.compact_setting(&agent),
+                chat_core::compact::native_compact(&agent),
+            )
+        });
+        let auto = chat_core::compact::decide(&facts) == chat_core::compact::CompactDecision::Auto;
+        if auto && rt.compact().is_err() {
+            log::warn!("chat_ui: auto-compact of {id:?} could not be sent");
+        }
+    }
+
     fn apply(&mut self, batch: Vec<ThreadUpdate>, cx: &mut Context<Self>) {
         let mut refresh = false;
         let mut notify = false;
+        // Threads whose turn just ended: the auto-compaction decision waits for the end (never
+        // in the middle of a turn).
+        let mut ended = Vec::new();
         for u in batch {
+            // A turn that ended well (not an error, not running): the compaction may run.
+            if u.changed.status && !u.status.is_busy() && u.status != chat_core::ThreadStatus::Error
+            {
+                ended.push(u.thread_id);
+            }
             if u.changed.list {
                 refresh = true;
             } else if let Some(t) = self.threads.iter_mut().find(|t| t.id == u.thread_id) {
@@ -559,6 +804,9 @@ impl ChatHub {
                 refresh = true;
             }
             cx.emit(u);
+        }
+        for id in ended {
+            self.maybe_auto_compact(id);
         }
         if refresh {
             self.refresh(cx);

@@ -266,6 +266,8 @@ pub enum FileKind {
     },
     Markdown,
     Json,
+    /// `.jsonl` / `.ndjson`: one JSON value per line.
+    Ndjson,
     Toml,
     Yaml,
     Image {
@@ -283,7 +285,7 @@ impl FileKind {
         match self {
             FileKind::Text { lang, .. } => *lang,
             FileKind::Markdown => Some(Lang::Markdown),
-            FileKind::Json => Some(Lang::Json),
+            FileKind::Json | FileKind::Ndjson => Some(Lang::Json),
             FileKind::Toml => Some(Lang::Toml),
             FileKind::Yaml => Some(Lang::Yaml),
             _ => None,
@@ -297,6 +299,7 @@ impl FileKind {
             FileKind::Text { .. }
                 | FileKind::Markdown
                 | FileKind::Json
+                | FileKind::Ndjson
                 | FileKind::Toml
                 | FileKind::Yaml
                 | FileKind::Svg
@@ -374,6 +377,9 @@ pub(crate) fn classify_with_encoding(
 
     if ext.as_deref() == Some("svg") {
         return (FileKind::Svg, Some(encoding));
+    }
+    if matches!(ext.as_deref(), Some("jsonl" | "ndjson")) {
+        return (FileKind::Ndjson, Some(encoding));
     }
     let lang = ext
         .as_deref()

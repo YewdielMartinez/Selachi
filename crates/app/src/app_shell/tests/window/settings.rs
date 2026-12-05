@@ -121,6 +121,25 @@ fn the_terminal_font_size_and_leading_of_a_reload_reach_the_tabs(cx: &mut TestAp
     assert_eq!(last.colors, Theme::for_mode(Mode::Dark).colors);
 }
 
+#[gpui::test]
+fn the_icon_style_of_a_reload_switches_the_icon_set_of_the_windows(cx: &mut TestAppContext) {
+    let (rig, vcx) = rig(cx, false);
+    assert_eq!(
+        ui_kit::icon_set(),
+        ui_kit::IconSet::Pixel,
+        "the default is the pixel set"
+    );
+    reload(&rig, vcx, |c| {
+        c.appearance.icon_style = store::IconStyle::Stroke
+    });
+    assert_eq!(ui_kit::icon_set(), ui_kit::IconSet::Stroke);
+    // back to the default (the set is process-wide: leave it as the other tests expect it)
+    reload(&rig, vcx, |c| {
+        c.appearance.icon_style = store::IconStyle::Pixel
+    });
+    assert_eq!(ui_kit::icon_set(), ui_kit::IconSet::Pixel);
+}
+
 #[test]
 fn appearance_fonts_size_and_leading_build_the_theme_typography() {
     let mut config = Config::default();

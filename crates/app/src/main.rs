@@ -18,6 +18,7 @@ mod chat_host;
 mod cli;
 mod draft_agent;
 mod drop;
+mod env_host;
 mod git_monitor;
 mod git_panel;
 mod grouping;
@@ -130,10 +131,14 @@ fn register_panels(cx: &mut App) {
     registry.register(ui_git::GitPanelProvider::new(services.git.clone()));
     registry.register(ContextPanelProvider);
     registry.register(ui_usage::UsagePanelProvider::new(services.usage.clone()));
+    registry.register(ui_notes::NotesPanelProvider::new(services.notes.clone()));
     registry.register(ui_review::AttentionPanelProvider::new(
         services.attention.clone(),
     ));
     registry.register(ui_procs::ProcsPanelProvider::new(services.procs.clone()));
+    registry.register(ui_env::EnvPanelProvider::new(std::rc::Rc::new(
+        env_host::open_env_terminal,
+    )));
     registry.register(chat_host::ThreadsProvider);
     registry.register(ui_agentmap::AgentMapPanelProvider::new(
         services.agentmap.clone(),
@@ -217,6 +222,8 @@ fn main() {
             .detach();
 
             let boot = boot_config(start_dir);
+            // The icon set (`[appearance] icon_style`) before the first window paints.
+            ui_settings::apply_icon_style(boot.config.appearance.icon_style, cx);
             // Ctrl+K included: the palette's key goes through the same keymap as the rest.
             keybindings::install(cx, &boot.config.keybindings);
             let theme = crate::app_shell::theme_for(&boot.config, cx.window_appearance());

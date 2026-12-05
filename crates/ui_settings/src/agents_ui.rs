@@ -237,6 +237,45 @@ impl SettingsView {
             },
         );
 
+        // Compactación automática (Claude Code: `/compact` al terminar un turno por encima del umbral).
+        let ac = self
+            .cfg
+            .agents
+            .auto_compact
+            .get("claude")
+            .copied()
+            .unwrap_or_default();
+        let ac_on = self.toggle(cx, "auto-compact", ac.enabled, |s, on, cx| {
+            s.edit_cfg(cx, |c| {
+                c.agents
+                    .auto_compact
+                    .entry("claude".into())
+                    .or_default()
+                    .enabled = on;
+            });
+        });
+        let ac_value = ac.at_percent.to_string();
+        let ac_threshold = self.select(
+            cx,
+            "auto-compact-at",
+            [50u8, 60, 70, 75, 80, 85, 90, 95]
+                .iter()
+                .map(|p| (p.to_string(), format!("{p} %")))
+                .collect(),
+            ac_value.as_str(),
+            |s, v, cx| {
+                if let Ok(p) = v.parse::<u8>() {
+                    s.edit_cfg(cx, |c| {
+                        c.agents
+                            .auto_compact
+                            .entry("claude".into())
+                            .or_default()
+                            .at_percent = p;
+                    });
+                }
+            },
+        );
+
         let delegation = self.delegation_groups(narrow, cx);
         let mut out = vec![
             tabs,
@@ -276,6 +315,19 @@ impl SettingsView {
             )
             .into_any_element(),
         ];
+        out.push(
+            ui::group(
+                &t,
+                Some("Compactación"),
+                vec![
+                    row(&t, narrow, "Compactar al terminar un turno", Some("Cuando el contexto de un hilo de Claude Code supera el umbral, al acabar el turno Selachi envía /compact. Nunca a mitad de un turno ni dos veces seguidas sin mensajes nuevos. Cada hilo puede desactivarlo en su panel de tokens.".into()), ac_on, None)
+                        .into_any_element(),
+                    row(&t, narrow, "Umbral de contexto", Some("Porcentaje de la ventana de contexto a partir del cual se compacta. Solo Claude Code compacta desde Selachi; en otros agentes aparece el aviso.".into()), ac_threshold, None)
+                        .into_any_element(),
+                ],
+            )
+            .into_any_element(),
+        );
         out.extend(delegation);
         out
     }

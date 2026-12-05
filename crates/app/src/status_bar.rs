@@ -18,11 +18,13 @@ use ui_kit::{AgentMark, DitherMeter, Icon, Pill, agent_icon};
 use crate::git_monitor::{GitInfo, GitMonitor};
 use crate::mem;
 use crate::usage_monitor::{
-    Official, UsageInfo, UsageMonitor, compact_tokens, now_ms, usage_tooltip,
+    Official, UsageInfo, UsageMonitor, compact_tokens, now_ms, usage_label, usage_tooltip,
 };
 
 /// Height of the compact bar in logical pixels.
 pub const STATUS_H: f32 = 28.0;
+/// Widest the usage pill may grow before its label is cut with an ellipsis.
+pub const USAGE_PILL_MAX_W: f32 = 320.0;
 /// Height of the full bar (per-agent meters).
 pub const STATUS_FULL_H: f32 = 52.0;
 /// Window widths (logical px) from which each piece of the bar is shown. When the bar does not
@@ -334,15 +336,13 @@ impl StatusBar {
         pill
     }
 
-    fn usage_pill(&self, info: &UsageInfo) -> Pill {
+    fn usage_pill(&self, info: &UsageInfo, label: String, show_estimates: bool) -> Pill {
         let official = info.fresh_official().cloned();
+        // Full width of its box: the label is cut with an ellipsis when the box is narrower.
         let pill = Pill::compact("usage-pill", &self.theme)
-            // The headline is what is billed: input + output + cache creation (not cache reads).
-            .label(format!(
-                "Claude {} · sem",
-                compact_tokens(info.week.billable())
-            ))
-            .tooltip(usage_tooltip(info, now_ms()));
+            .full_width(true)
+            .label(label)
+            .tooltip(usage_tooltip(info, now_ms(), show_estimates));
         let pill = match self.on_usage.clone() {
             Some(f) => pill.on_click(move |_, window, cx| f(window, cx)),
             None => pill,
@@ -526,10 +526,15 @@ impl Render for StatusBar {
             .children(attention_compact)
             .children(
                 usage
-                    .filter(|u| {
-                        usage_fits && !self.dedupe_usage && u.week_total_visible(show_estimates)
-                    })
-                    .map(|u| self.usage_pill(&u)),
+                    .filter(|_| usage_fits && !self.dedupe_usage)
+                    .and_then(|u| usage_label(&u, show_estimates).map(|label| (u, label)))
+                    .map(|(u, label)| {
+                        // Capped width: a long label (many agents) is cut, never pushes the bar.
+                        div()
+                            .min_w_0()
+                            .max_w(px(USAGE_PILL_MAX_W))
+                            .child(self.usage_pill(&u, label, show_estimates))
+                    }),
             )
             .child(div().flex_1())
             .children(self.tabs_pill())

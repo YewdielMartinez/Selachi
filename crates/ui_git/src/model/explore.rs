@@ -24,7 +24,7 @@ use crate::data::{self, DiffTarget};
 use crate::graph::{self, GraphRow};
 
 /// Commits fetched per page.
-pub const PAGE: usize = 100;
+pub const PAGE: usize = 50;
 /// The list stops growing here (a graph and a list of this size are plenty to browse).
 pub const MAX_LOADED: usize = 20_000;
 
@@ -175,6 +175,9 @@ pub(super) struct Explore {
     file_task: Option<Task<()>>,
     /// `git log` pages read (tests: proves there is no polling).
     pub log_reads: u32,
+    /// The host asked for the history browser (palette "Git: ver historial"); the panel that
+    /// paints it takes the request once.
+    pub view_request: bool,
 }
 
 impl Explore {
@@ -228,6 +231,18 @@ impl GitModel {
     }
 
     // ----- history -------------------------------------------------------------------------
+
+    /// The host asks the git panel to show its history browser. The panel takes the request with
+    /// [`Self::take_history_request`] when it is built or when this notifies it.
+    pub fn request_history_view(&mut self, cx: &mut Context<Self>) {
+        self.explore.view_request = true;
+        cx.notify();
+    }
+
+    /// Consumes a pending [`Self::request_history_view`]: `true` once per request.
+    pub fn take_history_request(&mut self) -> bool {
+        std::mem::take(&mut self.explore.view_request)
+    }
 
     /// A view of the history is on screen: reads the first page the first time.
     pub fn ensure_history(&mut self, cx: &mut Context<Self>) {

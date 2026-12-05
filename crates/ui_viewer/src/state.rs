@@ -35,6 +35,7 @@ pub fn default_body(kind: FileKind) -> Body {
         FileKind::Text { .. } => Body::Code,
         FileKind::Markdown => Body::Markdown,
         FileKind::Json => Body::Tree(Format::Json),
+        FileKind::Ndjson => Body::Tree(Format::Ndjson),
         FileKind::Toml => Body::Tree(Format::Toml),
         FileKind::Yaml => Body::Tree(Format::Yaml),
         FileKind::Image { .. } | FileKind::Svg => Body::Image,
@@ -45,10 +46,38 @@ pub fn default_body(kind: FileKind) -> Body {
 /// The "source" counterpart of a rendered body (markdown <-> text, tree <-> text, svg <-> text).
 pub fn source_body(kind: FileKind) -> Option<Body> {
     match kind {
-        FileKind::Markdown | FileKind::Json | FileKind::Toml | FileKind::Yaml | FileKind::Svg => {
-            Some(Body::Code)
-        }
+        FileKind::Markdown
+        | FileKind::Json
+        | FileKind::Ndjson
+        | FileKind::Toml
+        | FileKind::Yaml
+        | FileKind::Svg => Some(Body::Code),
         _ => None,
+    }
+}
+
+/// Largest file that gets a tree (and its filter). Bigger JSON / NDJSON files open as text only:
+/// a tree of that size costs more memory than the file itself.
+pub const TREE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Whether a document of `len` bytes may be shown as a tree.
+pub fn tree_allowed(len: u64) -> bool {
+    len <= TREE_MAX_BYTES
+}
+
+/// The body a file really gets: a tree body falls back to text for files over the tree limit.
+pub fn body_for_size(body: Body, len: u64) -> Body {
+    match body {
+        Body::Tree(_) if !tree_allowed(len) => Body::Code,
+        other => other,
+    }
+}
+
+/// Label of the source side of the toggle: JSON files say "Texto", the rest "Fuente".
+pub fn source_label(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Json | FileKind::Ndjson => "Texto",
+        _ => "Fuente",
     }
 }
 
@@ -523,5 +552,35 @@ mod tests {
         assert_eq!(h.id, "zig");
         assert!(h.failed);
         assert_eq!(plugin_hint(kind, None, None, None, false), None);
+    }
+}
+
+#[cfg(test)]
+mod tree_route_tests {
+    use super::*;
+
+    #[test]
+    fn ndjson_opens_as_a_tree_and_toggles_with_text() {
+        assert_eq!(default_body(FileKind::Ndjson), Body::Tree(Format::Ndjson));
+        assert_eq!(source_body(FileKind::Ndjson), Some(Body::Code));
+        assert_eq!(source_label(FileKind::Ndjson), "Texto");
+        assert_eq!(source_label(FileKind::Json), "Texto");
+        assert_eq!(source_label(FileKind::Toml), "Fuente");
+    }
+
+    #[test]
+    fn files_over_20_mb_are_text_only() {
+        let mb = 1024 * 1024;
+        assert!(tree_allowed(20 * mb));
+        assert!(!tree_allowed(20 * mb + 1));
+        assert_eq!(
+            body_for_size(Body::Tree(Format::Json), 3 * mb),
+            Body::Tree(Format::Json)
+        );
+        assert_eq!(
+            body_for_size(Body::Tree(Format::Ndjson), 21 * mb),
+            Body::Code
+        );
+        assert_eq!(body_for_size(Body::Code, 21 * mb), Body::Code);
     }
 }

@@ -651,15 +651,19 @@ impl AgentMapView {
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_row()
                     .justify_between()
                     .child(div().whitespace_nowrap().child("0 s"))
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .child(SharedString::from(fmt::duration_ms(span / 2))),
-                    )
+                    // the midpoint gives way when the dock is narrow: three times do not fit
+                    .when(width >= 460.0, |d| {
+                        d.child(
+                            div()
+                                .whitespace_nowrap()
+                                .child(SharedString::from(fmt::duration_ms(span / 2))),
+                        )
+                    })
                     .child(
                         div()
                             .whitespace_nowrap()

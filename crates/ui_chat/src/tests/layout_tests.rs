@@ -4,10 +4,7 @@
 use super::*;
 use crate::row_view::row_id;
 use crate::rows::RowKind;
-use gpui::{
-    AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, Window, div,
-    px, size,
-};
+use gpui::{Context, IntoElement, ParentElement as _, Render, Styled as _, Window, div, px, size};
 
 const LONG_USER_MSG: &str = "Esta es una frase bastante larga que debería envolverse dentro de la burbuja del usuario sin salirse del borde derecho";
 const LONG_TOKEN_MSG: &str = "Reinicia C:\\Users\\venta\\Desktop\\Terminal\\crates\\ui_chat\\src\\very_long_unbroken_token_path_name.rs ahora";

@@ -44,7 +44,17 @@ pub mod id {
     pub const SCHEDULE_TERMINAL: &str = "schedule.terminal";
     /// «Mensajes programados».
     pub const SCHEDULE_LIST: &str = "schedule.list";
+    /// «Git: ver historial»: the git panel opens its history browser.
+    pub const GIT_HISTORY: &str = "git.history";
+    /// «Git: repositorios»: the git panel opens its list of repositories.
+    pub const GIT_REPOS: &str = "git.repos";
+    /// «Liberar puerto…»: the procs panel opens on its Puertos list (free one from there).
+    pub const PORT_FREE: &str = "port.free";
+    /// «Entorno: revisar .env»: opens the environment panel (envkit).
+    pub const ENV_REVIEW: &str = "env.review";
     pub const PANEL_PREFIX: &str = "panel.";
+    /// «Archivo activo: …»: the file of the active viewer tab, opened through the shell.
+    pub const FILE_PREFIX: &str = "file.";
 }
 
 /// The actions of the palette's `>` scope. Panels are added by the shell from the registry.
@@ -109,6 +119,23 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(id::REVIEW_OPEN, "Revisar cambios")
             .icon(Icon::Review)
             .keywords("diff notas agente review"),
+        ActionEntry::new(ui_notes::ACTION_QUICK, "Nota rápida…")
+            .icon(Icon::Note)
+            .keywords("nota notas apuntar capturar"),
+        ActionEntry::new(id::GIT_HISTORY, "Git: ver historial")
+            .icon(Icon::History)
+            .keywords("git historial commits log archivos diff cambios autor fecha"),
+        ActionEntry::new(id::GIT_REPOS, "Git: repositorios")
+            .icon(Icon::Folder)
+            .keywords(
+                "git repositorios repos proyectos carpetas ramas cambios fetch adelantado atrasado",
+            ),
+        ActionEntry::new(id::PORT_FREE, "Liberar puerto…")
+            .icon(Icon::Stop)
+            .keywords("puerto puertos liberar matar proceso port kill cerrar escucha dev servidor"),
+        ActionEntry::new(id::ENV_REVIEW, "Entorno: revisar .env")
+            .icon(Icon::Lock)
+            .keywords("env dotenv variables secretos gitignore claves terminal"),
         ActionEntry::new(id::ATTENTION_NEXT, "Siguiente en atención")
             .icon(Icon::Attention)
             .keywords("cola espera aprobación"),
@@ -118,9 +145,12 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(id::AGENTMAP_OPEN, "Mapa de subagentes")
             .icon(ui_agentmap::MAP_ICON)
             .keywords("delegaciones árbol grafo agentes harness orquestador"),
-        ActionEntry::new(id::AGENTMAP_CLEANUP, "Limpiar terminados del mapa de subagentes")
-            .icon(Icon::Trash)
-            .keywords("quitar esconder terminados subagentes limpiar"),
+        ActionEntry::new(
+            id::AGENTMAP_CLEANUP,
+            "Limpiar terminados del mapa de subagentes",
+        )
+        .icon(Icon::Trash)
+        .keywords("quitar esconder terminados subagentes limpiar"),
         ActionEntry::new(id::TEAM_SEND, "Enviar al equipo…")
             .icon(Icon::Delegate)
             .keywords(
@@ -161,6 +191,16 @@ pub fn palette_actions(
             )
             .icon(Icon::Delegate)
             .keywords("equipo roles tarea"),
+        );
+    }
+    for action in ui_viewer::OpenAction::ALL {
+        actions.push(
+            ActionEntry::new(
+                format!("{}{}", id::FILE_PREFIX, action.id()),
+                format!("Archivo activo: {}", action.label()),
+            )
+            .icon(action.icon())
+            .keywords("archivo abrir navegador vista previa programa"),
         );
     }
     if let Some(reg) = cx.try_global::<panel_api::PanelRegistry>() {

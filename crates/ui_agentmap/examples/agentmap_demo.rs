@@ -5,8 +5,9 @@
 //! ```text
 //! cargo run -p ui_agentmap --example agentmap_demo -- [dark|light] [--mode tree|graph|timeline]
 //!     [--select <thread id>] [--zone main|right] [--size WxH] [--external] [--select-external <pid>]
-//!     [--activity] [--tab summary|activity|prompt] [--live]
+//!     [--empty] [--activity] [--tab summary|activity|prompt] [--live]
 //!     [--many] [--group parent|agent|status|project] [--sort start|recent|duration]
+//!     [--empty]
 //!     [--filter running|failed|done|external] [--query text] [--hide-older MIN] [--options]
 //!
 //! `--external` adds three FAKE `agy` processes launched outside the harness under the orchestrator
@@ -374,6 +375,9 @@ fn build_fake_data(root: &Path, many: bool) -> (ChatStore, std::path::PathBuf) {
     let min = |m: f64| (m * 60_000.0) as i64;
 
     let mut ids = Vec::new();
+    if std::env::args().any(|a| a == "--empty") {
+        return (store, runs);
+    }
     for s in specs() {
         let mut spec = ThreadSpec::new(&project, s.agent.clone());
         spec.title = Some(s.title.to_string());

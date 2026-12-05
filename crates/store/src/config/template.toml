@@ -20,6 +20,8 @@ mono_font = "Geist Mono"
 # Terminal font size in points, and line height as a multiplier.
 mono_size = 13.0
 line_height = 1.3
+# UI icons: "pixel" (16 px pixel-art, default) | "stroke" (24 px line icons).
+icon_style = "pixel"
 
 [appearance.translucency]
 # 0.0 (transparent) .. 1.0 (opaque)
@@ -71,6 +73,12 @@ claude_statusline_hook = false
 # Experimental: consultar el endpoint OAuth de uso de Anthropic para ver los límites exactos
 # (5 h y semanal). Apagado por defecto: Selachi no hace llamadas de red a tu cuenta si no lo activas.
 oauth_usage_endpoint = false
+# Compactación automática: al terminar un turno, si el contexto del hilo supera `at_percent` % de
+# la ventana, Selachi pide al agente que compacte (Claude Code: /compact). Por defecto: activada, 75 %.
+# Solo Claude Code tiene compactación nativa en este modo; en los demás aparece solo el aviso.
+# [agents.auto_compact.claude]
+# enabled = true
+# at_percent = 75
 
 [git]
 # Pedir confirmación antes de commit, push, pull, publicar y cambiar de rama. En false esas se
@@ -87,6 +95,12 @@ worktrees = "beside"
 # Estado del PR y de CI de la rama actual (necesita `gh` instalado y con sesión; si no, se oculta).
 # Se consulta al cambiar de rama, tras un push, bajo demanda y al enfocar la ventana (máx. cada 5 min).
 pr_status = true
+# Carpetas donde buscar repositorios para la vista «Repositorios» del panel Git (además de los
+# proyectos abiertos). Se escanean hasta 2 niveles; se saltan node_modules, target y carpetas ocultas.
+# Ejemplo (comillas simples, sin escapes): repo_roots = ['C:\Users\tu\Desktop']
+repo_roots = []
+# Días sin commits a partir de los cuales un repositorio cuenta como inactivo en esa vista.
+repo_stale_days = 30
 
 [plugins]
 # URL (https://) del índice grammars.toml de los plugins de lenguaje. Vacío = el índice oficial
@@ -176,7 +190,8 @@ install = "now"
 #                  arriba; los botones de paneles van a la derecha de la barra de título.
 #                  Es el preset de las instalaciones nuevas (las existentes conservan el suyo).
 #   "terminal"     rail + pestañas arriba + terminal; sin sidebar (por defecto si falta la clave)
-#   "espacios"     sidebar con espacios, proyectos y agentes; pestañas arriba; 2 splits
+#   "espacios"     sidebar con espacios (uno por proyecto) y sus pestañas; pestañas solo en la
+#                  sidebar (salvo tabs_also_top); 2 splits
 #   "orquestador"  proyecto > worktree > agentes con pestañas verticales; 3 paneles; barra completa
 #   "chat"         hilos agrupados por estado a la izquierda y panel de contexto a la derecha
 #   "zen"          solo la terminal; el resto aparece al pasar el ratón por el borde
@@ -189,6 +204,8 @@ preset = "espacios_unificados"
 [layout.overrides]
 # Dónde van las pestañas: "top" (arriba) | "sidebar" (verticales, exige sidebar) | "hidden"
 # tabs_position = "top"
+# Con tabs_position = "sidebar": dibujar también la franja de pestañas arriba (false por defecto)
+# tabs_also_top = false
 # Rail de iconos: "visible" | "hidden" (ocultarlo exige una sidebar visible)
 # rail = "visible"
 # Panel derecho: "git" | "context" | "procs" | "viewer" | "none" (u otro id registrado)

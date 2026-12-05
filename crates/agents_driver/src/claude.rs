@@ -402,11 +402,19 @@ impl ClaudeParser {
             } else {
                 CommandOrigin::Custom
             };
+            let source = match name.split_once(':') {
+                Some((plugin, _)) if origin == CommandOrigin::Plugin => {
+                    CommandSource::Plugin(plugin.to_string())
+                }
+                _ => CommandSource::Agent,
+            };
             commands.push(SlashCommand {
                 name,
                 description: desc,
                 hint,
                 origin,
+                source,
+                model_invocable: true,
             });
         }
         AgentEvent::Commands {

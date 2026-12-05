@@ -84,6 +84,8 @@ pub struct ReviewView {
     measured: ui_kit::MeasuredWidth,
     shown_rows: usize,
     task: Option<Task<()>>,
+    /// A file to select once the first load arrives (a history link asks for one file).
+    pending_path: Option<String>,
 }
 
 impl EventEmitter<ReviewEvent> for ReviewView {}
@@ -155,6 +157,7 @@ impl ReviewView {
             measured: ui_kit::MeasuredWidth::new(COMPACT_BELOW_PX),
             shown_rows: ROW_PAGE,
             task: None,
+            pending_path: None,
         };
         this.refresh(cx);
         this
@@ -244,6 +247,13 @@ impl ReviewView {
                 self.selected = keep
                     .and_then(|p| self.files.iter().position(|f| f.path == p))
                     .unwrap_or(0);
+                if let Some(i) = self
+                    .pending_path
+                    .take()
+                    .and_then(|p| self.files.iter().position(|f| f.path == p))
+                {
+                    self.selected = i;
+                }
                 self.shown_rows = ROW_PAGE;
                 self.load = Load::Ready;
                 self.persist(cx);
@@ -263,6 +273,15 @@ impl ReviewView {
     pub fn select_path(&mut self, path: &str, cx: &mut Context<Self>) {
         if let Some(i) = self.files.iter().position(|f| f.path == path) {
             self.select(i, cx);
+        }
+    }
+
+    /// Selects `path` now if it is loaded, else as soon as the first load arrives.
+    pub fn reveal_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.files.iter().any(|f| f.path == path) {
+            self.select_path(path, cx);
+        } else {
+            self.pending_path = Some(path.to_string());
         }
     }
 

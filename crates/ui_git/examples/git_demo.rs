@@ -6,6 +6,7 @@
 //!     [--tab changes|history|branches|checkpoints] [--explore history|branches] [--commit N]
 //!     [--commit-file K] [--search TEXT] [--branch NAME] [--compare OTHER|--compare-wt]
 //!     [--diff N] [--review commit|push|pull|restore|remove] [--worktrees] [--terminal-mode]
+//!     [--panel-width PX] [--repos] [--repos-root PATH]
 //! ```
 //!
 //! * No flags: opens THIS repository (or `--repo`) **read-only**: every mutation is refused.
@@ -20,6 +21,8 @@
 //!   with failing, running and green checks). The real `gh` is never run.
 //! * `--pr-form`: opens the "Crear PR" form (the branch has no PR: use with `--fake-gh --no-pr`).
 //! * `--no-pr`: the fake `gh` finds no PR for the branch.
+//! * `--repos`: opens the "Repositorios" view on the repository (and on `--repos-root PATH`, two
+//!   levels deep, when given).
 //! * `--fake-agent`: plays the host for "Redactar con agente": answers a draft with canned text
 //!   after a moment. No model is ever called.
 //!
@@ -493,11 +496,14 @@ fn main() {
         Some("main") => PanelZone::Main,
         _ => PanelZone::Right,
     };
-    let panel_width = match zone {
-        PanelZone::Sidebar => 264.0,
-        PanelZone::Main => 900.0,
-        _ => 420.0,
-    };
+    // `--panel-width N`: the panel's width in px (the real app's right panel is 240..520).
+    let panel_width = arg_value(&args, "--panel-width")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(match zone {
+            PanelZone::Sidebar => 264.0,
+            PanelZone::Main => 900.0,
+            _ => 420.0,
+        });
     let (w, h) = arg_value(&args, "--size")
         .and_then(|s| s.split_once('x'))
         .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))
@@ -520,6 +526,7 @@ fn main() {
         Some("branches") => Some(Tab::Branches),
         Some("checkpoints") => Some(Tab::Checkpoints),
         Some("changes") => Some(Tab::Changes),
+        Some("repos") => Some(Tab::Repos),
         _ => None,
     };
     let diff_ix: Option<usize> = arg_value(&args, "--diff").and_then(|s| s.parse().ok());
@@ -545,6 +552,10 @@ fn main() {
     let no_pr = args.iter().any(|a| a == "--no-pr");
     let pr_form = args.iter().any(|a| a == "--pr-form");
     let fake_agent = args.iter().any(|a| a == "--fake-agent");
+    let repos_view = args.iter().any(|a| a == "--repos");
+    let repos_roots: Vec<PathBuf> = arg_value(&args, "--repos-root")
+        .map(|p| vec![PathBuf::from(p)])
+        .unwrap_or_default();
     eprintln!(
         "git_demo: {} (writes {})",
         repo_dir.display(),
@@ -649,11 +660,16 @@ Muestra el PR de la rama y sus checks.
                     // Scripted state for screenshots.
                     let panel = panel.downcast::<GitPanel>().ok();
                     let m = model.clone();
+                    let repos_projects = vec![repo_dir.clone()];
                     cx.spawn(async move |cx| {
                         cx.background_executor()
                             .timer(Duration::from_millis(3500))
                             .await;
                         let _ = cx.update(|cx| {
+                            if repos_view {
+                                let sources = ui_git::RepoSources::new(repos_projects, repos_roots);
+                                m.update(cx, |m, cx| m.request_repos_view(sources, 30, cx));
+                            }
                             if let Some(p) = &panel {
                                 p.update(cx, |p, cx| {
                                     if let Some(t) = tab {
@@ -661,6 +677,9 @@ Muestra el PR de la rama y sus checks.
                                     }
                                     if let Some(t) = explore {
                                         p.open_explorer(t, cx);
+                                    }
+                                    if repos_view {
+                                        p.open_explorer(Tab::Repos, cx);
                                     }
                                     if worktrees {
                                         p.set_worktree_menu(true, cx);

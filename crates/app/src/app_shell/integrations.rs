@@ -8,7 +8,7 @@ use crate::hint::HintAction;
 use crate::settings_tab::SettingsTab;
 use crate::terminal_tab::TermRequest;
 use crate::viewer_host;
-use ui_git::{GitPanelEvent, OpFinished};
+use ui_git::{GitPanelEvent, HistoryEvent, OpFinished, RepoEvent, RepoSources};
 use ui_review::{AttentionItem, ReviewEvent, ReviewSource};
 use ui_viewer::{GitMark, ViewerConfig};
 
@@ -41,6 +41,7 @@ impl AppShell {
     /// Wires the git panel, the file tree and the grammar plugins to the shell. Nothing here reads
     /// a repository or a folder: the panels do that when they are first shown.
     pub(super) fn mount_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mount_notes(window, cx);
         let Some(services) = cx.try_global::<Services>().cloned() else {
             return;
         };
@@ -61,6 +62,22 @@ impl AppShell {
             window,
             |this, _, _: &OpFinished, _, cx| {
                 this.after_git_operation(cx);
+            },
+        ));
+        // History: a commit or comparison diff opens in a review tab.
+        self._subs.push(cx.subscribe_in(
+            &services.git,
+            window,
+            |this, _, ev: &HistoryEvent, window, cx| {
+                this.on_history_event(ev.clone(), window, cx);
+            },
+        ));
+        // "Repositorios": the row actions of the list are host work (projects, terminals, explorer).
+        self._subs.push(cx.subscribe_in(
+            &services.git,
+            window,
+            |this, _, ev: &RepoEvent, window, cx| {
+                this.on_repo_event(ev.clone(), window, cx);
             },
         ));
         // Attention queue: a click on an item brings its tab forward.
@@ -282,6 +299,102 @@ impl AppShell {
         }
     }
 
+    /// "Ampliar" / "Diff completo" of a commit or comparison: a review tab, with the file selected.
+    fn on_history_event(
+        &mut self,
+        event: HistoryEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (source, path) = match event {
+            HistoryEvent::OpenCommitDiff { root, hash, path } => {
+                (ReviewSource::Commit { root, hash }, path)
+            }
+            HistoryEvent::OpenCompareDiff {
+                root,
+                base,
+                target,
+                mode,
+                path,
+            } => (
+                ReviewSource::Compare {
+                    root,
+                    base,
+                    target,
+                    mode,
+                },
+                path,
+            ),
+        };
+        self.open_review_source(source.clone(), window, cx);
+        if let Some(path) = path {
+            let tab = self.tabs.iter().find_map(|t| {
+                let tab = t.handle.downcast::<ReviewTab>()?;
+                (*tab.read(cx).source() == source).then_some(tab)
+            });
+            if let Some(tab) = tab {
+                let path = path.to_string_lossy().replace('\\', "/");
+                tab.update(cx, |t, cx| t.reveal_path(&path, cx));
+            }
+        }
+    }
+
+    /// "Git: ver historial": the git panel opens (if it is not already) on its history browser.
+    /// «Liberar puerto…»: opens the procs panel on its Puertos list; nothing is terminated until a
+    /// row's "Liberar" is confirmed in the panel.
+    pub(super) fn open_ports_from_palette(&mut self, cx: &mut Context<Self>) {
+        let Some(services) = cx.try_global::<Services>().cloned() else {
+            return;
+        };
+        services.procs.update(cx, |m, cx| m.request_ports(cx));
+        let procs = PanelId::new(ui_procs::PANEL_ID);
+        if !self.right_panel_active(&procs) {
+            self.toggle_right_panel(procs, cx);
+        }
+    }
+
+    pub(super) fn open_git_history(&mut self, cx: &mut Context<Self>) {
+        let Some(services) = cx.try_global::<Services>().cloned() else {
+            return;
+        };
+        services.git.update(cx, |m, cx| m.request_history_view(cx));
+        let git = PanelId::new(ui_git::PANEL_ID);
+        if !self.right_panel_active(&git) {
+            self.toggle_right_panel(git, cx);
+        }
+    }
+
+    /// "Git: repositorios": the panel opens on its list. The sources are the open projects plus the
+    /// folders of `[git] repo_roots`; the list itself is read by the panel, only when it is shown.
+    pub(super) fn open_git_repos(&mut self, cx: &mut Context<Self>) {
+        let Some(services) = cx.try_global::<Services>().cloned() else {
+            return;
+        };
+        let projects: Vec<PathBuf> = self.spaces.known.iter().map(|k| k.path.clone()).collect();
+        let roots = self.config.git.repo_roots.clone();
+        let stale_days = self.config.git.repo_stale_days;
+        services.git.update(cx, |m, cx| {
+            m.request_repos_view(RepoSources::new(projects, roots), stale_days, cx)
+        });
+        let git = PanelId::new(ui_git::PANEL_ID);
+        if !self.right_panel_active(&git) {
+            self.toggle_right_panel(git, cx);
+        }
+    }
+
+    /// A row action of the "Repositorios" view.
+    fn on_repo_event(&mut self, event: RepoEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            RepoEvent::OpenProject { path } => self.add_project(path, cx),
+            RepoEvent::OpenTerminal { path } => self.new_tab_in(path, window, cx),
+            RepoEvent::RevealInExplorer { path } => {
+                if let Err(e) = ui_viewer::reveal_in_explorer(&path, true) {
+                    self.show_hint(Hint::text(format!("No se pudo abrir la carpeta: {e}")), cx);
+                }
+            }
+        }
+    }
+
     fn on_git_event(&mut self, event: GitPanelEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             GitPanelEvent::RunInTerminal { argv, cwd } => {
@@ -296,6 +409,8 @@ impl AppShell {
             GitPanelEvent::AskAgent { context_markdown } => {
                 // Backlog A13: nothing leaves the machine without going through the redactor.
                 let (clean, hidden) = term_core::redact(&context_markdown);
+                // A huge diff is capped (chat_core::budget): the agent can run git diff itself.
+                let clean = chat_core::budget::cap_diff(&clean, chat_core::budget::DIFF_MAX_BYTES);
                 let cwd = cx
                     .try_global::<Services>()
                     .and_then(|s| s.git.read(cx).root().map(PathBuf::from));
@@ -509,6 +624,58 @@ impl AppShell {
                 }
             }
             ViewerEvent::Hint { message } => self.show_hint(Hint::text(message), cx),
+            ViewerEvent::SendToAgent { path, root } => {
+                self.send_path_to_agent(path, root, window, cx)
+            }
+        }
+    }
+
+    /// "Enviar al agente" from the file tree: `path` is mentioned (`@relative/path`, the same as a
+    /// drop) in the composer of the chat in front, else of the docked chat, else of the first open
+    /// chat tab, which is brought forward. With no chat open, a new one opens in `root`.
+    pub(super) fn send_path_to_agent(
+        &mut self,
+        path: PathBuf,
+        root: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .active_chat_tab(cx)
+            .or_else(|| {
+                self.dock
+                    .as_ref()
+                    .and_then(|d| d.slot.handle.downcast::<ChatTab>())
+            })
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .find_map(|t| t.handle.downcast::<ChatTab>())
+            });
+        let target = match target {
+            Some(tab) => tab,
+            None => {
+                // Not queued: a chat opened later would not get the mention.
+                if self.chat.read(cx).hub().is_none() {
+                    self.show_hint(Hint::text("El chat todavía no está disponible"), cx);
+                    return;
+                }
+                self.run_chat_intent(crate::chat_host::ChatIntent::NewThread(root), window, cx);
+                match self.active_chat_tab(cx) {
+                    Some(tab) => tab,
+                    None => return,
+                }
+            }
+        };
+        let view = target.read(cx).view().clone();
+        view.update(cx, |v, cx| v.drop_paths(&[path], cx));
+        let tab_id = self
+            .tabs
+            .iter()
+            .find(|t| t.handle.downcast::<ChatTab>().is_some_and(|x| x == target))
+            .map(|t| t.handle.id());
+        if let Some(id) = tab_id {
+            self.select_tab(id, window, cx);
         }
     }
 
@@ -694,6 +861,14 @@ impl AppShell {
         }
     }
 
+    /// "Entorno: revisar .env": shows the environment panel (opens the right panel if it is not shown).
+    pub(super) fn open_env_panel(&mut self, cx: &mut Context<Self>) {
+        let id = PanelId::new(ui_env::PANEL_ID);
+        if !self.right_panel_active(&id) {
+            self.toggle_right_panel(id, cx);
+        }
+    }
+
     /// Handles what the palette picked (it emits and closes; focus is already back on the terminal).
     pub(super) fn on_palette(
         &mut self,
@@ -748,6 +923,31 @@ impl AppShell {
         }
     }
 
+    /// "Archivo activo: …" from the palette: the file of the active viewer tab, through the shell.
+    fn run_active_file_action(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(action) = ui_viewer::OpenAction::ALL
+            .into_iter()
+            .find(|a| id == format!("{}{}", action_id::FILE_PREFIX, a.id()))
+        else {
+            return;
+        };
+        let viewer = self
+            .active_id()
+            .and_then(|tab| self.slot(tab))
+            .and_then(|s| s.handle.downcast::<ViewerTab>());
+        let Some(viewer) = viewer else {
+            self.show_hint(Hint::text("La pestaña activa no es un archivo"), cx);
+            return;
+        };
+        let (path, theme) = {
+            let tab = viewer.read(cx);
+            (tab.path().to_path_buf(), tab.viewer().read(cx).theme())
+        };
+        if let Err(message) = ui_viewer::open_in_shell(action, &path, &theme) {
+            self.show_hint(Hint::text(message), cx);
+        }
+    }
+
     fn run_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match id {
             action_id::TAB_NEW => self.open_new_tab_menu(window, cx),
@@ -781,15 +981,14 @@ impl AppShell {
                 self.close_scope_of_active(crate::tab_state::CloseScope::Project, window, cx)
             }
             action_id::TAB_LIST => self.show_all_tabs(window, cx),
-            action_id::CHAT_DOCK_RIGHT => {
-                self.dock_active_chat(dock::DockPlace::Right, window, cx)
-            }
+            action_id::CHAT_DOCK_RIGHT => self.dock_active_chat(dock::DockPlace::Right, window, cx),
             action_id::CHAT_DOCK_BOTTOM => {
                 self.dock_active_chat(dock::DockPlace::Bottom, window, cx)
             }
             action_id::CHAT_UNDOCK => self.undock_chat(true, window, cx),
             action_id::LAYOUT_TOGGLE => self.toggle_layout_panel(window, cx),
             action_id::THEME_TOGGLE => self.toggle_theme(&ToggleTheme, window, cx),
+            id if id.starts_with(action_id::FILE_PREFIX) => self.run_active_file_action(id, cx),
             action_id::FULLSCREEN => window.toggle_fullscreen(),
             action_id::REVIEW_OPEN => self.open_review(window, cx),
             action_id::ATTENTION_NEXT => self.next_attention(cx),
@@ -800,8 +999,16 @@ impl AppShell {
             action_id::TEAM_SEND => self.ask_team_picker(window, cx),
             action_id::SCHEDULE_TERMINAL => self.open_schedule_terminal(window, cx),
             action_id::SCHEDULE_LIST => self.open_schedule_list(window, cx),
+            action_id::GIT_HISTORY => self.open_git_history(cx),
+            action_id::GIT_REPOS => self.open_git_repos(cx),
+            action_id::PORT_FREE => self.open_ports_from_palette(cx),
+            action_id::ENV_REVIEW => self.open_env_panel(cx),
             other => {
-                if let Some(team) = other.strip_prefix(super::teams::TEAM_RUN_PREFIX) {
+                if other == ui_notes::ACTION_QUICK {
+                    self.quick_note(cx);
+                } else if let Some(text) = other.strip_prefix(ui_notes::CAPTURE_PREFIX) {
+                    self.capture_note(text, cx);
+                } else if let Some(team) = other.strip_prefix(super::teams::TEAM_RUN_PREFIX) {
                     self.send_to_team(team.to_string(), cx);
                 } else if let Some(panel) = other.strip_prefix(action_id::PANEL_PREFIX) {
                     self.toggle_right_panel(PanelId::new(panel), cx);

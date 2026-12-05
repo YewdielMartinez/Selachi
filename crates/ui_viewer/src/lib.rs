@@ -36,6 +36,7 @@ mod md_inline;
 mod md_view;
 mod minimap;
 mod minimap_view;
+mod open_with;
 mod reveal;
 mod rows;
 mod selection;
@@ -56,6 +57,10 @@ pub use file_icon::{FileGlyph, needed_svgs};
 pub use format::{display_path, find_repo_root, format_bytes};
 pub use image_info::image_dimensions;
 pub use minimap::{BarSpec, bars, changed_flags, row_at, viewport_rect};
+pub use open_with::{
+    OpenAction, actions_for, file_menu_items, file_url, markdown_preview_html, open_in_shell,
+    preview_path,
+};
 pub use reveal::{ExplorerCommand, explorer_command, relative_path, reveal_in_explorer};
 pub use spans::{PreparedLine, find_ranges, overlay, prepare_line};
 pub use state::{

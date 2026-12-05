@@ -8,10 +8,11 @@ use std::time::{Duration, SystemTime};
 
 use proc_svc::{
     OwnerId, OwnerReport, PortInfo, ProcInfo, ProcState, Proto, RuntimeKind, TrackedProc,
-    UntrackedProc, classify,
+    UntrackedProc, classify, dev_port_rank,
 };
 
 use crate::fmt::{format_bytes, plural, shorten_command, title_case};
+use crate::project::ProjectTag;
 
 /// Longest short command kept in a row (the view truncates further with an ellipsis).
 const MAX_COMMAND_CHARS: usize = 90;
@@ -36,6 +37,11 @@ pub struct Collected {
     /// Owners tracked by process tree because Windows would not put their shell in a Job Object
     /// (`proc_svc::TrackingMode::TreeOnly`).
     pub tree_owners: Vec<OwnerId>,
+    /// Pid of the Selachi process itself (the app): its row goes in the "Selachi" section.
+    pub app_pid: Option<u32>,
+    /// Project each listening process works in (its working directory, or its tab's when that cannot
+    /// be read, walked up to the project root). Filled by the source; only listening pids need it.
+    pub projects: HashMap<u32, ProjectTag>,
 }
 
 /// State badge of a row.
@@ -237,6 +243,8 @@ pub enum Origin {
     },
     /// Heuristic: a descendant of an agent running outside Selachi.
     Probable { agent: String },
+    /// The app itself or a `selachi-agent` run.
+    Selachi,
     /// Anything else on the machine.
     External,
 }
@@ -245,8 +253,9 @@ impl Origin {
     fn rank(&self) -> u8 {
         match self {
             Origin::Tracked { .. } => 0,
-            Origin::Probable { .. } => 1,
-            Origin::External => 2,
+            Origin::Selachi => 1,
+            Origin::Probable { .. } => 2,
+            Origin::External => 3,
         }
     }
 
@@ -262,6 +271,7 @@ impl Origin {
                 agent: None, label, ..
             } => label.clone(),
             Origin::Probable { agent } => format!("{} (probable)", title_case(agent)),
+            Origin::Selachi => "Selachi".to_string(),
             Origin::External => "Fuera de Selachi".to_string(),
         }
     }
@@ -280,6 +290,8 @@ pub struct PortRow {
     pub tag: Option<&'static str>,
     pub ram: u64,
     pub origin: Origin,
+    /// The Selachi project the process works in, when it is inside one.
+    pub project: Option<ProjectTag>,
     /// Orphan / zombie state for tracked processes.
     pub state: Option<RowState>,
     pub access_denied: bool,
@@ -323,10 +335,18 @@ impl OrphanSummary {
     }
 }
 
-/// The grouped view of one sample.
+/// The grouped view of one sample: four sections, in this order on screen.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    /// Selachi itself and `selachi-agent` runs (no tab): "Selachi".
+    pub selachi: Vec<ProcRow>,
+    /// Tabs that run an agent, grouped by agent: "Agentes y sus procesos".
     pub agents: Vec<AgentGroup>,
+    /// Tabs without an agent: "Lanzados desde tus terminales".
+    pub terminals: Vec<OwnerGroup>,
+    /// Processes attributed by heuristic to an agent running outside Selachi: "Otros (atribución
+    /// probable)".
+    pub probable: Vec<OwnerGroup>,
     pub ports: Vec<PortRow>,
     pub summary: OrphanSummary,
     pub process_count: usize,
@@ -337,12 +357,17 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Every row of every group.
+    /// Every row of every section.
     pub fn rows(&self) -> impl Iterator<Item = &ProcRow> {
-        self.agents
+        let owners = self
+            .agents
             .iter()
             .flat_map(|a| a.owners.iter())
-            .flat_map(|o| o.rows.iter())
+            .chain(self.terminals.iter())
+            .chain(self.probable.iter());
+        self.selachi
+            .iter()
+            .chain(owners.flat_map(|o| o.rows.iter()))
     }
 
     pub fn find_row(&self, pid: u32) -> Option<&ProcRow> {
@@ -497,12 +522,83 @@ fn dir_label(cwd: &Option<PathBuf>) -> Option<String> {
         .or_else(|| Some(p.display().to_string()))
 }
 
-/// Attributes and groups a sample. Pure.
+/// Image names of Selachi itself: the app and the `selachi-agent` / `selachi-mcp` runs.
+const SELACHI_EXES: &[&str] = &["selachi.exe", "selachi-agent.exe", "selachi-mcp.exe"];
+
+fn is_selachi_exe(name: &str) -> bool {
+    SELACHI_EXES.iter().any(|e| name.eq_ignore_ascii_case(e))
+}
+
+/// Rows of Selachi's own processes: the app and the harness runs (roots, never stoppable from
+/// here) plus their descendants that no tab and no outside agent claims. Pure.
+fn selachi_rows(c: &Collected, claimed: &HashSet<u32>, now: SystemTime) -> Vec<ProcRow> {
+    let roots: Vec<&ProcInfo> = c
+        .procs
+        .iter()
+        .filter(|p| {
+            !claimed.contains(&p.pid) && (Some(p.pid) == c.app_pid || is_selachi_exe(&p.name))
+        })
+        .collect();
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let mut children: HashMap<u32, Vec<&ProcInfo>> = HashMap::new();
+    for p in &c.procs {
+        children.entry(p.ppid).or_default().push(p);
+    }
+    let mut ports: HashMap<u32, Vec<PortInfo>> = HashMap::new();
+    for p in &c.ports {
+        ports.entry(p.pid).or_default().push(p.clone());
+    }
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<(&ProcInfo, bool)> = roots.into_iter().map(|p| (p, true)).collect();
+    while let Some((p, is_root)) = stack.pop() {
+        if claimed.contains(&p.pid) || !seen.insert(p.pid) {
+            continue;
+        }
+        let runtime = classify(&p.name, p.cmdline.as_deref(), p.exe_path.as_deref());
+        rows.push(ProcRow {
+            pid: p.pid,
+            ppid: p.ppid,
+            start: p.start_time,
+            name: p.name.clone(),
+            command: shorten_command(&p.name, p.cmdline.as_deref(), MAX_COMMAND_CHARS),
+            full_command: p.cmdline.clone(),
+            runtime: runtime.kind,
+            tag: runtime.tag,
+            ports: ports.get(&p.pid).map_or_else(Vec::new, |v| pills(v)),
+            ram: p.working_set,
+            cpu: c.cpu.get(&p.pid).copied(),
+            uptime: uptime_of(p.start_time, now),
+            state: RowState::Active,
+            probable: false,
+            is_root,
+            access_denied: p.access_denied,
+            owner: None,
+            depth: 0,
+        });
+        if let Some(kids) = children.get(&p.pid) {
+            stack.extend(kids.iter().map(|k| (*k, false)));
+        }
+    }
+    order_tree(rows)
+}
+
+/// Attributes and groups a sample. Pure. The result is the four sections of the panel, in order:
+/// Selachi itself, the tabs that run an agent (grouped by agent), the tabs without an agent
+/// ("lanzados desde tus terminales") and the heuristic attributions of agents outside Selachi.
 pub fn build_snapshot(c: &Collected) -> Snapshot {
     let now = c.now.unwrap_or_else(SystemTime::now);
     let by_pid: HashMap<u32, &ProcInfo> = c.procs.iter().map(|p| (p.pid, p)).collect();
     let mut agents: Vec<AgentGroup> = Vec::new();
+    let mut terminals: Vec<OwnerGroup> = Vec::new();
     let mut origins: HashMap<u32, (Origin, Option<RowState>)> = HashMap::new();
+
+    let mut claimed: HashSet<u32> = c.untracked.iter().map(|u| u.info.pid).collect();
+    for rep in &c.reports {
+        claimed.extend(rep.processes.iter().map(|p| p.info.pid));
+    }
 
     for rep in &c.reports {
         let rows: Vec<ProcRow> = rep
@@ -531,16 +627,29 @@ pub fn build_snapshot(c: &Collected) -> Snapshot {
                 ),
             );
         }
-        agent_entry(&mut agents, rep.meta.agent.as_deref())
-            .owners
-            .push(OwnerGroup {
-                key: GroupKey::Owner(rep.owner),
-                label,
-                detail: dir_label(&rep.meta.cwd),
-                probable: false,
-                tree_tracked: c.tree_owners.contains(&rep.owner),
-                rows: order_tree(rows),
-            });
+        let group = OwnerGroup {
+            key: GroupKey::Owner(rep.owner),
+            label,
+            detail: dir_label(&rep.meta.cwd),
+            probable: false,
+            tree_tracked: c.tree_owners.contains(&rep.owner),
+            rows: order_tree(rows),
+        };
+        match rep
+            .meta
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            Some(agent) => agent_entry(&mut agents, Some(agent)).owners.push(group),
+            None => terminals.push(group),
+        }
+    }
+
+    let selachi = selachi_rows(c, &claimed, now);
+    for r in &selachi {
+        origins.insert(r.pid, (Origin::Selachi, None));
     }
 
     let mut external: Vec<(&str, u32, Vec<ProcRow>)> = Vec::new();
@@ -563,35 +672,50 @@ pub fn build_snapshot(c: &Collected) -> Snapshot {
             None => external.push((&u.agent, u.agent_pid, vec![row])),
         }
     }
-    for (agent, agent_pid, rows) in external {
-        agent_entry(&mut agents, Some(agent))
-            .owners
-            .push(OwnerGroup {
-                key: GroupKey::External(agent_pid),
-                label: "Fuera de Selachi".to_string(),
-                detail: Some(format!("{agent} · pid {agent_pid}")),
-                probable: true,
-                tree_tracked: false,
-                rows: order_tree(rows),
-            });
-    }
+    let mut probable: Vec<OwnerGroup> = external
+        .into_iter()
+        .map(|(agent, agent_pid, rows)| OwnerGroup {
+            key: GroupKey::External(agent_pid),
+            label: title_case(agent),
+            detail: Some(format!("Fuera de Selachi · pid {agent_pid}")),
+            probable: true,
+            tree_tracked: false,
+            rows: order_tree(rows),
+        })
+        .collect();
+    probable.sort_by_key(|g| match g.key {
+        GroupKey::External(pid) => pid,
+        GroupKey::Owner(_) => 0,
+    });
 
-    // Named agents alphabetically, "Sin agente" last; owners by key (tabs first, then external).
-    agents.sort_by(|a, b| (a.id.is_empty(), &a.id).cmp(&(b.id.is_empty(), &b.id)));
+    // Named agents alphabetically; owners by key (tabs by id).
+    agents.sort_by(|a, b| a.id.cmp(&b.id));
     for a in &mut agents {
         a.owners.sort_by_key(|o| match o.key {
-            GroupKey::Owner(id) => (0, id),
-            GroupKey::External(pid) => (1, u64::from(pid)),
+            GroupKey::Owner(id) => id,
+            GroupKey::External(_) => 0,
         });
     }
+    terminals.sort_by_key(|o| match o.key {
+        GroupKey::Owner(id) => id,
+        GroupKey::External(_) => 0,
+    });
 
+    let mut snap = Snapshot {
+        selachi,
+        agents,
+        terminals,
+        probable,
+        ports: build_port_rows(c, &by_pid, &origins),
+        summary: OrphanSummary::default(),
+        process_count: 0,
+        ram_total: 0,
+        has_cpu: false,
+        at: Some(now),
+    };
     let (mut count, mut ram_bytes) = (0usize, 0u64);
     let (mut process_count, mut ram_total, mut has_cpu) = (0usize, 0u64, false);
-    for r in agents
-        .iter()
-        .flat_map(|a| a.owners.iter())
-        .flat_map(|o| o.rows.iter())
-    {
+    for r in snap.rows() {
         process_count += 1;
         ram_total += r.ram;
         has_cpu |= r.cpu.is_some();
@@ -600,16 +724,11 @@ pub fn build_snapshot(c: &Collected) -> Snapshot {
             ram_bytes += r.ram;
         }
     }
-
-    Snapshot {
-        agents,
-        ports: build_port_rows(c, &by_pid, &origins),
-        summary: OrphanSummary { count, ram_bytes },
-        process_count,
-        ram_total,
-        has_cpu,
-        at: Some(now),
-    }
+    snap.summary = OrphanSummary { count, ram_bytes };
+    snap.process_count = process_count;
+    snap.ram_total = ram_total;
+    snap.has_cpu = has_cpu;
+    snap
 }
 
 fn build_port_rows(
@@ -650,12 +769,15 @@ fn build_port_rows(
             tag: runtime.tag,
             ram: info.map_or(0, |i| i.working_set),
             origin,
+            project: c.projects.get(&p.pid).cloned(),
             state,
             access_denied: info.is_none_or(|i| i.access_denied),
             start: info.and_then(|i| i.start_time),
         });
     }
-    rows.sort_by_key(|r| (r.origin.rank(), r.port, r.pid));
+    // Who owns the port first (ours before the rest of the machine), then the typical development
+    // ports (3000, 5173, 8000...), then the number.
+    rows.sort_by_key(|r| (r.origin.rank(), dev_port_rank(r.port), r.port, r.pid));
     rows
 }
 
@@ -812,6 +934,15 @@ pub(crate) mod fixtures {
             cpu: HashMap::from([(101, 3.4), (102, 0.0)]),
             now: Some(now()),
             tree_owners: Vec::new(),
+            app_pid: None,
+            // vite works in the project "api"; the zombie dotnet has none (outside any project).
+            projects: HashMap::from([(
+                101,
+                crate::project::ProjectTag {
+                    name: "api".into(),
+                    root: PathBuf::from(r"C:\workpi"),
+                },
+            )]),
         }
     }
 }
@@ -834,7 +965,11 @@ mod tests {
     fn groups_agent_then_owner_then_rows() {
         let s = build_snapshot(&sample());
         let names: Vec<&str> = s.agents.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["Claude", "Codex"]);
+        assert_eq!(
+            names,
+            ["Claude"],
+            "Codex runs outside Selachi: probable, not an agent tab"
+        );
         let claude = &s.agents[0];
         assert_eq!(claude.owners.len(), 1);
         let tab = &claude.owners[0];
@@ -852,12 +987,11 @@ mod tests {
     #[test]
     fn heuristic_rows_are_probable_and_never_orphans() {
         let s = build_snapshot(&sample());
-        let codex = &s.agents[1];
-        let group = &codex.owners[0];
+        let group = &s.probable[0];
         assert_eq!(group.key, GroupKey::External(200));
         assert!(group.probable);
-        assert_eq!(group.label, "Fuera de Selachi");
-        assert_eq!(group.detail.as_deref(), Some("codex · pid 200"));
+        assert_eq!(group.label, "Codex");
+        assert_eq!(group.detail.as_deref(), Some("Fuera de Selachi · pid 200"));
         let row = &group.rows[0];
         assert!(row.probable && row.state == RowState::Active && row.owner.is_none());
         assert_eq!(row.runtime, RuntimeKind::Python);
@@ -910,19 +1044,19 @@ mod tests {
     fn ports_view_dedupes_filters_udp_and_sorts_by_origin() {
         let s = build_snapshot(&sample());
         let seen: Vec<(u16, bool, u32)> = s.ports.iter().map(|p| (p.port, p.tcp, p.pid)).collect();
-        // Tracked first (5000 tcp, 5001 udp of dotnet, 5173), then probable (8000), then others
-        // (445). svchost's UDP 5353 is dropped.
+        // Tracked first, the typical dev port 5173 leading them (then 5000 and 5001 of dotnet),
+        // then probable (8000), then others (445). svchost's UDP 5353 is dropped.
         assert_eq!(
             seen,
             [
+                (5173, true, 101),
                 (5000, true, 102),
                 (5001, false, 102),
-                (5173, true, 101),
                 (8000, true, 201),
                 (445, true, 4)
             ]
         );
-        let zombie = &s.ports[0];
+        let zombie = &s.ports[1]; // :5000, dotnet
         assert_eq!(zombie.state, Some(RowState::PortZombie));
         assert_eq!(zombie.origin.label(), "Claude · api");
         assert!(zombie.is_agent_related() && zombie.can_stop());
@@ -933,7 +1067,7 @@ mod tests {
             system.access_denied && !system.can_stop(),
             "System pid 4 cannot be stopped"
         );
-        assert_eq!(s.ports[1].url(), None, "udp has no url");
+        assert_eq!(s.ports[2].url(), None, "udp has no url"); // :5001 udp, dotnet
     }
 
     #[test]
@@ -971,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_without_agent_group_last() {
+    fn rows_without_agent_go_to_the_terminals_section() {
         let mut c = sample();
         c.reports.push(report(
             2,
@@ -985,8 +1119,47 @@ mod tests {
             )],
         ));
         let s = build_snapshot(&c);
-        assert_eq!(s.agents.last().unwrap().name, "Sin agente");
-        assert_eq!(s.agents.last().unwrap().owners[0].label, "Pestaña 2");
+        assert_eq!(s.agents.len(), 1, "only the Claude tab is an agent");
+        assert_eq!(s.terminals.len(), 1);
+        assert_eq!(s.terminals[0].label, "Pestaña 2");
+        assert_eq!(s.terminals[0].key, GroupKey::Owner(2));
+    }
+
+    #[test]
+    fn selachi_section_holds_the_app_and_its_harness_runs_only() {
+        let mut c = sample();
+        assert!(
+            build_snapshot(&c).selachi.is_empty(),
+            "no app pid, no harness"
+        );
+        c.app_pid = Some(50);
+        c.procs
+            .push(info(50, 1, "selachi.exe", "selachi", 9_000, 40));
+        c.procs.push(info(
+            51,
+            50,
+            "selachi-agent.exe",
+            "selachi-agent run codex x",
+            9_100,
+            20,
+        ));
+        c.procs
+            .push(info(52, 51, "node.exe", "node worker.js", 9_200, 15));
+        let s = build_snapshot(&c);
+        let rows: Vec<(u32, u8)> = s.selachi.iter().map(|r| (r.pid, r.depth)).collect();
+        assert_eq!(rows, [(50, 0), (51, 1), (52, 2)]);
+        assert!(
+            s.selachi[0].is_root && !s.selachi[0].can_stop(),
+            "the app is never stoppable here"
+        );
+        assert!(
+            s.selachi[2].can_stop(),
+            "a worker of selachi-agent can be stopped"
+        );
+        assert!(s.selachi.iter().all(|r| r.owner.is_none() && !r.probable));
+        assert_eq!(s.find_row(52).map(|r| r.state), Some(RowState::Active));
+        assert_eq!(s.process_count, 8, "5 agent rows + 3 Selachi rows");
+        assert_eq!(s.summary.count, 2, "Selachi rows never count as orphans");
     }
 
     #[test]

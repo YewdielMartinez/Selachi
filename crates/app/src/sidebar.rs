@@ -8,19 +8,99 @@
 //!
 //! Only real data is shown: nothing here comes from anywhere but the tabs and their git state.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use gpui::{
     App, ClickEvent, Div, Entity, IntoElement, SharedString, Stateful, Window, div, prelude::*, px,
 };
 use panel_api::{TabId, TabInfo, format_elapsed};
-use store::{Density, ResolvedLayout, SidebarSection};
+use store::{Density, GroupBy, ResolvedLayout, SidebarSection};
 use theme::Theme;
-use ui_kit::{GhostButton, Icon, IconButton, ListRow, SectionLabel};
+use ui_kit::{GhostButton, Icon, IconButton, ListRow, SectionLabel, icon};
 
-use crate::grouping::{self, aggregate_status, group_tabs};
+use crate::grouping::{self, ProjectEntry, aggregate_status, group_tabs};
 use crate::paths;
 use crate::sidebar_view::{CloseFocusedRow, SidebarEvent, SidebarView, send};
+
+/// A tab section switches from a flat list to kind groups (Chats, Terminales, Archivos,
+/// Revisión) from this many tabs on, when the project sections already list the projects.
+const KIND_GROUPS_FROM: usize = 7;
+
+/// What one section of the sidebar lists. Each project is listed once: the first section that
+/// shows it keeps it (so "Espacios" and "Proyectos" never repeat one another). A tab section
+/// lists every tab once, in `tab_groups` (indices into the tabs).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SectionListing {
+    pub section: SidebarSection,
+    pub title: &'static str,
+    pub projects: Vec<ProjectEntry>,
+    pub tab_groups: Vec<grouping::Group>,
+}
+
+/// Pure: what each section of `sections` lists, in order.
+pub(crate) fn listing(
+    sections: &[SidebarSection],
+    group_by: GroupBy,
+    tabs: &[TabInfo],
+) -> Vec<SectionListing> {
+    let project_section = sections
+        .iter()
+        .any(|s| matches!(s, SidebarSection::Spaces | SidebarSection::Projects));
+    let all_projects = grouping::projects(tabs);
+    let mut listed: HashSet<PathBuf> = HashSet::new();
+    sections
+        .iter()
+        .map(|&section| {
+            let (projects, tab_groups) = match section {
+                SidebarSection::Spaces | SidebarSection::Projects => {
+                    let mine: Vec<ProjectEntry> = all_projects
+                        .iter()
+                        .filter(|p| !listed.contains(&p.root))
+                        .cloned()
+                        .collect();
+                    listed.extend(mine.iter().map(|p| p.root.clone()));
+                    (mine, Vec::new())
+                }
+                SidebarSection::Agents | SidebarSection::Threads => {
+                    (Vec::new(), tab_groups(tabs, group_by, project_section))
+                }
+                SidebarSection::Worktrees => (Vec::new(), Vec::new()),
+            };
+            SectionListing {
+                section,
+                title: section_title(section),
+                projects,
+                tab_groups,
+            }
+        })
+        .collect()
+}
+
+/// The groups of a tab section. Grouping by project would repeat the project sections above it,
+/// so there it becomes kind groups when there are many tabs and a flat list when there are few.
+fn tab_groups(tabs: &[TabInfo], group_by: GroupBy, project_section: bool) -> Vec<grouping::Group> {
+    if group_by == GroupBy::Project && project_section {
+        if tabs.len() >= KIND_GROUPS_FROM {
+            return grouping::group_tabs_by_kind(tabs);
+        }
+        return group_tabs(tabs, GroupBy::None);
+    }
+    group_tabs(tabs, group_by)
+}
+
+/// The icon of a kind group header (`grouping::group_tabs_by_kind` labels).
+pub(crate) fn kind_icon(label: &str) -> Option<Icon> {
+    Some(match label {
+        "Chats" => Icon::Chat,
+        "Terminales" => Icon::Terminal,
+        "Archivos" => Icon::Files,
+        "Revisión" => Icon::Review,
+        "Otros" => Icon::Dots,
+        _ => return None,
+    })
+}
 
 pub struct SidebarProps<'a> {
     pub theme: &'a Theme,
@@ -34,13 +114,13 @@ pub struct SidebarProps<'a> {
     pub glass: bool,
 }
 
-fn section_title(section: SidebarSection, forced_tabs: bool) -> &'static str {
+fn section_title(section: SidebarSection) -> &'static str {
     match section {
         SidebarSection::Spaces => "Espacios",
         SidebarSection::Projects => "Proyectos",
         SidebarSection::Worktrees => "Worktrees",
-        SidebarSection::Agents if forced_tabs => "Pestañas",
-        SidebarSection::Agents => "Agentes",
+        // The section lists tabs (a terminal, a chat, a file), not only agents.
+        SidebarSection::Agents => "Pestañas",
         SidebarSection::Threads => "Hilos",
     }
 }
@@ -94,7 +174,16 @@ pub fn sidebar_content(p: &SidebarProps) -> Stateful<Div> {
     if forced {
         sections.push(SidebarSection::Agents);
     }
-    let labels = sections.len() > 1;
+    // A project section with nothing left to list (its projects are in an earlier section) is
+    // not shown at all.
+    let rows: Vec<SectionListing> = listing(&sections, p.layout.sidebar.group_by, p.tabs)
+        .into_iter()
+        .filter(|s| {
+            !matches!(s.section, SidebarSection::Spaces | SidebarSection::Projects)
+                || !s.projects.is_empty()
+        })
+        .collect();
+    let labels = rows.len() > 1;
     let mut body = div()
         .id("sidebar-body")
         .size_full()
@@ -103,19 +192,24 @@ pub fn sidebar_content(p: &SidebarProps) -> Stateful<Div> {
         .flex_col()
         .gap(px(if compact { 8.0 } else { 14.0 }))
         .p(px(if compact { 6.0 } else { 8.0 }));
-    for section in sections {
+    for s in rows {
         let mut block = div().flex().flex_col();
         if labels {
-            block =
-                block.child(div().px(px(10.0)).pt(px(2.0)).pb(px(4.0)).child(
-                    SectionLabel::new(p.theme, section_title(section, forced)).uppercase(true),
-                ));
+            block = block.child(
+                div()
+                    .px(px(10.0))
+                    .pt(px(2.0))
+                    .pb(px(4.0))
+                    .child(SectionLabel::new(p.theme, s.title).uppercase(true)),
+            );
         }
-        block = match section {
-            SidebarSection::Spaces => block.children(project_rows(p, true)),
-            SidebarSection::Projects => block.children(project_rows(p, false)),
+        block = match s.section {
+            SidebarSection::Spaces => block.children(project_rows(p, &s.projects, true)),
+            SidebarSection::Projects => block.children(project_rows(p, &s.projects, false)),
             SidebarSection::Worktrees => block.children(worktree_rows(p)),
-            SidebarSection::Agents | SidebarSection::Threads => block.child(tab_list(p)),
+            SidebarSection::Agents | SidebarSection::Threads => {
+                block.child(tab_list(p, &s.tab_groups))
+            }
         };
         body = body.child(block);
     }
@@ -130,11 +224,15 @@ fn select(
     move |_, _, cx| send(&view, cx, SidebarEvent::Select(id))
 }
 
-/// Projects among the open tabs. `rich` (spaces) adds the branch and the aggregated status.
-fn project_rows(p: &SidebarProps, rich: bool) -> Vec<impl IntoElement + use<>> {
-    let entries = grouping::projects(p.tabs);
+/// The projects of a section. `rich` (spaces) adds the aggregated status; the path is the second
+/// line in both kinds, and the counter is the number of tabs of the project.
+fn project_rows(
+    p: &SidebarProps,
+    entries: &[ProjectEntry],
+    rich: bool,
+) -> Vec<impl IntoElement + use<>> {
     entries
-        .into_iter()
+        .iter()
         .map(|e| {
             let members: Vec<&TabInfo> = p
                 .tabs
@@ -148,22 +246,13 @@ fn project_rows(p: &SidebarProps, rich: bool) -> Vec<impl IntoElement + use<>> {
                 .glass(p.glass)
                 .selected(contains_active)
                 .on_click(select(p.view, first.id));
-            if rich {
-                row = row.title(e.name.clone());
-                if let Some(branch) = members.iter().find_map(|t| t.subtitle.clone()) {
-                    row = row.subtitle(branch);
-                }
-                if let Some(s) = aggregate_status(members.iter().map(|t| t.status)) {
-                    row = row.status(s);
-                }
-            } else {
-                row = row
-                    .title(e.name.clone())
-                    .subtitle(paths::breadcrumb(&e.root));
+            row = row
+                .title(e.name.clone())
+                .subtitle(paths::breadcrumb(&e.root));
+            if rich && let Some(s) = aggregate_status(members.iter().map(|t| t.status)) {
+                row = row.status(s);
             }
-            if e.tabs > 1 {
-                row = row.meta(format!("{}", e.tabs));
-            }
+            row = row.meta(format!("{}", e.tabs));
             row
         })
         .collect()
@@ -198,13 +287,13 @@ fn worktree_rows(p: &SidebarProps) -> Vec<impl IntoElement + use<>> {
     rows
 }
 
-/// The tabs as rows, grouped, plus the "new tab" action.
-fn tab_list(p: &SidebarProps) -> impl IntoElement + use<> {
-    let groups = group_tabs(p.tabs, p.layout.sidebar.group_by);
+/// The tabs as rows, in the given groups, plus the "new tab" action.
+fn tab_list(p: &SidebarProps, groups: &[grouping::Group]) -> impl IntoElement + use<> {
     let view = p.view.clone();
     let mut col = div().flex().flex_col();
     for g in groups {
         if let Some(label) = g.label.clone() {
+            let mark = kind_icon(&label).map(|ic| icon(ic, 12.0, p.theme.colors.muted));
             col = col.child(
                 div()
                     .px(px(10.0))
@@ -212,7 +301,9 @@ fn tab_list(p: &SidebarProps) -> impl IntoElement + use<> {
                     .pb(px(2.0))
                     .flex()
                     .flex_row()
+                    .items_center()
                     .gap(px(6.0))
+                    .children(mark)
                     .child(SectionLabel::new(p.theme, label))
                     .child(
                         div()
@@ -222,7 +313,7 @@ fn tab_list(p: &SidebarProps) -> impl IntoElement + use<> {
                     ),
             );
         }
-        for ix in g.tabs {
+        for &ix in &g.tabs {
             col = col.child(tab_row(p, &p.tabs[ix]));
         }
     }
@@ -292,4 +383,125 @@ fn tab_row(p: &SidebarProps, info: &TabInfo) -> impl IntoElement + use<> {
             )
         }))
         .text_color(c.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use panel_api::{Icon, TabIcon};
+
+    use SidebarSection as S;
+
+    fn tab(n: u64, root: &str, icon: TabIcon) -> TabInfo {
+        TabInfo {
+            id: gpui::EntityId::from(n),
+            title: format!("t{n}").into(),
+            icon,
+            subtitle: None,
+            status: None,
+            last_activity: None,
+            cwd: Some(PathBuf::from(root)),
+            project_root: None,
+            tag: None,
+        }
+    }
+
+    fn term(n: u64, root: &str) -> TabInfo {
+        tab(n, root, TabIcon::Kind(Icon::Terminal))
+    }
+
+    fn section(rows: &[SectionListing], s: S) -> &SectionListing {
+        rows.iter().find(|r| r.section == s).unwrap()
+    }
+
+    #[test]
+    fn a_project_is_listed_once_across_espacios_and_proyectos() {
+        let tabs = [
+            term(1, "C:/dev/a"),
+            term(2, "C:/dev/b"),
+            term(3, "C:/dev/a"),
+        ];
+        let rows = listing(
+            &[S::Spaces, S::Projects, S::Agents],
+            GroupBy::Project,
+            &tabs,
+        );
+        let names: Vec<&str> = rows
+            .iter()
+            .flat_map(|r| r.projects.iter().map(|p| p.name.as_str()))
+            .collect();
+        assert_eq!(names, ["a", "b"], "each project once");
+        assert_eq!(
+            section(&rows, S::Spaces).projects[0].tabs,
+            2,
+            "the counter is its tabs"
+        );
+        assert!(section(&rows, S::Projects).projects.is_empty());
+        // Without the spaces, the projects section lists them itself.
+        let alone = listing(&[S::Projects], GroupBy::Project, &tabs);
+        assert_eq!(alone[0].projects.len(), 2);
+    }
+
+    #[test]
+    fn every_tab_is_listed_once_in_the_tab_section() {
+        let tabs: Vec<TabInfo> = (1..=9).map(|n| term(n, "C:/dev/a")).collect();
+        let rows = listing(&[S::Spaces, S::Agents], GroupBy::Project, &tabs);
+        let mut seen: Vec<usize> = section(&rows, S::Agents)
+            .tab_groups
+            .iter()
+            .flat_map(|g| g.tabs.clone())
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..9).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn few_tabs_are_flat_and_many_group_by_kind_next_to_project_sections() {
+        let few = [
+            term(1, "C:/a"),
+            tab(2, "C:/a", TabIcon::Brand("claude".into())),
+            term(3, "C:/a"),
+        ];
+        let flat = listing(&[S::Spaces, S::Agents], GroupBy::Project, &few);
+        let groups = &section(&flat, S::Agents).tab_groups;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, None, "no header for a short list");
+
+        let many: Vec<TabInfo> = (1..=7)
+            .map(|n| {
+                if n % 2 == 0 {
+                    tab(n, "C:/a", TabIcon::Kind(Icon::Files))
+                } else {
+                    term(n, "C:/a")
+                }
+            })
+            .collect();
+        let rows = listing(&[S::Spaces, S::Agents], GroupBy::Project, &many);
+        let labels: Vec<String> = section(&rows, S::Agents)
+            .tab_groups
+            .iter()
+            .map(|g| g.label.as_ref().unwrap().to_string())
+            .collect();
+        assert_eq!(labels, ["Terminales", "Archivos"]);
+        assert_eq!(kind_icon("Archivos"), Some(Icon::Files));
+    }
+
+    #[test]
+    fn without_a_project_section_the_tabs_keep_their_project_groups() {
+        let tabs = [term(1, "C:/dev/a"), term(2, "C:/dev/b")];
+        let rows = listing(&[S::Agents], GroupBy::Project, &tabs);
+        let labels: Vec<String> = section(&rows, S::Agents)
+            .tab_groups
+            .iter()
+            .map(|g| g.label.as_ref().unwrap().to_string())
+            .collect();
+        assert_eq!(labels, ["a", "b"]);
+    }
+
+    #[test]
+    fn the_tab_section_is_called_pestanas() {
+        assert_eq!(section_title(S::Agents), "Pestañas");
+        let rows = listing(&[S::Agents], GroupBy::None, &[]);
+        assert_eq!(rows[0].title, "Pestañas");
+    }
 }

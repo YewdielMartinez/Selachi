@@ -4,12 +4,13 @@
 //! * (a) every control stays inside its card;
 //! * (b) the controls of a group that sit beside their text share one right edge (+-1 px);
 //! * (c) no text box is a column: narrower than 24 px with more than 3 rows;
+//! * (d) no text is cut by the clip it sits in (a control pushed out of its card);
 //! * a wrapped text never paints wider than its box, a field never collapses, and a text column
 //!   never runs under its own control.
 //!
-//! Each section is opened at 760, 1000, 1250 and 1500 px, in dark and light, with the content
-//! window tall enough to lay everything out (what scrolling shows is the same layout). The test
-//! text system is wider than a real font, so these widths stress the layout more than the app.
+//! Each section is opened at 760, 800, 1000, 1250, 1280 and 1500 px, in dark and light, with the
+//! content window tall enough to lay everything out (what scrolling shows is the same layout). The
+//! test text system is wider than a real font, so these widths stress the layout more than the app.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use crate::net::LocalFetcher;
 use crate::view::{AgentsTab, Section, SettingsOptions, SettingsView};
 use crate::{profile_templates, profile_to_toml};
 
-const WIDTHS: [f32; 4] = [760.0, 1000.0, 1250.0, 1500.0];
+const WIDTHS: [f32; 6] = [760.0, 800.0, 1000.0, 1250.0, 1280.0, 1500.0];
 
 /// A screen to open before measuring.
 #[derive(Clone, Copy, Debug)]

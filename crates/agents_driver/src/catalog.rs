@@ -29,12 +29,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::antigravity::{split_effort_suffix, thought_level_for};
-use crate::types::{AgentKind, DriverError, ModelInfo, Result, EFFORT_LEVELS};
+use crate::types::{AgentKind, DriverError, ModelDetail, ModelInfo, Result, EFFORT_LEVELS};
 
 /// File name inside the data folder.
 pub const CATALOG_FILE: &str = "models-catalog.json";
 /// How long a fetched list is trusted (`ensure` refetches after this).
 pub const DEFAULT_TTL: Duration = Duration::from_secs(24 * 3600);
+/// A picker that opens with a list older than this asks the agent again, in the background
+/// ([`picker_models`]).
+pub const SOFT_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long one fetch may take.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(25);
 /// The agents the catalog knows.
@@ -64,6 +67,9 @@ pub struct CatalogModel {
     /// Offered right now (`false` for a model the agent lists but cannot use).
     #[serde(default = "yes")]
     pub available: bool,
+    /// Context, price and the like, when the agent reports them.
+    #[serde(default)]
+    pub detail: ModelDetail,
 }
 
 impl CatalogModel {
@@ -75,6 +81,7 @@ impl CatalogModel {
             default_effort: i.default_effort.clone(),
             default: false,
             available: true,
+            detail: i.detail.clone(),
         }
     }
 
@@ -84,6 +91,7 @@ impl CatalogModel {
             label: self.label.clone(),
             efforts: self.efforts.clone(),
             default_effort: self.default_effort.clone(),
+            detail: self.detail.clone(),
         }
     }
 }
@@ -415,12 +423,13 @@ impl AgentModels {
 // Parsers (pure)
 // ---------------------------------------------------------------------------
 
-/// `opencode models`: one `provider/model` per line.
+/// `opencode models`: one `provider/model` per line (no names, no prices: see
+/// [`parse_opencode_verbose`], the fallback when `--verbose` is not available).
 pub fn parse_opencode_models(stdout: &str) -> Vec<CatalogModel> {
     stdout
         .lines()
         .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.contains(char::is_whitespace) && l.contains('/'))
+        .filter(|l| is_provider_model_id(l))
         .map(|id| CatalogModel {
             id: id.to_string(),
             label: id.to_string(),
@@ -428,8 +437,97 @@ pub fn parse_opencode_models(stdout: &str) -> Vec<CatalogModel> {
             default_effort: None,
             default: false,
             available: true,
+            detail: ModelDetail::default(),
         })
         .collect()
+}
+
+fn is_provider_model_id(l: &str) -> bool {
+    !l.is_empty()
+        && !l.contains(char::is_whitespace)
+        && l.split_once('/')
+            .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
+}
+
+/// `opencode models --verbose`: for every model a `provider/model` line at column 0, then the
+/// model's JSON object (pretty-printed, its closing `}` alone at column 0). Name, context and
+/// price come from that object; a model whose object does not parse keeps its id as the name.
+pub fn parse_opencode_verbose(stdout: &str) -> Vec<CatalogModel> {
+    let mut out = Vec::new();
+    let mut header: Option<String> = None;
+    let mut json: Option<String> = None;
+    for line in stdout.lines().map(|l| l.trim_end_matches('\r')) {
+        if let Some(buf) = json.as_mut() {
+            buf.push_str(line);
+            buf.push('\n');
+            if line == "}" {
+                let text = json.take().unwrap_or_default();
+                let id = header.take();
+                if let Some(m) = opencode_entry(id.as_deref(), &text) {
+                    out.push(m);
+                }
+            }
+        } else if line.starts_with('{') {
+            json = Some(format!("{line}\n"));
+        } else if is_provider_model_id(line.trim()) {
+            header = Some(line.trim().to_string());
+        }
+    }
+    out
+}
+
+/// One model of `opencode models --verbose`: `header` is its `provider/model` line.
+fn opencode_entry(header: Option<&str>, text: &str) -> Option<CatalogModel> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let model = v.get("id")?.as_str()?;
+    let provider = v.get("providerID").and_then(|p| p.as_str());
+    let id = match (header, provider) {
+        (Some(h), _) if is_provider_model_id(h) => h.to_string(),
+        (_, Some(p)) => format!("{p}/{model}"),
+        _ => return None,
+    };
+    let name = v
+        .get("name")
+        .and_then(|n| n.as_str())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or(model)
+        .to_string();
+    let cost = v.get("cost");
+    let num = |k: &str| cost.and_then(|c| c.get(k)).and_then(|x| x.as_f64());
+    let price = match (num("input"), num("output")) {
+        (Some(i), Some(o)) => Some((i, o)),
+        _ => None,
+    };
+    let free = price.is_some_and(|(i, o)| i == 0.0 && o == 0.0);
+    let detail = ModelDetail {
+        context: v
+            .pointer("/limit/context")
+            .and_then(|c| c.as_u64())
+            .filter(|c| *c > 0),
+        free,
+        price: price
+            .filter(|_| !free)
+            .map(|(i, o)| format!("{} / {} por M", fmt_usd(i), fmt_usd(o))),
+        beta: v.get("status").and_then(|s| s.as_str()) == Some("beta"),
+    };
+    Some(CatalogModel {
+        id,
+        label: name,
+        efforts: Vec::new(),
+        default_effort: None,
+        default: false,
+        available: v.get("status").and_then(|s| s.as_str()) != Some("deprecated"),
+        detail,
+    })
+}
+
+/// `0.1` -> `$0.10`, `0.003` -> `$0.003`: enough digits to tell two prices apart.
+fn fmt_usd(x: f64) -> String {
+    if x >= 0.1 || x == 0.0 {
+        format!("${x:.2}")
+    } else {
+        format!("${x:.3}")
+    }
 }
 
 /// `gemini --list-models`: `id (Label)` lines at column 0, each followed by indented details.
@@ -448,6 +546,7 @@ pub fn parse_gemini_models(stdout: &str) -> Vec<CatalogModel> {
                 default_effort: None,
                 default: false,
                 available: true,
+                detail: ModelDetail::default(),
             })
         })
         .collect()
@@ -540,6 +639,7 @@ pub fn claude_models(help: Option<&str>) -> AgentModels {
                 default_effort: None,
                 default: false,
                 available: true,
+                detail: ModelDetail::default(),
             })
             .collect(),
         efforts,
@@ -602,6 +702,16 @@ fn from_models(agent: &str, source: &str, models: Vec<CatalogModel>) -> AgentMod
 
 /// Ask the agent itself, now. Blocking (starts the CLI, at most `timeout` per attempt).
 pub fn fetch(agent: &str, timeout: Duration) -> Result<AgentModels> {
+    fetch_inner(agent, timeout, false)
+}
+
+/// [`fetch`] that also asks the agent to rebuild what it knows first (OpenCode's `models
+/// --refresh` reads models.dev again, so models added since the last run appear). Slower.
+pub fn fetch_fresh(agent: &str, timeout: Duration) -> Result<AgentModels> {
+    fetch_inner(agent, timeout, true)
+}
+
+fn fetch_inner(agent: &str, timeout: Duration, fresh: bool) -> Result<AgentModels> {
     let name = agent.trim().to_ascii_lowercase();
     if !AGENTS.contains(&name.as_str()) {
         return Err(DriverError::Unsupported(format!(
@@ -620,14 +730,26 @@ pub fn fetch(agent: &str, timeout: Duration) -> Result<AgentModels> {
             from_infos("agy", "agy models", infos, None)
         }
         "opencode" => {
-            let listed = run_cli(&exe, &["models"], timeout)
-                .map(|s| parse_opencode_models(&s))
+            if fresh {
+                // prints a line and exits; nothing to parse
+                let _ = run_cli(&exe, &["models", "--refresh"], timeout);
+            }
+            // every configured provider, with names and prices; the plain list if --verbose fails
+            let mut listed = run_cli(&exe, &["models", "--verbose"], timeout)
+                .map(|s| parse_opencode_verbose(&s))
                 .unwrap_or_default();
+            let mut source = "opencode models --verbose";
+            if listed.is_empty() {
+                listed = run_cli(&exe, &["models"], timeout)
+                    .map(|s| parse_opencode_models(&s))
+                    .unwrap_or_default();
+                source = "opencode models";
+            }
             if listed.is_empty() {
                 let (infos, cur) = acp(AgentKind::OpenCode)?;
                 from_infos("opencode", "ACP session/new", infos, cur.as_deref())
             } else {
-                from_models("opencode", "opencode models", listed)
+                from_models("opencode", source, listed)
             }
         }
         "gemini" => {
@@ -674,6 +796,44 @@ pub fn agent_of_kind(kind: &AgentKind) -> Option<&'static str> {
             (stem == "gemini").then_some("gemini")
         }
     }
+}
+
+/// The list a picker shows. The disk cache is used while it is younger than [`SOFT_TTL`] (and was
+/// read the current way: an OpenCode list without names is asked again); otherwise the agent is
+/// asked. `force` asks now (the "Actualizar" button). Blocking: call it from a background task.
+pub fn picker_models(
+    data_dir: &Path,
+    kind: &AgentKind,
+    cwd: &Path,
+    timeout: Duration,
+    force: bool,
+) -> Result<AgentModels> {
+    let Some(agent) = agent_of_kind(kind) else {
+        let infos = crate::probe_models(kind.clone(), cwd, timeout)?;
+        return Ok(from_infos("custom", "ACP session/new", infos, None));
+    };
+    let usable = cached(data_dir, agent).filter(|c| {
+        let old_format = agent == "opencode" && !c.source.contains("--verbose");
+        !force && !old_format && c.is_fresh(now_ms(), SOFT_TTL)
+    });
+    let m = match usable {
+        Some(m) => m,
+        None => {
+            let got = if force {
+                fetch_fresh(agent, timeout)
+            } else {
+                fetch(agent, timeout)
+            };
+            record(data_dir, agent, got.map_err(|e| e.to_string()))
+        }
+    };
+    if m.models.is_empty() {
+        return Err(DriverError::Protocol(
+            m.error
+                .unwrap_or_else(|| format!("{agent} listed no models")),
+        ));
+    }
+    Ok(m)
 }
 
 /// The models of `kind` for a picker: the cached catalog when it is fresh, else the agent is asked and
@@ -911,6 +1071,100 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
         let c = claude_models(None);
         assert_eq!(c.source, "built-in aliases");
         assert_eq!(c.ids(), ["sonnet", "opus", "haiku"]);
+    }
+
+    /// Synthetic `opencode models --verbose` output: a header line and a pretty JSON object per model.
+    const OPENCODE_VERBOSE: &str = r#"opencode/big-pickle
+{
+  "id": "big-pickle",
+  "providerID": "opencode",
+  "name": "Big Pickle",
+  "status": "active",
+  "cost": {
+    "input": 0,
+    "output": 0,
+    "cache": {
+      "read": 0,
+      "write": 0
+    }
+  },
+  "limit": {
+    "context": 200000,
+    "output": 32000
+  }
+}
+opencode-go/deepseek-v4.1-flash
+{
+  "id": "deepseek-v4.1-flash",
+  "providerID": "opencode-go",
+  "name": "DeepSeek V4.1 Flash",
+  "status": "beta",
+  "cost": {
+    "input": 0.15,
+    "output": 0.6,
+    "cache": {
+      "read": 0.003,
+      "write": 0
+    }
+  },
+  "limit": {
+    "context": 1048576,
+    "output": 131072
+  }
+}
+opencode-go/old-model
+{
+  "id": "old-model",
+  "providerID": "opencode-go",
+  "name": "Old Model",
+  "status": "deprecated",
+  "cost": {
+    "input": 0.003,
+    "output": 0.5
+  },
+  "limit": {
+    "context": 0,
+    "output": 1
+  }
+}
+opencode/broken
+{
+  "id": "broken",
+  not json
+}
+"#;
+
+    #[test]
+    fn opencode_verbose_gives_names_prices_and_context() {
+        let m = parse_opencode_verbose(OPENCODE_VERBOSE);
+        let ids: Vec<&str> = m.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "opencode/big-pickle",
+                "opencode-go/deepseek-v4.1-flash",
+                "opencode-go/old-model"
+            ]
+        );
+        assert_eq!(m[0].label, "Big Pickle");
+        assert!(m[0].detail.free);
+        assert_eq!(m[0].detail.price, None);
+        assert_eq!(m[0].detail.context, Some(200_000));
+        assert!(m[0].available);
+        assert_eq!(m[1].label, "DeepSeek V4.1 Flash");
+        assert!(!m[1].detail.free);
+        assert!(m[1].detail.beta);
+        assert_eq!(m[1].detail.price.as_deref(), Some("$0.15 / $0.60 por M"));
+        assert_eq!(m[1].detail.context, Some(1_048_576));
+        // a deprecated model is listed but not offered; a context of 0 is no context
+        assert!(!m[2].available);
+        assert_eq!(m[2].detail.context, None);
+        assert_eq!(m[2].detail.price.as_deref(), Some("$0.003 / $0.50 por M"));
+        // the plain list (no --verbose) keeps only the ids, as before
+        let plain = parse_opencode_models("opencode/a\nopencode-go/b c\n");
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].label, "opencode/a");
+        assert_eq!(plain[0].detail, ModelDetail::default());
     }
 
     #[test]

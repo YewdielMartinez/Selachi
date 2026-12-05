@@ -24,6 +24,7 @@ use ui_kit::{
 
 use crate::event::ViewerEvent;
 use crate::file_icon::FileGlyph;
+use crate::open_with::file_menu_items;
 use crate::reveal::{relative_path, reveal_in_explorer};
 use crate::tree_model::{
     FileTree, FilterHit, GitMark, Toggle, dirty_dirs, filter_files, list_dir, normalize_marks,
@@ -619,10 +620,14 @@ impl FileTreePanel {
     fn context_items(&self, path: PathBuf, is_dir: bool, this: &Entity<Self>) -> Vec<MenuItem> {
         let reveal = this.clone();
         let reveal_path = path.clone();
+        let send = this.clone();
+        let send_path = path.clone();
+        let send_root = self.root().map(Path::to_path_buf);
         let full = path.display().to_string();
         let rel = self.root().and_then(|root| relative_path(root, &path));
         let rel_value = rel.clone();
-        vec![
+        let theme = self.ctx.theme;
+        let mut items = vec![
             MenuItem::action("tree-reveal", "Abrir en el Explorador de archivos")
                 .icon(Icon::FolderOpen)
                 .on_select(move |_, cx| {
@@ -631,6 +636,19 @@ impl FileTreePanel {
                         panel.reveal_path_in_explorer(path, is_dir, cx)
                     });
                 }),
+            MenuItem::action("tree-send-agent", "Enviar al agente")
+                .icon(Icon::Send)
+                .on_select(move |_, cx| {
+                    let (path, root) = (send_path.clone(), send_root.clone());
+                    send.update(cx, |_, cx| cx.emit(ViewerEvent::SendToAgent { path, root }));
+                }),
+        ];
+        // Files only: the browser, the preview of Markdown, "Abrir con" and the default app.
+        if !is_dir {
+            items.push(MenuItem::separator());
+            items.extend(file_menu_items(&path, theme, this));
+        }
+        items.extend([
             MenuItem::separator(),
             MenuItem::action("tree-copy-path", "Copiar ruta")
                 .icon(Icon::Copy)
@@ -645,7 +663,8 @@ impl FileTreePanel {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(rel));
                     }
                 }),
-        ]
+        ]);
+        items
     }
 
     /// Selects a row without activating it (the right press that opens its menu).
@@ -1301,6 +1320,73 @@ mod tests {
         ui_kit::testing::click_id(vcx, &format!("{ctx}-menu-tree-copy-relative"));
         let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
         assert_eq!(copied.as_deref(), Some("README.md"));
+    }
+
+    #[gpui::test]
+    async fn send_to_agent_asks_the_host_to_mention_the_file(cx: &mut TestAppContext) {
+        use ui_kit::motion::testing::{reduced_motion_override, render_frame};
+        use ui_kit::testing::bounds_of;
+        let _r = reduced_motion_override(true);
+        let p = project();
+        let root = p.path().to_path_buf();
+        let (_panel, vcx, events) = window_panel(cx, &root);
+        let path = root.join("README.md");
+        let ctx = format!("tree-ctx-{}", path.display());
+        let row = bounds_of(vcx, &format!("tree-row-{}", path.display()))
+            .expect("the README row is on screen");
+        vcx.simulate_mouse_down(row.center(), MouseButton::Right, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(row.center(), MouseButton::Right, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        render_frame(vcx);
+        assert!(
+            bounds_of(vcx, &format!("{ctx}-menu-tree-send-agent")).is_some(),
+            "Enviar al agente is in the menu"
+        );
+        ui_kit::testing::click_id(vcx, &format!("{ctx}-menu-tree-send-agent"));
+        assert_eq!(
+            events.borrow().as_slice(),
+            [ViewerEvent::SendToAgent {
+                path,
+                root: Some(root),
+            }]
+        );
+    }
+
+    #[gpui::test]
+    async fn files_offer_the_shell_actions_and_folders_do_not(cx: &mut TestAppContext) {
+        use ui_kit::motion::testing::{reduced_motion_override, render_frame};
+        use ui_kit::testing::bounds_of;
+        let _r = reduced_motion_override(true);
+        let p = project();
+        let root = p.path().to_path_buf();
+        let (_panel, vcx, _events) = window_panel(cx, &root);
+        let right_click = |vcx: &mut gpui::VisualTestContext, path: &Path| {
+            let row = bounds_of(vcx, &format!("tree-row-{}", path.display()))
+                .expect("the row is on screen");
+            vcx.simulate_mouse_down(row.center(), MouseButton::Right, gpui::Modifiers::none());
+            vcx.simulate_mouse_up(row.center(), MouseButton::Right, gpui::Modifiers::none());
+            vcx.run_until_parked();
+            render_frame(vcx);
+        };
+        // The markdown file gets the preview; the others the generic open-with rows.
+        let readme = root.join("README.md");
+        right_click(vcx, &readme);
+        let ctx = format!("tree-ctx-{}", readme.display());
+        for id in ["open-preview", "open-open-with", "open-default-app"] {
+            assert!(
+                bounds_of(vcx, &format!("{ctx}-menu-{id}")).is_some(),
+                "{id} is in the file menu"
+            );
+        }
+        assert!(bounds_of(vcx, &format!("{ctx}-menu-open-browser")).is_none());
+
+        let src = root.join("src");
+        right_click(vcx, &src);
+        let ctx = format!("tree-ctx-{}", src.display());
+        assert!(
+            bounds_of(vcx, &format!("{ctx}-menu-open-open-with")).is_none(),
+            "folders get no shell actions"
+        );
     }
 
     #[gpui::test]

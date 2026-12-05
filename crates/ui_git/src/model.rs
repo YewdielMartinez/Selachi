@@ -32,10 +32,12 @@ use crate::pr::{
 };
 
 mod explore;
+mod repos;
 pub use explore::{
     BranchesState, CommitState, CommitView, CompareState, CompareView, Fetch, HistoryEvent,
     HistoryState, MAX_LOADED, PAGE, RefsSig,
 };
+pub use repos::{FOCUS_REFRESH, RepoEvent, RepoLoad, RepoSources, ReposState};
 
 /// Debounce of the file watcher.
 pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -218,6 +220,8 @@ pub struct GitModel {
     drafts: Vec<(DraftKind, String)>,
     /// History browser and branch explorer (see [`explore`]).
     explore: explore::Explore,
+    /// The "Repositorios" view (see [`repos`]).
+    repos: repos::ReposState,
 }
 
 impl Default for GitModel {
@@ -270,6 +274,7 @@ impl GitModel {
             drafting: None,
             drafts: Vec::new(),
             explore: explore::Explore::default(),
+            repos: repos::ReposState::default(),
         }
     }
 
@@ -1099,6 +1104,7 @@ impl GitModel {
         if self.gh.is_some() && pr::focus_refresh_due(self.pr_queried, now) {
             self.refresh_pr(PrTrigger::WindowFocus, cx);
         }
+        self.on_repos_focus(now, cx);
     }
 
     /// A push the host ran itself (`ExecMode::Terminal`) finished: its PR / CI may have changed.

@@ -73,6 +73,33 @@ pub fn group_tabs(tabs: &[TabInfo], by: GroupBy) -> Vec<Group> {
     }
 }
 
+/// Groups by kind of tab, in the fixed order Chats, Terminales, Archivos, Revisión, Otros (empty
+/// kinds are omitted). A chat is a brand tab (an agent); the rest follow their kind icon.
+pub fn group_tabs_by_kind(tabs: &[TabInfo]) -> Vec<Group> {
+    use panel_api::{Icon, TabIcon};
+    const ORDER: [&str; 5] = ["Chats", "Terminales", "Archivos", "Revisión", "Otros"];
+    let mut buckets: [Vec<usize>; 5] = Default::default();
+    for (i, t) in tabs.iter().enumerate() {
+        let k = match &t.icon {
+            TabIcon::Brand(_) => 0,
+            TabIcon::Kind(Icon::Terminal) => 1,
+            TabIcon::Kind(Icon::Files) => 2,
+            TabIcon::Kind(Icon::Review) => 3,
+            TabIcon::Kind(_) => 4,
+        };
+        buckets[k].push(i);
+    }
+    ORDER
+        .into_iter()
+        .zip(buckets)
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(label, tabs)| Group {
+            label: Some(label.into()),
+            tabs,
+        })
+        .collect()
+}
+
 fn group_by_key(tabs: &[TabInfo], key: impl Fn(&TabInfo) -> String) -> Vec<Group> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, t) in tabs.iter().enumerate() {
@@ -178,6 +205,37 @@ mod tests {
         assert_eq!(lbl(&g[0]), Some("b"));
         assert_eq!(g[0].tabs, vec![0, 2]);
         assert_eq!(g[1].tabs, vec![1]);
+    }
+
+    #[test]
+    fn kind_groups_have_a_fixed_order_and_skip_empty_kinds() {
+        use panel_api::{Icon, TabIcon};
+        let kind = |icon: TabIcon| TabInfo {
+            icon,
+            ..tab("C:/a", None, None)
+        };
+        let tabs = [
+            kind(TabIcon::Kind(Icon::Terminal)),
+            kind(TabIcon::Brand("claude".into())),
+            kind(TabIcon::Kind(Icon::Review)),
+            kind(TabIcon::Kind(Icon::Files)),
+            kind(TabIcon::Kind(Icon::Terminal)),
+            kind(TabIcon::Kind(Icon::Settings)),
+        ];
+        let g = group_tabs_by_kind(&tabs);
+        let labels: Vec<_> = g.iter().map(|g| lbl(g).unwrap().to_string()).collect();
+        assert_eq!(
+            labels,
+            ["Chats", "Terminales", "Archivos", "Revisión", "Otros"]
+        );
+        assert_eq!(g[1].tabs, vec![0, 4]);
+        assert_eq!(g[0].tabs, vec![1]);
+        // Every tab exactly once.
+        let mut all: Vec<usize> = g.iter().flat_map(|g| g.tabs.clone()).collect();
+        all.sort_unstable();
+        assert_eq!(all, vec![0, 1, 2, 3, 4, 5]);
+        let only_terminals = [kind(TabIcon::Kind(Icon::Terminal))];
+        assert_eq!(group_tabs_by_kind(&only_terminals).len(), 1);
     }
 
     #[test]

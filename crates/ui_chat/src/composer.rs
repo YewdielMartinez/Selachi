@@ -10,24 +10,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agents_driver::TaskState;
 use agents_driver::{AgentKind, PermissionMode};
+use chat_core::budget::{self, Advice};
 use chat_core::{ContextUsage, Plan};
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardEntry, Context, Entity, EventEmitter, FontWeight,
     ImageFormat, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
-    RenderImage, SharedString, Styled as _, Subscription, Window, div, img, prelude::*, px,
-    relative,
+    RenderImage, ScrollHandle, SharedString, Styled as _, Subscription, Window, div, img,
+    prelude::*, px, relative,
 };
 use theme::{Radius, Theme};
 use ui_kit::{
-    Button, DitherMeter, Icon, IconButton, Nav, Pill, Placement, Popover, Spinner, TextArea,
-    TextField, TextFieldEvent, Tooltip, icon, text_field::act as text_act,
+    Button, DitherMeter, GhostButton, Icon, IconButton, Nav, Pill, Placement, Popover, Spinner,
+    TextArea, TextField, TextFieldEvent, Tooltip, icon, text_field::act as text_act,
 };
 
-use crate::hub::{ChatHub, FilesReady};
+use crate::hub::{ChatEvent, ChatHub, FilesReady};
 use crate::mentions::{MentionQuery, filter_files, mention_at};
 use crate::options::{
-    AgentOption, PERMISSION_ORDER, effort_label, efforts_for, is_dangerous, model_label,
-    models_for, permission_hint, permission_label,
+    AgentOption, PERMISSION_ORDER, ago_label, effort_label, efforts_for, is_dangerous, model_label,
+    model_name, permission_hint, permission_label, picker_groups,
 };
 use crate::util::{file_name, format_tokens, format_window, tail_path};
 use crate::widgets::{file_chip, menu_row};
@@ -73,6 +74,38 @@ pub struct ComposerState {
     pub info: chat_core::AgentInfo,
     /// The "Programar envío" button is shown (a bound thread has a destination to target).
     pub can_schedule: bool,
+    /// Context chip, tokens and the compaction switches (see [`Hygiene`]).
+    pub hygiene: Hygiene,
+}
+
+/// What the composer shows about the thread's context and tokens. The chat view fills it from
+/// the thread; a draft has nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hygiene {
+    /// The thread the chip's button and the switch act on (`None` for a draft).
+    pub thread: Option<chat_core::ThreadId>,
+    /// The context chip, `None` while the context is under the threshold.
+    pub chip: Option<chat_core::compact::Chip>,
+    /// User turns so far and the last user message (for the new-task advice).
+    pub turns: usize,
+    pub last_user: Option<String>,
+    /// Tokens of the last turn and of the thread (the info popover).
+    pub last_turn: Option<chat_core::TurnTokens>,
+    pub totals: chat_core::UsageTotals,
+    /// Automatic compaction as configured for the agent, and as set for this thread.
+    pub compact: Option<CompactInfo>,
+}
+
+/// The automatic compaction switches shown in the info popover.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompactInfo {
+    /// The agent can compact from Selachi (Claude Code).
+    pub native: bool,
+    /// `[agents.auto_compact.<agent>] enabled`.
+    pub enabled: bool,
+    pub at_percent: u8,
+    /// The thread's own switch is on (no "off for this thread").
+    pub thread_on: bool,
 }
 
 impl Default for ComposerState {
@@ -94,6 +127,7 @@ impl Default for ComposerState {
             commands: Vec::new(),
             info: chat_core::AgentInfo::default(),
             can_schedule: false,
+            hygiene: Hygiene::default(),
         }
     }
 }
@@ -190,8 +224,22 @@ struct Mention {
     selected: usize,
 }
 
-/// Rows of the slash palette.
-const SLASH_ROWS: usize = 8;
+/// What one row of the model picker shows (see `Composer::model_row`).
+struct RowView {
+    /// The model to use when the row is chosen; `None` = the agent's default row.
+    id: Option<String>,
+    title: SharedString,
+    subtitle: Option<SharedString>,
+    /// The full id, as a tooltip (names are cut with an ellipsis).
+    tip: SharedString,
+    selected: bool,
+    cursor: bool,
+    /// The star: `Some(pinned)` for a model row, `None` for the default row.
+    pin: Option<bool>,
+}
+
+/// Rows of the slash palette (grouped: a header row per source is added on top of these).
+const SLASH_ROWS: usize = 12;
 
 /// The composer's own width below which its pills collapse to icons.
 const COMPACT_BELOW: f32 = 480.0;
@@ -204,6 +252,15 @@ pub struct Composer {
     state: ComposerState,
     field: Entity<TextArea>,
     model_field: Entity<TextField>,
+    /// The search field of the model picker (arrows and Enter are its keys, see `on_model_search`).
+    model_search: Entity<TextField>,
+    /// The highlighted row of the model picker (`model_choices`; 0 = the default row).
+    model_cursor: usize,
+    /// The cursor moved (or the list changed): bring its row into view on the next render.
+    model_scroll_pending: bool,
+    /// The picker just opened: the search field takes the focus on the next render.
+    model_focus_pending: bool,
+    model_scroll: ScrollHandle,
     schedule_field: Entity<TextField>,
     /// The time typed in the "Programar envío" popover was not understood.
     schedule_error: bool,
@@ -216,9 +273,23 @@ pub struct Composer {
     mention: Option<Mention>,
     slash: Option<Slash>,
     plan_open: bool,
+    /// The good-practice hint above the field, if one applies now (`budget::Advice`).
+    advice: Option<Advice>,
+    /// Hints the user closed in this composer (bit per kind, see [`advice_bit`]).
+    advice_closed: u8,
+    advice_why_open: bool,
     /// Own width (the chat column), not the window's: compact pills below it.
     measured: ui_kit::MeasuredWidth,
     _subs: Vec<Subscription>,
+}
+
+/// Bit of an advice kind in `Composer::advice_closed`.
+fn advice_bit(a: Advice) -> u8 {
+    match a {
+        Advice::NewThread => 1,
+        Advice::LargePaste { .. } => 2,
+        Advice::LargeAttachments { .. } => 4,
+    }
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -234,6 +305,13 @@ impl Composer {
                 .placeholder(state.placeholder.clone())
         });
         let model_field = cx.new(|cx| TextField::new(theme, cx).bare().placeholder("Otro modelo…"));
+        let model_search = cx.new(|cx| {
+            let mut f = TextField::new(theme, cx)
+                .bare()
+                .placeholder("Buscar modelo · ↑↓ Enter");
+            f.set_capture_nav(true);
+            f
+        });
         let schedule_field = cx.new(|cx| {
             TextField::new(theme, cx)
                 .bare()
@@ -258,18 +336,26 @@ impl Composer {
                 _ => {}
             }),
         );
-        subs.push(cx.subscribe(&schedule_field, |this, f, ev: &TextFieldEvent, cx| match ev {
-            TextFieldEvent::Submit => {
-                let value = f.read(cx).text().trim().to_string();
-                this.schedule_from(&value, cx);
-            }
-            TextFieldEvent::Cancel => this.close_popup(cx),
-            TextFieldEvent::Changed if this.schedule_error => {
-                this.schedule_error = false;
-                cx.notify();
-            }
-            _ => {}
-        }));
+        subs.push(cx.subscribe(
+            &schedule_field,
+            |this, f, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Submit => {
+                    let value = f.read(cx).text().trim().to_string();
+                    this.schedule_from(&value, cx);
+                }
+                TextFieldEvent::Cancel => this.close_popup(cx),
+                TextFieldEvent::Changed if this.schedule_error => {
+                    this.schedule_error = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subs.push(
+            cx.subscribe(&model_search, |this, _f, ev: &TextFieldEvent, cx| {
+                this.on_model_search(*ev, cx)
+            }),
+        );
         subs.push(cx.subscribe(&hub, |_, _hub, _: &crate::hub::ModelsReady, cx| cx.notify()));
         subs.push(cx.subscribe(&hub, |this, _hub, ev: &FilesReady, cx| {
             if this.mention.is_some()
@@ -284,6 +370,11 @@ impl Composer {
             state,
             field,
             model_field,
+            model_search,
+            model_cursor: 0,
+            model_scroll_pending: false,
+            model_focus_pending: false,
+            model_scroll: ScrollHandle::new(),
             schedule_field,
             schedule_error: false,
             refocus_field: false,
@@ -293,6 +384,9 @@ impl Composer {
             mention: None,
             slash: None,
             plan_open: false,
+            advice: None,
+            advice_closed: 0,
+            advice_why_open: false,
             measured: ui_kit::MeasuredWidth::new(COMPACT_BELOW),
             _subs: subs,
         }
@@ -320,6 +414,7 @@ impl Composer {
             }
         }
         self.state = state;
+        self.refresh_advice(cx);
         true
     }
 
@@ -327,7 +422,8 @@ impl Composer {
         self.theme = theme;
         self.field.update(cx, |f, cx| f.set_theme(theme, cx));
         self.model_field.update(cx, |f, cx| f.set_theme(theme, cx));
-        self.schedule_field.update(cx, |f, cx| f.set_theme(theme, cx));
+        self.schedule_field
+            .update(cx, |f, cx| f.set_theme(theme, cx));
         cx.notify();
     }
 
@@ -345,6 +441,7 @@ impl Composer {
         if self.slash.is_none() {
             self.refresh_mention(cx);
         }
+        self.refresh_advice(cx);
         cx.notify();
     }
 
@@ -453,6 +550,31 @@ impl Composer {
         cx.notify();
     }
 
+    /// Types a quote (`> ...` lines, see [`crate::copy::quote_markdown`]) at the caret, on its own
+    /// paragraph: a blank line before it when the text before the caret is not empty, and one
+    /// after it so the next thing typed starts a new paragraph.
+    pub fn insert_quote(&mut self, quote: &str, cx: &mut Context<Self>) {
+        // A huge selection is cut (chat_core::budget): the rest is one copy away.
+        let quote = budget::cap_quote(quote);
+        let quote = quote.as_str();
+        let before = {
+            let f = self.field.read(cx);
+            let caret = f.caret().min(f.text().len());
+            f.text().get(..caret).unwrap_or_default().to_owned()
+        };
+        let lead = if before.is_empty() || before.ends_with("\n\n") {
+            ""
+        } else if before.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let text = format!("{lead}{quote}\n\n");
+        self.field.update(cx, |f, cx| f.insert(&text, cx));
+        self.refresh_slash(cx);
+        cx.notify();
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &App) {
         self.field.read(cx).focus(window);
     }
@@ -472,6 +594,9 @@ impl Composer {
             "info" => Popup::Info,
             _ => return,
         };
+        if p == Popup::Model {
+            self.start_model_picker(cx);
+        }
         self.popup = Some(p);
         cx.notify();
     }
@@ -589,6 +714,7 @@ impl Composer {
                 if self.slash.is_none() {
                     self.refresh_mention(cx);
                 }
+                self.refresh_advice(cx);
             }
             TextFieldEvent::Submit => {
                 if self.slash_pending_choice(cx) {
@@ -809,12 +935,22 @@ impl Composer {
         cx.notify();
     }
 
+    /// Opens the model picker afresh: the list is checked in the background when it is older than ten
+    /// minutes (`ensure_models`; no prompt is sent), the search is empty, the highlight is on the first
+    /// row and the search field takes the keys on the next render.
+    fn start_model_picker(&mut self, cx: &mut Context<Self>) {
+        let (agent, root) = (self.state.agent.clone(), self.state.project_root.clone());
+        self.hub
+            .update(cx, |h, cx| h.ensure_models(&agent, root, cx));
+        self.model_search.update(cx, |f, cx| f.set_text("", cx));
+        self.model_cursor = 0;
+        self.model_scroll_pending = true;
+        self.model_focus_pending = true;
+    }
+
     fn toggle_popup(&mut self, p: Popup, cx: &mut Context<Self>) {
         if p == Popup::Model {
-            // The first time: ask the agent which models it has (no prompt is sent).
-            let (agent, root) = (self.state.agent.clone(), self.state.project_root.clone());
-            self.hub
-                .update(cx, |h, cx| h.ensure_models(&agent, root, cx));
+            self.start_model_picker(cx);
         }
         self.popup = if self.popup.as_ref().map(std::mem::discriminant)
             == Some(std::mem::discriminant(&p))
@@ -1081,7 +1217,13 @@ fn read_windows_clipboard_images() -> Option<Vec<PathBuf>> {
 // ---------------------------------------------------------------------------------------------
 
 /// `8% ▬ 1M` plus its tooltip, or `None` while the agent has not reported a window.
-fn context_meter(theme: &Theme, ctx: Option<ContextUsage>, compact: bool) -> Option<AnyElement> {
+/// `note`: a line of the tooltip about the compaction (the threshold, or why there is none).
+fn context_meter(
+    theme: &Theme,
+    ctx: Option<ContextUsage>,
+    compact: bool,
+    note: Option<String>,
+) -> Option<AnyElement> {
     let ctx = ctx?;
     let c = theme.colors;
     let ty = theme.typography;
@@ -1090,11 +1232,15 @@ fn context_meter(theme: &Theme, ctx: Option<ContextUsage>, compact: bool) -> Opt
     } else {
         format!("{}%", ctx.percent.round() as u32)
     };
-    let tip = format!(
+    let mut tip = format!(
         "Contexto: {} de {} tokens ({pct})",
         format_tokens(ctx.used_tokens),
         format_tokens(ctx.window_tokens)
     );
+    if let Some(note) = note {
+        tip.push('\n');
+        tip.push_str(&note);
+    }
     let t = *theme;
     Some(
         div()
@@ -1125,6 +1271,235 @@ fn chevron(theme: &Theme) -> AnyElement {
 }
 
 impl Composer {
+    /// The hint that applies now (paste, attachments, new task), unless the user closed it.
+    fn refresh_advice(&mut self, cx: &mut Context<Self>) {
+        let text = self.text(cx);
+        let sizes: Vec<(u64, bool)> = self
+            .attachments
+            .iter()
+            .map(|p| {
+                let bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                (bytes, is_image_path(p))
+            })
+            .collect();
+        let hyg = &self.state.hygiene;
+        let new_task = budget::looks_like_new_task(
+            hyg.turns,
+            self.state.context.map(|c| c.percent),
+            &text,
+            hyg.last_user.as_deref(),
+        );
+        let next = [
+            budget::paste_advice(&text),
+            budget::attachments_advice(&sizes),
+            new_task.then_some(Advice::NewThread),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|a| self.advice_closed & advice_bit(*a) == 0);
+        if next != self.advice {
+            self.advice = next;
+            self.advice_why_open = false;
+            cx.notify();
+        }
+    }
+
+    fn close_advice(&mut self, cx: &mut Context<Self>) {
+        if let Some(a) = self.advice {
+            self.advice_closed |= advice_bit(a);
+        }
+        self.refresh_advice(cx);
+    }
+
+    /// The action of the hint: copy the message (new task), keep the tail of a paste, or drop the
+    /// attachments that weigh the most.
+    pub(crate) fn run_advice(&mut self, cx: &mut Context<Self>) {
+        let Some(a) = self.advice else {
+            return;
+        };
+        match a {
+            Advice::NewThread => {
+                // The draft moves to a new thread of the same agent, model and project (not sent).
+                let prefill = crate::hub::DraftPrefill {
+                    project: self.state.project_root.clone(),
+                    agent: self.state.agent.clone(),
+                    model: self.state.model.clone(),
+                    text: self.text(cx),
+                    attachments: self.attachments.clone(),
+                };
+                self.attachments.clear();
+                self.set_text("", cx);
+                let hub = self.hub.clone();
+                hub.update(cx, |h, cx| {
+                    h.emit_event(ChatEvent::NewThreadFromDraft(prefill), cx)
+                });
+            }
+            Advice::LargePaste { .. } => {
+                let text = self.text(cx);
+                let trimmed = budget::trim_terminal_output(&text).text;
+                self.set_text(&trimmed, cx);
+            }
+            Advice::LargeAttachments { .. } => {
+                self.attachments.retain(|p| {
+                    let bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                    let img = is_image_path(p);
+                    budget::estimate_file_tokens(bytes, img) < budget::ATTACH_ADVICE_TOKENS / 2
+                        && !(img && bytes >= budget::IMAGE_ADVICE_BYTES)
+                });
+            }
+        }
+        self.advice_closed |= advice_bit(a);
+        self.refresh_advice(cx);
+    }
+
+    /// The hint above the field: one line, the action, "Por qué" and a close button.
+    fn advice_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let a = self.advice?;
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let (text, action) = match a {
+            Advice::NewThread => (
+                "¿Empezar un hilo nuevo? El hilo es largo y el mensaje parece otra tarea."
+                    .to_string(),
+                "Nuevo hilo con este mensaje",
+            ),
+            Advice::LargePaste { lines, tokens } => (
+                format!(
+                    "Pegado largo: {lines} líneas (≈{} tokens).",
+                    budget::format_k(tokens)
+                ),
+                "Recortar",
+            ),
+            Advice::LargeAttachments { tokens, .. } => (
+                format!(
+                    "Adjuntos pesados: ≈{} tokens de contexto.",
+                    budget::format_k(tokens)
+                ),
+                "Quitar pesados",
+            ),
+        };
+        let why_open = self.advice_why_open;
+        let row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .font_family(ty.ui_family)
+            .text_size(px(ty.ui_size_sm))
+            .text_color(c.muted)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(SharedString::from(text)),
+            )
+            .child(
+                Pill::compact("advice-act", &t)
+                    .label(action)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_advice(cx))),
+            )
+            .children((a == Advice::NewThread).then(|| {
+                // secondary: the text to the clipboard instead of moving it
+                Pill::compact("advice-copy", &t)
+                    .label("Copiar")
+                    .tooltip("Copia el mensaje; el campo no cambia")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let text = this.text(cx);
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }))
+            }))
+            .child(
+                Pill::compact("advice-why", &t)
+                    .label("Por qué")
+                    .active(why_open)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.advice_why_open = !this.advice_why_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                IconButton::new("advice-x", &t, Icon::Close)
+                    .size(18.0)
+                    .icon_size(10.0)
+                    .tooltip("Cerrar")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_advice(cx))),
+            );
+        let mut col = div().w_full().flex().flex_col().gap(px(4.0)).child(row);
+        if why_open {
+            col = col.child(
+                div()
+                    .w_full()
+                    .font_family(ty.ui_family)
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child(SharedString::from(budget::advice_why(a))),
+            );
+        }
+        Some(col.into_any_element())
+    }
+
+    /// The compaction action next to the context meter: "Compactar ahora" when the user must do
+    /// it, or a small "· compactado" after one. Nothing else: the meter already shows the percent,
+    /// and its tooltip explains the threshold ([`Self::compact_note`]).
+    fn compact_chip(&self) -> Option<AnyElement> {
+        let chip = self.state.hygiene.chip?;
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        if chip.compacted {
+            return Some(
+                div()
+                    .id("cmp-compacted")
+                    .flex_none()
+                    .px(px(2.0))
+                    .font_family(ty.ui_family)
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .whitespace_nowrap()
+                    .child("· compactado")
+                    .into_any_element(),
+            );
+        }
+        let (true, Some(id)) = (chip.can_compact, self.state.hygiene.thread) else {
+            return None;
+        };
+        let hub = self.hub.clone();
+        Some(
+            Pill::compact("cmp-now", &t)
+                .label("Compactar ahora")
+                .tooltip("Pide al agente que compacte el contexto de este hilo")
+                .on_click(move |_, _, cx| {
+                    hub.update(cx, |h, _| {
+                        let _ = h.compact_thread(id);
+                    });
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// The tooltip line about the compaction of this thread's agent (`None` for a draft).
+    fn compact_note(&self) -> Option<String> {
+        let ci = self.state.hygiene.compact?;
+        Some(if !ci.native {
+            "Este agente no compacta desde Selachi: abre un hilo nuevo al llenarse.".to_string()
+        } else if ci.enabled && ci.thread_on {
+            format!(
+                "Compactación automática al {} % (Ajustes › Agentes).",
+                ci.at_percent
+            )
+        } else {
+            format!(
+                "Compactación manual: el botón aparece al {} %.",
+                ci.at_percent
+            )
+        })
+    }
+
     fn plan_bar(&self, plan: &Plan, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let c = t.colors;
@@ -1365,97 +1740,532 @@ impl Composer {
             .into_any_element()
     }
 
-    fn model_popover(&self, open: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// The rows of the model picker in the order they are shown and walked with the arrows. `None`
+    /// is the agent's default row (shown while nothing is typed).
+    fn model_choices(&self, cx: &App) -> Vec<Option<String>> {
+        let hub = self.hub.read(cx);
+        let catalog = hub.models_of(&self.state.agent);
+        let query = self.model_search.read(cx).text().to_string();
+        let groups = picker_groups(
+            hub.models_of(&self.state.agent),
+            &hub.model_prefs(&self.state.agent),
+            &query,
+        );
+        let mut out = Vec::new();
+        if query.trim().is_empty() {
+            out.push(None);
+            if let Some(cur) = self
+                .state
+                .model
+                .as_deref()
+                .filter(|cur| !catalog.iter().any(|m| m.id == *cur))
+            {
+                out.push(Some(cur.to_string()));
+            }
+        }
+        out.extend(
+            groups
+                .iter()
+                .flat_map(|g| g.rows.iter().map(|r| Some(r.id.clone()))),
+        );
+        out
+    }
+
+    /// Rows of the picker's scroll area (headers and rows, in order), and the child index of the
+    /// highlighted row.
+    fn model_list(&self, cx: &mut Context<Self>) -> (Vec<AnyElement>, Option<usize>) {
         let t = self.theme;
         let c = t.colors;
-        let this = cx.entity();
+        let ty = t.typography;
+        let (catalog, prefs, status) = {
+            let hub = self.hub.read(cx);
+            (
+                hub.models_of(&self.state.agent).to_vec(),
+                hub.model_prefs(&self.state.agent),
+                hub.models_status(&self.state.agent),
+            )
+        };
+        let catalog_len = catalog.len();
+        let query = self.model_search.read(cx).text().to_string();
+        let groups = picker_groups(&catalog, &prefs, &query);
+        let choices = self.model_choices(cx);
+        let cursor = self.model_cursor.min(choices.len().saturating_sub(1));
         let current = self.state.model.clone();
+        let mut items: Vec<AnyElement> = Vec::new();
+        let mut cursor_child = None;
+        let mut flat = 0usize;
+        let header = |text: String| {
+            div()
+                .flex_none()
+                .px(px(10.0))
+                .pt(px(8.0))
+                .pb(px(2.0))
+                .font_family(ty.ui_family)
+                .text_size(px(ty.ui_size_sm))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(c.muted)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(text)
+                .into_any_element()
+        };
+        if query.trim().is_empty() {
+            let (title, subtitle) = match prefs.default_model() {
+                Some(d) => (
+                    "Predeterminado del agente".to_string(),
+                    format!("{} · elegido por ti", model_name(d)),
+                ),
+                None => (
+                    "Predeterminado del agente".to_string(),
+                    "El que usa el propio agente".to_string(),
+                ),
+            };
+            if cursor == flat {
+                cursor_child = Some(items.len());
+            }
+            items.push(self.model_row(
+                ("mdl-default", 0),
+                RowView {
+                    id: None,
+                    title: title.into(),
+                    subtitle: Some(subtitle.into()),
+                    tip: prefs.default.clone().into(),
+                    selected: current.as_deref() == prefs.default_model(),
+                    cursor: cursor == flat,
+                    pin: None,
+                },
+                cx,
+            ));
+            flat += 1;
+            if let Some(cur) = current
+                .as_deref()
+                .filter(|cur| catalog_len > 0 && !catalog.iter().any(|m| m.id == *cur))
+            {
+                if cursor == flat {
+                    cursor_child = Some(items.len());
+                }
+                items.push(self.model_row(
+                    ("mdl-current", 0),
+                    RowView {
+                        id: Some(cur.to_string()),
+                        title: model_name(cur).to_string().into(),
+                        subtitle: Some("No está en la lista del agente".into()),
+                        tip: cur.to_string().into(),
+                        selected: true,
+                        cursor: cursor == flat,
+                        pin: None,
+                    },
+                    cx,
+                ));
+                flat += 1;
+            }
+        }
+        for g in &groups {
+            items.push(header(g.header.clone()));
+            for r in &g.rows {
+                if cursor == flat {
+                    cursor_child = Some(items.len());
+                }
+                let mut sub: Vec<String> = Vec::new();
+                if r.default {
+                    sub.push("predeterminado".into());
+                }
+                if let Some(s) = &r.subtitle {
+                    sub.push(s.clone());
+                }
+                let ix = items.len();
+                items.push(self.model_row(
+                    ("mdl-row", ix),
+                    RowView {
+                        id: Some(r.id.clone()),
+                        title: r.title.clone().into(),
+                        subtitle: (!sub.is_empty()).then(|| sub.join(" · ").into()),
+                        tip: r.id.clone().into(),
+                        selected: current.as_deref() == Some(r.id.as_str()),
+                        cursor: cursor == flat,
+                        pin: Some(r.pinned),
+                    },
+                    cx,
+                ));
+                flat += 1;
+            }
+        }
+        if items.is_empty() {
+            let msg = if !query.trim().is_empty() {
+                format!("Ningún modelo coincide con «{}»", query.trim())
+            } else if status.busy {
+                "Pidiendo la lista de modelos al agente…".to_string()
+            } else if let Some(e) = &status.error {
+                format!("No se pudo listar: {e}")
+            } else {
+                "El agente no ha listado modelos todavía".to_string()
+            };
+            items.push(
+                div()
+                    .px(px(10.0))
+                    .py(px(10.0))
+                    .font_family(ty.ui_family)
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child(msg)
+                    .into_any_element(),
+            );
+        }
+        (items, cursor_child)
+    }
+
+    /// One row of the picker: the name (ellipsis, the full id as tooltip), what adds to it, a check
+    /// when it is the current model, and the star that pins it (`pin`: `Some(pinned)`).
+    fn model_row(
+        &self,
+        key: (&'static str, usize),
+        row: RowView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let ix = key.1;
+        let id = row.id.clone();
+        let select_id = id.clone();
+        let text = div()
+            .id((key.0, ix + 1_000_000))
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.choose_model(select_id.clone(), cx)
+            }))
+            .child(
+                div()
+                    .id((key.0, ix + 2_000_000))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(c.text)
+                    .tooltip(Tooltip::text(&t, row.tip.clone()))
+                    .child(row.title.clone()),
+            )
+            .when_some(row.subtitle.clone(), |d, s| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(c.muted)
+                        .child(s),
+                )
+            });
+        let star = row.pin.map(|pinned| {
+            let pid = id.clone();
+            let tip = if pinned {
+                "Quitar de fijados"
+            } else {
+                "Fijar arriba"
+            };
+            div()
+                .id((key.0, ix + 3_000_000))
+                .size(px(26.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(Radius::PILL))
+                .cursor_pointer()
+                .hover(move |s| s.bg(c.surface_4))
+                .tooltip(Tooltip::text(&t, tip))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(pid) = pid.clone() {
+                        this.toggle_pin(pid, cx)
+                    }
+                }))
+                .child(icon(
+                    Icon::Star,
+                    14.0,
+                    if pinned { c.warning } else { c.muted },
+                ))
+        });
+        let check = row
+            .selected
+            .then(|| icon(Icon::Check, 14.0, c.accent).into_any_element());
+        div()
+            .id(key.0)
+            .flex_none()
+            .w_full()
+            .min_h(px(34.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .rounded(px(Radius::PILL))
+            .font_family(ty.ui_family)
+            .text_size(px(ty.ui_size_md))
+            .when(row.cursor, |d| d.bg(c.surface_3))
+            .when(!row.cursor, |d| d.hover(move |s| s.bg(c.surface_2)))
+            .child(text)
+            .children(check)
+            .children(star)
+            .into_any_element()
+    }
+
+    fn model_popover(&mut self, open: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let this = cx.entity();
+        let agent = self.state.agent.clone();
+        let prefs = self.hub.read(cx).model_prefs(&agent);
+        let status = self.hub.read(cx).models_status(&agent);
+        let effective = self
+            .state
+            .model
+            .clone()
+            .or_else(|| prefs.default_model().map(str::to_string));
         let pill = Pill::new("cmp-model", &t)
-            .label(model_label(current.as_deref()))
+            .label(model_label(effective.as_deref()))
             .child(chevron(&t))
             .tooltip("Modelo")
             .on_click(
                 cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_popup(Popup::Model, cx)),
             );
-        let catalog = self.hub.read(cx).models_of(&self.state.agent).to_vec();
-        let known = models_for(&self.state.agent, &catalog);
-        let mut rows: Vec<AnyElement> = Vec::new();
-        rows.push(
-            menu_row(
-                "model-default",
-                &t,
-                None,
-                "Predeterminado del agente",
-                None,
-                current.is_none(),
-                true,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.popup = None;
-                    cx.emit(ComposerEvent::SetModel(None));
-                    cx.notify();
-                }),
+        let (items, cursor_child) = self.model_list(cx);
+        if let (true, Some(ix)) = (std::mem::take(&mut self.model_scroll_pending), cursor_child) {
+            self.model_scroll.scroll_to_item(ix);
+        }
+        let cursor_choice = self
+            .model_choices(cx)
+            .get(self.model_cursor)
+            .cloned()
+            .flatten();
+        let search = div()
+            .mx(px(4.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(Radius::PILL))
+            .bg(c.surface_3)
+            .child(self.model_search.clone());
+        let list = div()
+            .id("mdl-scroll")
+            .w_full()
+            .max_h(px(340.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.model_scroll)
+            .flex()
+            .flex_col()
+            .children(items);
+        let other = div()
+            .mx(px(4.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(Radius::PILL))
+            .bg(c.surface_3)
+            .child(self.model_field.clone());
+        let status_text = if status.busy {
+            "Actualizando la lista…".to_string()
+        } else if let Some(e) = &status.error {
+            format!("No se pudo actualizar: {e}")
+        } else if status.fetched_ms > 0 {
+            ago_label(agents_driver::catalog::now_ms().saturating_sub(status.fetched_ms))
+        } else {
+            String::new()
+        };
+        let set_default = cursor_choice;
+        let footer = div()
+            .mx(px(4.0))
+            .mt(px(4.0))
+            .px(px(6.0))
+            .py(px(4.0))
+            .border_t_1()
+            .border_color(c.outline_soft)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(ty.ui_family)
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child(status_text),
             )
-            .into_any_element(),
-        );
-        for m in known.iter() {
-            let id = m.id.clone();
-            let selected = current.as_deref() == Some(id.as_str());
-            rows.push(
-                menu_row(
-                    SharedString::from(format!("model-{}", m.id)),
-                    &t,
-                    None,
-                    m.label.clone(),
-                    Some(id.clone().into()),
-                    selected,
-                    true,
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.popup = None;
-                        cx.emit(ComposerEvent::SetModel(Some(id.clone())));
+            .child(
+                GhostButton::new("mdl-default-here", &t, "Hacer predeterminado")
+                    .tooltip("Usar como predeterminado de este agente")
+                    .disabled(set_default.is_none())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(id) = set_default.clone() {
+                            this.set_default_model(id, cx)
+                        }
+                    })),
+            )
+            .child(
+                GhostButton::new("mdl-refresh", &t, "Actualizar")
+                    .tooltip("Vuelve a pedir la lista al agente")
+                    .disabled(status.busy)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let agent = this.state.agent.clone();
+                        let root = this.state.project_root.clone();
+                        this.hub
+                            .update(cx, |h, cx| h.refresh_models(&agent, root, cx));
                         cx.notify();
-                    }),
-                )
-                .into_any_element(),
+                    })),
             );
-        }
-        if let Some(cur) = current
-            .as_deref()
-            .filter(|m| !known.iter().any(|k| k.id == *m))
-        {
-            rows.push(
-                menu_row(
-                    "model-current",
-                    &t,
-                    None,
-                    model_label(Some(cur)),
-                    Some(cur.to_string().into()),
-                    true,
-                    false,
-                    |_, _, _| {},
-                )
-                .into_any_element(),
-            );
-        }
-        rows.push(
-            div()
-                .mt(px(4.0))
-                .mx(px(4.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(Radius::PILL))
-                .bg(c.surface_3)
-                .child(self.model_field.clone())
-                .into_any_element(),
-        );
         Popover::new("cmp-model-pop", &t)
             .open(open)
             .placement(Placement::TopEnd)
-            .width(260.0)
+            .width(340.0)
             .padding(6.0)
             .on_dismiss(move |_, cx| this.update(cx, |c, cx| c.close_popup(cx)))
             .trigger(pill)
-            .children(rows)
+            .children([
+                search.into_any_element(),
+                list.into_any_element(),
+                other.into_any_element(),
+                footer.into_any_element(),
+            ])
             .into_any_element()
+    }
+
+    /// Moves the highlight of the model picker, wrapping around.
+    fn move_model_cursor(&mut self, down: bool, cx: &mut Context<Self>) {
+        let n = self.model_choices(cx).len();
+        if n == 0 {
+            return;
+        }
+        self.model_cursor = if down {
+            (self.model_cursor + 1) % n
+        } else {
+            (self.model_cursor + n - 1) % n
+        };
+        self.model_scroll_pending = true;
+        cx.notify();
+    }
+
+    /// Uses `choice` (`None` = the agent's default) for this composer and closes the picker. A model
+    /// picked here moves to the top of the recents.
+    fn choose_model(&mut self, choice: Option<String>, cx: &mut Context<Self>) {
+        self.popup = None;
+        match choice {
+            None => {
+                let default = self
+                    .hub
+                    .read(cx)
+                    .model_prefs(&self.state.agent)
+                    .default_model()
+                    .map(str::to_string);
+                cx.emit(ComposerEvent::SetModel(default));
+            }
+            Some(id) => {
+                let agent = self.state.agent.clone();
+                let used = id.clone();
+                self.hub.update(cx, |h, cx| {
+                    h.update_model_prefs(&agent, |p| p.note_used(&used), cx)
+                });
+                cx.emit(ComposerEvent::SetModel(Some(id)));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Stars or un-stars `id` for this agent.
+    fn toggle_pin(&mut self, id: String, cx: &mut Context<Self>) {
+        let agent = self.state.agent.clone();
+        self.hub.update(cx, |h, cx| {
+            h.update_model_prefs(&agent, |p| p.toggle_pin(&id), cx)
+        });
+        cx.notify();
+    }
+
+    /// Makes `id` the agent's default (new chats start with it) and uses it in this composer.
+    fn set_default_model(&mut self, id: String, cx: &mut Context<Self>) {
+        let agent = self.state.agent.clone();
+        let (chosen, used) = (id.clone(), id.clone());
+        self.hub.update(cx, |h, cx| {
+            h.update_model_prefs(
+                &agent,
+                |p| {
+                    p.default = chosen;
+                    p.note_used(&used);
+                },
+                cx,
+            )
+        });
+        self.popup = None;
+        cx.emit(ComposerEvent::SetModel(Some(id)));
+        cx.notify();
+    }
+
+    /// Tests: the rows of the model picker in walking order (`None` = the default row).
+    #[cfg(test)]
+    pub(crate) fn picker_choices(&self, cx: &App) -> Vec<Option<String>> {
+        self.model_choices(cx)
+    }
+
+    /// Tests: the highlighted row of the model picker.
+    #[cfg(test)]
+    pub(crate) fn picker_cursor(&self) -> usize {
+        self.model_cursor
+    }
+
+    /// Tests: is the model picker open?
+    #[cfg(test)]
+    pub(crate) fn picker_open(&self) -> bool {
+        matches!(self.popup, Some(Popup::Model))
+    }
+
+    /// Tests: the picker's search field takes the keys, as it does when the picker opens.
+    #[cfg(test)]
+    pub(crate) fn focus_picker_search(&self, window: &mut Window, cx: &App) {
+        self.model_search.read(cx).focus(window);
+    }
+
+    /// Tests: stars or un-stars a model, as the star button does.
+    #[cfg(test)]
+    pub(crate) fn pin_model(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.toggle_pin(id.to_string(), cx);
+    }
+
+    /// Keys of the picker's search field: arrows move, Enter uses, Shift+Enter makes default, Esc
+    /// closes; typing starts again at the top.
+    fn on_model_search(&mut self, ev: TextFieldEvent, cx: &mut Context<Self>) {
+        match ev {
+            TextFieldEvent::Changed => {
+                self.model_cursor = 0;
+                self.model_scroll_pending = true;
+                cx.notify();
+            }
+            TextFieldEvent::Nav(Nav::Down) => self.move_model_cursor(true, cx),
+            TextFieldEvent::Nav(Nav::Up) => self.move_model_cursor(false, cx),
+            TextFieldEvent::Submit => {
+                let choice = self.model_choices(cx).get(self.model_cursor).cloned();
+                if let Some(choice) = choice {
+                    self.choose_model(choice, cx);
+                }
+            }
+            TextFieldEvent::SubmitReverse => {
+                let choice = self.model_choices(cx).get(self.model_cursor).cloned();
+                if let Some(Some(id)) = choice {
+                    self.set_default_model(id, cx);
+                }
+            }
+            TextFieldEvent::Cancel => self.close_popup(cx),
+            _ => {}
+        }
     }
 
     /// The effort pill (Bajo .. Máx). `None` (hidden) for agents without the knob.
@@ -1787,19 +2597,14 @@ impl Composer {
                 )
             })
             .child(
-                div()
-                    .mt(px(8.0))
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .child(
-                        Button::primary("sched-ok", &t, "Programar")
-                            .disabled(!has_text)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let value = this.schedule_field.read(cx).text().trim().to_string();
-                                this.schedule_from(&value, cx);
-                            })),
-                    ),
+                div().mt(px(8.0)).flex().flex_row().justify_end().child(
+                    Button::primary("sched-ok", &t, "Programar")
+                        .disabled(!has_text)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let value = this.schedule_field.read(cx).text().trim().to_string();
+                            this.schedule_from(&value, cx);
+                        })),
+                ),
             )
             .into_any_element()
     }
@@ -1848,6 +2653,9 @@ impl Render for Composer {
         let compact = self.measured.narrow(window);
         if std::mem::take(&mut self.refocus_field) {
             self.field.read(cx).focus(window);
+        }
+        if std::mem::take(&mut self.model_focus_pending) {
+            self.model_search.read(cx).focus(window);
         }
         let mode = self.button_mode(cx);
         let popup = self.popup.clone();
@@ -1944,7 +2752,13 @@ impl Render for Composer {
                     .items_center()
                     .justify_end()
                     .gap(px(2.0))
-                    .children(context_meter(&t, self.state.context, compact))
+                    .children(context_meter(
+                        &t,
+                        self.state.context,
+                        compact,
+                        self.compact_note(),
+                    ))
+                    .children(self.compact_chip())
                     .child(self.info_popover(matches!(popup, Some(Popup::Info)), cx))
                     .child(self.permission_popover(matches!(popup, Some(Popup::Permission)), cx))
                     .child(self.model_popover(matches!(popup, Some(Popup::Model)), cx))
@@ -1969,6 +2783,7 @@ impl Render for Composer {
             .flex_col()
             .gap(px(8.0))
             .children(chips)
+            .children(self.advice_bar(cx))
             .child(
                 div()
                     .w_full()
@@ -2267,6 +3082,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn slash_palette_lists_skills_grouped_by_source(cx: &mut TestAppContext) {
+        use agents_driver::{CommandOrigin, CommandSource, SlashCommand};
+        use ui_kit::testing::type_text;
+        let skill = |name: &str, source: CommandSource| SlashCommand {
+            source,
+            ..SlashCommand::new(name, "desc", CommandOrigin::Skill)
+        };
+        let (_dir, c, vcx, _events) = setup_composer(cx);
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    commands: crate::slash::palette(
+                        &AgentKind::ClaudeCode,
+                        &[],
+                        &[
+                            skill("notes", CommandSource::User),
+                            skill(
+                                "superpowers:brainstorm",
+                                CommandSource::Plugin("superpowers".into()),
+                            ),
+                            skill("deploy", CommandSource::Project),
+                        ],
+                    ),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+        });
+        type_text(vcx, "/");
+        let (items, _) = c
+            .read_with(vcx, |c, _| c.slash_state())
+            .expect("palette open");
+        let pos = |n: &str| items.iter().position(|i| i == n).expect(n);
+        // Agent built-ins first, then the project's and the user's skills (each group gets a header).
+        assert!(pos("mcp") < pos("deploy"));
+        assert!(pos("deploy") < pos("notes"));
+        assert!(items.contains(&"reload-skills".to_string()));
+        // Typing narrows the list; the fuzzy match still finds the plugin skill.
+        type_text(vcx, "sbs");
+        let (items, _) = c.read_with(vcx, |c, _| c.slash_state()).unwrap();
+        assert_eq!(items, vec!["superpowers:brainstorm".to_string()]);
+    }
+
+    #[gpui::test]
     fn enter_on_a_complete_command_sends_it(cx: &mut TestAppContext) {
         use ui_kit::testing::press;
         let (_dir, c, vcx, events) = setup_composer(cx);
@@ -2353,8 +3212,15 @@ mod tests {
             (1_800_000..1_800_000 + 5_000).contains(&wait),
             "about 30 minutes ahead, got {wait} ms"
         );
-        assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "", "the text left the box");
-        assert!(c.read_with(vcx, |c, _| c.popup.is_none()), "the popover closed");
+        assert_eq!(
+            c.read_with(vcx, |c, cx| c.text(cx)),
+            "",
+            "the text left the box"
+        );
+        assert!(
+            c.read_with(vcx, |c, _| c.popup.is_none()),
+            "the popover closed"
+        );
         assert!(
             !events
                 .borrow()

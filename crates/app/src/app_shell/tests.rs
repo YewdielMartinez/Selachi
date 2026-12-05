@@ -864,6 +864,7 @@ mod window {
     }
 
     mod agentmap_layout;
+    mod chat_send;
     mod keys;
     mod projects;
     mod scheduler;

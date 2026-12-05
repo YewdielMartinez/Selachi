@@ -23,12 +23,12 @@ pub mod scheduled;
 pub mod snippets;
 
 pub use config::{
-    layout_changed, wireframe, AgentProfiles, BottomBar, BuiltinPreset, ChatConfig, Config,
-    ConfigEvent, ConfigLoad, ConfigWatcher, CustomPreset, Delegation, Density, General, GroupBy,
-    LayoutConfig, LayoutOverrides, PanelId, Plugins, PresetId, ProjectLayoutOverride,
-    RailVisibility, ResolvedLayout, RetentionConfig, SidebarLayout, SidebarOverrides,
-    SidebarSection, SidebarSide, Splits, TabsConfig, TabsPosition, TitlebarLayout,
-    TitlebarOverrides, Updates, WireRect, WorktreeLocation, Zone,
+    layout_changed, wireframe, AgentModelPrefs, AgentProfiles, BottomBar, BuiltinPreset,
+    ChatConfig, Config, ConfigEvent, ConfigLoad, ConfigWatcher, CustomPreset, Delegation, Density,
+    General, GroupBy, IconStyle, LayoutConfig, LayoutOverrides, PanelId, Plugins, PresetId,
+    ProjectLayoutOverride, RailVisibility, ResolvedLayout, RetentionConfig, SidebarLayout,
+    SidebarOverrides, SidebarSection, SidebarSide, Splits, TabsConfig, TabsPosition,
+    TitlebarLayout, TitlebarOverrides, Updates, WireRect, WorktreeLocation, Zone,
 };
 pub use db::{
     detect_project, discover_projects, looks_sensitive, now_ms, DiscoveredProject, Favorite,
@@ -37,10 +37,10 @@ pub use db::{
 };
 pub use dirwatch::DirWatcher;
 pub use error::{Result, StoreError};
-pub use scheduled::{
-    Destination, Schedule, ScheduleState, ScheduledFile, Schedules, due_indexes, first_words,
-    format_hhmm, format_when, next_deadline, parse_hhmm, parse_when, reconcile_on_start, today_or_tomorrow_at,
-    tomorrow_at,
-};
 pub use redact::{redact, Redacted};
+pub use scheduled::{
+    due_indexes, first_words, format_hhmm, format_when, next_deadline, parse_hhmm, parse_when,
+    reconcile_on_start, today_or_tomorrow_at, tomorrow_at, Destination, Schedule, ScheduleState,
+    ScheduledFile, Schedules,
+};
 pub use snippets::{parse_template, render, Param, Quoting};

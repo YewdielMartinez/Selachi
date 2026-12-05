@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use chat_core::ThreadId;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, DispatchPhase, IntoElement,
     MouseExitEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, SharedString, Styled as _,
@@ -12,13 +13,14 @@ use gpui::{
 };
 use theme::Radius;
 use ui_kit::{
-    Button, Gap, Icon, IconButton, Placement, Popover, Segments, SelectableText, SelectionGroup,
-    icon,
+    Button, Gap, Icon, IconButton, MenuItem, Placement, Popover, Segments, SelectableText,
+    SelectionGroup, icon,
 };
 
 use crate::chat_view::ChatView;
 use crate::copy::{
     CopyKind, CopySettings, conversation_markdown, copied_label, markdown_to_plain, prepare,
+    quote_markdown,
 };
 use crate::hub::ChatEvent;
 use crate::rows::{ChatRow, RowKey, RowKind};
@@ -631,6 +633,126 @@ impl ChatView {
                 .child(pill)
                 .into_any_element(),
         )
+    }
+
+    /// The text selected in message `key`, when there is some.
+    pub(crate) fn selected_text_of(&self, key: &RowKey) -> Option<String> {
+        self.selections
+            .get(&(key.clone(), 0))?
+            .selected_text()
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    /// The right-click menu of a message. With a selection: copy it, quote it in this thread's
+    /// composer, ask the agent about it, or send the quote to another open thread. Without one:
+    /// "Copiar mensaje". "Buscar en el proyecto" is left out: the app has no project search yet.
+    /// Built at render time from the selection of the row (see `render_row`).
+    pub(crate) fn message_menu(
+        &self,
+        key: &RowKey,
+        selected: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<MenuItem> {
+        let this = cx.entity();
+        let Some(sel) = selected else {
+            let k = key.clone();
+            return vec![
+                MenuItem::action("msg-ctx-copy-message", "Copiar mensaje")
+                    .icon(Icon::Copy)
+                    .on_select(move |_, cx| {
+                        this.update(cx, |v, cx| v.copy_message(&k, CopyMode::Markdown, cx))
+                    }),
+            ];
+        };
+        let (s_copy, s_cite, s_ask) = (sel.clone(), sel.clone(), sel.clone());
+        let (t_copy, t_cite, t_ask) = (this.clone(), this.clone(), this.clone());
+        let mut items = vec![
+            MenuItem::action("msg-ctx-copy", "Copiar")
+                .icon(Icon::Copy)
+                .shortcut("Ctrl+C")
+                .on_select(move |_, cx| {
+                    let s = s_copy.clone();
+                    t_copy.update(cx, |v, cx| v.copy_out(s, CopyKind::Text, cx))
+                }),
+            MenuItem::separator(),
+            MenuItem::action("msg-ctx-cite", "Citar en la respuesta")
+                .icon(Icon::Reply)
+                .on_select(move |window, cx| {
+                    let s = s_cite.clone();
+                    t_cite.update(cx, |v, cx| v.cite_selection(&s, false, window, cx))
+                }),
+            MenuItem::action("msg-ctx-ask", "Preguntar al agente sobre esto")
+                .icon(Icon::Sparkle)
+                .on_select(move |window, cx| {
+                    let s = s_ask.clone();
+                    t_ask.update(cx, |v, cx| v.cite_selection(&s, true, window, cx))
+                }),
+        ];
+        let own = self.thread_id();
+        let targets: Vec<(ThreadId, String)> = self
+            .hub
+            .read(cx)
+            .open_threads(cx)
+            .into_iter()
+            .filter(|(id, _)| Some(*id) != own)
+            .collect();
+        if !targets.is_empty() {
+            items.push(MenuItem::separator());
+            items.push(MenuItem::label("Enviar a otro chat…"));
+            for (id, title) in targets {
+                let (t, s) = (this.clone(), sel.clone());
+                items.push(
+                    MenuItem::action(format!("msg-ctx-send-{}", id.0), title)
+                        .icon(Icon::Chat)
+                        .on_select(move |_, cx| {
+                            let s = s.clone();
+                            t.update(cx, |v, cx| v.cite_in_thread(id, &s, cx))
+                        }),
+                );
+            }
+        }
+        items
+    }
+
+    /// "Citar en la respuesta" / "Preguntar al agente sobre esto": the selection as a quote in
+    /// this thread's composer. `focus` moves the keyboard to the composer.
+    pub(crate) fn cite_selection(
+        &mut self,
+        selected: &str,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let quote = quote_markdown(selected);
+        self.composer()
+            .clone()
+            .update(cx, |c, cx| c.insert_quote(&quote, cx));
+        if focus {
+            self.composer().read(cx).focus(window, cx);
+        }
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// "Enviar a otro chat…": the quote goes into the composer of the open thread `target`, and
+    /// the host brings that thread forward (`ChatEvent::OpenThread`).
+    pub(crate) fn cite_in_thread(
+        &mut self,
+        target: ThreadId,
+        selected: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        let quote = quote_markdown(selected);
+        let Some(view) = self.hub.read(cx).open_chat_view(target, cx) else {
+            self.show_toast("Ese chat ya no está abierto".into(), false, cx);
+            return;
+        };
+        let composer = view.read(cx).composer().clone();
+        composer.update(cx, |c, cx| c.insert_quote(&quote, cx));
+        self.hub
+            .update(cx, |h, cx| h.emit_event(ChatEvent::OpenThread(target), cx));
+        cx.notify();
     }
 }
 

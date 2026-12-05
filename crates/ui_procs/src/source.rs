@@ -4,16 +4,23 @@
 //! thing (a shared `Tracker`), tests plug a fake in. Every method is **blocking** and meant for the
 //! background executor.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use proc_svc::{
-    CpuSampler, TerminateOptions, Tracker, check_safe, heuristic_from, listening_ports,
-    logical_cores, ports_by_pid, snapshot, start_time_of, terminate_tree_with,
+    CpuSampler, OwnerReport, PortInfo, TerminateOptions, Tracker, check_safe, cwd_of,
+    heuristic_from, listening_ports, logical_cores, ports_by_pid, snapshot, start_time_of,
+    terminate_tree_with,
 };
 
 use crate::model::Collected;
 use crate::plan::StopPlan;
+use crate::project::{ProjectTag, project_of};
+
+/// Project lookups kept between samples (a directory's project rarely changes).
+const PROJECT_CACHE_MAX: usize = 256;
 
 /// The tracker the app and the panel share. Keep the lock short: the panel only takes it to read
 /// job membership, never while terminating.
@@ -70,6 +77,8 @@ pub struct TrackerSource {
     agent_names: Vec<String>,
     cpu: Mutex<CpuSampler>,
     options: TerminateOptions,
+    /// Directory -> project it sits in (`None` when outside any project).
+    projects: Mutex<HashMap<PathBuf, Option<ProjectTag>>>,
 }
 
 impl TrackerSource {
@@ -85,7 +94,52 @@ impl TrackerSource {
                 .collect(),
             cpu: Mutex::new(CpuSampler::new()),
             options: TerminateOptions::default(),
+            projects: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Project of a directory, through the cache (the disk walk runs once per directory).
+    fn project_for(&self, dir: &PathBuf) -> Option<ProjectTag> {
+        if let Some(hit) = lock(&self.projects).get(dir) {
+            return hit.clone();
+        }
+        let found = project_of(dir);
+        let mut cache = lock(&self.projects);
+        if cache.len() >= PROJECT_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(dir.clone(), found.clone());
+        found
+    }
+
+    /// The project of every process holding a port: its working directory (or, when that cannot be
+    /// read, its tab's directory), walked up to the project root.
+    fn projects_of_ports(
+        &self,
+        ports: &[PortInfo],
+        reports: &[OwnerReport],
+    ) -> HashMap<u32, ProjectTag> {
+        let mut tab_cwd: HashMap<u32, PathBuf> = HashMap::new();
+        for r in reports {
+            if let Some(cwd) = &r.meta.cwd {
+                for p in &r.processes {
+                    tab_cwd.insert(p.info.pid, cwd.clone());
+                }
+            }
+        }
+        let mut pids: Vec<u32> = ports.iter().map(|p| p.pid).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        let mut out = HashMap::new();
+        for pid in pids {
+            let Some(dir) = cwd_of(pid).or_else(|| tab_cwd.get(&pid).cloned()) else {
+                continue;
+            };
+            if let Some(tag) = self.project_for(&dir) {
+                out.insert(pid, tag);
+            }
+        }
+        out
     }
 
     /// Replaces the agent names used for the heuristic ("atribución probable").
@@ -123,6 +177,7 @@ impl ProcSource for TrackerSource {
                 .collect();
             (reports, tracked, tree_owners)
         };
+        let projects = self.projects_of_ports(&ports, &reports);
         let names: Vec<&str> = self.agent_names.iter().map(String::as_str).collect();
         let untracked = heuristic_from(&procs, &by_pid, &tracked, &names, std::process::id());
         let cores = logical_cores() as f32;
@@ -139,6 +194,8 @@ impl ProcSource for TrackerSource {
             cpu,
             now: Some(SystemTime::now()),
             tree_owners,
+            app_pid: Some(std::process::id()),
+            projects,
         }
     }
 

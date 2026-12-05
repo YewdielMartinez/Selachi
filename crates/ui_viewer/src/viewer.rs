@@ -14,18 +14,18 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    AnyElement, App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement as _, Pixels, Point, Render, ScrollHandle, ScrollStrategy, SharedString,
     Styled as _, Subscription, Task, Window, actions, canvas, div, fill, img, point, prelude::*,
     px, size,
 };
 use theme::{Radius, Theme};
 use ui_kit::{
-    GhostButton, Icon, Pill, Segment, SegmentedControl, Spinner, TextField, TextFieldEvent,
-    UniformListScrollHandle, VirtualList, icon,
+    GhostButton, Icon, IconButton, Menu, Pill, Segment, SegmentedControl, Spinner, TextField,
+    TextFieldEvent, UniformListScrollHandle, VirtualList, icon,
 };
-use viewer_svc::{Document, FileKind, GitBase, Hunk, Limits, MdBlock};
+use viewer_svc::{Document, FileKind, GitBase, Hunk, Limits, MdBlock, QueryHit, QueryOutcome};
 
 use crate::data_tree::DataTree;
 use crate::diff_rows::{self, SplitRow, UnifiedRow};
@@ -35,11 +35,13 @@ use crate::image_info::image_dimensions;
 use crate::md_view::{self, MdRender};
 use crate::minimap::row_at;
 use crate::minimap_view::{MinimapShared, MinimapSource, STRIP_W, minimap as minimap_el};
+use crate::open_with::file_menu_items;
 use crate::rows::{self, DATA_ROW_H, ROW_H};
 use crate::spans::{LineSpans, MAX_LINE_BYTES, prepare_line};
 use crate::state::{
-    Body, FindState, PluginHint, default_body, has_minimap, new_cancel, parse_goto, plugin_hint,
-    reading_cap, rendered_label, search_document, source_body, supports_diff,
+    Body, FindState, PluginHint, body_for_size, default_body, has_minimap, new_cancel, parse_goto,
+    plugin_hint, reading_cap, rendered_label, search_document, source_body, source_label,
+    supports_diff, tree_allowed,
 };
 
 actions!(
@@ -150,6 +152,20 @@ enum DataState {
     Failed(String),
 }
 
+/// The jq-like filter of a tree body. It runs on Enter (not per key) on the background executor.
+enum QueryState {
+    /// No filter: the tree itself.
+    Idle,
+    Running,
+    Ready(Box<QueryOutcome>),
+    Failed(String),
+}
+
+/// Level buttons of the tree toolbar ("1" .. "4").
+const TREE_LEVELS: [&str; 4] = ["1", "2", "3", "4"];
+/// Level the tree opens at: the root and its children (the default view).
+const DEFAULT_TREE_LEVEL: usize = 2;
+
 #[derive(Default)]
 struct MdState {
     blocks: Option<Rc<Vec<MdBlock>>>,
@@ -173,6 +189,8 @@ pub struct FileViewer {
     data_scroll: UniformListScrollHandle,
     md_scroll: ScrollHandle,
     focus: FocusHandle,
+    /// The "⋯" menu of the header (file actions: browser, preview, open with) is open.
+    more_open: bool,
     /// Text selection of the code and markdown bodies (model coordinates: line / column).
     sel: ui_kit::SelectionGroup,
     /// Width of the viewer's own zone (the window's before the first paint).
@@ -198,6 +216,13 @@ pub struct FileViewer {
     md: MdState,
     image_fit: bool,
 
+    // tree body: jq-like filter, open level, selected row
+    tree_field: Entity<TextField>,
+    tree_level: usize,
+    tree_selected: Option<Vec<usize>>,
+    query: QueryState,
+    query_scroll: UniformListScrollHandle,
+
     // background work (dropping a task cancels it)
     load_task: Option<Task<()>>,
     poll_task: Option<Task<()>>,
@@ -205,6 +230,7 @@ pub struct FileViewer {
     md_task: Option<Task<()>>,
     data_task: Option<Task<()>>,
     find_task: Option<Task<()>>,
+    query_task: Option<Task<()>>,
 
     // perf probes
     opened_at: Instant,
@@ -235,7 +261,32 @@ impl FileViewer {
                 .bare()
                 .placeholder("Ir a la linea (42 o 42:7)")
         });
+        let tree_field = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("Filtro: .items[] | select(.ok == true)")
+        });
         let subs = vec![
+            cx.subscribe(
+                &tree_field,
+                |this, field, ev: &TextFieldEvent, cx| match ev {
+                    TextFieldEvent::Submit | TextFieldEvent::SubmitReverse => {
+                        let text = field.read(cx).text().to_owned();
+                        this.run_query(&text, cx);
+                    }
+                    // Clearing the field shows the tree again; typing alone runs nothing.
+                    TextFieldEvent::Changed => {
+                        if field.read(cx).text().trim().is_empty() {
+                            this.clear_query(cx);
+                        }
+                    }
+                    TextFieldEvent::Cancel => {
+                        this.clear_query(cx);
+                        this.tree_field.update(cx, |f, cx| f.set_text("", cx));
+                    }
+                    TextFieldEvent::Blur | TextFieldEvent::Nav(_) => {}
+                },
+            ),
             cx.subscribe(
                 &find_field,
                 |this, field, ev: &TextFieldEvent, cx| match ev {
@@ -278,6 +329,7 @@ impl FileViewer {
             data_scroll: UniformListScrollHandle::new(),
             md_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
+            more_open: false,
             sel: ui_kit::SelectionGroup::with_tab_stop(false, cx),
             measured: ui_kit::MeasuredWidth::with_breaks(&[720.0, crate::state::XL_FROM_PX]),
             find: FindState::default(),
@@ -294,12 +346,18 @@ impl FileViewer {
             data: DataState::Idle,
             md: MdState::default(),
             image_fit: true,
+            tree_field,
+            tree_level: DEFAULT_TREE_LEVEL,
+            tree_selected: None,
+            query: QueryState::Idle,
+            query_scroll: UniformListScrollHandle::new(),
             load_task: None,
             poll_task: None,
             diff_task: None,
             md_task: None,
             data_task: None,
             find_task: None,
+            query_task: None,
             opened_at: Instant::now(),
             load_time: None,
             first_rows_at: Cell::new(None),
@@ -376,6 +434,7 @@ impl FileViewer {
         self.theme = theme;
         self.find_field.update(cx, |f, cx| f.set_theme(theme, cx));
         self.goto_field.update(cx, |f, cx| f.set_theme(theme, cx));
+        self.tree_field.update(cx, |f, cx| f.set_theme(theme, cx));
         cx.notify();
     }
 
@@ -440,6 +499,8 @@ impl FileViewer {
                 } else {
                     default_body(kind)
                 };
+                // Over the tree limit a JSON / NDJSON file opens as text only.
+                self.body = body_for_size(self.body, self.size);
                 self.ensure_body(cx);
                 self.start_poll(cx);
                 if let Some(line) = self.cfg.line {
@@ -615,7 +676,16 @@ impl FileViewer {
                 .await;
             this.update(cx, |this, cx| {
                 this.data = match result {
-                    Ok(t) => DataState::Ready(Box::new(t)),
+                    Ok(t) => {
+                        // The toolbar shows the level that is really open: root and children (2) when the
+                        // parser opened the children (small roots), else just the root (1).
+                        this.tree_level = if t.rows().iter().any(|r| r.depth == 1 && r.expanded) {
+                            2
+                        } else {
+                            1
+                        };
+                        DataState::Ready(Box::new(t))
+                    }
                     Err(e) => DataState::Failed(e),
                 };
                 cx.notify();
@@ -636,6 +706,89 @@ impl FileViewer {
             t.load_more(path);
             cx.notify();
         }
+    }
+
+    /// Toolbar "1..4": open the tree down to `level`.
+    pub fn set_tree_level(&mut self, level: usize, cx: &mut Context<Self>) {
+        if let DataState::Ready(t) = &mut self.data {
+            t.expand_to_level(level);
+            self.tree_level = level;
+            cx.notify();
+        }
+    }
+
+    /// Toolbar "Expandir": open every container that is loaded.
+    fn expand_tree_all(&mut self, cx: &mut Context<Self>) {
+        if let DataState::Ready(t) = &mut self.data {
+            t.expand_all();
+            cx.notify();
+        }
+    }
+
+    /// Toolbar "Plegar": close everything under the root.
+    fn collapse_tree_all(&mut self, cx: &mut Context<Self>) {
+        if let DataState::Ready(t) = &mut self.data {
+            t.collapse_all();
+            self.tree_level = 1;
+            cx.notify();
+        }
+    }
+
+    /// Selects the tree row at `path` (the demo's `--select`; a click does the same).
+    pub fn select_tree_row(&mut self, path: Vec<usize>, cx: &mut Context<Self>) {
+        self.tree_selected = Some(path);
+        cx.notify();
+    }
+
+    /// Copies the selected row's path (`$.items[2].name`) to the clipboard.
+    pub fn copy_tree_path(&self, cx: &mut Context<Self>) {
+        if let (DataState::Ready(t), Some(p)) = (&self.data, &self.tree_selected) {
+            cx.write_to_clipboard(ClipboardItem::new_string(t.path_text(p)));
+        }
+    }
+
+    /// Copies the selected row's full value as pretty JSON.
+    pub fn copy_tree_value(&self, cx: &mut Context<Self>) {
+        if let (DataState::Ready(t), Some(p)) = (&self.data, &self.tree_selected)
+            && let Some(text) = t.value_text(p)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Runs the jq-like filter over the document in the background. An empty filter shows the tree.
+    pub fn run_query(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.trim().to_owned();
+        let (Body::Tree(format), Some(doc)) = (self.body, self.doc.clone()) else {
+            return;
+        };
+        if text.is_empty() {
+            self.clear_query(cx);
+            return;
+        }
+        self.query = QueryState::Running;
+        self.query_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { viewer_svc::query_bytes(format, doc.raw_bytes(), &text) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.query = match result {
+                    Ok(out) => QueryState::Ready(Box::new(out)),
+                    Err(e) => QueryState::Failed(e),
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Back to the tree. Dropping the task cancels a filter still running.
+    fn clear_query(&mut self, cx: &mut Context<Self>) {
+        self.query = QueryState::Idle;
+        self.query_task = None;
+        cx.notify();
     }
 
     // ---- scrolling, go to line, find ---------------------------------------------------------
@@ -874,6 +1027,7 @@ impl FileViewer {
             Some(FileKind::Binary) => "Binario".into(),
             Some(FileKind::TooLarge) => "Demasiado grande".into(),
             Some(FileKind::Svg) => "SVG".into(),
+            Some(FileKind::Ndjson) => "NDJSON".into(),
             Some(FileKind::Image { format }) => format.name().into(),
             Some(k) => k.lang().map_or("Texto", |l| l.name()).into(),
         }
@@ -964,14 +1118,18 @@ impl FileViewer {
             .gap(px(6.0))
             .justify_end();
         if let Some(k) = self.kind {
-            if source_body(k).is_some() {
+            // Over the tree limit the Árbol side is gone: no toggle, the banner says why.
+            if source_body(k).is_some() && !self.too_big_for_tree() {
                 let on_source = self.body == source_body(k).unwrap_or(Body::Code);
                 let t = this.clone();
                 actions = actions.child(
                     SegmentedControl::new(
                         "viewer-source",
                         &theme,
-                        [Segment::new(rendered_label(k)), Segment::new("Fuente")],
+                        [
+                            Segment::new(rendered_label(k)),
+                            Segment::new(source_label(k)),
+                        ],
                     )
                     .selected(usize::from(on_source))
                     .on_change(move |ix, _, cx| {
@@ -1032,6 +1190,28 @@ impl FileViewer {
                 },
             ),
         );
+        // "⋯": the file in the browser, its Markdown preview, "Abrir con" and the default app.
+        let t = this.clone();
+        let toggle = this.clone();
+        let dismiss = this.clone();
+        let more = IconButton::new("viewer-more", &theme, Icon::Dots).on_click(move |_, _, cx| {
+            toggle.update(cx, |v, cx| {
+                v.more_open = !v.more_open;
+                cx.notify();
+            });
+        });
+        actions = actions.child(
+            Menu::new("viewer-more-menu", &theme)
+                .open(self.more_open)
+                .on_dismiss(move |_, cx| {
+                    dismiss.update(cx, |v, cx| {
+                        v.more_open = false;
+                        cx.notify();
+                    });
+                })
+                .trigger(more)
+                .items(file_menu_items(&self.path, theme, &t)),
+        );
 
         div()
             .flex_none()
@@ -1064,7 +1244,51 @@ impl FileViewer {
             .into_any_element()
     }
 
+    /// JSON / NDJSON / TOML / YAML over the tree limit: opened as text, and this says why.
+    fn too_big_for_tree(&self) -> bool {
+        matches!(
+            self.kind,
+            Some(FileKind::Json | FileKind::Ndjson | FileKind::Toml | FileKind::Yaml)
+        ) && !tree_allowed(self.size)
+    }
+
+    fn size_banner(&self) -> AnyElement {
+        let theme = self.theme;
+        let c = theme.colors;
+        div()
+            .flex_none()
+            .mx(px(12.0))
+            .mt(px(8.0))
+            .px(px(12.0))
+            .py(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(Radius::PILL))
+            .bg(c.surface_1)
+            .text_size(px(theme.typography.ui_size_sm))
+            .text_color(c.muted)
+            .child(icon(Icon::Alert, 14.0, c.outline))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(SharedString::from(format!(
+                        "Archivo de {} (el límite para el árbol es 20 MB): solo texto, sin árbol ni filtro.",
+                        format_bytes(self.size)
+                    ))),
+            )
+            .into_any_element()
+    }
+
     fn banner(&self, this: &Entity<Self>) -> Option<AnyElement> {
+        if self.too_big_for_tree() {
+            return Some(self.size_banner());
+        }
         let hint = self.plugin_hint()?;
         let theme = self.theme;
         let c = theme.colors;
@@ -1336,7 +1560,194 @@ impl FileViewer {
             .into_any_element()
     }
 
+    /// The tree body: toolbar (filter, levels, copy), the selected row's path, then either the
+    /// tree or the filter's results.
     fn data_body(&self, this: &Entity<Self>) -> AnyElement {
+        if !matches!(self.data, DataState::Ready(_)) {
+            return self.tree_body(this);
+        }
+        let mut col = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(self.tree_toolbar(this));
+        if let Some(line) = self.selected_path_line() {
+            col = col.child(line);
+        }
+        match self.query {
+            QueryState::Idle => col
+                .child(div().flex_1().min_h_0().child(self.tree_body(this)))
+                .into_any_element(),
+            _ => col
+                .child(div().flex_1().min_h_0().child(self.query_body(this)))
+                .into_any_element(),
+        }
+    }
+
+    fn tree_toolbar(&self, this: &Entity<Self>) -> AnyElement {
+        let theme = self.theme;
+        let c = theme.colors;
+        let has_selection = self.tree_selected.is_some();
+        let level_ix = self.tree_level.clamp(1, TREE_LEVELS.len()) - 1;
+        let (t_level, t_expand, t_collapse) = (this.clone(), this.clone(), this.clone());
+        let (t_path, t_value) = (this.clone(), this.clone());
+        div()
+            .flex_none()
+            .w_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .border_b_1()
+            .border_color(c.outline_soft)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(Radius::SM))
+                    .bg(c.surface_2)
+                    .child(icon(Icon::Search, 12.0, c.muted))
+                    .child(self.tree_field.clone()),
+            )
+            .child(
+                SegmentedControl::new("viewer-tree-level", &theme, TREE_LEVELS)
+                    .selected(level_ix)
+                    .on_change(move |ix, _, cx| {
+                        t_level.update(cx, |v, cx| v.set_tree_level(ix + 1, cx));
+                    }),
+            )
+            .child(
+                GhostButton::new("viewer-tree-expand", &theme, "Expandir").on_click(
+                    move |_, _, cx| {
+                        t_expand.update(cx, |v, cx| v.expand_tree_all(cx));
+                    },
+                ),
+            )
+            .child(
+                GhostButton::new("viewer-tree-collapse", &theme, "Plegar").on_click(
+                    move |_, _, cx| {
+                        t_collapse.update(cx, |v, cx| v.collapse_tree_all(cx));
+                    },
+                ),
+            )
+            .child(
+                GhostButton::new("viewer-tree-copy-path", &theme, "Copiar ruta")
+                    .disabled(!has_selection)
+                    .on_click(move |_, _, cx| {
+                        t_path.update(cx, |v, cx| v.copy_tree_path(cx));
+                    }),
+            )
+            .child(
+                GhostButton::new("viewer-tree-copy-value", &theme, "Copiar valor")
+                    .disabled(!has_selection)
+                    .on_click(move |_, _, cx| {
+                        t_value.update(cx, |v, cx| v.copy_tree_value(cx));
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The selected row's path, one line under the toolbar (ellipsized, so it never leaves its box).
+    fn selected_path_line(&self) -> Option<AnyElement> {
+        let (DataState::Ready(t), Some(p)) = (&self.data, &self.tree_selected) else {
+            return None;
+        };
+        let theme = self.theme;
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .px(px(12.0))
+                .py(px(4.0))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .font_family(theme.typography.mono_family)
+                .text_size(px(theme.typography.mono_size))
+                .text_color(theme.colors.muted)
+                .child(SharedString::from(t.path_text(p)))
+                .into_any_element(),
+        )
+    }
+
+    /// The filter's results: a summary line, then one row per match (path and value preview).
+    /// A click copies the path.
+    fn query_body(&self, this: &Entity<Self>) -> AnyElement {
+        let theme = self.theme;
+        match &self.query {
+            QueryState::Idle => self.tree_body(this),
+            QueryState::Running => self.loading_view(),
+            QueryState::Failed(e) => {
+                self.message_view(Icon::Alert, format!("Filtro no válido: {e}"))
+            }
+            QueryState::Ready(out) if out.hits.is_empty() => {
+                self.message_view(Icon::Search, "Ningún valor cumple el filtro")
+            }
+            QueryState::Ready(out) => {
+                let n = out.hits.len();
+                let summary = if out.total > n {
+                    format!("{} resultados; se muestran los primeros {n}", out.total)
+                } else {
+                    format!("{} resultados", out.total)
+                };
+                let this = this.clone();
+                let list = VirtualList::new("viewer-query", n, DATA_ROW_H, move |range, _, cx| {
+                    let me = this.read(cx);
+                    let QueryState::Ready(out) = &me.query else {
+                        return Vec::new();
+                    };
+                    let theme = me.theme;
+                    range
+                        .filter_map(|i| out.hits.get(i).map(|h| (i, h.clone())))
+                        .map(|(i, hit): (usize, QueryHit)| {
+                            let path = hit.path.clone();
+                            rows::query_row(&theme, &hit)
+                                .id(SharedString::from(format!("query-row-{i}")))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.colors.surface_1))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                                })
+                                .into_any_element()
+                        })
+                        .collect()
+                })
+                .track_scroll(self.query_scroll.clone())
+                .size_full()
+                .py(px(8.0));
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .text_size(px(theme.typography.ui_size_sm))
+                            .text_color(theme.colors.muted)
+                            .whitespace_nowrap()
+                            .child(SharedString::from(summary)),
+                    )
+                    .child(div().flex_1().min_h_0().child(list))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn tree_body(&self, this: &Entity<Self>) -> AnyElement {
         let theme = self.theme;
         match &self.data {
             DataState::Idle | DataState::Loading => self.loading_view(),
@@ -1378,13 +1789,19 @@ impl FileViewer {
                             let more = row.more.is_some();
                             let expandable = row.expandable;
                             let handle = this.clone();
+                            let selected = me.tree_selected.as_deref() == Some(path.as_slice());
                             rows::data_row(&theme, &row)
                                 .id(SharedString::from(format!("data-row-{}", path_key)))
                                 .when(expandable || more, |d| d.cursor_pointer())
                                 .hover(|s| s.bg(theme.colors.surface_1))
+                                .when(selected, |d| d.bg(theme.colors.surface_2))
                                 .on_click(move |_, _, cx| {
                                     let path = path.clone();
                                     handle.update(cx, |v, cx| {
+                                        if !more {
+                                            v.tree_selected = Some(path.clone());
+                                            cx.notify();
+                                        }
                                         if more {
                                             v.more_data(&path, cx);
                                         } else if expandable {
@@ -2228,6 +2645,159 @@ mod selection_tests {
         assert_eq!(
             g.selected_text().as_deref(),
             Some("Title\n\nHello bold world.\n\na\nb\n\ncode line")
+        );
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use std::fs;
+    use std::time::Duration;
+    use ui_kit::testing::{press, type_text};
+
+    const EVENTS: &str = "{\"level\":\"info\",\"msg\":\"start\"}\n{\"level\":\"error\",\"msg\":\"disk\"}\n{\"level\":\"error\",\"msg\":\"net\"}\n";
+
+    fn open_window<'a>(
+        cx: &'a mut TestAppContext,
+        path: &Path,
+    ) -> (Entity<FileViewer>, &'a mut VisualTestContext) {
+        cx.update(bind_keys);
+        let p = path.to_path_buf();
+        let (v, vcx) = ui_kit::testing::open_window(cx, move |_, cx| {
+            FileViewer::new(p, ViewerConfig::default(), Theme::dark(), cx)
+        });
+        settle(vcx, &v, |v| !v.is_loading());
+        (v, vcx)
+    }
+
+    /// Lets the background work (load, tree parse, filter) finish; fails after a few seconds.
+    fn settle(
+        vcx: &mut VisualTestContext,
+        v: &Entity<FileViewer>,
+        done: impl Fn(&FileViewer) -> bool,
+    ) {
+        for _ in 0..600 {
+            vcx.run_until_parked();
+            if v.read_with(vcx, |v, _| done(v)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the viewer did not settle");
+    }
+
+    fn tree_rows(v: &FileViewer) -> usize {
+        match &v.data {
+            DataState::Ready(t) => t.len(),
+            _ => 0,
+        }
+    }
+
+    #[gpui::test]
+    async fn ndjson_opens_as_a_tree_and_the_filter_runs_in_the_background(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        fs::write(&path, EVENTS).unwrap();
+        let (v, vcx) = open_window(cx, &path);
+        settle(vcx, &v, |v| matches!(v.data, DataState::Ready(_)));
+        assert_eq!(
+            v.read_with(vcx, |v, _| v.body()),
+            Body::Tree(viewer_svc::Format::Ndjson)
+        );
+        assert_eq!(
+            v.read_with(vcx, |v, _| tree_rows(v)),
+            1 + 3 + 6,
+            "root, the three lines and their keys (default level)"
+        );
+
+        v.update_in(vcx, |v, window, cx| v.tree_field.read(cx).focus(window));
+        type_text(vcx, ".[] | select(.level == \"error\")");
+        press(vcx, "enter");
+        settle(vcx, &v, |v| {
+            matches!(v.query, QueryState::Ready(_) | QueryState::Failed(_))
+        });
+        v.read_with(vcx, |v, _| match &v.query {
+            QueryState::Ready(out) => {
+                assert_eq!(out.total, 2);
+                assert_eq!(out.hits[0].path, "$[1]");
+                assert_eq!(out.hits[1].path, "$[2]");
+                assert!(out.hits[0].preview.contains("disk"));
+            }
+            QueryState::Failed(e) => panic!("the filter failed: {e}"),
+            _ => panic!("the filter did not finish"),
+        });
+    }
+
+    #[gpui::test]
+    async fn a_bad_filter_says_so_and_an_empty_one_returns_to_the_tree(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        fs::write(&path, EVENTS).unwrap();
+        let (v, vcx) = open_window(cx, &path);
+        settle(vcx, &v, |v| matches!(v.data, DataState::Ready(_)));
+
+        v.update(vcx, |v, cx| v.run_query("map(.level)", cx));
+        settle(vcx, &v, |v| matches!(v.query, QueryState::Failed(_)));
+        v.read_with(vcx, |v, _| match &v.query {
+            QueryState::Failed(e) => assert!(e.contains("no soportada"), "{e}"),
+            _ => unreachable!(),
+        });
+
+        v.update(vcx, |v, cx| v.run_query("   ", cx));
+        assert!(v.read_with(vcx, |v, _| matches!(v.query, QueryState::Idle)));
+    }
+
+    #[gpui::test]
+    async fn levels_selection_and_copy_of_path_and_value(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"a":{"b":{"c":1}},"d":[1,2]}"#).unwrap();
+        let (v, vcx) = open_window(cx, &path);
+        settle(vcx, &v, |v| matches!(v.data, DataState::Ready(_)));
+        assert_eq!(
+            v.read_with(vcx, |v, _| v.body()),
+            Body::Tree(viewer_svc::Format::Json)
+        );
+
+        // Level 3 opens root, a, a.b and d: root + a + b + c + d + d[0] + d[1].
+        v.update(vcx, |v, cx| v.set_tree_level(3, cx));
+        assert_eq!(
+            v.read_with(vcx, |v, _| (v.tree_level, tree_rows(v))),
+            (3, 7)
+        );
+        v.update(vcx, |v, cx| v.collapse_tree_all(cx));
+        assert_eq!(
+            v.read_with(vcx, |v, _| (v.tree_level, tree_rows(v))),
+            (1, 3)
+        );
+        v.update(vcx, |v, cx| v.expand_tree_all(cx));
+        assert_eq!(v.read_with(vcx, |v, _| tree_rows(v)), 7);
+
+        // Copy the path of a.b and the full value of a.b.
+        v.update(vcx, |v, _| v.tree_selected = Some(vec![0, 0]));
+        assert!(v.read_with(vcx, |v, _| v.selected_path_line().is_some()));
+        v.update(vcx, |v, cx| v.copy_tree_path(cx));
+        let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert_eq!(copied.as_deref(), Some("$.a.b"));
+        v.update(vcx, |v, cx| v.copy_tree_value(cx));
+        let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert!(copied.is_some_and(|t| t.contains("\"c\": 1")));
+    }
+
+    #[gpui::test]
+    async fn files_over_20_mb_open_as_text_only(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.json");
+        let big = format!("[\"{}\"]", "a".repeat(21 * 1024 * 1024));
+        fs::write(&path, big).unwrap();
+        let (v, vcx) = open_window(cx, &path);
+        assert_eq!(v.read_with(vcx, |v, _| v.body()), Body::Code);
+        assert!(v.read_with(vcx, |v, _| v.too_big_for_tree()));
+        assert!(
+            v.read_with(vcx, |v, _| matches!(v.data, DataState::Idle)),
+            "no tree is parsed"
         );
     }
 }

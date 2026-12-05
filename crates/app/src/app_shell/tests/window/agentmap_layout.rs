@@ -646,3 +646,288 @@ fn a_map_with_a_team_lays_out_cleanly_in_the_real_shell(cx: &mut TestAppContext)
     }
     report(bad);
 }
+
+// ---------------------------------------------------------------------------------------------
+// The map with nothing to show (no delegations yet), docked narrow
+// ---------------------------------------------------------------------------------------------
+
+/// A harness that never delegated anything: no threads, no runs.
+fn empty_fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let runs_dir = dir.path().join("agent-runs");
+    std::fs::create_dir_all(&runs_dir).ok();
+    Fixture {
+        source: Arc::new(FakeSource {
+            threads: Vec::new(),
+            first: HashMap::new(),
+        }),
+        runs_dir,
+        now: chat_core::now_ms(),
+        _dir: dir,
+    }
+}
+
+fn empty_env(cx: &mut TestAppContext) -> (Env, &mut VisualTestContext) {
+    let fx = empty_fixture();
+    let (rig, vcx) = rig(cx, false);
+    add_tab(&rig, vcx, "uno", None);
+    let views = Rc::new(RefCell::new(Vec::new()));
+    let source: Arc<dyn SessionSource> = fx.source.clone();
+    let runs = fx.runs_dir.clone();
+    let model = vcx.update(|_, cx| {
+        let model = cx.new(|_| AgentMapModel::new(source, runs));
+        let provider = Provider {
+            inner: AgentMapPanelProvider::new(model.clone()),
+            views: views.clone(),
+        };
+        cx.update_global::<PanelRegistry, _>(|r, _| r.register(provider));
+        model
+    });
+    (
+        Env {
+            rig,
+            model,
+            views,
+            fx,
+        },
+        vcx,
+    )
+}
+
+fn wait_loaded_empty(env: &Env, vcx: &mut VisualTestContext) {
+    vcx.executor().allow_parking();
+    for _ in 0..400 {
+        vcx.run_until_parked();
+        if vcx.update(|_, cx| env.model.read(cx).is_loaded()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("the empty map never loaded");
+}
+
+/// The widgets and regions every empty scene must show, each whole inside the docked panel.
+fn check_empty_scene(label: &str, width: f32, frame: &Frame, bad: &mut Vec<String>) {
+    use ui_kit::layout_probe::BoxKind;
+    let at = |what: &str| format!("{label} at {width}px: {what}");
+    let Some(root) = frame
+        .boxes
+        .iter()
+        .find(|b| b.kind == BoxKind::Region && b.label == "agentmap")
+    else {
+        bad.push(at("the map was not drawn"));
+        return;
+    };
+    let (rl, rr) = (
+        f32::from(root.bounds.left()),
+        f32::from(root.bounds.right()),
+    );
+    if rr - rl > width + 1.0 {
+        bad.push(at(&format!(
+            "the map is {:.1} px wide inside a {width} px dock",
+            rr - rl
+        )));
+    }
+    // the placement button (icon only when narrow) is whole inside the panel's padding
+    match frame
+        .boxes
+        .iter()
+        .find(|b| b.label == "agentmap-place" || b.label == "Abrir en pestaña")
+    {
+        None => bad.push(at("the placement button was not drawn")),
+        Some(b) => {
+            let r = f32::from(b.bounds.right());
+            if r > rr - 8.0 {
+                bad.push(at(&format!(
+                    "the placement button ends at {r:.1}, the panel at {rr:.1}"
+                )));
+            }
+        }
+    }
+    // the header controls must be drawn whole inside the panel (with its padding)
+    for id in [
+        "Organizar",
+        "Todos",
+        "Limpiar terminados",
+        "Mostrar terminados",
+    ] {
+        let found = frame.boxes.iter().find(|b| b.label == id);
+        match found {
+            None => bad.push(at(&format!("`{id}` was not drawn"))),
+            Some(b) => {
+                let (l, r) = (f32::from(b.bounds.left()), f32::from(b.bounds.right()));
+                if r > rr - 8.0 || l < rl + 8.0 {
+                    bad.push(at(&format!(
+                        "`{id}` spans {l:.1}..{r:.1} but the panel is {rl:.1}..{rr:.1}"
+                    )));
+                }
+            }
+        }
+    }
+    // the empty state is centered and uses the panel's width: its text is never narrower than
+    // what the panel can give it (a column hugging the left edge)
+    let title = frame
+        .texts
+        .iter()
+        .find(|t| t.text.contains("Sin delegaciones todav"));
+    let body = frame
+        .texts
+        .iter()
+        .find(|t| t.text.contains("selachi agent run"));
+    for (name, t) in [("title", title), ("body", body)] {
+        let Some(t) = t else {
+            bad.push(at(&format!("the empty state {name} was not drawn")));
+            continue;
+        };
+        let (l, r) = (f32::from(t.bounds.left()), f32::from(t.bounds.right()));
+        let mid = (l + r) / 2.0;
+        let panel_mid = (rl + rr) / 2.0;
+        if (mid - panel_mid).abs() > 6.0 {
+            bad.push(at(&format!(
+                "the empty state {name} is not centered ({l:.1}..{r:.1}, panel {rl:.1}..{rr:.1})"
+            )));
+        }
+        let limit = (rr - rl - 2.0 * 10.0 - 24.0).min(360.0);
+        // a body can be narrower when it fits in one line; when it wraps it fills the width
+        if name == "body" && t.rows > 1 && f32::from(t.bounds.size.width) < limit * 0.8 {
+            bad.push(at(&format!(
+                "the empty state {name} is a {:.1} px column in a {:.1} px panel",
+                f32::from(t.bounds.size.width),
+                rr - rl
+            )));
+        }
+    }
+}
+
+#[gpui::test]
+fn the_empty_docked_map_lays_out_cleanly_in_the_real_shell(cx: &mut TestAppContext) {
+    let (env, vcx) = empty_env(cx);
+    let mut bad = Vec::new();
+    vcx.simulate_resize(gpui::size(gpui::px(1500.0), gpui::px(1100.0)));
+    vcx.update(|_, cx| {
+        env.rig.shell.update(cx, |s, cx| {
+            s.toggle_right_panel(PanelId::new(ui_agentmap::PANEL_ID), cx)
+        })
+    });
+    wait_loaded_empty(&env, vcx);
+    for width in [480.0, 330.0, 240.0, 330.0, 480.0] {
+        dock_at(&env, vcx, width);
+        for (name, mode, organize) in [
+            ("empty tree", MapMode::Tree, false),
+            ("empty graph", MapMode::Graph, false),
+            ("empty timeline", MapMode::Timeline, false),
+            ("empty tree + Organizar", MapMode::Tree, true),
+        ] {
+            if !wanted(name) {
+                continue;
+            }
+            apply(
+                &env,
+                vcx,
+                &Scene {
+                    name,
+                    mode,
+                    select: None,
+                    tab: InspectorTab::Summary,
+                    organize,
+                },
+            );
+            let frame = measure(vcx, 1500.0, 1100.0);
+            let label = format!("docked map, {name}");
+            audit(&label, width, &frame, &mut bad);
+            check_empty_scene(&label, width, &frame, &mut bad);
+        }
+    }
+    report(bad);
+}
+
+/// The header of the map is as wide as its panel in the LAST frame the window drew after the
+/// dock changed width. The app draws on demand: that frame stays on screen until something else
+/// asks for another one, so a header sized from the previous frame's width (too wide: the
+/// «Organizar» button and the maximize icon cut by the edge) would stay like that.
+fn check_last_frame(label: &str, frame: &Frame, bad: &mut Vec<String>) {
+    use ui_kit::layout_probe::BoxKind;
+    // the probes of every draw since `start()` are in the list, and a region reports itself after
+    // its children: the last draw is what follows the root of the one before
+    let is_root =
+        |b: &&ui_kit::layout_probe::BoxProbe| b.kind == BoxKind::Region && b.label == "agentmap";
+    let Some(end) = frame.boxes.iter().rposition(|b| is_root(&b)) else {
+        bad.push(format!("{label}: the map was not drawn"));
+        return;
+    };
+    let start = frame.boxes[..end]
+        .iter()
+        .rposition(|b| is_root(&b))
+        .map_or(0, |i| i + 1);
+    let draw = &frame.boxes[start..=end];
+    let last = |name: &str, kind: BoxKind| {
+        draw.iter()
+            .rev()
+            .find(|b| b.kind == kind && b.label == name)
+    };
+    let (Some(root), Some(flow)) = (
+        last("agentmap", BoxKind::Region),
+        last("agentmap-flow", BoxKind::Region),
+    ) else {
+        bad.push(format!("{label}: the map was not drawn"));
+        return;
+    };
+    let pad = (f32::from(flow.bounds.left()) - f32::from(root.bounds.left())).round();
+    let want = f32::from(root.bounds.size.width) - 2.0 * pad;
+    let got = f32::from(flow.bounds.size.width);
+    if (got - want).abs() > 1.0 {
+        bad.push(format!(
+            "{label}: the header is {got:.1} px wide in a {:.1} px panel (it should be {want:.1})",
+            f32::from(root.bounds.size.width)
+        ));
+    }
+    for name in ["agentmap-place", "Abrir en pestaña", "Organizar"] {
+        if let Some(b) = last(name, BoxKind::Widget) {
+            let r = f32::from(b.bounds.right());
+            let rr = f32::from(root.bounds.right());
+            if r > rr - 8.0 {
+                bad.push(format!(
+                    "{label}: `{name}` ends at {r:.1}, the panel at {rr:.1}"
+                ));
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn the_header_follows_the_dock_in_the_last_frame_after_a_resize(cx: &mut TestAppContext) {
+    let (env, vcx) = empty_env(cx);
+    let mut bad = Vec::new();
+    vcx.simulate_resize(gpui::size(gpui::px(1500.0), gpui::px(1100.0)));
+    vcx.update(|_, cx| {
+        env.rig.shell.update(cx, |s, cx| {
+            s.toggle_right_panel(PanelId::new(ui_agentmap::PANEL_ID), cx)
+        })
+    });
+    wait_loaded_empty(&env, vcx);
+    dock_at(&env, vcx, 480.0);
+    let _ = measure(vcx, 1500.0, 1100.0);
+    for width in [330.0, 240.0, 480.0, 330.0] {
+        ui_kit::layout_probe::start();
+        dock_at(&env, vcx, width);
+        let mut boxes = ui_kit::layout_probe::take();
+        // the platform draws again for as long as the window asks for it (`refresh`), and no
+        // longer: what is left is the frame that stays on screen
+        for _ in 0..6 {
+            ui_kit::layout_probe::start();
+            vcx.run_until_parked();
+            vcx.update(|_, _| ());
+            let again = ui_kit::layout_probe::take();
+            if !again.is_empty() {
+                boxes = again;
+            }
+        }
+        let frame = Frame {
+            boxes,
+            texts: Vec::new(),
+            settled: true,
+        };
+        check_last_frame(&format!("dock to {width}px"), &frame, &mut bad);
+    }
+    report(bad);
+}

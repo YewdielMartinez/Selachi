@@ -98,8 +98,8 @@ pub use validate::{
     FieldError, field_errors, first_error, join_args, parse_count, parse_number, split_args,
 };
 pub use view::{
-    AgentsTab, Section, SettingsEvent, SettingsOptions, SettingsView, UpdateStatus, init,
-    settings_view,
+    AgentsTab, Section, SettingsEvent, SettingsOptions, SettingsView, UpdateStatus,
+    apply_icon_style, init, settings_view,
 };
 
 #[cfg(any(test, feature = "test-support"))]

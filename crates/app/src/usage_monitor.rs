@@ -89,6 +89,9 @@ pub struct UsageInfo {
     pub official: Option<Official>,
     /// Official 5-hour window snapshot, when Claude Code reported one.
     pub five_hour: Option<Official>,
+    /// The other agents with activity this week (Codex, OpenCode, Antigravity), in
+    /// [`ui_usage::AGENT_ORDER`] order. Their cost is the one they reported, or an estimate.
+    pub others: Vec<ui_usage::AgentTotals>,
 }
 
 impl UsageInfo {
@@ -151,7 +154,7 @@ pub fn compact_tokens(n: u64) -> String {
 /// Hover text of the usage pill: the billable breakdown, the cache reads that are *not* counted,
 /// and whether the meter is official (a fresh rate-limit snapshot from Claude Code) or just an
 /// estimate from the local logs.
-pub fn usage_tooltip(info: &UsageInfo, now: i64) -> String {
+pub fn usage_tooltip(info: &UsageInfo, now: i64, show_estimates: bool) -> String {
     let w = &info.week;
     let mut lines = vec![
         "Claude · esta semana".to_string(),
@@ -177,7 +180,39 @@ pub fn usage_tooltip(info: &UsageInfo, now: i64) -> String {
         }
         None => "estimado · suma de los registros locales".to_string(),
     });
+    // One block per other agent: billable tokens, cache reads, events and where the cost comes from
+    // (reported by the agent, or estimated from the price table).
+    for other in &info.others {
+        lines.push(String::new());
+        lines.push(ui_usage::breakdown_tooltip_if(other, show_estimates));
+    }
     lines.join("\n")
+}
+
+/// The text of the usage pill, one segment per agent with activity this week:
+/// `Claude 30.5M · OpenCode $7.54 · sem`. Claude shows its billable tokens (as before). Another
+/// agent shows the cost it reported itself, or its billable tokens when it reports no cost, and
+/// estimates only when `[agents] show_estimates` allows them. `None` = nothing to show.
+pub fn usage_label(info: &UsageInfo, show_estimates: bool) -> Option<String> {
+    let mut segments = Vec::new();
+    let claude_active = info.week.total() > 0 || info.fresh_official().is_some();
+    if claude_active && info.week_total_visible(show_estimates) {
+        segments.push(format!("Claude {}", compact_tokens(info.week.billable())));
+    }
+    for other in &info.others {
+        let name = ui_usage::agent_name(other.agent);
+        match (&other.cost.kind, other.cost.usd) {
+            (ui_usage::CostKind::Reported(_) | ui_usage::CostKind::Mixed(_), Some(usd)) => {
+                let at_least = if other.cost.complete { "" } else { "≥ " };
+                segments.push(format!("{name} {at_least}{}", ui_usage::format_cost(usd)));
+            }
+            _ if show_estimates => {
+                segments.push(format!("{name} {}", compact_tokens(other.billable())));
+            }
+            _ => {}
+        }
+    }
+    (!segments.is_empty()).then(|| format!("{} · sem", segments.join(" · ")))
 }
 
 pub(crate) fn db_path() -> Option<PathBuf> {
@@ -280,17 +315,22 @@ fn scan_job(
 
 fn summarize(ing: &Ingestor) -> Option<UsageInfo> {
     let store = ing.store();
-    let week = store
-        .usage_summary(&Range::ThisWeek)
-        .ok()?
+    let rows = store.usage_summary(&Range::ThisWeek).ok()?;
+    let reported = store.reported_costs(&Range::ThisWeek).unwrap_or_default();
+    let agents = ui_usage::aggregate_agents(&rows, &reported);
+    let week = agents
         .iter()
-        .filter(|u| u.agent == Agent::Claude)
-        .fold(TokenBreakdown::default(), |acc, u| TokenBreakdown {
-            input: acc.input + u.input,
-            output: acc.output + u.output,
-            cache_create: acc.cache_create + u.cache_create,
-            cache_read: acc.cache_read + u.cache_read,
+        .find(|a| a.agent == Agent::Claude)
+        .map_or_else(TokenBreakdown::default, |a| TokenBreakdown {
+            input: a.input,
+            output: a.output,
+            cache_create: a.cache_create,
+            cache_read: a.cache_read,
         });
+    let others: Vec<ui_usage::AgentTotals> = agents
+        .into_iter()
+        .filter(|a| a.agent != Agent::Claude)
+        .collect();
     let now = now_ms();
     let limits = store.latest_rate_limits().ok().unwrap_or_default();
     let official_for = |window: &str| {
@@ -310,11 +350,14 @@ fn summarize(ing: &Ingestor) -> Option<UsageInfo> {
     };
     let official = official_for("seven_day");
     let five_hour = official_for("five_hour");
-    (week.total() > 0 || official.is_some() || five_hour.is_some()).then_some(UsageInfo {
-        week,
-        official,
-        five_hour,
-    })
+    (week.total() > 0 || !others.is_empty() || official.is_some() || five_hour.is_some()).then_some(
+        UsageInfo {
+            week,
+            official,
+            five_hour,
+            others,
+        },
+    )
 }
 
 pub struct UsageMonitor {
@@ -654,7 +697,8 @@ mod tests {
             UsageInfo {
                 week,
                 official: Some(past),
-                five_hour: None
+                five_hour: None,
+                others: Vec::new(),
             }
             .fresh_official()
             .is_none()
@@ -663,7 +707,8 @@ mod tests {
             UsageInfo {
                 week,
                 official: Some(future),
-                five_hour: None
+                five_hour: None,
+                others: Vec::new(),
             }
             .fresh_official()
             .is_some()
@@ -696,8 +741,10 @@ mod tests {
                 week,
                 official: None,
                 five_hour: None,
+                others: Vec::new(),
             },
             now_ms(),
+            true,
         );
         assert!(est.contains("Facturables 12.4M"));
         assert!(est.contains("Lecturas de caché 84M (no cuentan)"));
@@ -714,8 +761,10 @@ mod tests {
                 week,
                 official: Some(official),
                 five_hour: None,
+                others: Vec::new(),
             },
             now_ms(),
+            true,
         );
         assert!(off.contains("oficial · 42 % del límite semanal · hace 2 min"));
         assert!(!off.contains("estimado"));
@@ -784,6 +833,7 @@ mod tests {
             week,
             official: None,
             five_hour: None,
+            others: Vec::new(),
         };
         assert!(estimate_only.week_total_visible(true));
         assert!(!estimate_only.week_total_visible(false));
@@ -813,6 +863,7 @@ mod tests {
             },
             official: None,
             five_hour: None,
+            others: Vec::new(),
         };
         assert_eq!(usage_of(Some(&info), true).label.as_ref(), "estimado");
         assert_eq!(usage_of(Some(&info), false).label.as_ref(), "—");
@@ -824,5 +875,118 @@ mod tests {
         assert_eq!(weekday_of(W::Monday), Weekday::Mon);
         assert_eq!(weekday_of(W::Saturday), Weekday::Sat);
         assert_eq!(weekday_of(W::Sunday), Weekday::Sun);
+    }
+}
+
+#[cfg(test)]
+mod multi_agent_tests {
+    use super::*;
+    use agents_svc::chrono::{Datelike as _, Duration, Local};
+    use agents_svc::{TokenCounts, UsageEvent, UsageExtras};
+
+    /// Synthetic event: `(input, output, cache_read)` tokens, no text, no paths.
+    fn event(agent: Agent, model: &str, key: &str, ts_ms: i64, t: (u64, u64, u64)) -> UsageEvent {
+        UsageEvent {
+            agent,
+            session_id: "synthetic".into(),
+            ts_ms,
+            model: model.into(),
+            tokens: TokenCounts {
+                input: t.0,
+                output: t.1,
+                cache_create: 0,
+                cache_create_1h: 0,
+                cache_read: t.2,
+            },
+            cwd: None,
+            git_branch: None,
+            msg_key: key.into(),
+        }
+    }
+
+    #[test]
+    fn the_pill_names_every_agent_of_the_week_and_reported_costs_as_costs() {
+        let dir = std::env::temp_dir().join(format!("selachi-usage-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Some(dir.join("t.db"));
+        let cfg = IngestConfig::default();
+        let ing = open(&db, &cfg).unwrap();
+        // An event a few seconds ago, and the week that starts on its day: always "this week".
+        let when = Local::now() - Duration::seconds(5);
+        let ts = when.timestamp_millis();
+        let store = ing.store();
+        // Claude: 1.5K billable; its 84K cache reads are not billable.
+        store
+            .upsert_usage(&event(
+                Agent::Claude,
+                "claude-opus-5-5",
+                "c1",
+                ts,
+                (1_000, 500, 84_000),
+            ))
+            .unwrap();
+        // Codex: no reported cost, so it shows its billable tokens (2.1K).
+        store
+            .upsert_usage(&event(Agent::Codex, "gpt-5", "x1", ts, (2_000, 100, 0)))
+            .unwrap();
+        // OpenCode: the cost the agent reported itself ($0.80), 50K cache reads.
+        store
+            .upsert_usage_replace(
+                &event(
+                    Agent::OpenCode,
+                    "deepseek-v4-pro",
+                    "o1",
+                    ts,
+                    (1_000, 200, 50_000),
+                ),
+                &UsageExtras {
+                    reported_cost_usd: Some(0.80),
+                    cost_source: Some("opencode".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let out = scan_job(
+            Some(ing),
+            &db,
+            &cfg,
+            &Work::Summary,
+            true,
+            when.date_naive().weekday(),
+        );
+        let info = out.info.flatten().expect("numbers");
+
+        let names: Vec<Agent> = info.others.iter().map(|a| a.agent).collect();
+        assert_eq!(names, vec![Agent::Codex, Agent::OpenCode]);
+        assert_eq!(
+            usage_label(&info, true).as_deref(),
+            Some("Claude 1.5K · Codex 2.1K · OpenCode $0.80 · sem")
+        );
+        // Estimates hidden: Claude (no official snapshot) and Codex (estimate) drop out; the
+        // reported OpenCode cost stays.
+        assert_eq!(
+            usage_label(&info, false).as_deref(),
+            Some("OpenCode $0.80 · sem")
+        );
+
+        let tip = usage_tooltip(&info, now_ms(), true);
+        assert!(tip.contains("OpenCode\n"), "{tip}");
+        assert!(tip.contains("Lecturas de caché 50.000"), "{tip}");
+        assert!(tip.contains("$0.80 · reportado por opencode"), "{tip}");
+        assert!(tip.contains("Codex\n"), "{tip}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nothing_to_show_hides_the_pill() {
+        let info = UsageInfo {
+            week: TokenBreakdown::default(),
+            official: None,
+            five_hour: None,
+            others: Vec::new(),
+        };
+        assert_eq!(usage_label(&info, true), None);
     }
 }

@@ -1,0 +1,61 @@
+//! Window test of "Enviar al agente" from the file tree: the file becomes an `@relative/path`
+//! mention in the composer of the chat in front; with no chat open, a new chat opens in the
+//! project with the mention. Nothing here sends input to the OS.
+
+use super::projects::{mkdir, rig_db};
+use super::*;
+
+use std::time::{Duration, Instant};
+
+/// Waits (in real time, the chat store opens on a background thread) until the chat hub exists.
+fn wait_for_chat(shell: &Entity<AppShell>, vcx: &mut VisualTestContext) {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        vcx.run_until_parked();
+        if vcx.update(|_, cx| shell.read(cx).chat.read(cx).hub().is_some()) {
+            return;
+        }
+        assert!(Instant::now() < end, "the chat store did not open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn send(shell: &Entity<AppShell>, vcx: &mut VisualTestContext, path: PathBuf, root: PathBuf) {
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.send_path_to_agent(path, Some(root), window, cx)
+        })
+    });
+    vcx.run_until_parked();
+}
+
+fn composer_text(shell: &Entity<AppShell>, vcx: &mut VisualTestContext) -> String {
+    let tab = vcx
+        .update(|_, cx| shell.read(cx).active_chat_tab(cx))
+        .expect("a chat tab is in front");
+    let view = tab.read_with(vcx, |t, _| t.view().clone());
+    let composer = view.read_with(vcx, |v, _| v.composer().clone());
+    composer.read_with(vcx, |c, cx| c.text(cx))
+}
+
+#[gpui::test]
+fn sending_a_file_mentions_it_in_a_new_chat_then_in_the_chat_in_front(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig_db(cx, None);
+    let tmp = tempfile::tempdir().unwrap();
+    let project = mkdir(tmp.path(), "proj");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    let main = project.join("src").join("main.rs");
+    std::fs::write(&main, "fn main() {}").unwrap();
+    let readme = project.join("README.md");
+    std::fs::write(&readme, "# x").unwrap();
+    vcx.update(|_, cx| shell.update(cx, |s, cx| s.chat.update(cx, |c, cx| c.ensure(cx))));
+    wait_for_chat(&shell, vcx);
+
+    // No chat open: a new one opens in the project, with the mention in its composer.
+    send(&shell, vcx, main, project.clone());
+    assert_eq!(composer_text(&shell, vcx), "@src/main.rs ");
+
+    // A chat in front: the next file goes to the same composer.
+    send(&shell, vcx, readme, project);
+    assert_eq!(composer_text(&shell, vcx), "@src/main.rs @README.md ");
+}

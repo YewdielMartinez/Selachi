@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use gpui::{AppContext as _, TestAppContext, VisualTestContext};
 use panel_api::{PanelCtx, PanelZone, WidthClass};
+use proc_svc::ProcState;
 use theme::Theme;
 
 use crate::model::OrphanSummary;
+use crate::model::fixtures::{info, port, report, tracked};
 use crate::plan::PlanKind;
 use crate::state::testing::FakeSource;
 use crate::state::{Dialog, ProcsModel, SAMPLE_INTERVAL, SummaryChanged};
@@ -346,4 +348,230 @@ fn metrics_hide_cpu_and_uptime_when_compact() {
         "340 MB"
     );
     assert_eq!(metrics_text(0, None, None, false), "0 KB · — · —");
+}
+
+/// The sample plus the app itself, one `selachi-agent` run and a plain terminal tab with a dev
+/// server, so every section of the tree is drawn.
+fn all_sections(src: &FakeSource) {
+    let mut c = src.data.lock().unwrap();
+    c.app_pid = Some(50);
+    c.procs
+        .push(info(50, 1, "selachi.exe", "selachi", 9_000, 40));
+    c.procs.push(info(
+        51,
+        50,
+        "selachi-agent.exe",
+        "selachi-agent run claude --permission read-only",
+        9_100,
+        20,
+    ));
+    c.procs.push(info(
+        52,
+        51,
+        "node.exe",
+        r"node C:\workpi
+ode_modules\.bin	sc --watch --preserveWatchOutput --project tsconfig.app.json",
+        9_200,
+        120,
+    ));
+    let shell = info(600, 1, "pwsh.exe", "pwsh -NoLogo", 9_000, 60);
+    let dev = info(
+        601,
+        600,
+        "npm.exe",
+        "npm run dev -- --host 0.0.0.0",
+        9_400,
+        45,
+    );
+    c.reports.push(report(
+        3,
+        None,
+        "",
+        vec![
+            tracked(shell, vec![], ProcState::Active, true),
+            tracked(dev, vec![port(601, 3000, true)], ProcState::Active, false),
+        ],
+    ));
+}
+
+/// The panel lays out at the three widths of the side dock with every section drawn: no text is a
+/// column of letters or words, nothing leaves the panel, no word breaks, the layout settles.
+#[gpui::test]
+async fn the_panel_fits_240_330_and_480_px_in_every_section(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.text_system().add_fonts(theme::fonts::embedded()).ok();
+    });
+    let src = FakeSource::new();
+    all_sections(&src);
+    let model = cx.new(|_| ProcsModel::new(src.clone()));
+    let (panel, vcx) = {
+        let model = model.clone();
+        ui_kit::testing::open_window(cx, move |_, cx| {
+            ProcsPanel::new(ctx(WidthClass::Regular), model, cx)
+        })
+    };
+    vcx.run_until_parked();
+    model.update(vcx, |m, cx| m.refresh(cx));
+    vcx.run_until_parked();
+
+    let mut bad = Vec::new();
+    let mut widths: Vec<(f32, f32)> = Vec::new();
+    for width in [240.0_f32, 330.0, 480.0] {
+        panel.update(vcx, |p, cx| {
+            p.retarget(ctx(WidthClass::from_width(width)), cx)
+        });
+        vcx.run_until_parked();
+        let frame = ui_kit::layout_audit::measure(vcx, width, 900.0);
+        let at = |what: &str| format!("procs at {width}px: {what}");
+        if !frame.settled {
+            bad.push(at("the layout never settled"));
+        }
+        ui_kit::layout_audit::check_texts(&at, &frame.texts, true, &mut bad);
+        ui_kit::layout_audit::audit_scene(&at, &frame, "procs-panel", &[], &mut bad);
+        // The tabs keep their natural width once they sit beside the button (not squeezed to "Á…").
+        let tabs = frame
+            .boxes
+            .iter()
+            .rev()
+            .find(|b| b.label == "procs-tabs")
+            .map_or(0.0, |b| f32::from(b.bounds.size.width));
+        widths.push((width, tabs));
+    }
+    let natural = widths.iter().find(|(w, _)| *w == 480.0).map(|(_, t)| *t);
+    for (width, tabs) in &widths {
+        let squeezed = natural.is_some_and(|n| *width >= 330.0 && (tabs - n).abs() > 1.0);
+        if squeezed {
+            bad.push(format!(
+                "procs at {width}px: the tabs are {tabs}px wide, {}px at 480px (squeezed)",
+                natural.unwrap_or_default()
+            ));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} layout problems:
+{}",
+        bad.len(),
+        bad.join(
+            "
+"
+        )
+    );
+}
+
+/// The four section headers and the probable-attribution wording are painted, with every section
+/// drawn at the widest width.
+#[gpui::test]
+async fn sections_are_drawn_with_their_headers(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.text_system().add_fonts(theme::fonts::embedded()).ok();
+    });
+    let src = FakeSource::new();
+    all_sections(&src);
+    let model = cx.new(|_| ProcsModel::new(src.clone()));
+    let (_panel, vcx) = {
+        let model = model.clone();
+        ui_kit::testing::open_window(cx, move |_, cx| {
+            ProcsPanel::new(ctx(WidthClass::Regular), model, cx)
+        })
+    };
+    vcx.run_until_parked();
+    model.update(vcx, |m, cx| m.refresh(cx));
+    vcx.run_until_parked();
+    let frame = ui_kit::layout_audit::measure(vcx, 480.0, 900.0);
+    let painted: Vec<&str> = frame.texts.iter().map(|t| t.text.as_str()).collect();
+    for header in [
+        "Selachi",
+        "Agentes y sus procesos",
+        "Lanzados desde tus terminales",
+        "Otros (atribución probable)",
+    ] {
+        assert!(
+            painted.iter().any(|t| t.contains(header)),
+            "section header `{header}` is not painted; got {painted:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn freeing_a_port_previews_and_terminates_only_after_confirmation(cx: &mut TestAppContext) {
+    let (model, src) = new_model(cx);
+    model.update(cx, |m, cx| m.request_free_port(5173, true, cx));
+    cx.run_until_parked();
+    model.read_with(cx, |m, _| match m.dialog() {
+        Dialog::Confirm(p) => {
+            assert_eq!(
+                p.kind,
+                PlanKind::Port {
+                    port: 5173,
+                    tcp: true
+                }
+            );
+            assert_eq!(p.roots.iter().map(|r| r.pid).collect::<Vec<_>>(), [101]);
+            assert_eq!(p.title(), "Liberar :5173 · 1 proceso");
+        }
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(src.terminations(), 0, "the preview alone kills nothing");
+    model.update(cx, |m, cx| m.cancel(cx));
+    cx.run_until_parked();
+    assert_eq!(src.terminations(), 0, "cancelled: still nothing killed");
+
+    model.update(cx, |m, cx| m.request_free_port(5173, true, cx));
+    cx.run_until_parked();
+    model.update(cx, |m, cx| m.confirm(cx));
+    cx.run_until_parked();
+    assert_eq!(src.terminations(), 1, "only the confirmed plan runs");
+}
+
+#[gpui::test]
+async fn freeing_a_free_port_gives_a_notice_not_a_kill(cx: &mut TestAppContext) {
+    let (model, src) = new_model(cx);
+    model.update(cx, |m, cx| m.request_free_port(6553, true, cx));
+    cx.run_until_parked();
+    model.read_with(cx, |m, _| match m.dialog() {
+        Dialog::Notice(msg) => assert!(msg.contains("6553"), "{msg}"),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(src.terminations(), 0);
+}
+
+#[gpui::test]
+async fn a_process_not_started_by_selachi_is_flagged_in_its_preview(cx: &mut TestAppContext) {
+    let (model, src, vcx) = open_panel(cx);
+    // :8000 is held by the external python (heuristic attribution, no job of ours).
+    model.update(vcx, |m, cx| m.request_free_port(8000, true, cx));
+    vcx.run_until_parked();
+    model.read_with(vcx, |m, _| match m.dialog() {
+        Dialog::Confirm(p) => {
+            assert!(!p.roots.is_empty());
+            assert!(p.roots.iter().all(|r| r.owner.is_none()));
+        }
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(src.terminations(), 0, "drawing the warning kills nothing");
+}
+
+#[gpui::test]
+async fn a_palette_request_for_ports_is_taken_once(cx: &mut TestAppContext) {
+    let (model, _src) = new_model(cx);
+    model.update(cx, |m, cx| m.request_ports(cx));
+    cx.run_until_parked();
+    assert!(model.update(cx, |m, _| m.take_ports_request()));
+    assert!(!model.update(cx, |m, _| m.take_ports_request()));
+}
+
+#[test]
+fn ports_carry_the_selachi_project_of_their_process() {
+    use crate::model::build_snapshot;
+    use crate::model::fixtures::sample;
+    let s = build_snapshot(&sample());
+    let vite = s.ports.iter().find(|p| p.port == 5173).expect("vite port");
+    assert_eq!(vite.project.as_ref().map(|p| p.name.as_str()), Some("api"));
+    let zombie = s
+        .ports
+        .iter()
+        .find(|p| p.port == 5000)
+        .expect("dotnet port");
+    assert_eq!(zombie.project, None, "outside any project");
 }

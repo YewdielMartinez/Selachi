@@ -1125,3 +1125,33 @@ async fn show_estimates_is_a_model_setting_that_repaints_the_panel(cx: &mut Test
         "no change, no repaint"
     );
 }
+
+#[test]
+fn the_card_names_cache_reads_and_a_reported_cost_as_a_figure() {
+    // OpenCode: reported cost on every event, cache reads (not billable) on the card.
+    let rows = vec![usage_row(Agent::OpenCode, "x", 3, Some(0.8))];
+    let reported = vec![ReportedCost {
+        agent: Agent::OpenCode,
+        model: "x".into(),
+        source: "opencode".into(),
+        cost_usd: 0.8,
+        events: 3,
+    }];
+    let agents = aggregate_agents(&rows, &reported);
+    let oc = &agents[0];
+    assert_eq!(
+        cache_read_note(oc).as_deref(),
+        Some("caché leída 99K · no cuenta")
+    );
+    assert!(matches!(oc.cost.kind, CostKind::Reported(_)));
+    assert_eq!(
+        cost_label_if(&oc.cost, true).as_deref(),
+        Some("$0.80 · reportado por opencode")
+    );
+
+    let no_cache = AgentTotals {
+        cache_read: 0,
+        ..oc.clone()
+    };
+    assert_eq!(cache_read_note(&no_cache), None);
+}

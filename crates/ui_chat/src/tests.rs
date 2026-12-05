@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use agents_driver::{AgentEvent, AgentKind, AgentStatus, PermissionMode};
 use chat_core::{ApprovalDecision, ChatStore, ThreadSpec, ThreadStatus};
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
 use theme::Theme;
 
 use crate::chat_view::ChatView;
@@ -715,6 +715,7 @@ fn a_parent_chat_lists_its_delegations_and_sums_their_cost(cx: &mut TestAppConte
 mod copy_tests;
 mod layout_tests;
 mod mem_tests;
+mod model_picker_tests;
 
 // ---------------------------------------------------------------------------------------------
 // Slash commands, drops, file links and the panel
@@ -774,6 +775,20 @@ fn a_drop_on_the_chat_mentions_project_files(cx: &mut TestAppContext) {
         composer.read_with(vcx, |c, cx| c.text(cx)),
         "@src/main.rs @src/ "
     );
+}
+
+#[gpui::test]
+fn a_file_sent_from_the_tree_mentions_it_in_a_new_chat_of_its_project(cx: &mut TestAppContext) {
+    // The host opens a new chat in the tree's project and drops the file on it ("Enviar al agente").
+    let e = env(cx, FakeFactory::silent());
+    let (hub, project) = (e.hub.clone(), e.project());
+    let (view, vcx) =
+        cx.add_window_view(move |_, cx| ChatView::draft(hub, Theme::dark(), Some(project), cx));
+    let file = e.project().join("src").join("main.rs");
+    view.update(vcx, |v, cx| v.drop_paths(std::slice::from_ref(&file), cx));
+    vcx.run_until_parked();
+    let composer = view.read_with(vcx, |v, _| v.composer().clone());
+    assert_eq!(composer.read_with(vcx, |c, cx| c.text(cx)), "@src/main.rs ");
 }
 
 #[gpui::test]
@@ -837,15 +852,21 @@ fn scheduling_from_a_thread_reaches_the_host_and_the_chip_shows_what_is_pending(
     let log = got.clone();
     let _sub = vcx.update(|_, cx| {
         cx.subscribe(&e.hub, move |_, ev: &crate::hub::ChatEvent, _| {
-            if let crate::hub::ChatEvent::Schedule { thread, text, at_ms } = ev {
+            if let crate::hub::ChatEvent::Schedule {
+                thread,
+                text,
+                at_ms,
+            } = ev
+            {
                 log.borrow_mut().push((thread.0, text.clone(), *at_ms));
             }
         })
     });
     vcx.run_until_parked();
-    assert!(
-        ui_kit::testing::bounds_of(vcx, "chat-scheduled").is_none(),
-        "no chip while nothing is scheduled"
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.scheduled_len()),
+        0,
+        "no chip yet"
     );
 
     // The composer's "Programar envío" asks the host; the thread id is the view's own.
@@ -857,7 +878,10 @@ fn scheduling_from_a_thread_reaches_the_host_and_the_chip_shows_what_is_pending(
         })
     });
     vcx.run_until_parked();
-    assert_eq!(*got.borrow(), vec![(rt.id().0, "revisa el PR".to_string(), 777)]);
+    assert_eq!(
+        *got.borrow(),
+        vec![(rt.id().0, "revisa el PR".to_string(), 777)]
+    );
 
     // The host (the app shell) stores it and tells the views: the chip appears.
     let now = store::now_ms();
@@ -875,14 +899,204 @@ fn scheduling_from_a_thread_reaches_the_host_and_the_chip_shows_what_is_pending(
         .unwrap();
     e.hub.update(vcx, |h, cx| h.notify_schedules(cx));
     vcx.run_until_parked();
+    assert_eq!(view.read_with(vcx, |v, _| v.scheduled_len()), 1);
     assert!(
         ui_kit::testing::bounds_of(vcx, "chat-scheduled").is_some(),
-        "the chip shows the pending message"
+        "the chip is on screen"
     );
 
     // Once it is sent the chip is gone.
     schedules.lock().schedules_mut()[0].state = store::ScheduleState::Sent;
     e.hub.update(vcx, |h, cx| h.notify_schedules(cx));
     vcx.run_until_parked();
-    assert!(ui_kit::testing::bounds_of(vcx, "chat-scheduled").is_none());
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.scheduled_len()),
+        0,
+        "no chip once it is sent"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Automatic compaction (a fake agent: its turns report the context they used)
+// ---------------------------------------------------------------------------------------------
+
+/// A turn that reports `used` of a `window` tokens of context and ends.
+fn turn_at_context(used: u64, window: u64) -> Vec<Step> {
+    vec![
+        Step::now(AgentEvent::Usage {
+            input: used,
+            output: 0,
+            cache_create: 0,
+            cache_read: 0,
+            cost_usd: None,
+            context_window: Some(window),
+        }),
+        Step::now(AgentEvent::Status(AgentStatus::Done)),
+    ]
+}
+
+fn set_compact_config(cx: &mut impl AppContext, e: &Env, enabled: bool, at: u8) {
+    let mut cfg = std::collections::BTreeMap::new();
+    cfg.insert(
+        "claude".to_string(),
+        store::config::AutoCompact {
+            enabled,
+            at_percent: at,
+        },
+    );
+    e.hub.update(cx, |h, _| h.set_auto_compact(&cfg));
+}
+
+#[gpui::test]
+fn a_turn_ending_over_the_threshold_sends_compact_once_until_a_new_turn(cx: &mut TestAppContext) {
+    // 90 % of a 1000-token window at the end of every turn; the default threshold is 75 %
+    let e = env(cx, FakeFactory::new(|_, _| turn_at_context(900, 1000)));
+    let (_view, vcx, rt) = thread_view(cx, &e);
+    rt.send("primer mensaje", vec![]).unwrap();
+    settle(vcx, "the automatic compaction", |_| {
+        e.factory.sent().len() == 2
+    });
+    assert_eq!(
+        e.factory.sent(),
+        vec!["primer mensaje".to_string(), "/compact".to_string()],
+        "the compaction is sent at the end of the turn, once"
+    );
+    // The compaction turn ends too, with no new user message: nothing more is sent.
+    vcx.run_until_parked();
+    assert_eq!(
+        e.factory.sent().len(),
+        2,
+        "no second compaction without a new turn"
+    );
+    // A new user turn enables the next one.
+    rt.send("segundo mensaje", vec![]).unwrap();
+    settle(vcx, "the second compaction", |_| {
+        e.factory.sent().len() == 4
+    });
+    assert_eq!(e.factory.sent()[3], "/compact");
+}
+
+#[gpui::test]
+fn switched_off_in_settings_or_for_the_thread_no_compaction_is_sent(cx: &mut TestAppContext) {
+    let e = env(cx, FakeFactory::new(|_, _| turn_at_context(900, 1000)));
+    set_compact_config(cx, &e, false, 75);
+    let (_view, vcx, rt) = thread_view(cx, &e);
+    rt.send("uno", vec![]).unwrap();
+    settle(vcx, "the turn", |_| !e.factory.sent().is_empty());
+    vcx.run_until_parked();
+    assert_eq!(
+        e.factory.sent(),
+        vec!["uno".to_string()],
+        "off for the agent"
+    );
+    // the composer offers the button instead
+    let chip = rt.with_state(|st| {
+        let setting = chat_core::compact::CompactSetting {
+            enabled: false,
+            at_percent: 75,
+        };
+        chat_core::compact::chip(&st.compact_facts(setting, true))
+    });
+    assert!(
+        chip.is_some_and(|c| c.can_compact),
+        "the chip offers Compactar ahora"
+    );
+
+    // on again, but switched off for this thread
+    set_compact_config(vcx, &e, true, 75);
+    rt.set_auto_compact_off(true).unwrap();
+    rt.send("dos", vec![]).unwrap();
+    settle(vcx, "the second turn", |_| e.factory.sent().len() == 2);
+    vcx.run_until_parked();
+    assert_eq!(e.factory.sent().len(), 2, "off for this thread");
+
+    // the button compacts by hand, and the decision waits for a new turn again
+    e.hub.update(vcx, |h, _| h.compact_thread(rt.id()).unwrap());
+    settle(vcx, "the manual compaction", |_| {
+        e.factory.sent().len() == 3
+    });
+    assert_eq!(e.factory.sent()[2], "/compact");
+}
+
+// ---------------------------------------------------------------------------------------------
+// "Nuevo hilo con este mensaje": the draft moves to a new thread, nothing is sent
+// ---------------------------------------------------------------------------------------------
+
+#[gpui::test]
+fn the_new_task_hint_moves_the_draft_to_a_new_thread_of_the_same_agent(cx: &mut TestAppContext) {
+    let e = env(cx, FakeFactory::silent());
+    let (c, vcx) = cx.add_window_view(|_, cx| Composer::new(e.hub.clone(), Theme::dark(), cx));
+    let state = ComposerState {
+        agent: AgentKind::ClaudeCode,
+        model: Some("claude-opus-5-5".into()),
+        project_root: Some(e.project()),
+        context: Some(chat_core::ContextUsage {
+            used_tokens: 800,
+            window_tokens: 1000,
+            percent: 80.0,
+        }),
+        hygiene: crate::composer::Hygiene {
+            turns: 9,
+            last_user: Some(
+                "Revisa el parser de los comandos del terminal y los tests de integración".into(),
+            ),
+            ..Default::default()
+        },
+        ..ComposerState::default()
+    };
+    c.update(vcx, |c, cx| {
+        c.set_state(state, cx);
+    });
+    let got: Rc<RefCell<Vec<crate::hub::ChatEvent>>> = Rc::default();
+    let log = got.clone();
+    let _sub = vcx.update(|_, cx| {
+        cx.subscribe(&e.hub, move |_, ev: &crate::hub::ChatEvent, _| {
+            log.borrow_mut().push(ev.clone())
+        })
+    });
+    let message = "Ahora arregla el color del botón de guardar en la pantalla de ajustes";
+    c.update(vcx, |c, cx| c.set_text(message, cx));
+    vcx.run_until_parked();
+    // the hint's action (the same path as its button)
+    c.update(vcx, |c, cx| c.run_advice(cx));
+    vcx.run_until_parked();
+
+    let events = got.borrow();
+    let [crate::hub::ChatEvent::NewThreadFromDraft(draft)] = events.as_slice() else {
+        panic!("one NewThreadFromDraft expected, got {events:?}");
+    };
+    assert_eq!(draft.text, message);
+    assert_eq!(draft.agent, AgentKind::ClaudeCode);
+    assert_eq!(draft.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(draft.project, Some(e.project()));
+    // the source field is empty now: the draft moved
+    assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "");
+    assert!(e.factory.sent().is_empty(), "nothing was sent");
+}
+
+#[gpui::test]
+fn a_new_thread_from_a_draft_takes_its_agent_and_text_and_sends_nothing(cx: &mut TestAppContext) {
+    let e = env(cx, FakeFactory::silent());
+    let hub = e.hub.clone();
+    let project = e.project();
+    let (view, vcx) =
+        cx.add_window_view(move |_, cx| ChatView::draft(hub, Theme::dark(), Some(project), cx));
+    let draft = crate::hub::DraftPrefill {
+        project: Some(e.project()),
+        agent: AgentKind::Codex,
+        model: Some("gpt-x".into()),
+        text: "Ahora arregla el color del botón".into(),
+        attachments: Vec::new(),
+    };
+    vcx.update(|window, cx| view.update(cx, |v, cx| v.prefill_draft(draft, window, cx)));
+    vcx.run_until_parked();
+    assert!(e.factory.sent().is_empty(), "the draft is not sent");
+    let (agent, model) = view.read_with(vcx, |v, _| {
+        let s = v.draft_spec().expect("a draft");
+        (s.agent.clone(), s.model.clone())
+    });
+    assert_eq!(agent, AgentKind::Codex);
+    assert_eq!(model.as_deref(), Some("gpt-x"));
+    let text = view.read_with(vcx, |v, cx| v.composer().read(cx).text(cx));
+    assert_eq!(text, "Ahora arregla el color del botón");
 }

@@ -3,7 +3,7 @@
 //!
 //! * Compact (tabs): "Historial" and "Ramas" are tabs; a selected commit replaces the list (with a
 //!   back button).
-//! * Wider: they open as a full view (header button "Ramas", history header "Explorar") with a
+//! * Wider: they open as a full view (header button "Ramas", history header "Ver todo") with a
 //!   small bar to switch; from [`SPLIT_FROM_PX`] the list and the detail sit side by side.
 
 use std::time::{Duration, SystemTime};
@@ -287,13 +287,16 @@ impl GitPanel {
             .w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(6.0))
             .child(back)
             .child(pill(Tab::History, "Historial", Icon::History))
-            .child(pill(Tab::Branches, "Ramas", Icon::GitBranch));
+            .child(pill(Tab::Branches, "Ramas", Icon::GitBranch))
+            .child(pill(Tab::Repos, "Repos", Icon::Folder));
         let body = match tab {
             Tab::Branches => self.branches_view(data, window, cx),
+            Tab::Repos => self.repos_view(cx),
             _ => self.history_view(window, cx),
         };
         div()

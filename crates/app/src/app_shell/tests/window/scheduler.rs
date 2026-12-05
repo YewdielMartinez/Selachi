@@ -87,7 +87,8 @@ fn armed(shell: &Entity<AppShell>, vcx: &mut VisualTestContext) -> bool {
 /// Moves both clocks: the wall clock the scheduler reads and gpui's timers.
 fn pass(vcx: &mut VisualTestContext, ms: i64) {
     set_clock(test_now() + ms);
-    vcx.executor().advance_clock(Duration::from_millis(ms as u64));
+    vcx.executor()
+        .advance_clock(Duration::from_millis(ms as u64));
     vcx.run_until_parked();
 }
 
@@ -141,8 +142,7 @@ fn a_scheduled_terminal_message_is_typed_when_its_time_comes(cx: &mut TestAppCon
 #[gpui::test]
 fn the_timer_follows_the_nearest_deadline(cx: &mut TestAppContext) {
     set_clock(T0);
-    let list = Schedules::transient();
-    let (shell, vcx) = rig_with(cx, list.clone());
+    let (shell, vcx) = rig_with(cx, Schedules::transient());
     let (_, tab) = add_terminal(&shell, vcx);
     vcx.update(|_, cx| {
         shell.update(cx, |s, cx| {
@@ -171,7 +171,11 @@ fn a_destination_that_is_gone_becomes_sin_destino_and_is_kept(cx: &mut TestAppCo
     });
     pass(vcx, MIN);
     assert_eq!(states(&list), vec![(1, ScheduleState::Orphan)]);
-    assert!(hint(&shell, vcx).contains("ya no existe"), "{}", hint(&shell, vcx));
+    assert!(
+        hint(&shell, vcx).contains("ya no existe"),
+        "{}",
+        hint(&shell, vcx)
+    );
     assert!(!armed(&shell, vcx));
 }
 
@@ -184,12 +188,21 @@ fn what_came_due_while_closed_is_never_sent_on_its_own(cx: &mut TestAppContext) 
     let seeded = Schedules::open_at(&path).unwrap();
     {
         let mut f = seeded.lock();
-        f.push(on_chat(1, 7, now - 60 * MIN, ScheduleState::Pending)).unwrap();
-        f.push(on_chat(2, 7, now + 24 * 60 * MIN, ScheduleState::Pending)).unwrap();
-        // A terminal one: the shell it pointed at died with the last run.
-        f.push(Schedule::new(3, Destination::Terminal { tab_id: 5 }, "ls", now + MIN, 0))
+        f.push(on_chat(1, 7, now - 60 * MIN, ScheduleState::Pending))
             .unwrap();
-        f.push(on_chat(4, 7, now - MIN, ScheduleState::Sent)).unwrap();
+        f.push(on_chat(2, 7, now + 24 * 60 * MIN, ScheduleState::Pending))
+            .unwrap();
+        // A terminal one: the shell it pointed at died with the last run.
+        f.push(Schedule::new(
+            3,
+            Destination::Terminal { tab_id: 5 },
+            "ls",
+            now + MIN,
+            0,
+        ))
+        .unwrap();
+        f.push(on_chat(4, 7, now - MIN, ScheduleState::Sent))
+            .unwrap();
     }
     let (shell, vcx) = rig_with(cx, seeded);
 
@@ -216,7 +229,10 @@ fn what_came_due_while_closed_is_never_sent_on_its_own(cx: &mut TestAppContext) 
             .as_ref()
             .and_then(|h| h.secondary.clone())
     });
-    assert_eq!(secondary.map(|(l, _)| l.to_string()).as_deref(), Some("Descartar"));
+    assert_eq!(
+        secondary.map(|(l, _)| l.to_string()).as_deref(),
+        Some("Descartar")
+    );
     assert!(armed(&shell, vcx), "the future one has its timer");
 
     // Time passes with the app open: the expired one still waits for the user.
@@ -312,7 +328,10 @@ fn the_dialog_schedules_edits_and_validates(cx: &mut TestAppContext) {
     submit(vcx);
     let all = list.lock().schedules().to_vec();
     assert_eq!(all.len(), 1);
-    assert_eq!((all[0].id, all[0].text.as_str(), all[0].at_ms), (1, "adiós", T0 + 5 * MIN));
+    assert_eq!(
+        (all[0].id, all[0].text.as_str(), all[0].at_ms),
+        (1, "adiós", T0 + 5 * MIN)
+    );
 
     // The edited time is the one the timer honours.
     pass(vcx, 5 * MIN);
@@ -338,20 +357,25 @@ fn the_list_shows_pending_messages_and_cancels_them(cx: &mut TestAppContext) {
         assert!(testing::bounds_of(vcx, id).is_some(), "{id} is listed");
     }
     for id in ["sched-edit-1", "sched-now-1", "sched-cancel-1"] {
-        assert!(testing::bounds_of(vcx, id).is_some(), "{id} is a button of the row");
+        assert!(
+            testing::bounds_of(vcx, id).is_some(),
+            "{id} is a button of the row"
+        );
     }
 
     // "Cancelar" removes it and the timer moves on to the other.
     testing::click_id(vcx, "sched-cancel-1");
     vcx.run_until_parked();
     assert_eq!(states(&list), vec![(2, ScheduleState::Pending)]);
-    // (the test window only paints again on a resize)
-    vcx.simulate_resize(gpui::size(gpui::px(1280.0), gpui::px(800.0)));
-    vcx.run_until_parked();
+    // (gpui never clears the test bounds of an element that left the frame: absence is checked
+    // on the list itself)
     assert!(testing::bounds_of(vcx, "sched-row-2").is_some());
-    assert!(testing::bounds_of(vcx, "sched-row-1").is_none(), "the row is gone");
     pass(vcx, 20 * MIN);
-    assert_eq!(typed(&shell, vcx, tab), "dos\r", "only the surviving one was typed");
+    assert_eq!(
+        typed(&shell, vcx, tab),
+        "dos\r",
+        "only the surviving one was typed"
+    );
 
     // "Enviar ahora" on a new one delivers immediately.
     vcx.update(|_, cx| {

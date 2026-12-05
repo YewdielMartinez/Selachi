@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run -p ui_procs --example procs_demo --release -- [dark|light] [--zone right|sidebar|main|bottom]
-//!                                                         [--tab ports] [--confirm] [--size WxH]
+//!                                                         [--tab ports] [--confirm] [--size WxH] [--panel-width PX]
 //! ```
 //!
 //! It spawns a few harmless processes (`pwsh Start-Sleep` and PowerShell `TcpListener`s on
@@ -14,6 +14,8 @@
 //!   tracked job: it shows up as "atribución probable".
 //!
 //! `--confirm` opens the "Limpiar huérfanos" confirmation after the first samples.
+//! `--free-first-port` opens the "Liberar" confirmation of the first listed port (preview only);
+//! `--free-port-row N` does the same for the N-th row of the Puertos list (0-based).
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -275,6 +277,8 @@ fn main() {
     };
     let ports = arg_value(&args, "--tab") == Some("ports");
     let confirm = args.iter().any(|a| a == "--confirm");
+    let free_first = args.iter().any(|a| a == "--free-first-port");
+    let free_row: Option<usize> = arg_value(&args, "--free-port-row").and_then(|v| v.parse().ok());
     let (w, h) = arg_value(&args, "--size")
         .and_then(|s| s.split_once('x'))
         .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))
@@ -283,11 +287,14 @@ fn main() {
             PanelZone::Main => (1100.0, 700.0),
             _ => (900.0, 720.0),
         });
-    let panel_width = match zone {
-        PanelZone::Sidebar => 264.0,
-        PanelZone::Main => 640.0,
-        _ => 392.0,
-    };
+    // `--panel-width PX` sizes the panel itself (240 / 330 / 480 to check the layout contract).
+    let panel_width = arg_value(&args, "--panel-width")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(match zone {
+            PanelZone::Sidebar => 264.0,
+            PanelZone::Main => 640.0,
+            _ => 392.0,
+        });
 
     Application::new()
         .with_assets(ui_procs::Assets)
@@ -339,6 +346,20 @@ fn main() {
                         cx.spawn(async move |cx| {
                             cx.background_executor().timer(Duration::from_secs(6)).await;
                             let _ = m.update(cx, |m, cx| m.request_clean_orphans(cx));
+                        })
+                        .detach();
+                    }
+                    if free_first || free_row.is_some() {
+                        let m = model_for_window.clone();
+                        cx.spawn(async move |cx| {
+                            cx.background_executor().timer(Duration::from_secs(6)).await;
+                            let _ = m.update(cx, |m, cx| {
+                                let row = free_row.unwrap_or(0);
+                                let first = m.snapshot().ports.get(row).map(|p| (p.port, p.tcp));
+                                if let Some((port, tcp)) = first {
+                                    m.request_free_port(port, tcp, cx);
+                                }
+                            });
                         })
                         .detach();
                     }

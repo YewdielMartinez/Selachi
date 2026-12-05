@@ -87,6 +87,25 @@ impl TerminalTab {
         )
     }
 
+    /// Like [`TerminalTab::new`], with `env` added to the shell's environment (envkit: the
+    /// project's variables).
+    pub fn new_with_env(
+        theme: Theme,
+        cwd: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let tab_id = cx.entity_id().as_u64();
+        let job = crate::services::open_tab_job(tab_id, cwd.as_deref(), cx);
+        Self::with_view(
+            cx.new(|cx| {
+                TerminalView::new_in_job_with_env(theme, cwd, job, Some(tab_id), env, window, cx)
+            }),
+            cx,
+        )
+    }
+
     /// A restored tab: the shell starts the first time the tab is painted.
     pub fn new_deferred(
         theme: Theme,
@@ -192,7 +211,9 @@ impl TerminalTab {
             }),
             TerminalEvent::FixWithAgent { block, output } => {
                 let branch = self.git.read(cx).info().map(|i| i.branch.clone());
-                let ctx = term_core::agent_context(block, output, branch.as_deref());
+                // Long output: the last lines and the errors of the rest (chat_core::budget).
+                let output = chat_core::budget::trim_terminal_output(output).text;
+                let ctx = term_core::agent_context(block, &output, branch.as_deref());
                 cx.emit(TermRequest::AskAgent {
                     markdown: ctx.to_prompt_markdown(),
                     redactions: ctx.redactions,

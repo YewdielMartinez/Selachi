@@ -14,6 +14,7 @@ use gpui::{App, AppContext as _, Entity, Global};
 use proc_svc::Tracker;
 use ui_doctor::DoctorModel;
 use ui_git::{ExecMode, GitModel};
+use ui_notes::NotesModel;
 use ui_procs::{ProcsModel, SharedTracker};
 use ui_review::AttentionModel;
 use ui_usage::UsageModel;
@@ -31,6 +32,8 @@ pub struct Services {
     pub git: Entity<GitModel>,
     /// The usage panel's model; the status-bar monitor tells it when a scan ended.
     pub usage: Entity<UsageModel>,
+    /// The notes model (ui_notes): the panel and the palette share it.
+    pub notes: Entity<NotesModel>,
     /// The attention queue (failed / long commands now; agents and chat later).
     pub attention: Entity<AttentionModel>,
     /// The "files" panel provider (shared: the shell feeds it git markers).
@@ -63,6 +66,7 @@ impl Services {
             m
         });
         let usage = cx.new(|_| UsageModel::new());
+        let notes = cx.new(|_| NotesModel::new(ui_notes::global_notes_dir()));
         if let Some(path) = crate::usage_monitor::db_path() {
             usage.update(cx, |m, cx| m.set_db_path(path, cx));
         }
@@ -84,6 +88,7 @@ impl Services {
             doctor,
             git,
             usage,
+            notes,
             attention,
             files,
             agentmap,

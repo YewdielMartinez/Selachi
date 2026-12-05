@@ -991,6 +991,60 @@ fn one_timer_waits_for_the_next_expiration_and_none_runs_when_nothing_is_due(
 }
 
 #[gpui::test]
+fn sessions_split_by_project_and_the_toolbar_cleans_finished_agents(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    let (view, vcx) = open_view(cx, &m);
+    // a terminal tab of ANOTHER project that ran an opencode, which has already ended
+    let mut ext = make_ext(4321, 4_000, "opencode run \"revisa\"");
+    ext.agent = "opencode".into();
+    let tab = NodeKey::Tab("t9".into());
+    m.update(vcx, |m, cx| {
+        m.set_tab_projects(
+            HashMap::from([("t9".to_string(), PathBuf::from("C:/otro"))]),
+            cx,
+        );
+        m.update_prefs(|p| p.all_sessions = true, cx);
+        m.set_external_at(tab.clone(), vec![ext.clone()], 8_000, cx);
+    });
+    vcx.run_until_parked();
+    m.update(vcx, |m, cx| {
+        m.set_external_at(tab.clone(), vec![], 9_000, cx)
+    });
+    vcx.run_until_parked();
+
+    // the tree: one header per project, the opencode listed under its own
+    let ext_row = "agentmap-row-ext-4321-4000";
+    assert!(testing::bounds_of(vcx, "agentmap-group-g:project:c:/p").is_some());
+    assert!(testing::bounds_of(vcx, "agentmap-group-g:project:c:/otro").is_some());
+    // it ended in 1970 (the test clock): already past the grace, so the cleanup hid it
+    assert!(testing::bounds_of(vcx, ext_row).is_none());
+
+    // «Mostrar terminados» brings it back
+    testing::click_id(vcx, "agentmap-show-terminated");
+    vcx.run_until_parked();
+    assert!(testing::bounds_of(vcx, ext_row).is_some());
+    assert!(m.read_with(vcx, |m, _| m.session().show_terminated));
+    testing::click_id(vcx, "agentmap-show-terminated");
+    assert!(!m.read_with(vcx, |m, _| m.session().show_terminated));
+
+    // «Limpiar terminados» is a button of the toolbar (the model decides what goes)
+    testing::click_id(vcx, "agentmap-cleanup");
+    assert!(m.read_with(vcx, |m, _| m.session().cleaned.contains(&ext.key())));
+
+    // clicking a project header folds it (and the choice is a preference)
+    testing::click_id(vcx, "agentmap-group-g:project:c:/otro");
+    vcx.run_until_parked();
+    assert!(m.read_with(vcx, |m, _| m.prefs().is_collapsed("g:project:c:/otro")));
+    assert!(testing::bounds_of(vcx, "agentmap-group-g:project:c:/otro").is_some());
+
+    // the graph shows the same headers as strips
+    show_graph(&view, vcx);
+    assert!(testing::bounds_of(vcx, "agentmap-group-g:project:c:/p").is_some());
+    assert!(testing::bounds_of(vcx, "agentmap-group-g:project:c:/otro").is_some());
+}
+
+#[gpui::test]
 fn external_node_renders_in_all_views_and_inspector_emits_events(cx: &mut TestAppContext) {
     let rig = rig();
     let m = model(cx, &rig);
@@ -1933,4 +1987,43 @@ fn the_graph_zooms_pans_and_moves_between_nodes_with_the_keyboard(cx: &mut TestA
         view.read_with(vcx, |v, cx| v.selected(cx)),
         Some(NodeKey::Thread(ThreadId(1)))
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Zero frames at rest
+// ---------------------------------------------------------------------------------------------
+
+/// The map asks for no animation frame once drawn, in every mode, and the "redraw if the panel
+/// width changed" probe converges: after the first frames the width the blocks were laid out with
+/// is the real one, so the probe has nothing left to ask for (it never oscillates).
+#[gpui::test]
+fn the_open_map_requests_no_frames_at_rest(cx: &mut TestAppContext) {
+    use ui_kit::motion::testing::{FrameProbe, assert_idle, render_frame};
+    let rig = rig();
+    let m = model(cx, &rig);
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    let (view, vcx) = open_view(cx, &m);
+    for mode in [MapMode::Tree, MapMode::Graph, MapMode::Timeline] {
+        view.update(vcx, |v, cx| v.set_mode(mode, cx));
+        vcx.run_until_parked();
+        // the width of the first frames is a fallback: let the probes converge
+        for _ in 0..4 {
+            render_frame(vcx);
+        }
+        assert!(
+            view.read_with(vcx, |v, _| v.layout_settled()),
+            "{mode:?}: the redraw probe did not converge"
+        );
+        let probe = FrameProbe::start();
+        for _ in 0..6 {
+            render_frame(vcx);
+            assert!(
+                view.read_with(vcx, |v, _| v.layout_settled()),
+                "{mode:?}: the layout width moved at rest"
+            );
+        }
+        probe.assert_none("agent map at rest");
+        assert_idle(vcx);
+    }
 }

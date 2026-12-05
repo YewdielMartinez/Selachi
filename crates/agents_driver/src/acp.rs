@@ -159,6 +159,7 @@ pub fn parse_models(result: &Value) -> Vec<ModelInfo> {
         label: label.filter(|l| !l.is_empty()).unwrap_or(id).to_string(),
         efforts: Vec::new(),
         default_effort: None,
+        detail: Default::default(),
     };
     let opts = result.get("configOptions").and_then(Value::as_array);
     let option = |id: &str| opts.and_then(|o| o.iter().find(|o| s(o, "id") == Some(id)));
@@ -1028,6 +1029,8 @@ impl AcpSession {
                                         .and_then(Value::as_str)
                                         .map(str::to_string),
                                     origin: CommandOrigin::Custom,
+                                    source: CommandSource::Agent,
+                                    model_invocable: true,
                                     name,
                                 })
                             })

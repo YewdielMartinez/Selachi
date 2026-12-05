@@ -30,6 +30,8 @@ const PAD: f32 = 14.0;
 const CARD_W: f32 = 101.0;
 /// Below this measured width a row puts its control under the label.
 const STACK_BELOW: f32 = 480.0;
+/// A segmented control with this many segments is compact, and its row stacks ([`LayoutPanel::row_wide`]).
+const WIDE_SEG: usize = 4;
 /// Blocks of the scroll column: header, presets, tabs, sidebar, titlebar, zones, look.
 const BLOCKS: usize = 7;
 
@@ -390,6 +392,20 @@ impl LayoutPanel {
         )
     }
 
+    /// A row whose control is wide (a segmented control of [`WIDE_SEG`] or more segments, or the
+    /// panel chips): it always stacks, the label above and the control under it. Side by side, the
+    /// control column kept its full width and pushed past the card: the last segment ("Ninguno")
+    /// was cut off at the right edge, and the chips ran out on the left.
+    fn row_wide(&self, label: &str, control: impl IntoElement) -> Div {
+        div().w_full().child(
+            ui_kit::SettingRow::new(&self.theme, SharedString::from(label.to_string()), control)
+                .stacked(true)
+                .padded(false)
+                .min_height(36.0)
+                .regular_label(),
+        )
+    }
+
     fn group(&self, title: &str, rows: Vec<AnyElement>) -> Div {
         let t = self.theme;
         div()
@@ -422,8 +438,10 @@ impl LayoutPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let this = cx.entity();
+        let labels_len = labels.len();
         SegmentedControl::new(SharedString::from(key.to_string()), &self.theme, labels)
             .track(track)
+            .compact(labels_len >= WIDE_SEG)
             .selected(selected.unwrap_or(usize::MAX))
             .on_change(move |ix, window, cx| this.update(cx, |p, cx| pick(p, ix, window, cx)))
             .into_any_element()
@@ -1091,9 +1109,19 @@ impl LayoutPanel {
             |l, v| l.tabs_position = v,
             cx,
         );
+        let also_top = self.toggle(
+            "tabs-also-top",
+            l.tabs_also_top,
+            |l, v| l.tabs_also_top = v,
+            cx,
+        );
         let tabs_group = self.group(
             "Pestañas",
-            vec![self.row("Posición", tabs).into_any_element()],
+            vec![
+                self.row("Posición", tabs).into_any_element(),
+                self.row("Pestañas arriba también (con la sidebar)", also_top)
+                    .into_any_element(),
+            ],
         );
 
         // Sidebar.
@@ -1174,7 +1202,7 @@ impl LayoutPanel {
                 self.row("Secciones", sections)
                     .items_start()
                     .into_any_element(),
-                self.row("Agrupar por", group_by).into_any_element(),
+                self.row_wide("Agrupar por", group_by).into_any_element(),
                 self.row("Acciones «Nueva pestaña» y «Buscar»", show_actions)
                     .into_any_element(),
                 self.row("Fila de iconos de paneles", panel_icons)
@@ -1193,7 +1221,7 @@ impl LayoutPanel {
         let titlebar_group = self.group(
             "Barra de título",
             vec![
-                self.row("Botones de paneles", chips)
+                self.row_wide("Botones de paneles", chips)
                     .items_start()
                     .into_any_element(),
             ],
@@ -1241,7 +1269,8 @@ impl LayoutPanel {
             "Zonas",
             vec![
                 self.row("Rail de iconos", rail).into_any_element(),
-                self.row("Panel derecho", right_panel).into_any_element(),
+                self.row_wide("Panel derecho", right_panel)
+                    .into_any_element(),
                 self.row("Barra inferior", bottom).into_any_element(),
                 self.row("Splits", splits).into_any_element(),
             ],
@@ -1304,7 +1333,6 @@ impl LayoutPanel {
             .flex()
             .flex_row()
             .flex_wrap()
-            .justify_end()
             .gap(px(6.0))
             .max_w(px(300.0))
             .children(TITLEBAR_BUTTONS.iter().map(|(id, label)| {

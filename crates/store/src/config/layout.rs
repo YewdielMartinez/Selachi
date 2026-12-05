@@ -402,6 +402,10 @@ impl TitlebarLayout {
 #[serde(default)]
 pub struct ResolvedLayout {
     pub tabs_position: TabsPosition,
+    /// With `tabs_position = sidebar`: also draw the tab strip along the top ("Pestañas arriba
+    /// también"). Off by default: the sidebar is then the only list of tabs.
+    #[serde(default)]
+    pub tabs_also_top: bool,
     pub sidebar: SidebarLayout,
     pub titlebar: TitlebarLayout,
     pub rail: RailVisibility,
@@ -433,6 +437,7 @@ impl ResolvedLayout {
         use SidebarSection as S;
         let base = ResolvedLayout {
             tabs_position: TabsPosition::Top,
+            tabs_also_top: false,
             sidebar: SidebarLayout::default(),
             titlebar: TitlebarLayout::default(),
             rail: RailVisibility::Visible,
@@ -455,6 +460,9 @@ impl ResolvedLayout {
         match preset {
             BuiltinPreset::Terminal => base,
             BuiltinPreset::Espacios => ResolvedLayout {
+                // The tabs live in the sidebar (its "Pestañas" section): a strip on top would
+                // list them a second time.
+                tabs_position: TabsPosition::Sidebar,
                 sidebar: sidebar(240, &[S::Spaces, S::Projects, S::Agents], GroupBy::Project),
                 splits: Splits::TwoVertical,
                 ..base
@@ -501,6 +509,28 @@ impl ResolvedLayout {
                 ..base
             },
         }
+    }
+
+    /// Whether the sidebar paints tabs as rows: nested in its spaces (`nested_tabs`, whatever
+    /// `tabs_position` says) or in its own section when `tabs_position = sidebar`.
+    pub fn tabs_in_sidebar_rows(&self) -> bool {
+        self.sidebar.nested_tabs || self.tabs_position == TabsPosition::Sidebar
+    }
+
+    /// Whether the tab strip along the top of the main area is drawn. `sidebar_visible` is
+    /// whether the sidebar column is on screen; `narrow` is the xs breakpoint.
+    ///
+    /// The tabs are never listed twice: while the visible sidebar paints them as rows the strip
+    /// stays off, except for the explicit "Pestañas arriba también" copy of a plain sidebar
+    /// (`tabs_position = sidebar`). Without such rows the strip shows for `tabs_position = top`,
+    /// and on narrow windows always (so a hidden sidebar never leaves the tabs unreachable).
+    pub fn tab_strip_shown(&self, sidebar_visible: bool, narrow: bool) -> bool {
+        if sidebar_visible && self.tabs_in_sidebar_rows() {
+            return self.tabs_also_top
+                && self.tabs_position == TabsPosition::Sidebar
+                && !self.sidebar.nested_tabs;
+        }
+        self.tabs_position == TabsPosition::Top || narrow
     }
 
     /// Preset by id. A [`PresetId::Custom`] cannot be resolved without the
@@ -656,6 +686,8 @@ pub struct LayoutOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tabs_position: Option<TabsPosition>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tabs_also_top: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar: Option<SidebarOverrides>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub titlebar: Option<TitlebarOverrides>,
@@ -689,6 +721,9 @@ impl LayoutOverrides {
     pub fn apply(&self, layout: &mut ResolvedLayout) {
         if let Some(v) = self.tabs_position {
             layout.tabs_position = v;
+        }
+        if let Some(v) = self.tabs_also_top {
+            layout.tabs_also_top = v;
         }
         if let Some(sb) = &self.sidebar {
             if let Some(v) = sb.side {
@@ -775,6 +810,7 @@ impl LayoutOverrides {
         };
         LayoutOverrides {
             tabs_position: changed(&base.tabs_position, &target.tabs_position),
+            tabs_also_top: changed(&base.tabs_also_top, &target.tabs_also_top),
             sidebar: (!sidebar.is_empty()).then_some(sidebar),
             titlebar: (!titlebar.is_empty()).then_some(titlebar),
             rail: changed(&base.rail, &target.rail),
@@ -1216,7 +1252,7 @@ mod tests {
         assert_eq!(t.right_panel, None);
 
         let e = ResolvedLayout::builtin(BuiltinPreset::Espacios);
-        assert_eq!(e.tabs_position, TabsPosition::Top);
+        assert_eq!(e.tabs_position, TabsPosition::Sidebar);
         assert_eq!(e.sidebar.side, SidebarSide::Left);
         assert_eq!(e.sidebar.sections, vec![S::Spaces, S::Projects, S::Agents]);
         assert_eq!(e.splits, Splits::TwoVertical);
@@ -1243,6 +1279,58 @@ mod tests {
         assert_eq!(z.rail, RailVisibility::Hidden);
         assert_eq!(z.bottom_bar, BottomBar::Hidden);
         assert_eq!(z.tabs_position, TabsPosition::Top);
+    }
+
+    #[test]
+    fn espacios_lists_its_tabs_once_in_the_sidebar() {
+        let e = ResolvedLayout::builtin(BuiltinPreset::Espacios);
+        assert!(
+            !e.tabs_also_top,
+            "«Pestañas arriba también» is off by default"
+        );
+        assert!(
+            !e.tab_strip_shown(true, false),
+            "the sidebar is the only list of tabs"
+        );
+        let mut also = e;
+        also.tabs_also_top = true;
+        assert!(
+            also.tab_strip_shown(true, false),
+            "the option brings the strip back"
+        );
+        assert!(ResolvedLayout::builtin(BuiltinPreset::Terminal).tab_strip_shown(false, false));
+        // The nested tabs of the unified sidebar are already in the rows: no copy on top, even
+        // with tabs_position = top (the sidebar paints them whatever the position says).
+        let mut unified = ResolvedLayout::builtin(BuiltinPreset::EspaciosUnificados);
+        unified.tabs_also_top = true;
+        assert!(!unified.tab_strip_shown(true, false));
+        unified.tabs_position = TabsPosition::Top;
+        assert!(
+            !unified.tab_strip_shown(true, false),
+            "nested rows + top strip = duplicates"
+        );
+        // Narrow windows with the sidebar hidden keep the strip: the tabs must stay reachable.
+        assert!(unified.tab_strip_shown(false, true));
+        assert!(
+            !unified.tab_strip_shown(true, true),
+            "the visible sidebar already lists them"
+        );
+        for b in BuiltinPreset::ALL {
+            assert!(!ResolvedLayout::builtin(b).tabs_also_top, "{b:?}");
+        }
+    }
+
+    #[test]
+    fn tabs_also_top_is_an_override_that_round_trips() {
+        let base = ResolvedLayout::builtin(BuiltinPreset::Espacios);
+        let mut target = base.clone();
+        target.tabs_also_top = true;
+        let o = LayoutOverrides::diff(&base, &target);
+        assert_eq!(o.tabs_also_top, Some(true));
+        let mut applied = base.clone();
+        o.apply(&mut applied);
+        assert_eq!(applied, target);
+        assert!(LayoutOverrides::diff(&base, &base).is_empty());
     }
 
     #[test]
@@ -1605,6 +1693,7 @@ path = ""
             "breadcrumb",
             "reduced_motion",
             "zen",
+            "tabs_also_top",
         ] {
             assert!(
                 TEMPLATE.contains(&format!("{key} =")),

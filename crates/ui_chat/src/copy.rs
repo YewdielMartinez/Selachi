@@ -219,6 +219,23 @@ fn fenced(body: &str) -> String {
     format!("{f}\n{}\n{f}", body.trim_end_matches('\n'))
 }
 
+/// A selection as a Markdown quote: every line behind `> `, blank lines kept as a bare `>`. The
+/// line breaks around the selection are dropped; indentation inside it is kept.
+pub fn quote_markdown(selected: &str) -> String {
+    selected
+        .trim_matches(|c| c == '\n' || c == '\r')
+        .lines()
+        .map(|l| {
+            if l.trim().is_empty() {
+                ">".to_owned()
+            } else {
+                format!("> {l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The conversation as Markdown, with a heading per role. Text blocks are copied as written;
 /// commands appear as a fenced `$ command` block with their output. Redaction follows
 /// `settings` (text and command output separately); the count of hidden secrets is returned.
@@ -278,6 +295,13 @@ mod tests {
     use super::*;
 
     const KEY: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+
+    #[test]
+    fn a_selection_becomes_a_markdown_quote() {
+        assert_eq!(quote_markdown("uno\n\ndos"), "> uno\n>\n> dos");
+        assert_eq!(quote_markdown("\n  code\n"), ">   code");
+        assert_eq!(quote_markdown("\r\nfin\r\n"), "> fin");
+    }
 
     #[test]
     fn redaction_follows_the_policy_of_each_kind() {

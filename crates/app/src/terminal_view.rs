@@ -371,7 +371,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(theme, cwd, false, None, None, window, cx)
+        Self::build(theme, cwd, false, None, None, Vec::new(), window, cx)
     }
 
     /// Like [`TerminalView::new`], with the shell born in `job`.
@@ -383,7 +383,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(theme, cwd, false, job, tab_id, window, cx)
+        Self::build(theme, cwd, false, job, tab_id, Vec::new(), window, cx)
     }
 
     /// Like [`TerminalView::new`] but the shell starts the first time the view is painted.
@@ -394,7 +394,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(theme, cwd, true, None, None, window, cx)
+        Self::build(theme, cwd, true, None, None, Vec::new(), window, cx)
     }
 
     /// Deferred, with the shell born in `job` when it starts.
@@ -406,15 +406,31 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(theme, cwd, true, job, tab_id, window, cx)
+        Self::build(theme, cwd, true, job, tab_id, Vec::new(), window, cx)
     }
 
+    /// Like [`TerminalView::new_in_job`], with `env` added to the shell's environment (over the
+    /// profile's and the app's): the project's variables for `envkit`.
+    pub fn new_in_job_with_env(
+        theme: Theme,
+        cwd: Option<PathBuf>,
+        job: Option<JobCtx>,
+        tab_id: Option<u64>,
+        env: Vec<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(theme, cwd, false, job, tab_id, env, window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)] // the constructors share one path; `extra_env` is the envkit addition
     fn build(
         theme: Theme,
         cwd: Option<PathBuf>,
         defer: bool,
         job: Option<JobCtx>,
         tab_id: Option<u64>,
+        extra_env: Vec<(String, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -444,7 +460,7 @@ impl TerminalView {
             program,
             args,
             cwd: profile_cwd,
-            env: profile_env,
+            env: mut profile_env,
             hint,
             fallback,
         } = resolve_shell(
@@ -453,6 +469,8 @@ impl TerminalView {
             term_core::program_exists,
             term_core::default_shell,
         );
+        // Extra variables (a project's envkit) go last, so they win over the profile's.
+        profile_env.extend(extra_env);
         // A folder the tab was opened in (the active tab's, a restored one) wins over the
         // profile's starting folder.
         let cwd = cwd.or_else(|| profile_cwd.filter(|c| c.is_dir()));

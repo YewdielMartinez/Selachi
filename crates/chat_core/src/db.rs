@@ -105,6 +105,11 @@ ALTER TABLE threads ADD COLUMN depth INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE threads ADD COLUMN delegated_by TEXT;
 CREATE INDEX idx_threads_parent ON threads(parent_thread_id);
 "#,
+    // v4: per-thread switch of automatic compaction (the user turned it off for this thread).
+    "CREATE TABLE thread_prefs(
+         thread_id    INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+         auto_compact INTEGER NOT NULL DEFAULT 1
+     );",
 ];
 
 /// Latest schema version this build knows.
@@ -671,6 +676,31 @@ impl ChatDb {
                 "INSERT INTO plans(thread_id, json) VALUES (?1, ?2) \
                  ON CONFLICT(thread_id) DO UPDATE SET json = excluded.json",
                 params![id.0, json],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether automatic compaction is off for this thread (no row = on).
+    pub fn auto_compact_off(&self, id: ThreadId) -> Result<bool> {
+        self.read(|c| {
+            let v: Option<i64> = c
+                .query_row(
+                    "SELECT auto_compact FROM thread_prefs WHERE thread_id = ?1",
+                    [id.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(v == Some(0))
+        })
+    }
+
+    pub fn set_auto_compact_off(&self, id: ThreadId, off: bool) -> Result<()> {
+        self.exec_sync(move |c| {
+            c.execute(
+                "INSERT INTO thread_prefs(thread_id, auto_compact) VALUES (?1, ?2) \
+                 ON CONFLICT(thread_id) DO UPDATE SET auto_compact = excluded.auto_compact",
+                params![id.0, i64::from(!off)],
             )?;
             Ok(())
         })

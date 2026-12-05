@@ -6,6 +6,7 @@
 //!   access, hex preview, minimap data and tree-sitter highlighting by visible range.
 //! * [`diff_text`] / [`diff_against_git`]: hunks with inline word diffs.
 //! * [`json_tree`] / [`toml_tree`] / [`yaml_tree`]: collapsible [`Node`] trees.
+//! * [`query_bytes`]: a jq-like filter (subset) over JSON and NDJSON, with JSON paths.
 //! * [`markdown_blocks`]: a small block/inline model for rendering.
 //! * [`grammars`]: language grammars as installable plugins (registry, index, installer).
 //! * [`find_paths`] / [`resolve`]: Ctrl+click path detection for terminal output.
@@ -19,6 +20,7 @@ pub mod grammars;
 mod highlight;
 mod markdown;
 mod paths;
+mod query;
 mod structured;
 
 pub use detect::{
@@ -30,6 +32,9 @@ pub use error::{Error, Result};
 pub use highlight::{available_languages, grammar_available, highlight_text, HighlightKind};
 pub use markdown::{markdown_blocks, plain_text, MdAlign, MdBlock, MdInline, MdListItem, MdTable};
 pub use paths::{find_paths, resolve, PathMatch, Resolved};
+pub use query::{
+    format_path, query_bytes, PathSeg, Query, QueryHit, QueryOutcome, MAX_HITS as MAX_QUERY_HITS,
+};
 pub use structured::{
     json_tree, toml_tree, yaml_tree, Format, Node, NodeKind, Structured, MAX_CHILDREN, NODE_BUDGET,
 };

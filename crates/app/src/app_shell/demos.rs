@@ -9,6 +9,7 @@
 //! | `delegation-settings` | Settings -> Agentes, scrolled to Delegación |
 //! | `update` | Settings -> General at Actualizaciones and the "Actualización 0.2.0 lista" card |
 //! | `settings:<section>[:<scroll>]` | Settings on `general`, `appearance`, `design`, `terminal`, `agents`, `profiles` (Agentes > Perfiles), `git`, `processes`, `plugins`, `keyboard` or `about`, scrolled `<scroll>` logical px (or `end`). `SELACHI_DEMO_SIZE=1100x900` resizes the window (logical px), `SELACHI_DEMO_INVALID=1` types invalid text in the number fields of Agentes > Delegación so their errors show. The pane width is written to `<data dir>/demo-pane.txt` |
+//! | `agentmap-empty` | The map docked on the right with nothing delegated (a throwaway `SELACHI_DATA_DIR`); `SELACHI_DEMO_DOCK=330` sets the dock width, `SELACHI_DEMO_MODE` the view |
 //! | `agentmap-team` | `agentmap` over a team run: a group node with a node per role and its inspector (needs `SELACHI_CHAT_FAKE=1`) |
 //! | `approval-team` | `approval` where the requests come from the roles of a team run: the cards say «Equipo X · Rol» (needs `SELACHI_CHAT_FAKE=1`) |
 //! | `settings:teams-templates` | Settings -> Agentes -> Equipos with the «Plantillas iniciales» confirmation open (its text names the folder: a long path) |
@@ -398,6 +399,17 @@ fn demo_map_overrides(
     }
 }
 
+/// `SELACHI_DEMO_MODE=tree|graph|timeline` for the demos that have no run to open.
+fn demo_map_mode(m: &mut ui_agentmap::AgentMapModel, cx: &mut Context<ui_agentmap::AgentMapModel>) {
+    use ui_agentmap::MapMode;
+    let mode = match std::env::var("SELACHI_DEMO_MODE").ok().as_deref() {
+        Some("graph") => MapMode::Graph,
+        Some("timeline") => MapMode::Timeline,
+        _ => MapMode::Tree,
+    };
+    m.update_prefs(|p| p.mode = mode, cx);
+}
+
 struct ThreadRecordLite {
     id: ThreadId,
     agent: &'static str,
@@ -422,6 +434,34 @@ impl AppShell {
                     window,
                     cx,
                 );
+                true
+            }
+            "agentmap-empty" => {
+                // the map docked on the right with nothing delegated yet (a fresh data folder):
+                // `SELACHI_DEMO_SIZE=WxH` is the window, `SELACHI_DEMO_DOCK=<px>` the dock's width
+                if let Some((w, h)) = std::env::var("SELACHI_DEMO_SIZE")
+                    .ok()
+                    .as_deref()
+                    .and_then(|v| v.split_once('x'))
+                    .and_then(|(w, h)| {
+                        Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
+                    })
+                {
+                    window.resize(gpui::size(gpui::px(w), gpui::px(h)));
+                }
+                if let Some(w) = std::env::var("SELACHI_DEMO_DOCK")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                {
+                    self.splits.right_w = Some(w);
+                }
+                self.show_agentmap(cx);
+                if let Some(model) = cx
+                    .try_global::<crate::services::Services>()
+                    .map(|s| s.agentmap.clone())
+                {
+                    model.update(cx, demo_map_mode);
+                }
                 true
             }
             "copy" => {

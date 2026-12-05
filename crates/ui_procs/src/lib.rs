@@ -25,6 +25,7 @@ mod assets;
 mod fmt;
 mod model;
 mod plan;
+mod project;
 mod source;
 mod state;
 mod view;
@@ -35,9 +36,10 @@ pub use model::{
     AgentGroup, Collected, GroupKey, Origin, OrphanSummary, OwnerGroup, PortPill, PortRow, ProcRow,
     RowState, Snapshot, build_snapshot, order_tree, pills,
 };
-pub use plan::{PlanItem, PlanKind, StopPlan, StopRoot, plan_orphans, plan_tree};
+pub use plan::{PlanItem, PlanKind, StopPlan, StopRoot, plan_orphans, plan_port, plan_tree};
+pub use project::{ProjectTag, project_of, project_root_with};
 pub use source::{ProcSource, SharedTracker, StopResult, TrackerSource};
-pub use state::{Dialog, ProcsModel, SAMPLE_INTERVAL, SummaryChanged};
+pub use state::{Dialog, PortsRequested, ProcsModel, SAMPLE_INTERVAL, SummaryChanged};
 pub use view::{PANEL_ID, ProcsPanel, ProcsPanelProvider, thumbnail};
 
 use std::sync::{Arc, Mutex};

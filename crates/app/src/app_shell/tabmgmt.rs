@@ -139,13 +139,24 @@ impl AppShell {
         }
     }
 
+    #[cfg(test)]
+    /// What the sidebar lists now, section by section (the sidebar paints the same listing).
+    pub(crate) fn sidebar_listing(&self, cx: &App) -> Vec<crate::sidebar::SectionListing> {
+        let l = &self.eff.layout.sidebar;
+        crate::sidebar::listing(&l.sections, l.group_by, &self.infos(cx))
+    }
+
+    #[cfg(test)]
+    /// Whether the tab strip along the top is drawn now.
+    pub(crate) fn tab_strip_shown(&self) -> bool {
+        self.tab_strip_now()
+    }
+
     /// Ctrl+Alt+O: the searchable list of every tab. The tab strip has it (the chevron at its
     /// end); without a strip (tabs live in the sidebar) the sidebar, which lists them all, gets
     /// the keyboard focus.
     pub(super) fn show_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let strip = !self.layout.zen
-            && (self.eff.layout.tabs_position == TabsPosition::Top
-                || self.eff.breakpoint == Breakpoint::Xs);
+        let strip = !self.layout.zen && self.tab_strip_now();
         if strip {
             self.chrome
                 .titlebar

@@ -208,3 +208,47 @@ fn yaml_multi_document_and_errors() {
         "{err:?}"
     );
 }
+
+#[test]
+fn ndjson_lines_become_the_rows_of_one_array() {
+    let bytes = b"{\"n\":1}\n\n  \n{\"n\":2,\"tags\":[\"x\"]}\r\n[3]\n";
+    let s = Structured::parse(Format::Ndjson, bytes).unwrap();
+    let root = s.root();
+    assert_eq!(root.kind, NodeKind::Array);
+    assert_eq!(root.child_count, 3, "blank lines are skipped");
+    assert_eq!(child(&root, "[0]").kind, NodeKind::Object);
+    assert_eq!(child(&root, "[2]").kind, NodeKind::Array);
+    assert_eq!(
+        s.value_json(&[1]).unwrap(),
+        "{\n  \"n\": 2,\n  \"tags\": [\n    \"x\"\n  ]\n}"
+    );
+    assert_eq!(s.value_json(&[0, 0]).unwrap(), "1");
+}
+
+#[test]
+fn ndjson_error_names_the_line() {
+    let err = Structured::parse(Format::Ndjson, b"{}\n{}\n{nope\n").unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("línea 3"), "{msg}");
+}
+
+#[test]
+fn value_json_follows_the_path_and_keeps_numbers_exact() {
+    let s = Structured::parse(
+        Format::Json,
+        br#"{"big": 12345678901234567890, "list": ["a", null]}"#,
+    )
+    .unwrap();
+    assert_eq!(s.value_json(&[0]).unwrap(), "12345678901234567890");
+    assert_eq!(s.value_json(&[1]).unwrap(), "[\n  \"a\",\n  null\n]");
+    assert_eq!(s.value_json(&[1, 0]).unwrap(), "\"a\"");
+    assert_eq!(s.value_json(&[1, 9]), None);
+    assert_eq!(s.value_json(&[0, 0]), None, "a number has no children");
+    assert_eq!(s.value_json(&[]).unwrap().lines().count(), 7);
+}
+
+#[test]
+fn toml_datetime_and_yaml_values_copy_as_json_strings() {
+    let t = Structured::parse(Format::Toml, b"when = 1979-05-27T07:32:00Z\n").unwrap();
+    assert_eq!(t.value_json(&[0]).unwrap(), "\"1979-05-27T07:32:00Z\"");
+}

@@ -18,6 +18,7 @@
 
 mod actions;
 mod cpu;
+mod cwd;
 mod error;
 mod external;
 mod job;
@@ -32,6 +33,7 @@ pub use actions::{
     terminate_tree_with, SafetyPolicy, TerminateOptions, TerminateOutcome,
 };
 pub use cpu::{logical_cores, CpuSampler};
+pub use cwd::cwd_of;
 pub use error::{Error, RefuseReason, Result};
 pub use external::{
     extra_agent_stems, find_external_agents, find_external_agents_cfg, find_external_agents_with,
@@ -39,7 +41,10 @@ pub use external::{
     MAX_EXTRA_AGENTS,
 };
 pub use job::{resume_process, JobEvent, JobGroup, JobOptions};
-pub use ports::{listening_ports, ports_by_pid, PortInfo, PortState, Proto};
+pub use ports::{
+    dev_port_rank, listening_ports, pids_on_port, ports_by_pid, PortInfo, PortState, Proto,
+    DEV_PORTS,
+};
 pub use runtime::{classify, Runtime, RuntimeKind};
 pub use snapshot::{
     snapshot, snapshot_with, start_time_of, try_snapshot, ProcInfo, SnapshotOptions,

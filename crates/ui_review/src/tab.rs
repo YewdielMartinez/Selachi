@@ -64,6 +64,11 @@ impl ReviewTab {
         self.view.update(cx, |v, cx| v.mark_resolved(ids, cx));
     }
 
+    /// Selects `path` in the diff (now, or once the first load arrives): a history link.
+    pub fn reveal_path(&self, path: &str, cx: &mut App) {
+        self.view.update(cx, |v, cx| v.reveal_path(path, cx));
+    }
+
     /// Re-reads the diff (the agent finished a turn); notes follow their lines.
     pub fn refresh(&self, cx: &mut App) {
         self.view.update(cx, |v, cx| v.refresh(cx));

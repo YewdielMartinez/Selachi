@@ -24,7 +24,7 @@ use panel_api::WidthClass;
 use theme::{Radius, Theme};
 use ui_kit::{Button, Icon, Logo, Pill, Placement, Popover, Spinner, agent_icon, icon};
 
-use crate::composer::{Composer, ComposerEvent, ComposerState};
+use crate::composer::{CompactInfo, Composer, ComposerEvent, ComposerState, Hygiene};
 use crate::hub::{ChatEvent, ChatHub};
 use crate::lineage::{DelegationRun, RunState, delegation_line, run_state_label};
 use crate::options::{agent_mark, model_label};
@@ -109,6 +109,13 @@ struct Meta {
     plan: Option<Plan>,
     /// Commands, MCP servers, modes and caps the live agent reported.
     info: chat_core::AgentInfo,
+    /// Tokens of the last turn and of the thread, for the composer's hygiene (chip, info).
+    last_turn: Option<chat_core::TurnTokens>,
+    totals: chat_core::UsageTotals,
+    turns: usize,
+    last_user: Option<String>,
+    compacted_at_turn: Option<usize>,
+    thread_auto_off: bool,
 }
 
 /// Where the hover action bar of a message is painted this frame, shared with its probe.
@@ -441,6 +448,33 @@ impl ChatView {
             .update(cx, |c, cx| c.add_attachments(paths, cx));
     }
 
+    /// Demos: types `text` into the composer (as a paste would), to show the advice hints.
+    pub fn debug_compose(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.composer.update(cx, |c, cx| c.set_text(text, cx));
+    }
+
+    /// "Nuevo hilo con este mensaje": a draft takes the agent, model, text and attachments of the
+    /// thread the message came from, and its field is focused. Nothing is sent.
+    pub fn prefill_draft(
+        &mut self,
+        draft: crate::hub::DraftPrefill,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let ViewMode::Draft { spec, .. } = &mut self.mode {
+            spec.agent = draft.agent;
+            spec.model = draft.model;
+            spec.effort = None;
+            self.cstate_dirty = true;
+        }
+        self.composer.update(cx, |c, cx| {
+            c.set_text(&draft.text, cx);
+            c.add_attachments(draft.attachments, cx);
+            c.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Number of live selection groups (memory regression checks).
     pub fn selection_group_count(&self) -> usize {
         self.selections.len()
@@ -573,6 +607,17 @@ impl ChatView {
                             context: st.context,
                             plan: st.plan.clone(),
                             info: st.info.clone(),
+                            last_turn: st.last_turn_tokens(),
+                            totals: st.usage,
+                            turns: st.turn_count(),
+                            last_user: st
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| m.role == chat_core::Role::User)
+                                .map(|m| m.plain_text()),
+                            compacted_at_turn: st.compacted_at_turn,
+                            thread_auto_off: st.auto_compact_off,
                         },
                     )
                 });
@@ -611,8 +656,10 @@ impl ChatView {
         }
         self.refresh_discovered(cx);
         // Read-only: the app owns the list. Hosts without the global (demos, tests) show no chip.
-        let scheduled = match (self.record.as_ref(), cx.try_global::<crate::hub::ScheduleGlobal>())
-        {
+        let scheduled = match (
+            self.record.as_ref(),
+            cx.try_global::<crate::hub::ScheduleGlobal>(),
+        ) {
             (Some(r), Some(global)) => crate::hub::pending_for_thread(&global.0, r.id),
             _ => Vec::new(),
         };
@@ -625,6 +672,35 @@ impl ChatView {
             self.composer.update(cx, |c, cx| {
                 c.set_state(state, cx);
             });
+        }
+    }
+
+    /// The context chip, tokens and compaction switches of a live thread (see `Hygiene`).
+    fn hygiene(&self, id: chat_core::ThreadId, agent: &AgentKind, hub: &ChatHub) -> Hygiene {
+        let setting = hub.compact_setting(agent);
+        let native = chat_core::compact::native_compact(agent);
+        let facts = chat_core::compact::CompactFacts {
+            busy: self.meta.status.is_busy(),
+            percent: self.meta.context.map(|c| c.percent),
+            turns: self.meta.turns,
+            compacted_at_turn: self.meta.compacted_at_turn,
+            native,
+            setting,
+            thread_off: self.meta.thread_auto_off,
+        };
+        Hygiene {
+            thread: Some(id),
+            chip: chat_core::compact::chip(&facts),
+            turns: self.meta.turns,
+            last_user: self.meta.last_user.clone(),
+            last_turn: self.meta.last_turn,
+            totals: self.meta.totals,
+            compact: Some(CompactInfo {
+                native,
+                enabled: setting.enabled,
+                at_percent: setting.at_percent,
+                thread_on: !self.meta.thread_auto_off,
+            }),
         }
     }
 
@@ -653,6 +729,7 @@ impl ChatView {
                 commands: palette(&spec.agent, &chat_core::AgentInfo::default()),
                 info: chat_core::AgentInfo::default(),
                 can_schedule: false,
+                hygiene: Hygiene::default(),
             },
             (_, Some(r)) => ComposerState {
                 working: self.meta.status.is_busy(),
@@ -677,6 +754,7 @@ impl ChatView {
                 commands: palette(&r.agent, &self.meta.info),
                 info: self.meta.info.clone(),
                 can_schedule: true,
+                hygiene: self.hygiene(r.id, &r.agent, hub),
             },
             _ => ComposerState {
                 agents,
@@ -742,6 +820,15 @@ impl ChatView {
         if *creating {
             return;
         }
+        // a draft that picked no model starts with the agent's default the user chose
+        if spec.model.is_none() {
+            spec.model = self
+                .hub
+                .read(cx)
+                .model_prefs(&spec.agent)
+                .default_model()
+                .map(str::to_string);
+        }
         let thread_spec = match spec.to_thread_spec() {
             Ok(s) => s,
             Err(why) => {
@@ -800,11 +887,24 @@ impl ChatView {
         let action = classify(text, &agent, &self.meta.info);
         match action {
             SlashAction::Send | SlashAction::Agent => false,
+            SlashAction::Native(Native::Reload) => {
+                agents_driver::commands::invalidate();
+                self.disc_key = None;
+                self.refresh_discovered(cx);
+                let msg = "Skills y comandos recargados desde el disco.".to_string();
+                match &self.runtime {
+                    Some(rt) => rt.note(&msg),
+                    None => self.set_notice(msg, cx),
+                }
+                cx.notify();
+                true
+            }
             SlashAction::Native(n) => {
                 self.composer.update(cx, |c, cx| match n {
                     Native::Mcp | Native::Context => c.open_info(cx),
                     Native::Mode => c.open_popup_named("permission", cx),
                     Native::Model => c.open_popup_named("model", cx),
+                    Native::Reload => {}
                 });
                 true
             }
@@ -823,6 +923,14 @@ impl ChatView {
     /// tree through the shell): `@relative/path` mentions inside the project, images and outside
     /// files attached. The shell calls this for tree drags.
     pub fn drop_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        // The composer learns its project on the first paint (see `sync`). A chat the shell opened
+        // a moment ago is not painted yet, and its files would be attached instead of mentioned.
+        if std::mem::take(&mut self.cstate_dirty) {
+            let state = self.composer_state(cx);
+            self.composer.update(cx, |c, cx| {
+                c.set_state(state, cx);
+            });
+        }
         let paths = paths.to_vec();
         self.composer.update(cx, |c, cx| c.add_dropped(&paths, cx));
     }
@@ -841,7 +949,14 @@ impl ChatView {
             ComposerEvent::Schedule { text, at_ms } => {
                 if let Some(thread) = self.thread_id() {
                     self.hub.update(cx, |h, cx| {
-                        h.emit_event(crate::hub::ChatEvent::Schedule { thread, text, at_ms }, cx);
+                        h.emit_event(
+                            crate::hub::ChatEvent::Schedule {
+                                thread,
+                                text,
+                                at_ms,
+                            },
+                            cx,
+                        );
                     });
                 }
             }
@@ -1193,6 +1308,12 @@ impl ChatView {
         )
     }
 
+    /// How many pending messages the chip counts (tests).
+    #[cfg(test)]
+    pub(crate) fn scheduled_len(&self) -> usize {
+        self.scheduled.len()
+    }
+
     /// The "1 programado · 14:30" chip over the composer, when this thread has pending messages.
     fn scheduled_chip(&self) -> Option<AnyElement> {
         if self.scheduled.is_empty() {
@@ -1458,7 +1579,14 @@ impl ChatView {
             .font_family(ty.ui_family)
             .child(Logo::new(t.mode).size(64.0))
             .child(
+                // one line: a narrow column cuts it with an ellipsis, never between the words
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_center()
                     .text_size(px(30.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c.text)

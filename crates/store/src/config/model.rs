@@ -303,6 +303,15 @@ pub enum ThemeMode {
     System,
 }
 
+/// Visual style of the UI icon set (`mk_icons::IconSet`): 16 px pixel-art or 24 px line icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IconStyle {
+    #[default]
+    Pixel,
+    Stroke,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
@@ -316,6 +325,8 @@ pub struct Appearance {
     /// Line height multiplier for the terminal grid.
     pub line_height: f64,
     pub translucency: Translucency,
+    /// Style of the UI icons: `"pixel"` (default) or `"stroke"`.
+    pub icon_style: IconStyle,
 }
 
 impl Default for Appearance {
@@ -328,6 +339,7 @@ impl Default for Appearance {
             mono_size: 13.0,
             line_height: 1.3,
             translucency: Translucency::default(),
+            icon_style: IconStyle::default(),
         }
     }
 }
@@ -596,6 +608,11 @@ pub struct Agents {
     pub claude_statusline_hook: bool,
     /// Experimental: ask Anthropic's OAuth usage endpoint for the exact 5 h / weekly limits.
     pub oauth_usage_endpoint: bool,
+    /// `[agents.auto_compact.<agent>]`: automatic compaction per agent (`claude`, `codex`...).
+    /// An agent without a row uses the defaults (on, at 75 %).
+    pub auto_compact: BTreeMap<String, AutoCompact>,
+    /// `[agents.models.<agent>]`: the model picker's pins, default and recents per agent.
+    pub models: BTreeMap<String, AgentModelPrefs>,
 }
 
 impl Default for Agents {
@@ -606,6 +623,71 @@ impl Default for Agents {
             permission_default: PermissionDefault::Ask,
             claude_statusline_hook: false,
             oauth_usage_endpoint: false,
+            auto_compact: BTreeMap::new(),
+            models: BTreeMap::new(),
+        }
+    }
+}
+
+/// Most pinned models kept per agent.
+pub const MAX_PINNED_MODELS: usize = 50;
+/// Most recent models kept per agent (the picker shows three).
+pub const MAX_RECENT_MODELS: usize = 3;
+
+/// `[agents.models.<agent>]`: what the model picker of one agent remembers. Ids are the ones the
+/// agent lists (`opencode/big-pickle`); a model that is no longer listed is simply not shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentModelPrefs {
+    /// The model new chats of this agent start with; empty = the agent's own default. (A string, not
+    /// an `Option`: the config writer keeps a key that is absent from the new value, so an unset
+    /// default must be written as an empty string to be removed.)
+    pub default: String,
+    /// Starred models, shown first in the picker, in the order they were starred.
+    pub pinned: Vec<String>,
+    /// The models used last, most recent first.
+    pub recent: Vec<String>,
+}
+
+impl AgentModelPrefs {
+    /// The default model, `None` when the agent's own default is used.
+    pub fn default_model(&self) -> Option<&str> {
+        Some(self.default.trim()).filter(|d| !d.is_empty())
+    }
+
+    /// Stars `id`, or un-stars it when it is already starred.
+    pub fn toggle_pin(&mut self, id: &str) {
+        if let Some(i) = self.pinned.iter().position(|p| p == id) {
+            self.pinned.remove(i);
+        } else {
+            self.pinned.push(id.to_string());
+            self.pinned.truncate(MAX_PINNED_MODELS);
+        }
+    }
+
+    /// `id` becomes the most recent model (the list keeps [`MAX_RECENT_MODELS`]).
+    pub fn note_used(&mut self, id: &str) {
+        self.recent.retain(|r| r != id);
+        self.recent.insert(0, id.to_string());
+        self.recent.truncate(MAX_RECENT_MODELS);
+    }
+}
+
+/// `[agents.auto_compact.<agent>]`: when a thread's context passes `at_percent` of its window at
+/// the end of a turn, Selachi asks the agent to compact it (Claude Code `/compact`). The
+/// threshold is kept between 50 and 95.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoCompact {
+    pub enabled: bool,
+    pub at_percent: u8,
+}
+
+impl Default for AutoCompact {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            at_percent: 75,
         }
     }
 }
@@ -625,6 +707,11 @@ pub struct GitConfig {
     /// missing or not logged in). Queries happen on branch change, after a push, on demand and on
     /// window focus (at most every 5 minutes): never in the background.
     pub pr_status: bool,
+    /// Extra folders scanned (two levels deep) for repositories in the "Repositorios" view. The
+    /// open projects are always included. Empty = only the open projects.
+    pub repo_roots: Vec<std::path::PathBuf>,
+    /// Days without a commit after which a repository counts as inactive in the "Repositorios" view.
+    pub repo_stale_days: u32,
 }
 
 impl Default for GitConfig {
@@ -634,6 +721,8 @@ impl Default for GitConfig {
             external_editor: String::new(),
             worktrees: WorktreeLocation::Beside,
             pr_status: true,
+            repo_roots: Vec::new(),
+            repo_stale_days: 30,
         }
     }
 }

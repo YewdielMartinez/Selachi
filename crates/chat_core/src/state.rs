@@ -27,6 +27,7 @@ use agents_svc::{Agent as PriceAgent, PricingTable, TokenCounts};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::compact::{CompactFacts, CompactSetting};
 use crate::model::{ApprovalDecision, CostSource, Role, ThreadId, ThreadRecord, ThreadStatus};
 
 /// Tool inputs are capped at this many bytes (serialized) before they enter the model.
@@ -614,6 +615,10 @@ pub struct ThreadState {
     pub stop_reason: Option<String>,
     /// Bumped on every transition that changed something.
     pub revision: u64,
+    /// `turn_count()` right after the last compaction Selachi sent (`None` = never).
+    pub compacted_at_turn: Option<usize>,
+    /// The user turned automatic compaction off for this thread (`thread_prefs`).
+    pub auto_compact_off: bool,
 
     agent: AgentKind,
     pricing: Arc<PricingTable>,
@@ -624,6 +629,25 @@ pub struct ThreadState {
     claude_last_total: f64,
     context_window: Option<u64>,
     title_set: bool,
+}
+
+/// Tokens of the last turn (its assistant message) and what it cost when the agent said so.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TurnTokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_create: u64,
+    pub cache_read: u64,
+    pub cost_usd: Option<f64>,
+    /// The cost came from the agent (not from the price table).
+    pub cost_exact: bool,
+}
+
+impl TurnTokens {
+    /// Billable input side: fresh input plus cache writes (cache reads are almost free).
+    pub fn billable_input(&self) -> u64 {
+        self.input + self.cache_create
+    }
 }
 
 impl ThreadState {
@@ -650,6 +674,8 @@ impl ThreadState {
             policy_denied_total: 0,
             stop_reason: None,
             revision: 0,
+            compacted_at_turn: None,
+            auto_compact_off: false,
             agent,
             pricing,
             policy,
@@ -753,6 +779,37 @@ impl ThreadState {
             .iter()
             .filter(|m| m.role == Role::User)
             .count()
+    }
+
+    /// Tokens of the last turn: the newest assistant message that has usage.
+    pub fn last_turn_tokens(&self) -> Option<TurnTokens> {
+        let m = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant && m.usage.is_some())?;
+        let u = m.usage?;
+        Some(TurnTokens {
+            input: u.input,
+            output: u.output,
+            cache_create: u.cache_create,
+            cache_read: u.cache_read,
+            cost_usd: m.cost.map(|c| c.usd),
+            cost_exact: m.cost.is_some_and(|c| c.source == CostSource::Reported),
+        })
+    }
+
+    /// What the auto-compaction decision needs, read from this thread now.
+    pub fn compact_facts(&self, setting: CompactSetting, native: bool) -> CompactFacts {
+        CompactFacts {
+            busy: self.status.is_busy(),
+            percent: self.context.map(|c| c.percent),
+            turns: self.turn_count(),
+            compacted_at_turn: self.compacted_at_turn,
+            native,
+            setting,
+            thread_off: self.auto_compact_off,
+        }
     }
 
     /// Approval rows waiting for an answer (only the open turn can have any).

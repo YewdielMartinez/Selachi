@@ -21,7 +21,7 @@ use gpui::{Context, EventEmitter, SharedString, Task};
 use proc_svc::JobEvent;
 
 use crate::model::{Collected, OrphanSummary, Snapshot, build_snapshot};
-use crate::plan::{StopPlan, plan_orphans, plan_tree};
+use crate::plan::{PlanKind, StopPlan, plan_orphans, plan_port, plan_tree};
 use crate::source::{ProcSource, SharedTracker, StopResult, TrackerSource};
 
 /// Time between samples while the panel is visible.
@@ -55,6 +55,7 @@ pub enum Dialog {
 enum PlanRequest {
     Tree(u32),
     Orphans,
+    Port { port: u16, tcp: bool },
 }
 
 /// Emitted when the orphan summary changes (the status bar can listen instead of observing).
@@ -62,6 +63,12 @@ enum PlanRequest {
 pub struct SummaryChanged(pub OrphanSummary);
 
 impl EventEmitter<SummaryChanged> for ProcsModel {}
+
+/// Asks the panel to show its "Puertos" sub-view (the palette's "Liberar puerto…").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortsRequested;
+
+impl EventEmitter<PortsRequested> for ProcsModel {}
 
 pub struct ProcsModel {
     source: Arc<dyn ProcSource>,
@@ -79,6 +86,8 @@ pub struct ProcsModel {
     event_tasks: Vec<Task<()>>,
     dialog: Dialog,
     dialog_epoch: u64,
+    /// A request for the Puertos view that no panel has taken yet (the panel may not exist).
+    ports_pending: bool,
 }
 
 impl ProcsModel {
@@ -105,6 +114,7 @@ impl ProcsModel {
             event_tasks: Vec::new(),
             dialog: Dialog::None,
             dialog_epoch: 0,
+            ports_pending: false,
         }
     }
 
@@ -311,6 +321,26 @@ impl ProcsModel {
         self.begin_plan(PlanRequest::Orphans, cx);
     }
 
+    /// "Liberar" on a port (or the palette's "Liberar puerto…"): builds the preview of every
+    /// process holding `port` (TCP listener when `tcp`, else UDP socket) with its tree. Terminates
+    /// nothing; the confirmation says what ends and whether Selachi started it.
+    pub fn request_free_port(&mut self, port: u16, tcp: bool, cx: &mut Context<Self>) {
+        self.begin_plan(PlanRequest::Port { port, tcp }, cx);
+    }
+
+    /// Asks the panel to show its Puertos sub-view. Kept until a panel takes it, so a panel opened
+    /// right after the request still lands on the ports.
+    pub fn request_ports(&mut self, cx: &mut Context<Self>) {
+        self.ports_pending = true;
+        cx.emit(PortsRequested);
+        cx.notify();
+    }
+
+    /// Takes (and clears) the pending request for the Puertos view.
+    pub fn take_ports_request(&mut self) -> bool {
+        std::mem::take(&mut self.ports_pending)
+    }
+
     fn begin_plan(&mut self, request: PlanRequest, cx: &mut Context<Self>) {
         if matches!(
             self.dialog,
@@ -332,6 +362,7 @@ impl ProcsModel {
                     let plan = match request {
                         PlanRequest::Tree(pid) => plan_tree(&c, &snap, pid),
                         PlanRequest::Orphans => Some(plan_orphans(&c, &snap)),
+                        PlanRequest::Port { port, tcp } => Some(plan_port(&c, &snap, port, tcp)),
                     }
                     .map(|mut p| {
                         p.vet(|pid| source.check_stop(pid));
@@ -360,6 +391,10 @@ impl ProcsModel {
             Some(p) if p.denied > 0 => Dialog::Notice(
                 "Los huérfanos restantes no se pueden inspeccionar (sin permiso).".into(),
             ),
+            Some(StopPlan {
+                kind: PlanKind::Port { port, .. },
+                ..
+            }) => Dialog::Notice(format!("Nada escucha en el puerto {port}.").into()),
             Some(_) => Dialog::Notice("No hay huérfanos que limpiar.".into()),
             None => Dialog::Notice("Ese proceso ya no existe.".into()),
         };

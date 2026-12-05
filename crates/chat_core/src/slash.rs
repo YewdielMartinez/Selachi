@@ -26,6 +26,8 @@ pub enum Native {
     Mode,
     /// `/model`: the model picker.
     Model,
+    /// `/reload-skills`: drop the cached skills and commands and read the disk again.
+    Reload,
 }
 
 /// The decision for one composer line.
@@ -59,6 +61,10 @@ pub fn classify(text: &str, agent: &AgentKind, info: &AgentInfo) -> SlashAction 
         return SlashAction::Send;
     };
     let known = info.commands.iter().any(|c| c.name == name);
+    // Selachi's own: it answers for every agent, the agent never sees it.
+    if name == commands::RELOAD_COMMAND {
+        return SlashAction::Native(Native::Reload);
+    }
     match agent {
         AgentKind::ClaudeCode => {
             match name {
@@ -191,6 +197,17 @@ mod tests {
             classify("/foo", &agent, &st),
             SlashAction::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn reload_skills_is_answered_locally_for_every_agent() {
+        for agent in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::OpenCode] {
+            let st = state(agent.clone());
+            assert_eq!(
+                classify("/reload-skills", &agent, &st),
+                SlashAction::Native(Native::Reload)
+            );
+        }
     }
 
     #[test]

@@ -181,7 +181,13 @@ impl AppShell {
         {
             let mut file = sched_global(cx).lock();
             let id = file.next_id();
-            let _ = file.push(Schedule::new(id, destination, text, at_ms, self.sched_now()));
+            let _ = file.push(Schedule::new(
+                id,
+                destination,
+                text,
+                at_ms,
+                self.sched_now(),
+            ));
         }
         self.schedules_changed(cx);
     }
@@ -194,7 +200,14 @@ impl AppShell {
         at_ms: i64,
         cx: &mut Context<Self>,
     ) {
-        self.push_schedule(Destination::Chat { thread_id: thread.0 }, text, at_ms, cx);
+        self.push_schedule(
+            Destination::Chat {
+                thread_id: thread.0,
+            },
+            text,
+            at_ms,
+            cx,
+        );
         let when = store::format_when(at_ms, self.sched_now());
         self.show_hint(Hint::text(format!("Mensaje programado · {when}")), cx);
     }
@@ -362,7 +375,10 @@ impl AppShell {
             return;
         };
         // A double click must not send it twice.
-        if matches!(schedule.state, ScheduleState::Pending | ScheduleState::Expired) {
+        if matches!(
+            schedule.state,
+            ScheduleState::Pending | ScheduleState::Expired
+        ) {
             self.deliver(&schedule, cx);
         }
     }
@@ -406,7 +422,9 @@ impl AppShell {
             .active_chat_tab(cx)
             .and_then(|c| c.read(cx).thread_id())
         {
-            Destination::Chat { thread_id: thread.0 }
+            Destination::Chat {
+                thread_id: thread.0,
+            }
         } else {
             self.show_hint(
                 Hint::text("Abre una terminal o un chat para programarle un mensaje"),
@@ -459,10 +477,10 @@ impl AppShell {
                 TextFieldEvent::Submit => this.dialog_submit(None, window, cx),
                 TextFieldEvent::Cancel => this.dialog_close(window, cx),
                 TextFieldEvent::Changed => {
-                    if let Some(d) = &mut this.sched.dialog {
-                        if d.error.take().is_some() {
-                            cx.notify();
-                        }
+                    if let Some(d) = &mut this.sched.dialog
+                        && d.error.take().is_some()
+                    {
+                        cx.notify();
                     }
                 }
                 _ => {}
@@ -497,7 +515,12 @@ impl AppShell {
 
     /// Schedules (or re-schedules) the dialog's message. `expr` is a quick time ("en 1 h"); `None`
     /// reads the time field.
-    pub(super) fn dialog_submit(&mut self, expr: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn dialog_submit(
+        &mut self,
+        expr: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(d) = &self.sched.dialog else { return };
         let text = d.text.read(cx).text().trim().to_string();
         let typed = expr
@@ -514,7 +537,10 @@ impl AppShell {
         let at_ms = match (error, store::parse_when(&typed, self.sched_now())) {
             (None, Some(at)) => at,
             (None, None) => {
-                self.set_dialog_error("Hora no válida: usa «14:30», «en 30 min» o «mañana 9:00»", cx);
+                self.set_dialog_error(
+                    "Hora no válida: usa «14:30», «en 30 min» o «mañana 9:00»",
+                    cx,
+                );
                 return;
             }
             (Some(e), _) => {
@@ -639,11 +665,9 @@ impl AppShell {
                 .flex_row()
                 .justify_end()
                 .gap(px(8.0))
-                .child(
-                    Button::ghost("sched-cancel", &t, "Cancelar").on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| this.dialog_close(window, cx),
-                    )),
-                )
+                .child(Button::ghost("sched-cancel", &t, "Cancelar").on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.dialog_close(window, cx)),
+                ))
                 .child(
                     Button::primary("sched-go", &t, "Programar").on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| this.dialog_submit(None, window, cx),
@@ -714,13 +738,11 @@ impl AppShell {
                     .child("Mensajes programados"),
             )
             .child(body)
-            .child(
-                div().flex().flex_row().justify_end().child(
-                    Button::ghost("sched-list-close", &t, "Cerrar").on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| this.close_schedule_list(window, cx),
-                    )),
-                ),
-            );
+            .child(div().flex().flex_row().justify_end().child(
+                Button::ghost("sched-list-close", &t, "Cerrar").on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| this.close_schedule_list(window, cx),
+                )),
+            ));
         let focus = self.sched.list_focus.clone();
         overlay(
             "sched-list",
@@ -732,10 +754,7 @@ impl AppShell {
                     cx.stop_propagation();
                 }
             },
-            div()
-                .track_focus(&focus)
-                .child(card)
-                .into_any_element(),
+            div().track_focus(&focus).child(card).into_any_element(),
         )
     }
 
@@ -745,8 +764,7 @@ impl AppShell {
         let ty = t.typography;
         let id = s.id;
         let missing = s.state == ScheduleState::Orphan
-            || (s.state == ScheduleState::Pending
-                && !self.destination_exists(&s.destination, cx));
+            || (s.state == ScheduleState::Pending && !self.destination_exists(&s.destination, cx));
         let label = self.destination_label(&s.destination, cx);
         let preview = store::first_words(&s.text, 8);
         let when = store::format_when(s.at_ms, self.sched_now());
@@ -778,7 +796,11 @@ impl AppShell {
             .items_center()
             .gap(px(8.0))
             .rounded(px(Radius::CONTROL))
-            .child(icon(Icon::History, 16.0, if missing { c.warning } else { c.muted }))
+            .child(icon(
+                Icon::History,
+                16.0,
+                if missing { c.warning } else { c.muted },
+            ))
             .child(
                 div()
                     .flex_1()
@@ -805,20 +827,18 @@ impl AppShell {
                     ),
             )
             .when(can_edit, |d| {
-                d.child(
-                    btn("edit", "Editar").on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| this.edit_schedule(id, window, cx),
-                    )),
-                )
-            })
-            .when(can_send, |d| {
-                d.child(btn("now", "Enviar ahora").on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| this.send_schedule_now(id, cx),
+                d.child(btn("edit", "Editar").on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| this.edit_schedule(id, window, cx),
                 )))
             })
-            .child(btn("cancel", cancel_label).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| this.cancel_schedule(id, cx),
-            )))
+            .when(can_send, |d| {
+                d.child(btn("now", "Enviar ahora").on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.send_schedule_now(id, cx)),
+                ))
+            })
+            .child(btn("cancel", cancel_label).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.cancel_schedule(id, cx)),
+            ))
             .into_any_element()
     }
 }
@@ -841,7 +861,9 @@ fn overlay(
         .items_center()
         .justify_center()
         .bg(Hsla::from(scrim))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| on_backdrop(window, cx))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            on_backdrop(window, cx)
+        })
         .on_key_down(on_key)
         .child(
             div()

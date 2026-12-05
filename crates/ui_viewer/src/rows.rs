@@ -371,6 +371,43 @@ pub fn data_row(theme: &Theme, row: &DataRow) -> gpui::Div {
         )
 }
 
+/// One match of the tree filter: the path (left, muted) and the value preview (right, ellipsized).
+/// Rows are a fixed height, so a long value never pushes the list.
+pub fn query_row(theme: &Theme, hit: &viewer_svc::QueryHit) -> gpui::Div {
+    let c = theme.colors;
+    div()
+        .w_full()
+        .h(px(DATA_ROW_H))
+        .px(px(12.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .font_family(theme.typography.mono_family)
+        .text_size(px(theme.typography.mono_size))
+        .child(
+            div()
+                .flex_none()
+                .max_w(px(280.0))
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_color(c.muted)
+                .child(SharedString::from(hit.path.clone())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_color(c.text)
+                .child(SharedString::from(hit.preview.clone())),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

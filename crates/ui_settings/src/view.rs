@@ -298,6 +298,20 @@ pub fn init(cx: &mut App) {
     ui_layout::init(cx);
 }
 
+/// Applies `[appearance] icon_style` to the icon set every window draws with: at startup and when
+/// the setting changes. The icons read the global set while they paint, so the windows are
+/// refreshed; nothing happens when the set is already the one asked for.
+pub fn apply_icon_style(style: store::IconStyle, cx: &mut App) {
+    let set = match style {
+        store::IconStyle::Pixel => ui_kit::IconSet::Pixel,
+        store::IconStyle::Stroke => ui_kit::IconSet::Stroke,
+    };
+    if ui_kit::icon_set() != set {
+        ui_kit::set_icon_set(set);
+        cx.refresh_windows();
+    }
+}
+
 /// Create the view as an entity.
 pub fn settings_view(
     config: Config,

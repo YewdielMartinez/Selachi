@@ -66,6 +66,35 @@ pub fn listening_ports() -> Vec<PortInfo> {
     v
 }
 
+/// Typical development ports (dev servers, databases, previews), most common first. Used to put
+/// them at the top of the ports list.
+pub const DEV_PORTS: &[u16] = &[
+    3000, 5173, 8000, 8080, 5432, 3001, 4200, 5000, 8081, 4321, 1420, 8888, 9000, 6379, 27017,
+    3306, 5001,
+];
+
+/// Position of `port` in [`DEV_PORTS`]; `DEV_PORTS.len()` for any other port. Sort key: smaller
+/// means "more typical for development".
+pub fn dev_port_rank(port: u16) -> usize {
+    DEV_PORTS
+        .iter()
+        .position(|&p| p == port)
+        .unwrap_or(DEV_PORTS.len())
+}
+
+/// Pids that hold `port` with protocol `proto` (the TCP listener, or the UDP socket). Sorted,
+/// without duplicates; empty when nothing holds it. Pure: works on any list of sockets.
+pub fn pids_on_port(ports: &[PortInfo], port: u16, proto: Proto) -> Vec<u32> {
+    let mut pids: Vec<u32> = ports
+        .iter()
+        .filter(|p| p.port == port && p.proto == proto)
+        .map(|p| p.pid)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
 /// Groups ports by owning pid.
 pub fn ports_by_pid(ports: &[PortInfo]) -> HashMap<u32, Vec<PortInfo>> {
     let mut m: HashMap<u32, Vec<PortInfo>> = HashMap::new();
@@ -272,5 +301,63 @@ mod tests {
                 .iter()
                 .any(|p| p.pid == me && p.port == p6 && p.local_addr.is_ipv6()));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod selection_tests {
+    //! Pure selection over synthetic socket lists: nothing here touches the real machine.
+    use super::*;
+
+    fn sock(pid: u32, proto: Proto, port: u16) -> PortInfo {
+        PortInfo {
+            pid,
+            proto,
+            local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            state: if proto == Proto::Tcp {
+                PortState::Listen
+            } else {
+                PortState::Bound
+            },
+        }
+    }
+
+    #[test]
+    fn picks_the_pids_holding_the_port_for_that_protocol() {
+        let snap = [
+            sock(10, Proto::Tcp, 5173),
+            sock(11, Proto::Tcp, 8080),
+            sock(12, Proto::Udp, 5173), // same number, other protocol: not the dev server
+            sock(13, Proto::Tcp, 5173), // a second listener on the port (other family)
+            sock(10, Proto::Tcp, 5173), // the same pid twice (IPv4 + IPv6): one entry
+        ];
+        assert_eq!(pids_on_port(&snap, 5173, Proto::Tcp), [10, 13]);
+        assert_eq!(pids_on_port(&snap, 5173, Proto::Udp), [12]);
+        assert_eq!(pids_on_port(&snap, 8080, Proto::Tcp), [11]);
+    }
+
+    #[test]
+    fn nothing_holds_a_free_port() {
+        let snap = [sock(10, Proto::Tcp, 3000)];
+        assert!(pids_on_port(&snap, 3001, Proto::Tcp).is_empty());
+        assert!(pids_on_port(&[], 3000, Proto::Tcp).is_empty());
+    }
+
+    #[test]
+    fn typical_dev_ports_rank_first_in_their_documented_order() {
+        assert_eq!(dev_port_rank(3000), 0);
+        assert_eq!(dev_port_rank(5173), 1);
+        assert_eq!(dev_port_rank(8000), 2);
+        assert_eq!(dev_port_rank(8080), 3);
+        assert_eq!(dev_port_rank(5432), 4);
+        let other = dev_port_rank(40_000);
+        assert_eq!(other, DEV_PORTS.len());
+        assert!(dev_port_rank(3000) < other);
+        // Sorting by (rank, port) puts 5432 before 22 and 40000.
+        let mut ports = [40_000u16, 22, 5432, 3000];
+        ports.sort_by_key(|p| (dev_port_rank(*p), *p));
+        assert_eq!(ports, [3000, 5432, 22, 40_000]);
     }
 }

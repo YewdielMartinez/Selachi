@@ -85,6 +85,7 @@ mod demos;
 mod dock;
 mod integrations;
 mod layout;
+mod notes;
 #[cfg(test)]
 mod profile_parity;
 mod projects;
@@ -779,7 +780,8 @@ impl AppShell {
             .iter()
             .map(|c| c.name.clone())
             .collect();
-        let sources = ui_palette::standard_sources(session_db.clone(), actions, custom);
+        let mut sources = ui_palette::standard_sources(session_db.clone(), actions, custom);
+        sources.push(std::sync::Arc::new(ui_notes::NotesSource));
         let palette = ui_palette::command_palette(theme, session_db.clone(), sources, cx);
         subs.push(cx.subscribe_in(
             &palette,

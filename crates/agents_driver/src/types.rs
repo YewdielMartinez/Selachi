@@ -79,6 +79,28 @@ pub struct ModelInfo {
     /// Efforts this model supports (empty = unknown or not selectable).
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
+    /// What the agent says about the model beyond its name (OpenCode: context, price). Empty when
+    /// the agent does not tell.
+    #[serde(default)]
+    pub detail: ModelDetail,
+}
+
+/// Facts about a model shown under its name in a picker. Every field is optional: an agent that
+/// does not report one leaves it empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDetail {
+    /// Context window in tokens.
+    #[serde(default)]
+    pub context: Option<u64>,
+    /// No charge for input and output (OpenCode `cost` zero).
+    #[serde(default)]
+    pub free: bool,
+    /// Price per million tokens, ready to show (`$0.10 / $0.50 por M`).
+    #[serde(default)]
+    pub price: Option<String>,
+    /// The provider reports the model as beta.
+    #[serde(default)]
+    pub beta: bool,
 }
 
 /// Does this backend take a reasoning effort at all? (The UI hides the effort pill otherwise.)
@@ -185,13 +207,27 @@ pub struct RateWindow {
     pub resets_at: Option<i64>,
 }
 
+/// Which folder or plugin a discovered command comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CommandSource {
+    /// Reported by the agent itself (its built-ins and its own list).
+    #[default]
+    Agent,
+    /// The user's folders (`~/.claude`, `~/.codex/prompts`, `~/.config/opencode`).
+    User,
+    /// The project folder, or one of its parents up to the repository root.
+    Project,
+    /// An installed plugin, by its name.
+    Plugin(String),
+}
+
 /// Where a slash command comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum CommandOrigin {
     /// Built into the agent (`/compact`, `/context`...).
     #[default]
     Builtin,
-    /// A skill (`.claude/skills/<name>/SKILL.md`, Codex skills).
+    /// A skill (`.claude/skills/<name>/SKILL.md`, a plugin's skill).
     Skill,
     /// A custom command (`.claude/commands/*.md`, an ACP agent's `available_commands`).
     Custom,
@@ -208,6 +244,16 @@ pub struct SlashCommand {
     /// What the argument looks like (`<file>`), when the agent says.
     pub hint: Option<String>,
     pub origin: CommandOrigin,
+    /// Where it comes from, for the palette's groups (`Usuario`, `Proyecto`, `Plugin: x`).
+    #[serde(default)]
+    pub source: CommandSource,
+    /// `false` when the skill says `disable-model-invocation: true`: only the user runs it.
+    #[serde(default = "yes")]
+    pub model_invocable: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl SlashCommand {
@@ -221,6 +267,8 @@ impl SlashCommand {
             description: description.into(),
             hint: None,
             origin,
+            source: CommandSource::Agent,
+            model_invocable: true,
         }
     }
 }

@@ -308,13 +308,25 @@ pub fn breakdown_tooltip(t: &AgentTotals) -> String {
 }
 
 /// [`breakdown_tooltip`] without the estimated cost line when `show_estimates` is off.
+/// The cache reads an agent served, shown on the card because they are not billable: `None`
+/// when there were none. OpenCode reads most of its context from the cache, so this figure is
+/// usually the largest one and would otherwise look like a missing total.
+pub fn cache_read_note(t: &AgentTotals) -> Option<String> {
+    (t.cache_read > 0).then(|| {
+        format!(
+            "caché leída {} · no cuenta",
+            crate::fmt::compact_tokens(t.cache_read)
+        )
+    })
+}
+
 pub fn breakdown_tooltip_if(t: &AgentTotals, show_estimates: bool) -> String {
     use crate::fmt::full_tokens;
     let mut out = format!(
         "{name}
 Facturables {total} = entrada {inp} + salida {out} + caché creada {cc}
 Lecturas de caché {cr} (no cuentan)
-{events} eventos",
+{events}",
         name = agent_name(t.agent),
         total = full_tokens(t.billable()),
         inp = full_tokens(t.input),

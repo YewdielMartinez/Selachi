@@ -11,15 +11,15 @@ use gpui::{
 use panel_api::{Icon, PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::{Radius, Theme};
 use ui_kit::{
-    Button, GhostButton, IconButton, Segment, SegmentedControl, Spinner, Tooltip, WireFill,
+    Button, ButtonSize, IconButton, Segment, SegmentedControl, Spinner, Tooltip, WireFill,
     WireRect, Wireframe, icon,
 };
 
 use crate::assets::{ARROW_UP_RIGHT, runtime_icon_path};
 use crate::fmt::{format_bytes, format_cpu, format_uptime, plural};
 use crate::model::{AgentGroup, OwnerGroup, PortPill, PortRow, ProcRow, RowState, Snapshot};
-use crate::plan::{PlanItem, StopPlan};
-use crate::state::{Dialog, ProcsModel};
+use crate::plan::{PlanItem, PlanKind, StopPlan};
+use crate::state::{Dialog, PortsRequested, ProcsModel};
 
 /// Panel id stored in `layout.right_panel`.
 pub const PANEL_ID: &str = "procs";
@@ -114,6 +114,7 @@ pub struct ProcsPanel {
     collapsed: HashSet<String>,
     show_other_ports: bool,
     _observe: Subscription,
+    _ports: Subscription,
     _release: Subscription,
 }
 
@@ -122,6 +123,16 @@ impl ProcsPanel {
     pub fn new(ctx: PanelCtx, model: Entity<ProcsModel>, cx: &mut Context<Self>) -> Self {
         model.update(cx, |m, _| m.attach_view());
         let observe = cx.observe(&model, |_, _, cx| cx.notify());
+        // "Liberar puerto…" from the palette: a request made before this panel existed is taken
+        // here; one made while it is open switches it over.
+        let asked_ports = model.update(cx, |m, _| m.take_ports_request());
+        let ports = cx.subscribe(&model, |this, model, _: &PortsRequested, cx| {
+            model.update(cx, |m, _| {
+                m.take_ports_request();
+            });
+            this.tab = Tab::Ports;
+            cx.notify();
+        });
         let for_release = model.clone();
         let release = cx.on_release(move |_, cx| {
             for_release.update(cx, |m, cx| m.detach_view(cx));
@@ -129,10 +140,11 @@ impl ProcsPanel {
         Self {
             ctx,
             model,
-            tab: Tab::Tree,
+            tab: if asked_ports { Tab::Ports } else { Tab::Tree },
             collapsed: HashSet::new(),
             show_other_ports: false,
             _observe: observe,
+            _ports: ports,
             _release: release,
         }
     }
@@ -182,6 +194,15 @@ fn probable_label(compact: bool) -> &'static str {
     } else {
         "atribución probable"
     }
+}
+
+/// A one-line ellipsis for a child of a column (no `flex_1`: that grows vertically there).
+fn line_ellipsis() -> gpui::Div {
+    div()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
 }
 
 fn text_ellipsis_box() -> gpui::Div {
@@ -234,6 +255,7 @@ fn tag(theme: &Theme, text: impl Into<SharedString>) -> impl IntoElement {
         .items_center()
         .rounded_full()
         .bg(c.surface_2)
+        .whitespace_nowrap()
         .text_size(px(theme.typography.ui_size_xs))
         .text_color(c.muted)
         .child(text.into())
@@ -358,7 +380,7 @@ impl Render for ProcsPanel {
         if let Some(card) = self.dialog_card(&dialog) {
             col = col.child(card);
         }
-        col.child(
+        let col = col.child(
             div()
                 .id("procs-scroll")
                 .flex_1()
@@ -369,38 +391,43 @@ impl Render for ProcsPanel {
                 .flex_col()
                 .gap(px(2.0))
                 .children(body),
+        );
+        // Layout contract (tests): the panel is a region that its text and widgets stay inside.
+        ui_kit::layout_probe::mark(
+            col,
+            ui_kit::layout_probe::BoxKind::Region,
+            "procs-panel",
+            false,
         )
     }
 }
 
 fn summary_line(theme: &Theme, snap: &Snapshot, compact: bool) -> impl IntoElement + use<> {
     let c = theme.colors;
-    let mut line = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0))
+    let text = if snap.is_empty() {
+        "Sin procesos de agentes".to_string()
+    } else {
+        let mut parts = vec![plural(snap.process_count, "proceso", "procesos")];
+        if !compact || snap.summary.count == 0 {
+            parts.push(format_bytes(snap.ram_total));
+        }
+        if snap.summary.count > 0 {
+            parts.push(plural(snap.summary.count, "huérfano", "huérfanos"));
+        }
+        parts.join(" · ")
+    };
+    // One line, always: the count and size never wrap into a column (the summary of a 240 px
+    // panel is clipped with an ellipsis, the full line is one hover away in the header).
+    line_ellipsis()
         .text_size(px(theme.typography.ui_size_sm))
-        .text_color(c.muted);
-    if snap.is_empty() {
-        return line.child("Sin procesos de agentes");
-    }
-    line = line.child(plural(snap.process_count, "proceso", "procesos"));
-    if !compact || snap.summary.count == 0 {
-        line = line.child("·").child(format_bytes(snap.ram_total));
-    }
-    if snap.summary.count > 0 {
-        line = line
-            .child("·")
-            .child(div().text_color(theme.colors.warning).child(plural(
-                snap.summary.count,
-                "huérfano",
-                "huérfanos",
-            )));
-    }
-    line
+        .text_color(c.muted)
+        .child(clip(&text, if compact { 26 } else { 60 }))
 }
+
+/// What "atribución probable" means, for the tooltips.
+const PROBABLE_TIP: &str = "Atribución probable: el proceso desciende de un agente (Claude, Codex…) \
+que corre fuera de Selachi. Es una heurística por árbol de procesos, no una certeza. \
+Detenerlo siempre pasa por una vista previa.";
 
 impl ProcsPanel {
     fn header(
@@ -410,9 +437,7 @@ impl ProcsPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = self.ctx.theme;
-        let compact = self.is_compact();
         let view = cx.entity();
-        let model = self.model.clone();
 
         let tabs = SegmentedControl::new(
             "procs-tabs",
@@ -432,26 +457,33 @@ impl ProcsPanel {
             dialog,
             Dialog::None | Dialog::Done { .. } | Dialog::Notice(_)
         );
+        let row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(tabs);
+        // Secondary action: only with orphans to clean, a small tonal button beside the tabs (on
+        // a new line, not stretched, when they do not fit).
         let orphans = snap.summary.count;
-        let clean = Button::action("procs-clean", &theme, "Limpiar huérfanos")
-            .no_icon()
-            .disabled(orphans == 0 || busy)
+        if orphans == 0 {
+            return row;
+        }
+        let model = self.model.clone();
+        let clean = Button::tonal("procs-clean", &theme, "Limpiar huérfanos")
+            .size(ButtonSize::Sm)
+            .icon(Icon::Trash)
+            .disabled(busy)
             .tooltip(match snap.summary.label() {
-                Some(l) => format!("{l}\nMuestra una vista previa antes de detener nada"),
+                Some(l) => format!(
+                    "{l}
+Muestra una vista previa antes de detener nada"
+                ),
                 None => "No hay huérfanos".to_string(),
             })
             .on_click(move |_, _, cx| model.update(cx, |m, cx| m.request_clean_orphans(cx)));
-
-        let row = div().flex().gap(px(8.0));
-        if compact {
-            row.flex_col().child(tabs).child(clean)
-        } else {
-            row.flex_row()
-                .items_center()
-                .child(tabs)
-                .child(div().flex_1())
-                .child(clean)
-        }
+        row.child(div().flex_1()).child(clean)
     }
 
     // ----- tree --------------------------------------------------------------------------
@@ -466,25 +498,258 @@ impl ProcsPanel {
             )];
         }
         let mut out = Vec::new();
-        for agent in &snap.agents {
-            let key = format!("ag-{}", agent.id);
-            let folded = self.collapsed.contains(&key);
-            out.push(self.agent_header(agent, &key, folded, cx));
-            if folded {
-                continue;
+        if !snap.selachi.is_empty() {
+            let key = "sec-selachi";
+            let folded = self.collapsed.contains(key);
+            out.push(self.section_header(
+                key,
+                "Selachi",
+                "La app y sus selachi-agent",
+                None,
+                folded,
+                cx,
+            ));
+            if !folded {
+                out.extend(snap.selachi.iter().map(|r| self.proc_row(r)));
             }
-            for owner in &agent.owners {
-                let okey = owner.key.id();
-                let ofolded = self.collapsed.contains(&okey);
-                out.push(self.owner_header(owner, &okey, ofolded, cx));
-                if !ofolded {
-                    out.extend(owner.rows.iter().map(|r| self.proc_row(r)));
+        }
+        if !snap.agents.is_empty() {
+            let key = "sec-agents";
+            let folded = self.collapsed.contains(key);
+            out.push(self.section_header(
+                key,
+                "Agentes y sus procesos",
+                "Agentes lanzados desde una pestaña de Selachi",
+                None,
+                folded,
+                cx,
+            ));
+            if !folded {
+                for agent in &snap.agents {
+                    let akey = format!("ag-{}", agent.id);
+                    let afolded = self.collapsed.contains(&akey);
+                    out.push(self.agent_header(agent, &akey, afolded, cx));
+                    if afolded {
+                        continue;
+                    }
+                    for owner in &agent.owners {
+                        self.owner_block(owner, &mut out, cx);
+                    }
+                }
+            }
+        }
+        if !snap.terminals.is_empty() {
+            let key = "sec-terminals";
+            let folded = self.collapsed.contains(key);
+            out.push(self.section_header(
+                key,
+                "Lanzados desde tus terminales",
+                "Pestañas de Selachi sin agente",
+                None,
+                folded,
+                cx,
+            ));
+            if !folded {
+                for owner in &snap.terminals {
+                    self.owner_block(owner, &mut out, cx);
+                }
+            }
+        }
+        if !snap.probable.is_empty() {
+            let key = "sec-probable";
+            let folded = self.collapsed.contains(key);
+            out.push(self.section_header(
+                key,
+                "Otros (atribución probable)",
+                "Agentes que corren fuera de Selachi",
+                Some(PROBABLE_TIP),
+                folded,
+                cx,
+            ));
+            if !folded {
+                for owner in &snap.probable {
+                    self.owner_block(owner, &mut out, cx);
                 }
             }
         }
         out
     }
 
+    /// A group header and, when open, its rows.
+    fn owner_block(&self, owner: &OwnerGroup, out: &mut Vec<AnyElement>, cx: &mut Context<Self>) {
+        let okey = owner.key.id();
+        let ofolded = self.collapsed.contains(&okey);
+        out.push(self.owner_header(owner, &okey, ofolded, cx));
+        if !ofolded {
+            out.extend(owner.rows.iter().map(|r| self.proc_row(r)));
+        }
+    }
+
+    /// A top-level section: title, one line saying what it is, collapsible. `tip` explains it.
+    fn section_header(
+        &self,
+        key: &str,
+        title: &str,
+        hint: &str,
+        tip: Option<&'static str>,
+        folded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.ctx.theme;
+        let c = theme.colors;
+        let view = cx.entity();
+        let k = key.to_string();
+        let mut el = div()
+            .id(ElementId::from(SharedString::from(key.to_string())))
+            .flex_none()
+            .mt(px(10.0))
+            .px(px(6.0))
+            .py(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .rounded(px(Radius::CONTROL))
+            .cursor_pointer()
+            .hover(move |s| s.bg(c.surface_2))
+            .on_click(move |_, _, cx| view.update(cx, |p, cx| p.toggle(k.clone(), cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(chevron(&theme, folded))
+                    .child(
+                        text_ellipsis_box()
+                            .text_size(px(theme.typography.ui_size_md))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title.to_string()),
+                    ),
+            )
+            .child(
+                line_ellipsis()
+                    .pl(px(22.0))
+                    .text_size(px(theme.typography.ui_size_xs))
+                    .text_color(c.muted)
+                    .child(hint.to_string()),
+            );
+        if let Some(tip) = tip {
+            el = el.tooltip(Tooltip::text(&theme, tip));
+        }
+        el.into_any_element()
+    }
+
+    /// The "Detener" control of a row: an icon button with a tooltip, or a muted word when the
+    /// process cannot be stopped from here.
+    fn stop_control(
+        &self,
+        id: String,
+        pid: u32,
+        name: &str,
+        allowed: bool,
+        denied_hint: &'static str,
+        denied_label: &'static str,
+    ) -> AnyElement {
+        let theme = self.ctx.theme;
+        let c = theme.colors;
+        let model = self.model.clone();
+        if !allowed {
+            return div()
+                .id(ElementId::from(SharedString::from(format!("denied-{id}"))))
+                .flex_none()
+                .text_size(px(theme.typography.ui_size_xs))
+                .text_color(c.muted)
+                .tooltip(Tooltip::text(&theme, denied_hint))
+                .child(denied_label)
+                .into_any_element();
+        }
+        let tip = format!("Detener {name} y sus subprocesos (con vista previa)");
+        IconButton::new(format!("stop-{id}"), &theme, Icon::Stop)
+            .size(24.0)
+            .tooltip(tip)
+            .on_click(move |_, _, cx| model.update(cx, |m, cx| m.request_stop(pid, cx)))
+            .into_any_element()
+    }
+
+    /// A group of tabs / agents: the header is two lines (name, then where it comes from) so that
+    /// nothing has to fit beside a long name.
+    fn owner_header(
+        &self,
+        owner: &OwnerGroup,
+        key: &str,
+        folded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.ctx.theme;
+        let c = theme.colors;
+        let compact = self.is_compact();
+        let view = cx.entity();
+        let k = key.to_string();
+        let mut head = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(chevron(&theme, folded))
+            .child(
+                text_ellipsis_box()
+                    .text_size(px(theme.typography.ui_size_sm))
+                    .child(clip(&owner.label, if compact { 20 } else { 30 })),
+            );
+        if owner.probable {
+            head = head.child(tag(&theme, probable_label(compact)));
+        }
+        if owner.tree_tracked {
+            // No Job Object (for example the Microsoft Store `pwsh`): "seguimiento por árbol".
+            head = head.child(tag(
+                &theme,
+                if compact {
+                    "árbol"
+                } else {
+                    "seguimiento por árbol"
+                },
+            ));
+        }
+        let orphans = owner.orphan_count();
+        if orphans > 0 {
+            head = head.child(
+                div()
+                    .flex_none()
+                    .text_size(px(theme.typography.ui_size_xs))
+                    .text_color(theme.colors.warning)
+                    .child(plural(orphans, "huérfano", "huérfanos")),
+            );
+        }
+        let mut el = div()
+            .id(ElementId::from(SharedString::from(key.to_string())))
+            .flex_none()
+            .pl(px(18.0))
+            .pr(px(6.0))
+            .py(px(3.0))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .rounded(px(Radius::CONTROL))
+            .cursor_pointer()
+            .hover(move |s| s.bg(c.surface_2))
+            .on_click(move |_, _, cx| view.update(cx, |p, cx| p.toggle(k.clone(), cx)))
+            .child(head);
+        if let Some(detail) = owner.detail.as_deref() {
+            el = el.child(
+                line_ellipsis()
+                    .pl(px(22.0))
+                    .text_size(px(theme.typography.ui_size_xs))
+                    .text_color(c.muted)
+                    .child(clip(detail, if compact { 26 } else { 40 })),
+            );
+        }
+        if owner.probable {
+            el = el.tooltip(Tooltip::text(&theme, PROBABLE_TIP));
+        }
+        el.into_any_element()
+    }
+
+    /// Agent header: name and its process count.
     fn agent_header(
         &self,
         agent: &AgentGroup,
@@ -528,11 +793,12 @@ impl ProcsPanel {
                 text_ellipsis_box()
                     .text_size(px(theme.typography.ui_size_md))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(agent.name.clone()),
+                    .child(clip(&agent.name, 18)),
             )
             .child(
                 div()
                     .flex_none()
+                    .whitespace_nowrap()
                     .text_size(px(theme.typography.ui_size_xs))
                     .text_color(c.muted)
                     .child(meta),
@@ -540,125 +806,24 @@ impl ProcsPanel {
             .into_any_element()
     }
 
-    fn owner_header(
-        &self,
-        owner: &OwnerGroup,
-        key: &str,
-        folded: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.ctx.theme;
-        let c = theme.colors;
-        let compact = self.is_compact();
-        let view = cx.entity();
-        let k = key.to_string();
-        let mut el = div()
-            .id(ElementId::from(SharedString::from(key.to_string())))
-            .h(px(26.0))
-            .flex_none()
-            .pl(px(18.0))
-            .pr(px(6.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .rounded(px(Radius::CONTROL))
-            .cursor_pointer()
-            .hover(move |s| s.bg(c.surface_2))
-            .on_click(move |_, _, cx| view.update(cx, |p, cx| p.toggle(k.clone(), cx)))
-            .child(chevron(&theme, folded))
-            .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_size(px(theme.typography.ui_size_sm))
-                    .child(clip(&owner.label, if compact { 14 } else { 22 })),
-            );
-        match owner.detail.as_deref() {
-            Some(detail) if !(compact && owner.probable) => {
-                el = el.child(
-                    text_ellipsis_box()
-                        .text_size(px(theme.typography.ui_size_xs))
-                        .text_color(c.muted)
-                        .child(clip(detail, if compact { 12 } else { 28 })),
-                );
-            }
-            _ => el = el.child(div().flex_1()),
-        }
-        if owner.probable {
-            el = el.child(tag(&theme, probable_label(compact)));
-        }
-        if owner.tree_tracked {
-            // No Job Object (for example the Microsoft Store `pwsh`): "seguimiento por árbol".
-            el = el.child(tag(
-                &theme,
-                if compact {
-                    "árbol"
-                } else {
-                    "seguimiento por árbol"
-                },
-            ));
-        }
-        let orphans = owner.orphan_count();
-        if orphans > 0 {
-            el = el.child(
-                div()
-                    .flex_none()
-                    .text_size(px(theme.typography.ui_size_xs))
-                    .text_color(theme.colors.warning)
-                    .child(plural(orphans, "huérfano", "huérfanos")),
-            );
-        }
-        el.into_any_element()
-    }
-
-    /// The "Detener" control of a row: a text button when there is room, a pixel `x` when compact.
-    fn stop_control(
-        &self,
-        id: String,
-        pid: u32,
-        name: &str,
-        allowed: bool,
-        denied_hint: &'static str,
-        denied_label: &'static str,
-    ) -> AnyElement {
-        let theme = self.ctx.theme;
-        let c = theme.colors;
-        let model = self.model.clone();
-        if !allowed {
-            return div()
-                .id(ElementId::from(SharedString::from(format!("denied-{id}"))))
-                .flex_none()
-                .text_size(px(theme.typography.ui_size_xs))
-                .text_color(c.muted)
-                .tooltip(Tooltip::text(&theme, denied_hint))
-                .child(denied_label)
-                .into_any_element();
-        }
-        let tip = format!("Detener {name} y sus subprocesos (con vista previa)");
-        if self.is_compact() {
-            IconButton::new(format!("stop-{id}"), &theme, Icon::Close)
-                .size(24.0)
-                .tooltip(tip)
-                .on_click(move |_, _, cx| model.update(cx, |m, cx| m.request_stop(pid, cx)))
-                .into_any_element()
-        } else {
-            GhostButton::new(format!("stop-{id}"), &theme, "Detener")
-                .tooltip(tip)
-                .on_click(move |_, _, cx| model.update(cx, |m, cx| m.request_stop(pid, cx)))
-                .into_any_element()
-        }
-    }
-
+    /// One process: name with its stop icon, then state, ports and metrics on one line.
     fn proc_row(&self, r: &ProcRow) -> AnyElement {
         let theme = self.ctx.theme;
         let c = theme.colors;
         let compact = self.is_compact();
         let pid = r.pid;
-        let indent = 18.0 + 12.0 * f32::from(r.depth.min(3));
+        let indent = 22.0 + 8.0 * f32::from(r.depth.min(3));
 
         let stop: AnyElement = if r.is_root {
-            tag(&theme, "shell").into_any_element()
+            tag(
+                &theme,
+                if r.owner.is_some() {
+                    "shell"
+                } else {
+                    "selachi"
+                },
+            )
+            .into_any_element()
         } else {
             self.stop_control(
                 pid.to_string(),
@@ -680,7 +845,7 @@ impl ProcsPanel {
                 text_ellipsis_box()
                     .text_size(px(theme.typography.ui_size_md))
                     .text_color(if r.access_denied { c.muted } else { c.text })
-                    .child(clip(&r.command, if compact { 20 } else { 30 })),
+                    .child(clip(&r.command, if compact { 22 } else { 36 })),
             )
             .child(stop);
 
@@ -690,40 +855,39 @@ impl ProcsPanel {
             .items_center()
             .gap(px(6.0))
             .pl(px(24.0));
-        l2 = l2.child(badge(&theme, r.state));
+        if r.state.is_orphan() {
+            l2 = l2.child(badge(&theme, r.state));
+        }
         l2 = l2.children(
             r.ports
                 .iter()
                 .take(if compact { 1 } else { 3 })
                 .map(|p| port_pill(&theme, pid, *p)),
         );
-        if r.probable && !compact {
-            l2 = l2.child(tag(&theme, probable_label(false)));
-        }
-        if let (Some(t), false) = (r.tag, compact) {
-            l2 = l2.child(tag(&theme, t));
-        }
-        let l2 = l2.child(div().flex_1()).child(
-            div()
-                .flex_none()
+        l2 = l2.child(
+            text_ellipsis_box()
                 .text_size(px(theme.typography.ui_size_xs))
                 .text_color(c.muted)
                 .child(metrics_text(r.ram, r.cpu, r.uptime, compact)),
         );
 
         let full = r.full_command.clone().unwrap_or_else(|| r.name.clone());
+        let tip = match r.tag {
+            Some(t) => format!("{full}\npid {pid} · {t}"),
+            None => format!("{full}\npid {pid}"),
+        };
         div()
             .id(ElementId::from(SharedString::from(format!("row-{pid}"))))
             .flex_none()
             .pl(px(indent))
             .pr(px(6.0))
-            .py(px(5.0))
+            .py(px(4.0))
             .flex()
             .flex_col()
             .gap(px(3.0))
             .rounded(px(Radius::CONTROL))
             .hover(move |s| s.bg(c.surface_2))
-            .tooltip(Tooltip::text(&theme, format!("{full}\npid {pid}")))
+            .tooltip(Tooltip::text(&theme, tip))
             .child(l1)
             .child(l2)
             .into_any_element()
@@ -791,14 +955,31 @@ impl ProcsPanel {
         let pid = p.pid;
         let id_key = format!("port-{pid}-{}-{}", p.port, u8::from(p.tcp));
 
-        let stop = self.stop_control(
-            id_key.clone(),
-            pid,
-            &p.process,
-            p.can_stop(),
-            "Proceso del sistema o sin permiso: no se puede detener desde aquí",
-            "protegido",
-        );
+        // "Liberar": stops whatever holds this port (its tree), after the same preview as "Detener".
+        let free: AnyElement = if p.can_stop() {
+            let model = self.model.clone();
+            let (port, tcp) = (p.port, p.tcp);
+            Button::tonal(
+                format!("free-{pid}-{port}-{}", u8::from(tcp)),
+                &theme,
+                "Liberar",
+            )
+            .size(ButtonSize::Sm)
+            .tooltip(format!(
+                "Liberar :{port}: vista previa antes de terminar nada"
+            ))
+            .on_click(move |_, _, cx| model.update(cx, |m, cx| m.request_free_port(port, tcp, cx)))
+            .into_any_element()
+        } else {
+            self.stop_control(
+                id_key.clone(),
+                pid,
+                &p.process,
+                false,
+                "Proceso del sistema o sin permiso: no se puede liberar desde aquí",
+                "protegido",
+            )
+        };
 
         let pill = PortPill {
             port: p.port,
@@ -816,7 +997,7 @@ impl ProcsPanel {
                     .text_size(px(theme.typography.ui_size_md))
                     .child(clip(&p.command, if compact { 14 } else { 28 })),
             )
-            .child(stop);
+            .child(free);
 
         let mut l2 = div()
             .flex()
@@ -839,6 +1020,9 @@ impl ProcsPanel {
                     },
                 )),
         );
+        if let (Some(pj), false) = (&p.project, compact) {
+            l2 = l2.child(tag(&theme, clip(&pj.name, 16)));
+        }
         if let Some(s) = p.state.filter(|s| s.is_orphan()) {
             l2 = l2.child(badge(&theme, s));
         }
@@ -852,6 +1036,7 @@ impl ProcsPanel {
             l2 = l2.child(
                 div()
                     .flex_none()
+                    .whitespace_nowrap()
                     .text_size(px(theme.typography.ui_size_xs))
                     .text_color(c.muted)
                     .child(format_bytes(p.ram)),
@@ -934,6 +1119,16 @@ impl ProcsPanel {
                     .child(title(plan.title()))
                     .child(note(confirm_note(plan)));
                 el = el.child(plan_list(&theme, plan, self.is_compact()));
+                if matches!(plan.kind, PlanKind::Port { .. })
+                    && plan.roots.iter().any(|r| r.owner.is_none())
+                {
+                    el = el.child(
+                        div()
+                            .text_size(px(ty.ui_size_sm))
+                            .text_color(c.warning)
+                            .child("No lo lanzó Selachi (otra aplicación o terminal): se terminará igualmente al confirmar."),
+                    );
+                }
                 for (item, reason) in &plan.refused {
                     el = el.child(note(format!(
                         "No se tocará {} (pid {}): {reason}",
@@ -954,7 +1149,11 @@ impl ProcsPanel {
                             Button::primary(
                                 "dlg-confirm",
                                 &theme,
-                                format!("Detener {}", plan_roots_label(n)),
+                                if matches!(plan.kind, PlanKind::Port { .. }) {
+                                    format!("Liberar {}", plan_roots_label(n))
+                                } else {
+                                    format!("Detener {}", plan_roots_label(n))
+                                },
                             )
                             .disabled(plan.is_empty())
                             .on_click(move |_: &ClickEvent, _, cx| {
@@ -1028,7 +1227,8 @@ fn confirm_note(plan: &StopPlan) -> String {
     let mut s = String::from(
         "Se pide el cierre y, si no responden en 3 s, se fuerzan. Incluye sus subprocesos.",
     );
-    if plan.outside_jobs {
+    // A port plan has its own, sharper warning for processes Selachi did not start.
+    if plan.outside_jobs && !matches!(plan.kind, PlanKind::Port { .. }) {
         s.push_str(" No pertenecen a un job de Selachi (atribución probable o elegidos por ti).");
     }
     s
@@ -1076,6 +1276,7 @@ fn plan_row(theme: &Theme, item: &PlanItem, compact: bool) -> impl IntoElement +
         .child(
             div()
                 .flex_none()
+                .whitespace_nowrap()
                 .text_size(px(theme.typography.ui_size_xs))
                 .text_color(c.muted)
                 .child(if compact {

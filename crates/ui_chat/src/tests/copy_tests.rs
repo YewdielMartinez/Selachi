@@ -520,3 +520,152 @@ fn the_bar_hanging_over_the_row_above_keeps_the_pointer_on_its_own_row(cx: &mut 
     }
     assert!(!view.read_with(vcx, |v, _| v.hover_leave.is_some()));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Right-click menu of a message (selection-aware)
+// ---------------------------------------------------------------------------------------------
+
+/// Presses the right button on message `key` and returns the id prefix of its context menu.
+fn right_click_message(vcx: &mut VisualTestContext, key: &RowKey) -> String {
+    use ui_kit::testing::bounds_of;
+    let id = crate::row_view::row_id(key);
+    let row = bounds_of(vcx, &format!("row-hover-{id}")).expect("the message is on screen");
+    vcx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+    vcx.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    format!("msg-ctx-{id}")
+}
+
+fn has_item(vcx: &mut VisualTestContext, ctx: &str, item: &str) -> bool {
+    ui_kit::testing::bounds_of(vcx, &format!("{ctx}-menu-{item}")).is_some()
+}
+
+fn composer_text(view: &Entity<ChatView>, vcx: &mut VisualTestContext) -> String {
+    let composer = view.read_with(vcx, |v, _| v.composer().clone());
+    composer.read_with(vcx, |c, cx| c.text(cx))
+}
+
+/// The quote of the selection the tests make over `ANSWER` (paragraph, list, code line).
+const QUOTE: &str = "> Primer párrafo con código y docs.\n>\n> uno\n> dos\n>\n> ls -la";
+
+#[gpui::test]
+fn right_click_on_a_selection_offers_copy_quote_and_ask(cx: &mut TestAppContext) {
+    let _r = ui_kit::motion::testing::reduced_motion_override(true);
+    let (_e, view, vcx) = opened(cx);
+    repaint(vcx);
+    let key = row_key(&view, vcx, true);
+    let g = group(&view, vcx, &key);
+    let last = *g.painted_segments().last().unwrap();
+    drag(vcx, at(&g, 0, 0), at(&g, last, "ls -la".len()));
+    let ctx = right_click_message(vcx, &key);
+    for item in ["msg-ctx-copy", "msg-ctx-cite", "msg-ctx-ask"] {
+        assert!(has_item(vcx, &ctx, item), "{item} is in the menu");
+    }
+    assert!(
+        !has_item(vcx, &ctx, "msg-ctx-copy-message"),
+        "with a selection the menu does not offer the whole message"
+    );
+    ui_kit::testing::click_id(vcx, &format!("{ctx}-menu-msg-ctx-copy"));
+    assert_eq!(
+        clipboard(vcx),
+        "Primer párrafo con código y docs.\n\nuno\ndos\n\nls -la",
+        "Copiar copies the selection, not the message"
+    );
+}
+
+#[gpui::test]
+fn right_click_without_a_selection_offers_copy_message(cx: &mut TestAppContext) {
+    let _r = ui_kit::motion::testing::reduced_motion_override(true);
+    let (_e, view, vcx) = opened(cx);
+    repaint(vcx);
+    let key = row_key(&view, vcx, true);
+    let ctx = right_click_message(vcx, &key);
+    assert!(
+        has_item(vcx, &ctx, "msg-ctx-copy-message"),
+        "Copiar mensaje"
+    );
+    assert!(!has_item(vcx, &ctx, "msg-ctx-cite"), "nothing to quote");
+    ui_kit::testing::click_id(vcx, &format!("{ctx}-menu-msg-ctx-copy-message"));
+    assert_eq!(clipboard(vcx), ANSWER);
+}
+
+#[gpui::test]
+fn citar_inserts_the_selection_as_a_quote_in_this_composer(cx: &mut TestAppContext) {
+    let _r = ui_kit::motion::testing::reduced_motion_override(true);
+    let (_e, view, vcx) = opened(cx);
+    repaint(vcx);
+    let key = row_key(&view, vcx, true);
+    let g = group(&view, vcx, &key);
+    let last = *g.painted_segments().last().unwrap();
+    drag(vcx, at(&g, 0, 0), at(&g, last, "ls -la".len()));
+    let ctx = right_click_message(vcx, &key);
+    ui_kit::testing::click_id(vcx, &format!("{ctx}-menu-msg-ctx-cite"));
+    assert_eq!(composer_text(&view, vcx), format!("{QUOTE}\n\n"));
+
+    // "Preguntar al agente sobre esto": the same quote, appended after the first one, and the
+    // keyboard goes to the composer.
+    let ctx = right_click_message(vcx, &key);
+    ui_kit::testing::click_id(vcx, &format!("{ctx}-menu-msg-ctx-ask"));
+    assert_eq!(composer_text(&view, vcx), format!("{QUOTE}\n\n{QUOTE}\n\n"));
+    let composer = view.read_with(vcx, |v, _| v.composer().clone());
+    let field = composer.read_with(vcx, |c, _| c.field().clone());
+    assert!(
+        vcx.update(|w, cx| field.read(cx).is_focused(w)),
+        "Preguntar moves the focus to the composer"
+    );
+}
+
+#[gpui::test]
+fn enviar_a_otro_chat_quotes_into_the_other_composer_and_brings_it_forward(
+    cx: &mut TestAppContext,
+) {
+    let _r = ui_kit::motion::testing::reduced_motion_override(true);
+    let (e, view, vcx) = opened(cx);
+    let other = e
+        .store
+        .create_thread(ThreadSpec::new(e.project(), AgentKind::ClaudeCode))
+        .unwrap();
+    let hub = e.hub;
+    hub.update(vcx, |h, cx| h.refresh(cx));
+    settle(vcx, "the thread list", |vcx| {
+        hub.read_with(vcx, |h, _| h.thread(other.id).is_some())
+    });
+    // The tab keeps the thread open; the hub only holds it weakly.
+    let _tab = hub.update(vcx, |h, cx| h.open_thread_tab(other.id, cx));
+    settle(vcx, "the other tab", |vcx| {
+        hub.read_with(vcx, |h, cx| {
+            h.open_threads(cx).iter().any(|(id, _)| *id == other.id)
+        })
+    });
+
+    let events: Rc<RefCell<Vec<crate::hub::ChatEvent>>> = Rc::default();
+    let log = events.clone();
+    let _sub = vcx.update(|_, cx| {
+        cx.subscribe(&hub, move |_, ev: &crate::hub::ChatEvent, _| {
+            log.borrow_mut().push(ev.clone())
+        })
+    });
+
+    let key = row_key(&view, vcx, true);
+    let g = group(&view, vcx, &key);
+    let last = *g.painted_segments().last().unwrap();
+    drag(vcx, at(&g, 0, 0), at(&g, last, "ls -la".len()));
+    let ctx = right_click_message(vcx, &key);
+    let item = format!("msg-ctx-send-{}", other.id.0);
+    assert!(has_item(vcx, &ctx, &item), "the open thread is a target");
+    ui_kit::testing::click_id(vcx, &format!("{ctx}-menu-{item}"));
+
+    let other_view = hub
+        .read_with(vcx, |h, cx| h.open_chat_view(other.id, cx))
+        .expect("the other tab is open");
+    assert_eq!(composer_text(&other_view, vcx), format!("{QUOTE}\n\n"));
+    assert_eq!(composer_text(&view, vcx), "", "this composer is untouched");
+    assert!(
+        events
+            .borrow()
+            .contains(&crate::hub::ChatEvent::OpenThread(other.id)),
+        "the host is asked to bring that thread forward: {:?}",
+        events.borrow()
+    );
+}

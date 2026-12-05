@@ -267,6 +267,7 @@ impl AppShell {
     /// theme follow it. Nothing happens for what did not change.
     pub(super) fn adopt_config(&mut self, config: Arc<Config>, cx: &mut Context<Self>) {
         let layout_moved = layout_changed(&self.config, &config);
+        let icons_moved = self.config.appearance.icon_style != config.appearance.icon_style;
         let theme_moved = self.config.appearance.mode != config.appearance.mode
             || self.config.appearance.accent != config.appearance.accent
             || self.config.appearance.ui_font != config.appearance.ui_font
@@ -315,6 +316,10 @@ impl AppShell {
             for slot in &self.tabs {
                 slot.handle.theme_changed(self.theme, cx);
             }
+        }
+        if icons_moved {
+            // `[appearance] icon_style`: every window redraws with the other icon set.
+            ui_settings::apply_icon_style(self.config.appearance.icon_style, cx);
         }
         if theme_moved {
             self.set_theme(theme_for(&self.config, cx.window_appearance()), cx);

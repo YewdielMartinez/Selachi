@@ -205,6 +205,30 @@ impl AppShell {
                 TerminalTab::new(theme, cwd, window, cx)
             }
         });
+        self.register_terminal(entity, window, cx)
+    }
+
+    /// Opens a terminal in `cwd` with `env` in its environment (envkit) and shows it.
+    pub(crate) fn open_env_tab(
+        &mut self,
+        cwd: PathBuf,
+        env: Vec<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = self.theme;
+        let entity = cx.new(|cx| TerminalTab::new_with_env(theme, Some(cwd), env, window, cx));
+        let id = self.register_terminal(entity, window, cx);
+        self.show_new_tab(id, window, cx);
+    }
+
+    /// Adds a created terminal tab to the strip: its requests are routed to the shell.
+    fn register_terminal(
+        &mut self,
+        entity: Entity<TerminalTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TabId {
         let handle = TabHandle::new(entity.clone());
         let id = handle.id();
         // Ctrl+click on a path and "Arreglar con agente" come as requests of the terminal.

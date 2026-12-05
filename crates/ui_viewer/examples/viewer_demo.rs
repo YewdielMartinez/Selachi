@@ -13,6 +13,9 @@
 //!   --goto N             scroll to line N
 //!   --filter TEXT        type TEXT in the tree's quick filter
 //!   --reveal             expand the tree down to FILE
+//!   --level N            open the JSON / NDJSON tree down to level N (1-4)
+//!   --query TEXT         run the jq-like filter TEXT on the tree (e.g. ".[] | select(.level == \"error\")")
+//!   --select 2.1         select the tree row at path 2 -> 1 (copy buttons, path line; "," also works)
 //!   --touches            show "Que toco el agente" for the files modified in the working tree
 //!   --size WxH           window size (default 1280x800)
 //!   --bench              generate a 10 MB source file, print open / first-screen times, quit
@@ -48,6 +51,12 @@ struct Opts {
     filter: Option<String>,
     reveal: bool,
     touches: bool,
+    /// `--level N`: open the tree down to N.
+    level: Option<usize>,
+    /// `--query TEXT`: run the tree filter.
+    query: Option<String>,
+    /// `--select 2.1`: select the tree row at that path.
+    select: Option<Vec<usize>>,
     bench: bool,
     size: (f32, f32),
 }
@@ -62,7 +71,9 @@ fn arg_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 fn parse() -> Opts {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |n: &str| args.iter().any(|a| a == n);
-    let valued = ["--root", "--find", "--goto", "--filter", "--size"];
+    let valued = [
+        "--root", "--find", "--goto", "--filter", "--size", "--level", "--query", "--select",
+    ];
     let file = args
         .iter()
         .enumerate()
@@ -94,6 +105,10 @@ fn parse() -> Opts {
         goto: arg_value(&args, "--goto").and_then(|s| s.parse().ok()),
         filter: arg_value(&args, "--filter").map(str::to_owned),
         reveal: flag("--reveal"),
+        level: arg_value(&args, "--level").and_then(|s| s.parse().ok()),
+        query: arg_value(&args, "--query").map(str::to_owned),
+        select: arg_value(&args, "--select")
+            .map(|s| s.split(['.', ',']).filter_map(|p| p.parse().ok()).collect()),
         touches: flag("--touches"),
         bench: flag("--bench"),
         size,
@@ -317,6 +332,7 @@ fn main() {
                 if let Main::Viewer(v) = &main {
                     let v = v.clone();
                     let (split, source, zoom11, find) = (opts.split, opts.source, opts.zoom11, opts.find.clone());
+                    let (level, select, query) = (opts.level, opts.select.clone(), opts.query.clone());
                     // Apply the display options once the file has loaded.
                     window
                         .spawn(cx, async move |cx| {
@@ -337,6 +353,15 @@ fn main() {
                                     }
                                     if zoom11 {
                                         v.set_image_fit(false, cx);
+                                    }
+                                    if let Some(l) = level {
+                                        v.set_tree_level(l, cx);
+                                    }
+                                    if let Some(p) = &select {
+                                        v.select_tree_row(p.clone(), cx);
+                                    }
+                                    if let Some(q) = &query {
+                                        v.run_query(q, cx);
                                     }
                                     if let Some(q) = &find {
                                         v.show_find(q, window, cx);

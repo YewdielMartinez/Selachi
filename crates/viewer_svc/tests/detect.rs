@@ -236,3 +236,24 @@ fn lang_name_lookup() {
     assert_eq!(Lang::from_name("nope"), None);
     assert_eq!(Lang::from_extension("YML"), Some(Lang::Yaml));
 }
+
+#[test]
+fn jsonl_and_ndjson_are_line_delimited_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = write(&dir, "events.jsonl", b"{\"a\":1}\n{\"a\":2}\n");
+    assert_eq!(detect(&p), FileKind::Ndjson);
+    let p = write(&dir, "log.NDJSON", b"{}\n");
+    assert_eq!(detect(&p), FileKind::Ndjson);
+    // Plain .json and GeoJSON stay whole documents.
+    let p = write(&dir, "shape.geojson", b"{\"type\":\"Feature\"}");
+    assert_eq!(detect(&p), FileKind::Json);
+    // Ndjson highlights as JSON; over the size cap it is only hex, like every other kind.
+    assert_eq!(FileKind::Ndjson.lang(), Some(Lang::Json));
+    assert!(FileKind::Ndjson.is_textual());
+    let p = write(&dir, "big.jsonl", b"{\"x\":\"0123456789\"}\n");
+    let small = Limits {
+        max_bytes: 4,
+        ..Limits::default()
+    };
+    assert_eq!(detect_with(&p, &small), FileKind::TooLarge);
+}

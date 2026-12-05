@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::time::SystemTime;
 
-use proc_svc::{OwnerId, RuntimeKind, classify, collect_tree};
+use proc_svc::{OwnerId, Proto, RuntimeKind, classify, collect_tree, pids_on_port};
 
 use crate::fmt::{format_bytes, plural, shorten_command};
 use crate::model::{Collected, PortPill, RowState, Snapshot, pills};
@@ -19,6 +19,8 @@ pub enum PlanKind {
     Tree,
     /// "Limpiar huérfanos".
     Orphans,
+    /// "Liberar puerto": whatever listens on `port` (TCP listener or UDP socket), each tree.
+    Port { port: u16, tcp: bool },
 }
 
 /// One process in the preview.
@@ -81,6 +83,10 @@ impl StopPlan {
                 "Limpiar {} · {}",
                 plural(self.items.len(), "huérfano", "huérfanos"),
                 format_bytes(self.total_ram())
+            ),
+            PlanKind::Port { port, .. } => format!(
+                "Liberar :{port} · {}",
+                plural(self.items.len(), "proceso", "procesos")
             ),
         }
     }
@@ -153,8 +159,9 @@ fn finish(
     }
 }
 
-/// Plan for "Detener" on `pid`. `None` when the process is gone.
-pub fn plan_tree(c: &Collected, snap: &Snapshot, pid: u32) -> Option<StopPlan> {
+/// The root of a stop for `pid`: its tree, its start time (pid reuse guard) and its job. `None`
+/// when the process is gone.
+fn root_of(c: &Collected, snap: &Snapshot, pid: u32) -> Option<StopRoot> {
     let tree = tree_of(c, pid);
     if tree.is_empty() {
         return None;
@@ -165,18 +172,38 @@ pub fn plan_tree(c: &Collected, snap: &Snapshot, pid: u32) -> Option<StopPlan> {
         .find(|p| p.pid == pid)
         .and_then(|p| p.start_time);
     let owner = snap.find_row(pid).and_then(|r| r.owner);
-    Some(finish(
-        PlanKind::Tree,
-        c,
-        snap,
-        vec![StopRoot {
-            pid,
-            start,
-            owner,
-            tree,
-        }],
-        0,
-    ))
+    Some(StopRoot {
+        pid,
+        start,
+        owner,
+        tree,
+    })
+}
+
+/// Plan for "Detener" on `pid`. `None` when the process is gone.
+pub fn plan_tree(c: &Collected, snap: &Snapshot, pid: u32) -> Option<StopPlan> {
+    let root = root_of(c, snap, pid)?;
+    Some(finish(PlanKind::Tree, c, snap, vec![root], 0))
+}
+
+/// Plan for "Liberar puerto": every process that holds `port` with that protocol, each with its
+/// tree. Empty (no roots) when nothing listens there. Terminates nothing by itself.
+pub fn plan_port(c: &Collected, snap: &Snapshot, port: u16, tcp: bool) -> StopPlan {
+    let proto = if tcp { Proto::Tcp } else { Proto::Udp };
+    let all: Vec<StopRoot> = pids_on_port(&c.ports, port, proto)
+        .into_iter()
+        .filter_map(|pid| root_of(c, snap, pid))
+        .collect();
+    // A holder that is a descendant of another holder goes down with its tree: one root only.
+    let roots: Vec<StopRoot> = all
+        .iter()
+        .filter(|r| {
+            !all.iter()
+                .any(|o| o.pid != r.pid && o.tree.contains(&r.pid))
+        })
+        .cloned()
+        .collect();
+    finish(PlanKind::Port { port, tcp }, c, snap, roots, 0)
 }
 
 /// Plan for "Limpiar huérfanos": every orphan / port zombie of our jobs that can be inspected,
@@ -263,6 +290,61 @@ mod tests {
         assert_eq!(plan.roots[0].owner, None);
         assert_eq!(plan.title(), "Detener 1 proceso");
         assert!(plan_tree(&c, &snap, 9_999).is_none(), "gone process");
+    }
+
+    #[test]
+    fn port_plan_stops_the_listener_of_that_port_and_its_tree() {
+        let c = sample();
+        let snap = build_snapshot(&c);
+        // :5000 is held by dotnet (102) whose child esbuild (103) has no port of its own.
+        let plan = plan_port(&c, &snap, 5000, true);
+        assert_eq!(
+            plan.kind,
+            PlanKind::Port {
+                port: 5000,
+                tcp: true
+            }
+        );
+        assert_eq!(plan.roots.iter().map(|r| r.pid).collect::<Vec<_>>(), [102]);
+        assert_eq!(
+            plan.items.iter().map(|i| i.pid).collect::<Vec<_>>(),
+            [102, 103]
+        );
+        assert_eq!(plan.title(), "Liberar :5000 · 2 procesos");
+        assert!(!plan.outside_jobs);
+    }
+
+    #[test]
+    fn port_plan_is_protocol_specific_and_empty_when_free() {
+        let c = sample();
+        let snap = build_snapshot(&c);
+        // :5001 is only a UDP socket of the sample: a TCP request must not touch it.
+        assert!(plan_port(&c, &snap, 5001, true).is_empty());
+        let udp = plan_port(&c, &snap, 5001, false);
+        assert_eq!(udp.roots.iter().map(|r| r.pid).collect::<Vec<_>>(), [102]);
+        assert!(plan_port(&c, &snap, 6553, true).is_empty(), "free port");
+    }
+
+    #[test]
+    fn port_plan_on_an_external_process_is_flagged_outside_jobs() {
+        let c = sample();
+        let snap = build_snapshot(&c);
+        // :8000 belongs to the external python (201), the heuristic "probable" attribution.
+        let plan = plan_port(&c, &snap, 8000, true);
+        assert!(plan.outside_jobs);
+        assert_eq!(plan.roots[0].owner, None);
+    }
+
+    #[test]
+    fn port_plan_keeps_one_root_when_holders_are_nested() {
+        let mut c = sample();
+        // esbuild (103, child of dotnet 102) also listens on 7000: both hold it.
+        c.ports.push(crate::model::fixtures::port(103, 7000, true));
+        c.ports.push(crate::model::fixtures::port(102, 7000, true));
+        let snap = build_snapshot(&c);
+        let plan = plan_port(&c, &snap, 7000, true);
+        assert_eq!(plan.roots.iter().map(|r| r.pid).collect::<Vec<_>>(), [102]);
+        assert_eq!(plan.items.len(), 2);
     }
 
     #[test]

@@ -84,8 +84,8 @@ pub use composer::{
     ButtonMode, Composer, ComposerEvent, ComposerState, Popup, Preview, button_mode, is_image_path,
 };
 pub use hub::{
-    ChatEvent, ChatHub, FilesReady, ModelsReady, OpenFile, ScheduleGlobal, SchedulesChanged,
-    pending_for_thread,
+    ChatEvent, ChatHub, DraftPrefill, FilesReady, ModelsReady, OpenFile, ScheduleGlobal,
+    SchedulesChanged, pending_for_thread,
 };
 pub use lineage::{
     COLLAPSE_AFTER, DelegationRun, ExternalNote, MAX_NEST_DEPTH, RunState, children_of,

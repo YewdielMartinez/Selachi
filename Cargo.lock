@@ -3829,6 +3829,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0676bb32a98c1a483ce53e500a81ad9c3d5b3f7c920c28c24e9cb0980d0b5bc8"
 
 [[package]]
+name = "notes_core"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "notify"
 version = "8.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4542,8 +4550,15 @@ checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
 dependencies = [
  "bitflags 2.13.2",
  "memchr",
+ "pulldown-cmark-escape",
  "unicase",
 ]
+
+[[package]]
+name = "pulldown-cmark-escape"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
 
 [[package]]
 name = "pxfm"
@@ -5267,6 +5282,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
+name = "secrets_core"
+version = "0.1.0"
+dependencies = [
+ "store",
+ "tempfile",
+]
+
+[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5317,9 +5340,11 @@ dependencies = [
  "ui_agentmap",
  "ui_chat",
  "ui_doctor",
+ "ui_env",
  "ui_git",
  "ui_kit",
  "ui_layout",
+ "ui_notes",
  "ui_onboarding",
  "ui_palette",
  "ui_procs",
@@ -6665,6 +6690,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ui_env"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "log",
+ "panel_api",
+ "secrets_core",
+ "tempfile",
+ "theme",
+ "ui_kit",
+]
+
+[[package]]
 name = "ui_git"
 version = "0.1.0"
 dependencies = [
@@ -6698,6 +6736,23 @@ dependencies = [
  "theme",
  "toml 0.8.23",
  "ui_kit",
+]
+
+[[package]]
+name = "ui_notes"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "gpui",
+ "log",
+ "notes_core",
+ "panel_api",
+ "store",
+ "tempfile",
+ "theme",
+ "ui_chat",
+ "ui_kit",
+ "ui_palette",
 ]
 
 [[package]]
@@ -6738,6 +6793,7 @@ dependencies = [
  "gpui",
  "panel_api",
  "proc_svc",
+ "store",
  "theme",
  "ui_kit",
 ]
@@ -6802,6 +6858,7 @@ dependencies = [
  "gpui",
  "ignore",
  "panel_api",
+ "pulldown-cmark",
  "tempfile",
  "theme",
  "ui_kit",

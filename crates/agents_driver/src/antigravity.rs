@@ -195,6 +195,7 @@ pub fn group_models(rows: &[(String, String)]) -> Vec<ModelInfo> {
                         label: strip_label_effort(label).to_string(),
                         efforts: Vec::new(),
                         default_effort: None,
+                        detail: Default::default(),
                     });
                     out.len() - 1
                 });
@@ -209,6 +210,7 @@ pub fn group_models(rows: &[(String, String)]) -> Vec<ModelInfo> {
                 },
                 efforts: Vec::new(),
                 default_effort: None,
+                detail: Default::default(),
             }),
         }
     }

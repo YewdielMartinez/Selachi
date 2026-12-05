@@ -90,7 +90,7 @@ pub fn hint_card(
         );
     }
     if let Some((label, action)) = hint.secondary.clone() {
-        let run = on_action.clone();
+        let run = on_action;
         card = card.child(
             Button::ghost("hint-secondary", theme, label)
                 .on_click(move |_, window, cx| run(action.clone(), window, cx)),

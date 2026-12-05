@@ -22,7 +22,9 @@
 //! (`store::redact`) before they reach `chat.db`, and tool inputs are capped at 4 KB.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod budget;
 mod chat_store;
+pub mod compact;
 mod db;
 pub mod delegation_env;
 mod error;
@@ -54,6 +56,6 @@ pub use runtime::{ThreadHandle, ThreadRuntime, ThreadUpdate, MIN_UPDATE_INTERVAL
 pub use state::{
     classify, AgentInfo, ApprovalRow, ApprovalState, Block, Changed, CheckpointRef, ContextUsage,
     CostPolicy, ExploreCounts, ExploreGroup, Message, MessageCost, MessageUsage, Plan, PlanItem,
-    PolicyDenial, ThinkingBlock, ThreadState, ToolClass, ToolRun, ToolStatus, UsageTotals,
-    MAX_POLICY_DENIALS, MAX_TOOL_INPUT_BYTES,
+    PolicyDenial, ThinkingBlock, ThreadState, ToolClass, ToolRun, ToolStatus, TurnTokens,
+    UsageTotals, MAX_POLICY_DENIALS, MAX_TOOL_INPUT_BYTES,
 };

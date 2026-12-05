@@ -16,7 +16,7 @@ use crate::data::testing::{git, temp_repo};
 use crate::data::{DiffTarget, revision_to_open};
 use crate::gate::Gate;
 use crate::model::{
-    CommitState, CompareState, DiffState, Fetch, GitModel, GitPanelEvent, HistoryEvent,
+    CommitState, CompareState, DiffState, Fetch, GitModel, GitPanelEvent, HistoryEvent, PAGE,
 };
 use crate::view::{GitPanel, Tab};
 
@@ -92,32 +92,35 @@ async fn history_is_lazy_paged_and_never_polls(cx: &mut TestAppContext) {
     model.read_with(cx, |m, _| {
         let h = m.history();
         assert_eq!(h.fetch, Fetch::Ready);
-        assert_eq!(h.entries.len(), 100, "one page");
+        assert_eq!(h.entries.len(), PAGE, "one page");
         assert!(h.has_more);
-        assert_eq!(h.graph.len(), 100, "a graph row per commit");
+        assert_eq!(h.graph.len(), PAGE, "a graph row per commit");
         assert_eq!(h.entries[0].subject, "item 119");
         assert_eq!(m.log_reads(), 1);
     });
 
-    model.update(cx, |m, cx| m.history_more(cx));
-    model.update(cx, |m, cx| m.history_more(cx)); // one in flight at a time
-    cx.run_until_parked();
+    // Pages of PAGE commits, one at a time, until the end of the 121 commits.
+    for _ in 0..3 {
+        model.update(cx, |m, cx| m.history_more(cx));
+        model.update(cx, |m, cx| m.history_more(cx)); // one in flight at a time
+        cx.run_until_parked();
+    }
     model.read_with(cx, |m, _| {
         let h = m.history();
         assert_eq!(h.entries.len(), 121, "120 items + the first commit");
         assert!(!h.has_more);
         assert_eq!(h.graph.len(), 121);
-        assert_eq!(m.log_reads(), 2);
+        assert_eq!(m.log_reads(), 3);
     });
     // The end was reached: scrolling again reads nothing.
     model.update(cx, |m, cx| m.history_more(cx));
     cx.run_until_parked();
-    assert_eq!(model.read_with(cx, |m, _| m.log_reads()), 2);
+    assert_eq!(model.read_with(cx, |m, _| m.log_reads()), 3);
 
     // Idle: file changes inside the work tree do not touch the log.
     std::fs::write(dir.path().join("a.txt"), "edited\n").unwrap();
     cx.run_until_parked();
-    assert_eq!(model.read_with(cx, |m, _| m.log_reads()), 2);
+    assert_eq!(model.read_with(cx, |m, _| m.log_reads()), 3);
 }
 
 #[gpui::test]
@@ -668,4 +671,144 @@ async fn every_explorer_state_paints_in_compact_and_regular(cx: &mut TestAppCont
         })
     });
     assert!(tagged);
+}
+
+// ---- entry points: a list of commits, their files and diffs, the palette and the rows ---------
+
+#[gpui::test]
+async fn three_commits_list_their_files_diffs_and_the_full_review(cx: &mut TestAppContext) {
+    let dir = temp_repo();
+    let d = dir.path();
+    std::fs::write(d.join("a.txt"), "one\n").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-q", "-m", "feat: add a"]);
+    std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(d.join("b.txt"), "bee\n").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-q", "-m", "fix: edit a, add b"]);
+    git(d, &["rm", "-q", "b.txt"]);
+    git(d, &["commit", "-q", "-m", "chore: drop b"]);
+
+    let model = visible_model(cx, d);
+    let (_, hist_ev) = panel_events(cx, &model);
+    model.update(cx, |m, cx| m.ensure_history(cx));
+    cx.run_until_parked();
+    // Newest first, the three commits of this test among the history (plus `init`).
+    let entries = model.read_with(cx, |m, _| m.history().entries.clone());
+    let subjects: Vec<&str> = entries.iter().map(|e| e.subject.as_str()).collect();
+    assert_eq!(
+        &subjects[..4],
+        ["chore: drop b", "fix: edit a, add b", "feat: add a", "init"]
+    );
+
+    // The middle commit: its files with their counts, and the diff of one of them.
+    let hash = entries[1].hash.clone();
+    model.update(cx, |m, cx| m.select_commit(&hash, cx));
+    cx.run_until_parked();
+    let detail = model.read_with(cx, |m, _| {
+        match m.history().selected.clone().unwrap().state {
+            CommitState::Ready(d) => d,
+            other => panic!("{other:?}"),
+        }
+    });
+    let count = |name: &str| {
+        let f = detail
+            .files
+            .iter()
+            .find(|f| f.path == Path::new(name))
+            .unwrap_or_else(|| panic!("{name} in {:?}", detail.files));
+        (f.added, f.removed)
+    };
+    assert_eq!(detail.files.len(), 2);
+    assert_eq!(count("a.txt"), (1, 0));
+    assert_eq!(count("b.txt"), (1, 0));
+
+    let b = detail
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("b.txt"))
+        .unwrap();
+    model.update(cx, |m, cx| m.toggle_diff(DiffTarget::commit(&hash, b), cx));
+    cx.run_until_parked();
+    let preview = model.read_with(cx, |m, _| match &m.diff().unwrap().state {
+        DiffState::Ready(p) => p.clone(),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!((preview.added, preview.removed), (1, 0), "{preview:?}");
+
+    // "Diff completo": the whole commit goes to a review tab (HistoryEvent, no inline state).
+    model.update(cx, |m, cx| m.open_commit_review(&hash, cx));
+    cx.run_until_parked();
+    assert!(
+        hist_ev.borrow().iter().any(|e| matches!(
+            e,
+            HistoryEvent::OpenCommitDiff { hash: h, path: None, .. } if *h == hash
+        )),
+        "{:?}",
+        hist_ev.borrow()
+    );
+}
+
+#[gpui::test]
+async fn a_history_request_opens_the_browser_of_a_mounted_panel(cx: &mut TestAppContext) {
+    let dir = temp_repo();
+    let root = dir.path().to_path_buf();
+    let model = visible_model(cx, &root);
+    let (m, c) = (model.clone(), ctx(WidthClass::Regular, &root));
+    let (panel, vcx) = cx.add_window_view(move |_, cx| GitPanel::new(c, m, cx));
+    let vcx: &mut VisualTestContext = vcx;
+    vcx.run_until_parked();
+    assert_eq!(panel.read_with(vcx, |p, _| p.explorer()), None);
+
+    // "Git: ver historial" while the panel is on screen: the browser opens, once.
+    model.update(vcx, |m, cx| m.request_history_view(cx));
+    vcx.run_until_parked();
+    assert_eq!(
+        panel.read_with(vcx, |p, _| p.explorer()),
+        Some(Tab::History)
+    );
+    assert!(!model.update(vcx, |m, _| m.take_history_request()));
+}
+
+#[gpui::test]
+async fn a_click_on_a_commit_in_the_history_opens_its_files(cx: &mut TestAppContext) {
+    let dir = temp_repo();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), "one\nTWO\nthree\nfour\n").unwrap();
+    std::fs::write(root.join("new.rs"), "fn x() {}\n").unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "feat: change"]);
+    let hash = head(&root);
+
+    let model = visible_model(cx, &root);
+    let (m, c) = (model.clone(), ctx(WidthClass::Regular, &root));
+    // Wide enough for the two columns (history in the right one); `Regular` is the class.
+    let (panel, vcx) = cx.add_window_view(move |_, cx| GitPanel::new(c, m, cx));
+    let vcx: &mut VisualTestContext = vcx;
+    vcx.run_until_parked();
+
+    // The first row of the history is the newest commit: a click opens the browser on it.
+    // Row 0 is the newest commit (`debug_bounds` answers for the last element of a selector).
+    let at = vcx
+        .debug_bounds("git-history-row-0")
+        .expect("the history rows are on screen")
+        .center();
+    vcx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_click(at, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        panel.read_with(vcx, |p, _| p.explorer()),
+        Some(Tab::History)
+    );
+    let detail = model.read_with(vcx, |m, _| {
+        match m.history().selected.clone().unwrap().state {
+            CommitState::Ready(d) => d,
+            other => panic!("{other:?}"),
+        }
+    });
+    assert_eq!(detail.entry.hash, hash);
+    let names: Vec<&Path> = detail.files.iter().map(|f| f.path.as_path()).collect();
+    assert!(names.contains(&Path::new("a.txt")), "{names:?}");
+    assert!(names.contains(&Path::new("new.rs")), "{names:?}");
 }

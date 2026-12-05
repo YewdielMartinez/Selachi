@@ -7,6 +7,16 @@ use chat_core::slash::{Feature, REMOTE_CONTROL, why_disabled};
 
 use super::*;
 
+/// " · $0.42" when the agent reported the cost, " · ≈ $0.42 (estimado)" when it is our table;
+/// empty without a cost.
+fn cost_suffix(usd: Option<f64>, exact: bool) -> String {
+    match usd {
+        Some(u) if u > 0.0 && exact => format!(" · {}", crate::util::format_cost(u)),
+        Some(u) if u > 0.0 => format!(" · ≈ {} (estimado)", crate::util::format_cost(u)),
+        _ => String::new(),
+    }
+}
+
 fn status_color(status: &str, c: &theme::Colors) -> gpui::Rgba {
     match status {
         "connected" | "ready" | "ok" => c.success,
@@ -58,27 +68,47 @@ impl Composer {
                 })
                 .into_any_element()
         } else {
-            div()
-                .flex()
-                .flex_col()
-                .children(sl.items.iter().enumerate().map(|(i, cmd)| {
-                    let tag = crate::slash::origin_label(cmd.origin);
-                    let mut label = format!("/{}", cmd.name);
-                    if let Some(h) = &cmd.hint {
-                        label.push(' ');
-                        label.push_str(h);
-                    }
-                    let hint = (!cmd.description.is_empty()).then(|| {
-                        let d = cmd.description.lines().next().unwrap_or("");
-                        SharedString::from(d.to_string())
-                    });
-                    let lead = div()
-                        .w(px(66.0))
-                        .flex_none()
-                        .text_size(px(ty.ui_size_sm))
-                        .text_color(c.muted)
-                        .child(SharedString::from(tag))
-                        .into_any_element();
+            let mut rows: Vec<AnyElement> = Vec::new();
+            let mut last_group: Option<String> = None;
+            for (i, cmd) in sl.items.iter().enumerate() {
+                // The items come grouped by source: a header above the first item of each group.
+                let group = crate::slash::group_label(cmd);
+                if last_group.as_ref() != Some(&group) {
+                    rows.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(10.0))
+                            .pt(px(6.0))
+                            .pb(px(2.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(ty.ui_size_sm))
+                            .text_color(c.muted)
+                            .child(SharedString::from(group.clone()))
+                            .into_any_element(),
+                    );
+                    last_group = Some(group);
+                }
+                let tag = crate::slash::origin_label(cmd.origin);
+                let mut label = format!("/{}", cmd.name);
+                if let Some(h) = &cmd.hint {
+                    label.push(' ');
+                    label.push_str(h);
+                }
+                let hint = (!cmd.description.is_empty()).then(|| {
+                    let d = cmd.description.lines().next().unwrap_or("");
+                    SharedString::from(d.to_string())
+                });
+                let lead = div()
+                    .w(px(66.0))
+                    .flex_none()
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child(SharedString::from(tag))
+                    .into_any_element();
+                rows.push(
                     menu_row(
                         SharedString::from(format!("slash-{}", cmd.name)),
                         &t,
@@ -91,8 +121,10 @@ impl Composer {
                             this.accept_slash(Some(i), cx);
                         }),
                     )
-                }))
-                .into_any_element()
+                    .into_any_element(),
+                );
+            }
+            div().flex().flex_col().children(rows).into_any_element()
         };
         Some(
             div()
@@ -226,6 +258,70 @@ impl Composer {
             ));
         }
         pop = pop.child(self.section_title("Contexto")).child(ctx);
+
+        // --- tokens and automatic compaction ----------------------------------------------------
+        let hyg = &self.state.hygiene;
+        let mut tok = div().flex().flex_col();
+        match hyg.last_turn {
+            Some(last) => {
+                tok = tok.child(self.note_line(format!(
+                    "Último turno: entrada {} · salida {} · caché leída {}{}",
+                    crate::util::format_tokens(last.input),
+                    crate::util::format_tokens(last.output),
+                    crate::util::format_tokens(last.cache_read),
+                    cost_suffix(last.cost_usd, last.cost_exact),
+                )));
+            }
+            None => tok = tok.child(self.note_line("Sin turnos todavía.")),
+        }
+        if hyg.totals.tokens() > 0 {
+            let total = hyg.totals;
+            tok = tok.child(self.note_line(format!(
+                "Hilo: entrada {} · salida {} · caché leída {}{}",
+                crate::util::format_tokens(total.input),
+                crate::util::format_tokens(total.output),
+                crate::util::format_tokens(total.cache_read),
+                cost_suffix(Some(total.cost_usd()), total.cost_is_exact()),
+            )));
+        }
+        if let Some(ci) = hyg.compact {
+            let (desc, enabled) = if !ci.native {
+                (
+                    "Este agente no compacta desde Selachi: abre un hilo nuevo si el contexto crece."
+                        .to_string(),
+                    false,
+                )
+            } else if !ci.enabled {
+                ("Desactivada en Ajustes › Agentes.".to_string(), true)
+            } else {
+                (
+                    format!("Al terminar un turno, por encima del {} %.", ci.at_percent),
+                    true,
+                )
+            };
+            let thread_id = hyg.thread;
+            let hub = self.hub.clone();
+            let on = ci.thread_on;
+            tok = tok.child(menu_row(
+                "info-compact-thread",
+                &t,
+                None,
+                "Compactar automáticamente en este hilo",
+                Some(SharedString::from(desc)),
+                on,
+                enabled,
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    if let Some(id) = thread_id {
+                        hub.update(cx, |h, _| {
+                            let _ = h.set_thread_auto_compact(id, !on);
+                        });
+                    }
+                }),
+            ));
+        }
+        pop = pop
+            .child(self.section_title("Tokens y compactación"))
+            .child(tok);
 
         // --- modes the agent lists (ACP) ------------------------------------------------------
         if !info.modes.is_empty() && self.state.agent != AgentKind::ClaudeCode {

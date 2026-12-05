@@ -15,6 +15,12 @@ pub enum ViewerEvent {
     OpenDiff { path: PathBuf, base: Option<String> },
     /// "Abrir en editor": hand the file to VS Code / `$EDITOR`. `line` is 1-based.
     OpenInEditor { path: PathBuf, line: Option<usize> },
+    /// "Enviar al agente" on a tree row: the host mentions `path` (`@relative/path`) in the active
+    /// chat's composer, or opens a new chat in `root` (the tree's project) when none is open.
+    SendToAgent {
+        path: PathBuf,
+        root: Option<PathBuf>,
+    },
     /// "Instala el plugin de ...": the host downloads the grammar plugin `id` (see PLAN section 18).
     InstallGrammar { id: String },
     /// A panel action failed and the host should surface it as a hint / toast.

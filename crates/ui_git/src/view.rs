@@ -34,6 +34,7 @@ use crate::widgets::{
 };
 
 mod explorer;
+mod repos;
 pub use explorer::SPLIT_FROM_PX;
 mod pr_view;
 pub use pr_view::pr_pill;
@@ -158,15 +159,18 @@ pub enum Tab {
     Checkpoints,
     /// Pull request and CI; only listed while `gh` is available.
     Pr,
+    /// Every repository of the open projects and the configured folders.
+    Repos,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Changes,
         Tab::Pr,
         Tab::History,
         Tab::Branches,
         Tab::Checkpoints,
+        Tab::Repos,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -176,6 +180,7 @@ impl Tab {
             Tab::Branches => "Ramas",
             Tab::Checkpoints => "Checkpoints",
             Tab::Pr => "PR",
+            Tab::Repos => "Repos",
         }
     }
 }
@@ -290,7 +295,11 @@ impl GitPanel {
                 .bare()
                 .placeholder("nombre de la rama nueva")
         });
-        let mut subs = vec![cx.observe(&model, |_, _, cx| cx.notify())];
+        let mut subs = vec![cx.observe(&model, |this, _, cx| {
+            this.take_history_request(cx);
+            this.take_repos_request(cx);
+            cx.notify();
+        })];
         subs.push(
             cx.subscribe(&hist_search, |this, _, ev: &TextFieldEvent, cx| {
                 this.hist_search_event(ev, cx)
@@ -385,7 +394,23 @@ impl GitPanel {
         // A draft that arrived while no panel was open.
         this.apply_draft(DraftKind::Commit, cx);
         this.apply_draft(DraftKind::PullRequest, cx);
+        this.take_history_request(cx);
+        this.take_repos_request(cx);
         this
+    }
+
+    /// "Git: ver historial" asked for the history while this panel was (or got) mounted.
+    fn take_history_request(&mut self, cx: &mut Context<Self>) {
+        if self.model.update(cx, |m, _| m.take_history_request()) {
+            self.open_explorer(Tab::History, cx);
+        }
+    }
+
+    /// "Repositorios" was asked for (palette): shows the view.
+    fn take_repos_request(&mut self, cx: &mut Context<Self>) {
+        if self.model.update(cx, |m, _| m.take_repos_request()) {
+            self.open_explorer(Tab::Repos, cx);
+        }
     }
 
     /// The shell moved / resized the panel or the active tab changed directory.
@@ -657,6 +682,7 @@ impl GitPanel {
         }
         let this = cx.entity();
         let this_branches = this.clone();
+        let this_repos = this.clone();
         let in_tabs = self.layout() == Layout::Tabs;
         let wt_name = data
             .worktree_at(
@@ -748,6 +774,17 @@ impl GitPanel {
                         .tooltip("Explorar ramas y compararlas")
                         .on_click(move |_, _, cx| {
                             this.update(cx, |p, cx| p.open_explorer(Tab::Branches, cx))
+                        }),
+                )
+            })
+            .when(!in_tabs, |d| {
+                let this = this_repos;
+                d.child(
+                    Button::tonal("git-repos", &theme, "Repos")
+                        .icon(Icon::Folder)
+                        .tooltip("Repositorios de los proyectos y de las carpetas configuradas")
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |p, cx| p.open_explorer(Tab::Repos, cx))
                         }),
                 )
             })
@@ -1224,7 +1261,7 @@ impl GitPanel {
                     collapsed,
                     cx.listener(move |this, _, _, cx| this.toggle(key, cx)),
                     Some((
-                        "Explorar",
+                        "Ver todo",
                         Box::new(
                             cx.listener(|this, _, _, cx| this.open_explorer(Tab::History, cx)),
                         ),
@@ -1248,18 +1285,23 @@ impl GitPanel {
         let now = unix_secs(SystemTime::now());
         let budget = (((self.width() - 90.0) / 6.6) as usize).clamp(14, 90);
         let t = theme;
+        // A click opens the history browser on that commit (its files and diffs).
+        let (panel, model) = (cx.entity(), self.model.clone());
         let list = VirtualList::new(
             "git-history",
             commits.len(),
             ListRow::HEIGHT,
             move |range, _, _| {
                 range
-                    .filter_map(|i| commits.get(i))
-                    .map(|cm| {
+                    .filter_map(|i| commits.get(i).map(|cm| (i, cm)))
+                    .map(|(i, cm)| {
                         let sub =
                             format!("{} · {}", cm.short_hash, truncate_middle(&cm.author, 18));
+                        let (panel, model, hash) = (panel.clone(), model.clone(), cm.hash.clone());
                         div()
                             .id(SharedString::from(format!("commit-{}", cm.short_hash)))
+                            .debug_selector(move || format!("git-history-row-{i}"))
+                            .cursor_pointer()
                             .child(
                                 ListRow::new(
                                     SharedString::from(format!("commit-row-{}", cm.short_hash)),
@@ -1267,7 +1309,12 @@ impl GitPanel {
                                 )
                                 .title(truncate_end(&cm.subject, budget))
                                 .subtitle(sub)
-                                .meta(relative_time(cm.timestamp, now)),
+                                .meta(relative_time(cm.timestamp, now))
+                                // The row takes the click itself: it occludes its parent.
+                                .on_click(move |_, _, cx| {
+                                    panel.update(cx, |p, cx| p.open_explorer(Tab::History, cx));
+                                    model.update(cx, |m, cx| m.select_commit(&hash, cx));
+                                }),
                             )
                             .tooltip(Tooltip::text(&t, format!("{}\n{}", cm.hash, cm.subject)))
                             .into_any_element()
@@ -1623,6 +1670,7 @@ impl GitPanel {
                     }
                     Tab::History => self.history_view(window, cx),
                     Tab::Branches => self.branches_view(data, window, cx),
+                    Tab::Repos => self.repos_view(cx),
                     Tab::Checkpoints => {
                         let rows = self.checkpoints_block(data, false, window, cx);
                         self.scroll("git-scroll-cp", rows)

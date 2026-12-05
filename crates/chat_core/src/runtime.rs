@@ -190,13 +190,14 @@ impl ThreadRuntime {
     pub(crate) fn load(shared: Arc<Shared>, record: ThreadRecord) -> Result<ThreadRuntime> {
         let messages = decode_messages(shared.db.load_messages(record.id)?);
         let plan = load_plan(&shared.db, record.id);
-        let state = ThreadState::from_stored(
+        let mut state = ThreadState::from_stored(
             &record,
             messages,
             plan,
             shared.pricing.clone(),
             shared.policy,
         );
+        state.auto_compact_off = shared.db.auto_compact_off(record.id).unwrap_or(false);
         Ok(ThreadRuntime {
             core: Arc::new(Core {
                 id: record.id,
@@ -259,6 +260,43 @@ impl ThreadRuntime {
     /// Abort the current turn (the session stays alive). No-op when nothing is running.
     pub fn interrupt(&self) -> Result<()> {
         self.core.dispatch(Cmd::Interrupt)
+    }
+
+    /// Ask the agent to compact its context now (`/compact`, sent as the user text). Marks the
+    /// thread so that automatic compaction does not run again before a new user turn.
+    pub fn compact(&self) -> Result<()> {
+        self.core.run_state(|st| {
+            st.compacted_at_turn = Some(st.turn_count() + 1);
+            let fx = Effects {
+                changed: Changed {
+                    usage: true,
+                    ..Changed::default()
+                },
+                ..Effects::default()
+            };
+            (fx, ())
+        });
+        self.send(crate::compact::COMPACT_COMMAND, Vec::new())
+    }
+
+    /// Turn automatic compaction on or off for this thread (kept in the database).
+    pub fn set_auto_compact_off(&self, off: bool) -> Result<()> {
+        self.core
+            .shared
+            .db
+            .set_auto_compact_off(self.core.id, off)?;
+        self.core.run_state(|st| {
+            st.auto_compact_off = off;
+            let fx = Effects {
+                changed: Changed {
+                    usage: true,
+                    ..Changed::default()
+                },
+                ..Effects::default()
+            };
+            (fx, ())
+        });
+        Ok(())
     }
 
     /// Answer a pending approval. `Always` also remembers the tool for the rest of this runtime

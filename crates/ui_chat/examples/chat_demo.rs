@@ -17,6 +17,11 @@
 //!   --scroll-through                                       paint every row once (as scrolling down through the thread would)
 //!   --expand-all                                           expand every row (as clicking each would)
 //!   --images N                                             attach N synthetic 3840x2160 PNGs to the composer
+//!   --ctx-window N                                         the agent reports a window of N tokens (the context chip)
+//!   --no-auto-compact                                      Claude auto-compaction off (the chip offers the button)
+//!   --models-many                                          the OpenCode model picker lists 23 models (two providers, names, prices)
+//!   --agent opencode                                       with --scene empty: the new chat starts on OpenCode (for --popup model)
+//!   --compose-file F                                       prefill the composer with the text of file F (the advice hints)
 //! ```
 //!
 //! Memory bench (docs/olas/ola-9.md 9C): `bench/chat-ram.ps1`, which runs `--long N --scroll-through`.
@@ -33,6 +38,7 @@ mod fake;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agents_driver::{
@@ -50,6 +56,9 @@ use serde_json::json;
 use theme::{Mode, Theme};
 use ui_chat::{ChatEvent, ChatHub, ThreadListView, ThreadsPanelProvider};
 use ui_kit::{Card, CardTone, Icon, Logo, Pill};
+
+/// Context window the fake agent reports (`--ctx-window N`): a small one shows the context chip.
+static CTX_WINDOW: AtomicU64 = AtomicU64::new(1_000_000);
 
 const MODEL: &str = "claude-opus-5-5";
 const TEXT_1: &str = "Voy a revisar el lexer: el problema está en cómo `skip_comment` cierra el comentario en el primer `*/`.\n\nHice un cambio pequeño, contando la profundidad:\n\n```rust\nfn skip_comment(&mut self) {\n    let mut depth = 1;\n    while depth > 0 {\n        match (self.bump(), self.peek()) {\n            ('/', '*') => depth += 1,\n            ('*', '/') => depth -= 1,\n            _ => {}\n        }\n    }\n}\n```\n\nEl plan:\n\n1. Leer el lexer actual\n2. Contar la profundidad de `/* */`\n3. Añadir tests de comentarios anidados\n4. Ejecutar `cargo test`\n";
@@ -122,9 +131,19 @@ fn session(pace: u64, stop_at_approval: bool) -> Vec<Step> {
         Step::now(AgentEvent::Commands {
             commands: vec![
                 SlashCommand::new("compact", "Compacta la conversación para liberar contexto", CommandOrigin::Builtin),
-                SlashCommand::new("review", "Revisa los cambios de la rama", CommandOrigin::Custom),
-                SlashCommand::new("pdf", "Lee y resume archivos PDF", CommandOrigin::Skill),
-                SlashCommand::new("deploy", "Publica a staging", CommandOrigin::Custom),
+                SlashCommand {
+                    source: agents_driver::CommandSource::Project,
+                    ..SlashCommand::new("review", "Revisa los cambios de la rama", CommandOrigin::Custom)
+                },
+                SlashCommand {
+                    source: agents_driver::CommandSource::User,
+                    hint: Some("[archivo]".into()),
+                    ..SlashCommand::new("pdf", "Lee y resume archivos PDF", CommandOrigin::Skill)
+                },
+                SlashCommand {
+                    source: agents_driver::CommandSource::Plugin("staging-kit".into()),
+                    ..SlashCommand::new("staging-kit:deploy", "Publica a staging", CommandOrigin::Plugin)
+                },
             ],
             terminal_only: vec!["doctor".into()],
         }),
@@ -205,7 +224,7 @@ fn finish(pace: u64) -> Vec<Step> {
                 cache_create: 0,
                 cache_read: 20_000,
                 cost_usd: Some(0.12),
-                context_window: Some(1_000_000),
+                context_window: Some(CTX_WINDOW.load(Ordering::Relaxed)),
             },
         ),
         Step::after(d(100), AgentEvent::Status(AgentStatus::Done)),
@@ -290,7 +309,7 @@ fn long_turn(i: usize, out_bytes: usize) -> Vec<Step> {
         cache_create: 0,
         cache_read: 20_000,
         cost_usd: Some(0.12),
-        context_window: Some(1_000_000),
+        context_window: Some(CTX_WINDOW.load(Ordering::Relaxed)),
     }));
     s.push(Step::now(AgentEvent::Status(AgentStatus::Done)));
     s
@@ -454,6 +473,122 @@ fn make_project(root: &Path, name: &str) -> PathBuf {
     p
 }
 
+/// The model list OpenCode prints (`opencode models --verbose`) for a picker screenshot: two
+/// providers, names and prices as the CLI gives them.
+fn opencode_models_many() -> Vec<agents_driver::ModelInfo> {
+    let free = [
+        ("opencode/big-pickle", "Big Pickle", 200_000u64),
+        (
+            "opencode/deepseek-v4.1-flash-free",
+            "DeepSeek V4.1 Flash Free",
+            1_048_576,
+        ),
+        ("opencode/flint-40b-free", "Flint 40B Free", 131_072),
+        ("opencode/hy4-flash-free", "HY4 Flash Free", 262_144),
+        ("opencode/iceman-free", "Iceman Free", 200_000),
+        (
+            "opencode/mimo-v2.6-flash-free",
+            "MiMo V2.6 Flash Free",
+            1_048_576,
+        ),
+        (
+            "opencode/nemotron-3.5-lightning-free",
+            "Nemotron 3.5 Lightning Free",
+            1_048_576,
+        ),
+        (
+            "opencode/nemotron-3.5-super-vl-free",
+            "Nemotron 3.5 Super VL Free",
+            262_144,
+        ),
+        (
+            "opencode/seaglass-alpha-free",
+            "Seaglass Alpha Free",
+            131_072,
+        ),
+        (
+            "opencode/subq-savant-1.4-free",
+            "Subq Savant 1.4 Free",
+            200_000,
+        ),
+        (
+            "opencode/tidepool-alpha-free",
+            "Tidepool Alpha Free",
+            200_000,
+        ),
+    ];
+    let paid = [
+        (
+            "opencode-go/beam-contributor",
+            "Beam Contributor",
+            1_048_576u64,
+            None,
+        ),
+        (
+            "opencode-go/claude-haiku-5-5",
+            "Claude Haiku 5.5",
+            200_000,
+            Some("$0.10 / $0.50 por M"),
+        ),
+        (
+            "opencode-go/deepseek-v4-pro",
+            "DeepSeek V4 Pro",
+            1_048_576,
+            Some("$0.66 / $1.98 por M"),
+        ),
+        (
+            "opencode-go/deepseek-v4.1-flash",
+            "DeepSeek V4.1 Flash",
+            1_048_576,
+            Some("$0.15 / $0.60 por M"),
+        ),
+        (
+            "opencode-go/gemini-4-argon",
+            "Gemini 4 Argon",
+            1_048_576,
+            None,
+        ),
+        (
+            "opencode-go/glm-5.3",
+            "GLM 5.3",
+            200_000,
+            Some("$0.60 / $2.20 por M"),
+        ),
+        (
+            "opencode-go/glm-5.4",
+            "GLM 5.4",
+            200_000,
+            Some("$0.70 / $2.40 por M"),
+        ),
+        ("opencode-go/gpt-5.6-luna", "GPT 5.6 Luna", 400_000, None),
+        ("opencode-go/kimi-k3", "Kimi K3", 262_144, None),
+        ("opencode-go/minimax-m3", "MiniMax M3", 1_000_000, None),
+        ("opencode-go/qwen3.8-max", "Qwen 3.8 Max", 262_144, None),
+        ("opencode-go/step-5", "Step 5", 131_072, None),
+    ];
+    let detail = |context, free, price: Option<&str>, beta| agents_driver::ModelDetail {
+        context: Some(context),
+        free,
+        price: price.map(str::to_string),
+        beta,
+    };
+    free.iter()
+        .map(|(id, name, ctx)| (id, name, *ctx, true, None, false))
+        .chain(paid.iter().map(|(id, name, ctx, price)| {
+            (id, name, *ctx, false, *price, *id == "opencode-go/step-5")
+        }))
+        .map(
+            |(id, name, ctx, free, price, beta)| agents_driver::ModelInfo {
+                id: id.to_string(),
+                label: name.to_string(),
+                efforts: Vec::new(),
+                default_effort: None,
+                detail: detail(ctx, free, price, beta),
+            },
+        )
+        .collect()
+}
+
 fn arg_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter()
         .position(|a| a == name)
@@ -572,6 +707,16 @@ fn main() {
         .unwrap_or(50_000);
     let scroll_through = flag("--scroll-through");
     let expand_all = flag("--expand-all");
+    if let Some(w) = arg_value(&args, "--ctx-window").and_then(|v| v.parse::<u64>().ok()) {
+        CTX_WINDOW.store(w, Ordering::Relaxed);
+    }
+    let no_auto_compact = flag("--no-auto-compact");
+    // `--models-many`: the OpenCode picker gets a long list; `--agent opencode`: a new chat starts on it.
+    let models_many = flag("--models-many");
+    let demo_agent_opencode = arg_value(&args, "--agent") == Some("opencode");
+    // The text to type (a file: spaces and line breaks survive; a long paste is just a big file).
+    let compose: Option<String> =
+        arg_value(&args, "--compose-file").and_then(|p| std::fs::read_to_string(p).ok());
     let images: usize = arg_value(&args, "--images")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
@@ -708,6 +853,14 @@ fn main() {
         hub.update(cx, |h, cx| {
             h.set_projects(projects.clone(), cx);
             h.set_default_project(Some(main_project.clone()));
+            if models_many {
+                h.set_models(&AgentKind::OpenCode, opencode_models_many(), cx);
+            }
+            if no_auto_compact {
+                let mut cfg = std::collections::BTreeMap::new();
+                cfg.insert("claude".to_string(), store::config::AutoCompact { enabled: false, at_percent: 75 });
+                h.set_auto_compact(&cfg);
+            }
         });
         let tab = hub.update(cx, |h, cx| match main_id {
             Some(id) => h.open_thread_tab(id, cx),
@@ -796,13 +949,39 @@ fn main() {
             if let Some(name) = popup.clone() {
                 // Open a composer menu after the first frame (`--popup model|effort|permission|agent`).
                 let tab = tab.clone();
+                let demo_project = main_project.clone();
                 window
                     .spawn(cx, async move |cx| {
                         cx.background_executor().timer(Duration::from_millis(500)).await;
+                        let _ = cx.update(|window, cx| {
+                            if let Some(t) = tab.downcast::<ui_chat::ChatTab>() {
+                                let view = t.read(cx).view().clone();
+                                if demo_agent_opencode {
+                                    let draft = ui_chat::DraftPrefill {
+                                        project: Some(demo_project.clone()),
+                                        agent: AgentKind::OpenCode,
+                                        model: None,
+                                        text: String::new(),
+                                        attachments: Vec::new(),
+                                    };
+                                    view.update(cx, |v, cx| v.prefill_draft(draft, window, cx));
+                                }
+                                view.update(cx, |v, cx| v.open_composer_popup(&name, cx));
+                            }
+                        });
+                    })
+                    .detach();
+            }
+            if let Some(text) = compose.clone() {
+                // Prefill the composer after the first frame (the advice hints show up).
+                let tab = tab.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(900)).await;
                         let _ = cx.update(|_, cx| {
                             if let Some(t) = tab.downcast::<ui_chat::ChatTab>() {
                                 let view = t.read(cx).view().clone();
-                                view.update(cx, |v, cx| v.open_composer_popup(&name, cx));
+                                view.update(cx, |v, cx| v.debug_compose(&text, cx));
                             }
                         });
                     })

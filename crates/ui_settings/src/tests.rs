@@ -308,6 +308,36 @@ fn sidebar_options_titlebar_buttons_and_group_by_persist(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn icon_style_is_saved_and_applies_live_to_the_icon_set(cx: &mut TestAppContext) {
+    let f = fixture(cx, TEMPLATE);
+    assert_eq!(
+        Config::parse(&disk(&f))
+            .unwrap()
+            .config
+            .appearance
+            .icon_style,
+        store::IconStyle::Pixel,
+        "the default is the pixel set"
+    );
+    f.view.update(cx, |v, cx| {
+        v.edit_cfg(cx, |c| c.appearance.icon_style = store::IconStyle::Stroke);
+    });
+    settle(cx);
+    let saved = disk(&f);
+    assert!(saved.contains("icon_style = \"stroke\""), "{saved}");
+    assert_eq!(
+        Config::parse(&saved).unwrap().config.appearance.icon_style,
+        store::IconStyle::Stroke
+    );
+
+    // Live: the global set changes and asking again for the same style does nothing more.
+    cx.update(|cx| crate::apply_icon_style(store::IconStyle::Stroke, cx));
+    assert_eq!(ui_kit::icon_set(), ui_kit::IconSet::Stroke);
+    cx.update(|cx| crate::apply_icon_style(store::IconStyle::Pixel, cx));
+    assert_eq!(ui_kit::icon_set(), ui_kit::IconSet::Pixel);
+}
+
+#[gpui::test]
 fn the_embedded_layout_panel_follows_config_edits_and_feeds_them_back(cx: &mut TestAppContext) {
     let f = fixture(cx, TEMPLATE);
     let (view, cx) = cx.add_window_view(|_, cx| {

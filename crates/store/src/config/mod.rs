@@ -715,6 +715,49 @@ max_context_kb = 201"
     }
 
     #[test]
+    fn icon_style_defaults_to_pixel_and_round_trips_through_the_file() {
+        assert_eq!(Config::default().appearance.icon_style, IconStyle::Pixel);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, TEMPLATE).unwrap();
+        assert_eq!(
+            Config::load_from(&path)
+                .unwrap()
+                .config
+                .appearance
+                .icon_style,
+            IconStyle::Pixel,
+            "the template ships the default"
+        );
+
+        let mut cfg = Config::load_from(&path).unwrap().config;
+        cfg.appearance.icon_style = IconStyle::Stroke;
+        cfg.save_to(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("icon_style = \"stroke\""), "{saved}");
+        let back = Config::load_from(&path).unwrap().config;
+        assert_eq!(back.appearance.icon_style, IconStyle::Stroke);
+        assert_eq!(back, cfg);
+
+        // A file without the key (written before the option existed) reads as pixel.
+        let old = TEMPLATE.replace(
+            "icon_style = \"pixel\"
+",
+            "",
+        );
+        assert_eq!(
+            Config::parse(&old).unwrap().config.appearance.icon_style,
+            IconStyle::Pixel
+        );
+        // An unknown style is an error, like the other enum settings.
+        assert!(Config::parse(
+            "[appearance]
+icon_style = \"neon\""
+        )
+        .is_err());
+    }
+
+    #[test]
     fn save_to_missing_file_creates_it_minimal() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -742,5 +785,52 @@ max_context_kb = 201"
         cfg.profiles.clear();
         cfg.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path).unwrap().config, cfg);
+    }
+
+    #[test]
+    fn model_picker_prefs_are_saved_per_agent_and_survive_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "# mi config\n[agents]\nshow_estimates = false\n").unwrap();
+        // the way the app works: the config is read from the file, changed, and written back
+        let mut cfg = Config::load_from(&path).unwrap().config;
+        assert!(!cfg.agents.show_estimates);
+        let prefs = cfg.agents.models.entry("opencode".into()).or_default();
+        prefs.default = "opencode-go/deepseek-v4.1-flash".into();
+        prefs.toggle_pin("opencode/big-pickle");
+        prefs.toggle_pin("opencode-go/glm-5.4");
+        prefs.note_used("opencode/big-pickle");
+        prefs.note_used("opencode-go/glm-5.4");
+        cfg.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mi config"), "comments survive: {text}");
+        assert!(text.contains("show_estimates = false"));
+        let back = Config::load_from(&path).unwrap().config;
+        assert_eq!(back.agents.models, cfg.agents.models);
+        let p = &back.agents.models["opencode"];
+        assert_eq!(p.pinned, ["opencode/big-pickle", "opencode-go/glm-5.4"]);
+        assert_eq!(p.recent, ["opencode-go/glm-5.4", "opencode/big-pickle"]);
+        // un-star and clear the default: the file follows
+        let mut cfg = back;
+        let p = cfg.agents.models.get_mut("opencode").unwrap();
+        p.toggle_pin("opencode/big-pickle");
+        p.default.clear();
+        cfg.save_to(&path).unwrap();
+        let p = &Config::load_from(&path).unwrap().config.agents.models["opencode"];
+        assert_eq!(p.pinned, ["opencode-go/glm-5.4"]);
+        assert_eq!(p.default_model(), None, "clearing the default is saved");
+    }
+
+    #[test]
+    fn recents_keep_three_and_pins_toggle() {
+        let mut p = AgentModelPrefs::default();
+        for id in ["a", "b", "c", "d", "b"] {
+            p.note_used(id);
+        }
+        assert_eq!(p.recent, ["b", "d", "c"]);
+        p.toggle_pin("x");
+        p.toggle_pin("y");
+        p.toggle_pin("x");
+        assert_eq!(p.pinned, ["y"]);
     }
 }

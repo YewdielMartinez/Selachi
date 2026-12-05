@@ -1,9 +1,10 @@
-//! The slash palette of the composer: finding the `/query` under the caret and ranking commands.
-//! Pure (see `chat_core::slash` for what each command does once chosen).
+//! The slash palette of the composer: finding the `/query` under the caret, ranking commands and
+//! grouping them by where they come from. Pure (see `chat_core::slash` for what each command does
+//! once chosen).
 
 use std::ops::Range;
 
-use agents_driver::{AgentKind, CommandOrigin, SlashCommand};
+use agents_driver::{AgentKind, CommandOrigin, CommandSource, SlashCommand};
 
 /// The `/query` being typed: the first word of the message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +37,13 @@ pub fn slash_at(text: &str, caret: usize) -> Option<SlashQuery> {
     })
 }
 
+/// `q`'s characters appear in `name` in the same order (`prv` matches `preview`).
+fn subsequence(name: &str, q: &str) -> bool {
+    let mut chars = name.chars();
+    q.chars().all(|qc| chars.any(|nc| nc == qc))
+}
+
+/// Match tier of `c` for `q` (lower is better), `None` when it does not match at all.
 fn rank(c: &SlashCommand, q: &str) -> Option<u32> {
     if q.is_empty() {
         return Some(match c.origin {
@@ -52,14 +60,38 @@ fn rank(c: &SlashCommand, q: &str) -> Option<u32> {
         Some(1)
     } else if n.contains(q) {
         Some(2)
-    } else if d.contains(q) {
+    } else if subsequence(&n, q) {
         Some(3)
+    } else if d.contains(q) {
+        Some(4)
     } else {
         None
     }
 }
 
-/// The best `limit` commands for `query` (case-insensitive; names first, then descriptions).
+/// The group a command is listed under: where it comes from. Agent built-ins first, then the
+/// project, the user's, and plugins by name.
+pub fn group_of(c: &SlashCommand) -> (u8, String) {
+    match &c.source {
+        CommandSource::Agent => (0, String::new()),
+        CommandSource::Project => (1, String::new()),
+        CommandSource::User => (2, String::new()),
+        CommandSource::Plugin(name) => (3, name.clone()),
+    }
+}
+
+/// The header of a group in the palette.
+pub fn group_label(c: &SlashCommand) -> String {
+    match &c.source {
+        CommandSource::Agent => "Agente".into(),
+        CommandSource::Project => "Proyecto".into(),
+        CommandSource::User => "Usuario".into(),
+        CommandSource::Plugin(name) => format!("Plugin: {name}"),
+    }
+}
+
+/// The best `limit` commands for `query` (case-insensitive; names first, then fuzzy names, then
+/// descriptions). They are listed group by group, so the palette can put a header above each.
 pub fn filter_commands(commands: &[SlashCommand], query: &str, limit: usize) -> Vec<SlashCommand> {
     let q = query.to_lowercase();
     let mut v: Vec<(u32, &SlashCommand)> = commands
@@ -67,14 +99,16 @@ pub fn filter_commands(commands: &[SlashCommand], query: &str, limit: usize) -> 
         .filter_map(|c| rank(c, &q).map(|r| (r, c)))
         .collect();
     v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.name.cmp(&b.1.name)));
-    v.into_iter().take(limit).map(|(_, c)| c.clone()).collect()
+    let mut out: Vec<SlashCommand> = v.into_iter().take(limit).map(|(_, c)| c.clone()).collect();
+    out.sort_by_cached_key(group_of);
+    out
 }
 
 /// What Selachi answers natively for `agent` (listed in the palette next to the agent's own
 /// commands, so `/mcp` and `/context` are found by typing like the rest).
 pub fn native_commands(agent: &AgentKind) -> Vec<SlashCommand> {
     let mk = |n: &str, d: &str| SlashCommand::new(n, d, CommandOrigin::Builtin);
-    match agent {
+    let mut out = match agent {
         AgentKind::ClaudeCode => vec![
             mk("mcp", "Servidores MCP y su estado"),
             mk("context", "Uso de la ventana de contexto"),
@@ -90,7 +124,12 @@ pub fn native_commands(agent: &AgentKind) -> Vec<SlashCommand> {
             mk("mode", "Cambiar el modo del agente"),
             mk("model", "Cambiar de modelo"),
         ],
-    }
+    };
+    out.push(mk(
+        agents_driver::commands::RELOAD_COMMAND,
+        "Vuelve a leer las skills y comandos del disco",
+    ));
+    out
 }
 
 /// The palette's list: the agent's commands (or the ones found on disk before it starts) plus
@@ -132,6 +171,12 @@ mod tests {
         SlashCommand::new(n, d, o)
     }
 
+    fn from(n: &str, source: CommandSource) -> SlashCommand {
+        let mut c = cmd(n, "", CommandOrigin::Custom);
+        c.source = source;
+        c
+    }
+
     #[test]
     fn token_under_the_caret() {
         let q = slash_at("/com", 4).unwrap();
@@ -146,12 +191,13 @@ mod tests {
     }
 
     #[test]
-    fn ranking_prefers_names_then_descriptions() {
+    fn ranking_prefers_names_then_fuzzy_names_then_descriptions() {
         let all = vec![
             cmd("review", "Revisa un PR", CommandOrigin::Builtin),
             cmd("pdf", "Lee y revisa PDFs", CommandOrigin::Skill),
             cmd("preview", "x", CommandOrigin::Custom),
             cmd("rev", "x", CommandOrigin::Custom),
+            cmd("prompt-verify", "x", CommandOrigin::Custom),
         ];
         let names = |q: &str| {
             filter_commands(&all, q, 10)
@@ -159,10 +205,42 @@ mod tests {
                 .map(|c| c.name)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names("rev"), ["rev", "review", "preview", "pdf"]);
+        assert_eq!(names("rev")[..3], ["rev", "review", "preview"]);
+        assert_eq!(
+            names("rev").last().unwrap(),
+            "pdf",
+            "description match is last"
+        );
+        assert_eq!(
+            names("prv"),
+            ["preview", "prompt-verify"],
+            "fuzzy name match"
+        );
         assert_eq!(names("zzz"), Vec::<String>::new());
-        assert_eq!(names("")[0], "review", "built-ins first on an empty query");
         assert_eq!(filter_commands(&all, "", 2).len(), 2);
+    }
+
+    #[test]
+    fn results_are_grouped_by_source() {
+        let all = vec![
+            from("zeta", CommandSource::Plugin("caveman".into())),
+            from("beta", CommandSource::User),
+            from("alfa", CommandSource::Project),
+            from("gamma", CommandSource::Agent),
+            from("eta", CommandSource::Plugin("alpha".into())),
+        ];
+        let got = filter_commands(&all, "", 10);
+        let labels: Vec<String> = got.iter().map(group_label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Agente",
+                "Proyecto",
+                "Usuario",
+                "Plugin: alpha",
+                "Plugin: caveman"
+            ]
+        );
     }
 
     #[test]
@@ -185,6 +263,11 @@ mod tests {
             &[cmd("old", "", CommandOrigin::Custom)],
         );
         assert!(p.iter().any(|c| c.name == "old"));
-        assert!(palette(&AgentKind::Codex, &[], &[]).is_empty());
+        assert!(p.iter().any(|c| c.name == "reload-skills"));
+        let codex: Vec<String> = palette(&AgentKind::Codex, &[], &[])
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(codex, ["reload-skills"]);
     }
 }

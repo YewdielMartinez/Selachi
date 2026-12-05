@@ -48,6 +48,16 @@ pub(super) fn rig_db(
     cx: &mut TestAppContext,
     db: Option<StateDb>,
 ) -> (Entity<AppShell>, &mut VisualTestContext) {
+    rig_preset(cx, db, store::BuiltinPreset::EspaciosUnificados, false)
+}
+
+/// The same shell in `preset`, with «Pestañas arriba también» set or not.
+pub(super) fn rig_preset(
+    cx: &mut TestAppContext,
+    db: Option<StateDb>,
+    preset: store::BuiltinPreset,
+    also_top: bool,
+) -> (Entity<AppShell>, &mut VisualTestContext) {
     isolate_data_dir();
     cx.update(|cx| {
         cx.bind_keys([
@@ -70,9 +80,14 @@ pub(super) fn rig_db(
         cx.set_global(services);
     });
     let mut config = Config::default();
-    config
-        .layout
-        .select_preset(store::BuiltinPreset::EspaciosUnificados.into());
+    config.layout.select_preset(preset.into());
+    if also_top {
+        let mut target = config.global_layout();
+        target.tabs_also_top = true;
+        let mut layout = config.layout.clone();
+        layout.set_resolved(&target);
+        config.set_layout(layout);
+    }
     let boot = ConfigBoot {
         config: Arc::new(config),
         watcher: None,
@@ -682,4 +697,52 @@ fn dropping_folders_on_the_sidebar_adds_them_and_files_are_explained(cx: &mut Te
     vcx.run_until_parked();
     assert_eq!(listed(&shell, vcx).len(), 1);
     assert_eq!(selected(&shell, vcx), Some(a));
+}
+
+/// Modo Espacios: cada pestaña aparece una sola vez (en la sidebar, sin tira arriba) y un espacio
+/// 1:1 con su proyecto no se repite en «Proyectos».
+#[gpui::test]
+fn espacios_lists_each_tab_and_each_project_once(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig_preset(cx, None, store::BuiltinPreset::Espacios, false);
+    let tmp = tempfile::tempdir().unwrap();
+    let a = mkdir(tmp.path(), "a");
+    let b = mkdir(tmp.path(), "b");
+    add_project(&shell, vcx, &a);
+    add_cwd_tab(&shell, vcx, &a);
+    add_cwd_tab(&shell, vcx, &a);
+    add_cwd_tab(&shell, vcx, &b);
+    let n = vcx.update(|_, cx| shell.read(cx).tab_ids().len());
+    let rows = vcx.update(|_, cx| shell.read(cx).sidebar_listing(cx));
+
+    let names: Vec<String> = rows
+        .iter()
+        .flat_map(|r| r.projects.iter().map(|p| p.name.clone()))
+        .collect();
+    assert_eq!(
+        names,
+        ["a", "b"],
+        "each project is listed once across sections"
+    );
+
+    let mut seen: Vec<usize> = rows
+        .iter()
+        .flat_map(|r| r.tab_groups.iter().flat_map(|g| g.tabs.clone()))
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(seen, (0..n).collect::<Vec<_>>(), "each tab is listed once");
+
+    assert!(
+        !vcx.update(|_, cx| shell.read(cx).tab_strip_shown()),
+        "the sidebar is the only list of tabs: no strip on top"
+    );
+}
+
+/// «Pestañas arriba también» puts the strip back on top, and only then.
+#[gpui::test]
+fn tabs_also_top_is_the_only_way_to_get_the_strip_back(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig_preset(cx, None, store::BuiltinPreset::Espacios, true);
+    let tmp = tempfile::tempdir().unwrap();
+    let a = mkdir(tmp.path(), "a");
+    add_cwd_tab(&shell, vcx, &a);
+    assert!(vcx.update(|_, cx| shell.read(cx).tab_strip_shown()));
 }

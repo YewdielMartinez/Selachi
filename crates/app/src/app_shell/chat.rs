@@ -250,10 +250,33 @@ impl AppShell {
         // New chats start with `[agents] permission_default` (same hooks: startup, hub ready, reload).
         let permission =
             chat_core::permission_for_new_thread(self.config.agents.permission_default);
+        // `[agents.auto_compact]`: automatic compaction per agent (same hooks).
+        let auto_compact = self.config.agents.auto_compact.clone();
+        // `[agents.models]`: the model picker's pins, default and recents (same hooks).
+        let model_prefs = self.config.agents.models.clone();
         hub.update(cx, |h, cx| {
             h.set_copy_settings(settings, cx);
             h.set_default_permission(permission);
+            h.set_auto_compact(&auto_compact);
+            h.set_model_prefs(&model_prefs);
         });
+    }
+
+    /// The model picker changed a pin, the default or the recents of an agent: keep it in the config
+    /// and write it back to `config.toml`.
+    pub(super) fn save_model_prefs(
+        &mut self,
+        key: String,
+        prefs: store::AgentModelPrefs,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.agents.models.get(&key) == Some(&prefs) {
+            return;
+        }
+        let mut cfg = (*self.config).clone();
+        cfg.agents.models.insert(key, prefs);
+        self.config = std::sync::Arc::new(cfg);
+        self.schedule_save(cx);
     }
 
     /// The user flipped a toggle in a chat menu: keep it in the config and write it back to
@@ -352,10 +375,26 @@ impl AppShell {
         self.run_chat_intent(ChatIntent::NewThread(project), window, cx);
     }
 
+    /// "Nuevo hilo con este mensaje": a new chat tab whose composer takes the draft (not sent).
+    fn new_chat_tab_from_draft(
+        &mut self,
+        draft: ui_chat::DraftPrefill,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = draft.project.clone();
+        self.run_chat_intent(ChatIntent::NewThread(project), window, cx);
+        if let Some(tab) = self.active_chat_tab(cx) {
+            let view = tab.read(cx).view().clone();
+            view.update(cx, |v, cx| v.prefill_draft(draft, window, cx));
+        }
+    }
+
     fn on_chat_event(&mut self, event: ChatEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             ChatEvent::OpenThread(id) => self.open_chat_thread(id, window, cx),
             ChatEvent::NewThread { project } => self.new_chat_tab(project, window, cx),
+            ChatEvent::NewThreadFromDraft(draft) => self.new_chat_tab_from_draft(draft, window, cx),
             ChatEvent::OpenInTerminal { command, cwd, .. } => {
                 self.open_terminal_running(&command, cwd, window, cx)
             }
@@ -367,9 +406,12 @@ impl AppShell {
             ChatEvent::RestoreCheckpoint { thread, id } => self.request_restore(thread, id, cx),
             ChatEvent::OpenAgentMap(child) => self.open_agentmap_for_run(child, cx),
             ChatEvent::CopySettingsChanged(s) => self.save_copy_settings(s, cx),
-            ChatEvent::Schedule { thread, text, at_ms } => {
-                self.schedule_chat(thread, text, at_ms, cx)
-            }
+            ChatEvent::ModelPrefsChanged { key, prefs } => self.save_model_prefs(key, prefs, cx),
+            ChatEvent::Schedule {
+                thread,
+                text,
+                at_ms,
+            } => self.schedule_chat(thread, text, at_ms, cx),
             ChatEvent::OpenSchedules => self.open_schedule_list(window, cx),
             ChatEvent::ThreadRemoved(id) => {
                 if let Some((tab, _)) = self.chat_tab_of(id, cx) {

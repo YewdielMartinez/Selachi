@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::action::{CommandOutput, GitAction, Preflight};
 use crate::commits::{parse_log, Commit, LOG_FORMAT};
-use crate::error::Result;
-use crate::exec::{run_git, run_git_ok, LOCAL_TIMEOUT};
+use crate::error::{Error, Result};
+use crate::exec::{run_git, run_git_ok, LOCAL_TIMEOUT, NETWORK_TIMEOUT};
 use crate::status::{parse_status, RepoStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +88,32 @@ impl Repo {
         let n = n.to_string();
         let raw = run_git_ok(&self.root, &["log", "-n", &n, LOG_FORMAT])?;
         parse_log(&raw.stdout_string())
+    }
+
+    /// Author-independent time of the last commit on HEAD (committer date, Unix seconds). `None`
+    /// for an unborn branch.
+    pub fn last_commit_time(&self) -> Result<Option<i64>> {
+        if !self.has_head() {
+            return Ok(None);
+        }
+        let raw = run_git_ok(&self.root, &["log", "-n", "1", "--format=%ct", "HEAD"])?;
+        Ok(raw.stdout_string().trim().parse().ok())
+    }
+
+    /// `git fetch --all --prune`: the only way the repository list talks to the network. It is
+    /// called on the user's explicit request, never by a timer.
+    pub fn fetch_all(&self) -> Result<()> {
+        let args = ["fetch", "--all", "--prune", "--quiet"];
+        let raw = run_git(&self.root, &args, NETWORK_TIMEOUT)?;
+        if raw.success() {
+            Ok(())
+        } else {
+            Err(Error::Git {
+                args: args.join(" "),
+                code: raw.code,
+                stderr: raw.stderr_string(),
+            })
+        }
     }
 
     /// Unified diff of one path (or the whole tree). `staged` selects index-vs-HEAD

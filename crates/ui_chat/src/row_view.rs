@@ -11,7 +11,7 @@ use gpui::{
     Styled as _, div, prelude::*, px, relative,
 };
 use theme::Radius;
-use ui_kit::{Button, Gap, Icon, Segments, SelectableText, Spinner, Tooltip, icon};
+use ui_kit::{Button, ContextMenu, Gap, Icon, Segments, SelectableText, Spinner, Tooltip, icon};
 
 use crate::chat_view::ChatView;
 use crate::copy::CopyKind;
@@ -45,7 +45,7 @@ impl ChatView {
         let bar = self.message_bar(&row, id, window, cx);
         let hoverable = matches!(row.kind, RowKind::Text { .. } | RowKind::User { .. });
         let key = row.key.clone();
-        let body = div()
+        let hover = div()
             .id(("row-hover", id))
             .debug_selector(move || format!("row-hover-{id}"))
             .relative()
@@ -53,7 +53,26 @@ impl ChatView {
             .min_w_0()
             .when(hoverable, |d| d.child(self.hover_probe(&key, cx)))
             .child(body)
-            .children(bar);
+            .children(bar)
+            // A right press rebuilds this frame, so the menu sees the selection as it is now (the
+            // selection engine does not notify the view).
+            .when(hoverable, |d| {
+                d.on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(|_, _, _, cx| cx.notify()),
+                )
+            });
+        let body = if hoverable {
+            let selected = self.selected_text_of(&key);
+            let items = self.message_menu(&key, selected, cx);
+            ContextMenu::new(format!("msg-ctx-{id}"), &self.theme)
+                .fill(true)
+                .items(items)
+                .target(hover)
+                .into_any_element()
+        } else {
+            hover.into_any_element()
+        };
         let col_max = self.column_max();
         div()
             .w_full()

@@ -30,8 +30,11 @@ pub(crate) fn pill_toggle(
     let ty = theme.typography;
     let label: SharedString = label.into();
     let probe = label.clone();
+    let id: SharedString = id.into();
+    let selector = id.to_string();
     let el = div()
-        .id(id.into())
+        .id(id)
+        .debug_selector(move || selector)
         .flex_none()
         .h(px(24.0))
         .px(px(10.0))
@@ -50,6 +53,45 @@ pub(crate) fn pill_toggle(
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(label);
     ui_kit::layout_probe::mark(el, ui_kit::layout_probe::BoxKind::Widget, probe, false)
+}
+
+/// A one-shot action of the toolbar (not a filter): no pill, a quiet icon and label, a tooltip
+/// that says what it does. `on` tints it when it is a setting that is switched on.
+pub(crate) fn ghost_action(
+    id: impl Into<SharedString>,
+    theme: &Theme,
+    glyph: Icon,
+    label: &'static str,
+    on: bool,
+    tip: &'static str,
+    on_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let c = theme.colors;
+    let ty = theme.typography;
+    let id: SharedString = id.into();
+    let selector = id.to_string();
+    let fg = if on { c.text } else { c.muted };
+    let el = div()
+        .id(id)
+        .debug_selector(move || selector)
+        .flex_none()
+        .h(px(24.0))
+        .px(px(6.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .whitespace_nowrap()
+        .rounded(px(Radius::SM))
+        .cursor_pointer()
+        .text_size(px(ty.ui_size_sm))
+        .text_color(fg)
+        .hover(|s| s.bg(c.surface_2).text_color(c.text))
+        .tooltip(ui_kit::Tooltip::text(theme, tip))
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(icon(glyph, 14.0, fg))
+        .child(label);
+    ui_kit::layout_probe::mark(el, ui_kit::layout_probe::BoxKind::Widget, label, false)
 }
 
 fn row_label(theme: &Theme, text: &'static str) -> impl IntoElement + use<> {
@@ -167,6 +209,9 @@ impl AgentMapView {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(px(ty.ui_size_lg))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c.text)
@@ -175,7 +220,7 @@ impl AgentMapView {
             .when(many && !narrow && !prefs.all_sessions, |d| {
                 d.child(self.root_select.clone())
             })
-            .child(place_btn);
+            .child(div().flex_none().child(place_btn));
 
         // ---- view switch + summary ----
         let modes = {
@@ -247,36 +292,54 @@ impl AgentMapView {
                 },
             ));
         }
-        // «Limpiar terminados» (a one-shot action, not a filter) and «Mostrar terminados».
-        {
-            let this = this.clone();
-            chips = chips.child(pill_toggle(
-                "agentmap-cleanup",
-                &t,
-                "Limpiar terminados",
-                false,
-                move |_, cx| {
-                    this.update(cx, |v, cx| {
-                        v.model.update(cx, |m, cx| m.cleanup_terminated(cx));
-                    })
-                },
-            ));
-        }
-        {
-            let this = this.clone();
-            chips = chips.child(pill_toggle(
-                "agentmap-show-terminated",
-                &t,
-                "Mostrar terminados",
-                shown.session.show_terminated,
-                move |_, cx| {
-                    this.update(cx, |v, cx| {
-                        let show = !v.model.read(cx).session().show_terminated;
-                        v.model.update(cx, |m, cx| m.set_show_terminated(show, cx));
-                    })
-                },
-            ));
-        }
+        // «Limpiar terminados» (a one-shot action) and «Mostrar terminados» (a view setting) are
+        // not filters: they sit on a row of their own, quiet and with an icon, under the chips.
+        let actions = {
+            let clean = {
+                let this = this.clone();
+                ghost_action(
+                    "agentmap-cleanup",
+                    &t,
+                    Icon::Trash,
+                    "Limpiar terminados",
+                    false,
+                    "Quita ya del mapa a los subagentes que terminaron",
+                    move |_, cx| {
+                        this.update(cx, |v, cx| {
+                            v.model.update(cx, |m, cx| m.cleanup_terminated(cx));
+                        })
+                    },
+                )
+            };
+            let show = {
+                ghost_action(
+                    "agentmap-show-terminated",
+                    &t,
+                    if shown.session.show_terminated {
+                        Icon::Check
+                    } else {
+                        Icon::Archive
+                    },
+                    "Mostrar terminados",
+                    shown.session.show_terminated,
+                    "Mantiene a la vista a los subagentes que terminaron",
+                    move |_, cx| {
+                        this.update(cx, |v, cx| {
+                            let show = !v.model.read(cx).session().show_terminated;
+                            v.model.update(cx, |m, cx| m.set_show_terminated(show, cx));
+                        })
+                    },
+                )
+            };
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .child(clean)
+                .child(show)
+        };
 
         // The view switch and the totals. Wide: side by side, the totals take what is left of the
         // row (basis 0, so they never size themselves from their own text). Narrow: the totals sit
@@ -327,6 +390,7 @@ impl AgentMapView {
             .child(switch_row)
             .child(search_row)
             .child(chips)
+            .child(actions)
             .children(panel);
         ui_kit::layout_probe::mark(
             block,

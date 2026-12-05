@@ -3,7 +3,7 @@
 //! ```text
 //! cargo run -p ui_settings --example settings_demo --features dev-file-urls -- \
 //!     [dark|light|oled] [--section general|appearance|design|terminal|agents|git|processes|plugins|keyboard|about] \
-//!     [--size WxH] [--static] [--edit-profile] [--confirm <plugin id>] [--capture <action>] [--keep]
+//!     [--size WxH] [--icons pixel|stroke] [--static] [--edit-profile] [--confirm <plugin id>] [--capture <action>] [--keep]
 //! ```
 //!
 //! * Config: a fresh temp folder (`SELACHI_DATA_DIR`-style, never the real `%APPDATA%`), seeded with
@@ -130,6 +130,10 @@ fn main() {
     let capture = arg_value(&args, "--capture");
     let scroll_end = args.iter().any(|a| a == "--scroll-end");
     let shield = args.iter().any(|a| a == "--static");
+    let icon_style = match arg_value(&args, "--icons").as_deref() {
+        Some("stroke") => store::IconStyle::Stroke,
+        _ => store::IconStyle::Pixel,
+    };
 
     // ---- temp config dir, seeded ----
     let dir = std::env::temp_dir().join(format!("selachi-settings-demo-{}", std::process::id()));
@@ -158,6 +162,7 @@ fn main() {
         },
     ];
     config.terminal.default_profile = "PowerShell 7".into();
+    config.appearance.icon_style = icon_style;
     config.keybindings.insert("tab.new".into(), "ctrl+t".into());
     config.save_to(&config_path).expect("seed config");
 
@@ -212,6 +217,7 @@ fn main() {
                 eprintln!("fonts: {e}");
             }
             ui_settings::init(cx);
+            ui_settings::apply_icon_style(icon_style, cx);
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.quit();

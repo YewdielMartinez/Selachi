@@ -99,6 +99,18 @@ impl AppShell {
         }
     }
 
+    /// The sidebar column is on screen (not hidden, zen or in the xs drawer).
+    pub(super) fn sidebar_on(eff: &AdaptedLayout) -> bool {
+        Self::sidebar_visible(&eff.layout) && eff.sidebar != SidebarMode::Drawer
+    }
+
+    /// Whether the tab strip along the top is drawn now (see `ResolvedLayout::tab_strip_shown`).
+    pub(super) fn tab_strip_now(&self) -> bool {
+        let eff = &self.eff;
+        eff.layout
+            .tab_strip_shown(Self::sidebar_on(eff), eff.breakpoint == Breakpoint::Xs)
+    }
+
     /// Shell v2 layouts: the tabs are rows of the sidebar's spaces.
     pub(super) fn is_unified(l: &ResolvedLayout) -> bool {
         l.sidebar.nested_tabs
@@ -418,6 +430,8 @@ impl AppShell {
         };
         let eff = &self.eff;
         let xs = eff.breakpoint == Breakpoint::Xs;
+        let sidebar_on = Self::sidebar_on(eff);
+        let strip = eff.layout.tab_strip_shown(sidebar_on, xs);
         let model = TitleBarModel {
             theme: self.theme,
             infos: shared.infos.clone(),
@@ -427,10 +441,11 @@ impl AppShell {
             known: self.spaces.known.clone(),
             active: shared.active,
             active_cwd: self.active_cwd(cx),
-            unified_heading: Self::is_unified(&eff.layout) && !xs,
+            // The tabs are listed by the sidebar alone: the bar names the active one instead.
+            unified_heading: !xs && !strip && sidebar_on && eff.layout.tabs_in_sidebar_rows(),
             breadcrumb: eff.layout.breadcrumb,
             breadcrumb_last_only: eff.breadcrumb_last_only,
-            tab_strip: eff.layout.tabs_position == TabsPosition::Top || xs,
+            tab_strip: strip,
             xs,
             rail_in_menu: eff.rail_in_menu,
             drawer_sidebar: eff.sidebar == SidebarMode::Drawer,

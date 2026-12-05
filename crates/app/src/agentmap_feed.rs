@@ -496,7 +496,13 @@ mod tests {
             p(20, 4, "pwsh.exe", "pwsh", 1),
             p(21, 20, "claude.exe", "claude", 2),
             p(22, 21, "bash.exe", "bash", 3),
-            p(23, 22, "opencode.exe", r#"opencode run "resume" -m anthropic/x"#, 4),
+            p(
+                23,
+                22,
+                "opencode.exe",
+                r#"opencode run "resume" -m anthropic/x"#,
+                4,
+            ),
         ];
         let rows = externals_by_parent(
             &[report(7, &procs[0]), report(8, &procs[3])],

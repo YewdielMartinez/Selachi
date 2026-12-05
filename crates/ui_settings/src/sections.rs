@@ -3,8 +3,8 @@
 use gpui::{
     AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px,
 };
-use store::Density;
 use store::config::AutoStop;
+use store::{Density, IconStyle};
 use theme::{Rgba, rgb};
 use ui_kit::{Button, GhostButton, Slider, SwatchRow};
 
@@ -290,6 +290,21 @@ impl SettingsView {
                 });
             },
         );
+        let icon_style = self.segmented(
+            cx,
+            "icon-style",
+            ["Pixel-art", "Trazo"],
+            usize::from(a.icon_style == IconStyle::Stroke),
+            |s, ix, cx| {
+                let style = if ix == 0 {
+                    IconStyle::Pixel
+                } else {
+                    IconStyle::Stroke
+                };
+                s.edit_cfg(cx, |c| c.appearance.icon_style = style);
+                crate::apply_icon_style(style, cx);
+            },
+        );
         let glass = div()
             .flex()
             .flex_row()
@@ -422,6 +437,15 @@ impl SettingsView {
                 vec![
                     row(&t, narrow, "Densidad", Some("Espaciado de listas y barras.".into()), density, None)
                         .into_any_element(),
+                    row(
+                        &t,
+                        narrow,
+                        "Estilo de iconos",
+                        Some("Pixel-art (16 px) o trazo (24 px). Se aplica al instante a todas las ventanas.".into()),
+                        icon_style,
+                        None,
+                    )
+                    .into_any_element(),
                     row(
                         &t,
                         narrow,

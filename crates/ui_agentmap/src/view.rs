@@ -19,8 +19,8 @@ use gpui::{
 use panel_api::{PanelCtx, PanelId, PanelProvider, PanelZone};
 use theme::{Radius, Theme};
 use ui_kit::{
-    EmptyState, Icon, MeasuredWidth, Select, SelectEvent, TextField, TextFieldEvent,
-    UniformListScrollHandle, WireFill, WireRect, Wireframe,
+    Icon, MeasuredWidth, Select, SelectEvent, TextField, TextFieldEvent, UniformListScrollHandle,
+    WireFill, WireRect, Wireframe,
 };
 
 use crate::activity_ui::ActivityUi;
@@ -39,6 +39,8 @@ pub const MAP_ICON: Icon = Icon::Map;
 
 /// Width from which the inspector sits beside the body instead of replacing it.
 pub const SPLIT_FROM: f32 = 760.0;
+/// Widest a centered message (empty map, no results) grows: it uses the panel up to this.
+pub(crate) const MESSAGE_MAX_W: f32 = 360.0;
 /// Width of the inspector column in the split layout.
 pub const INSPECTOR_WIDTH: f32 = 340.0;
 /// Below this the tree rows use two lines (the model chip and the metrics need about 560 px next to a title).
@@ -183,6 +185,8 @@ pub struct AgentMapView {
     /// The Actividad tab (feed list, filter, expanded rows).
     pub(crate) act: ActivityUi,
     pub(crate) measured: MeasuredWidth,
+    /// The width the last render laid its blocks out with (see `redraw_if_resized`).
+    laid_out_w: Rc<Cell<f32>>,
     focus: FocusHandle,
     /// Attached to the model (listening). A view hosted by a hidden tab is not.
     attached: bool,
@@ -256,6 +260,7 @@ impl AgentMapView {
             g_drag: Rc::new(Cell::new(None)),
             act: ActivityUi::new(cx),
             measured: MeasuredWidth::with_breaks(&[COMPACT_BELOW, LITE_BELOW, SPLIT_FROM]),
+            laid_out_w: Rc::new(Cell::new(0.0)),
             focus: cx.focus_handle(),
             attached: true,
             _subs: subs,
@@ -472,8 +477,93 @@ impl AgentMapView {
         });
     }
 
-    fn empty(&self, loaded: bool) -> AnyElement {
+    /// The width the body can use (the view minus its padding): explicit widths for the blocks of
+    /// a panel, as the layout engine sizes a content-sized wrapping text at its widest word.
+    /// Invisible child of the root: when the panel got a width other than the one the blocks were
+    /// laid out with (the dock was dragged or eased, a tab was moved), draws once more. The width
+    /// of the blocks comes from the previous frame, and the window only draws on demand: without
+    /// this the last frame of a resize is the one that stays, with the header too wide or too
+    /// narrow for its panel.
+    fn redraw_if_resized(&self) -> impl IntoElement + use<> {
+        let laid_out = self.laid_out_w.clone();
+        // The width a redraw was already asked for: one request per width change, so the probe
+        // can never keep the window drawing when a redraw does not bring the blocks to that width.
+        let asked = Rc::new(Cell::new(-1.0_f32));
+        gpui::canvas(
+            move |bounds, window, cx| {
+                let w = f32::from(bounds.size.width);
+                if (w - laid_out.get()).abs() > 0.5 && (w - asked.get()).abs() > 0.5 {
+                    asked.set(w);
+                    // `Window::refresh` does nothing while a frame is being drawn: ask for the next
+                    // one when this one is done
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+    }
+
+    /// Whether the width the blocks were laid out with is the one the panel really has, i.e. the
+    /// `redraw_if_resized` probe has nothing left to ask for (tests prove it converges).
+    #[cfg(test)]
+    pub(crate) fn layout_settled(&self) -> bool {
+        self.measured
+            .width()
+            .is_some_and(|w| (w - self.laid_out_w.get()).abs() <= 0.5)
+    }
+
+    fn body_width(&self) -> Option<f32> {
+        self.measured.width().map(|w| w - 2.0 * panel_pad(w))
+    }
+
+    /// A centered message (icon, title, wrapping body) that uses the width of the panel, up to
+    /// `MESSAGE_MAX_W`. Not `EmptyState`: its body is a content-sized flex item, which the dock
+    /// lays out as a one-word column.
+    fn message(
+        &self,
+        icon_kind: Icon,
+        title: &'static str,
+        body: &'static str,
+        width: Option<f32>,
+    ) -> gpui::Div {
         let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let w = width.map_or(MESSAGE_MAX_W, |w| w.clamp(0.0, MESSAGE_MAX_W));
+        let text_w = (w - 2.0 * 12.0).max(0.0);
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.0))
+            .w(px(w))
+            .max_w_full()
+            .child(ui_kit::icon(icon_kind, 32.0, c.muted))
+            .child(
+                div()
+                    .w(px(text_w))
+                    .text_size(px(ty.ui_size_md))
+                    .text_color(c.text)
+                    .text_center()
+                    .child(title),
+            )
+            .when(!body.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w(px(text_w))
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(c.muted)
+                        .text_center()
+                        .child(body),
+                )
+            })
+    }
+
+    fn empty(&self, loaded: bool) -> AnyElement {
         let (title, body) = if loaded {
             (
                 "Sin delegaciones todavía",
@@ -483,11 +573,15 @@ impl AgentMapView {
         } else {
             ("Leyendo la sesión…", "")
         };
-        let mut e = EmptyState::new(&t, title).icon(Icon::Agents).fill(true);
-        if !body.is_empty() {
-            e = e.body(body);
-        }
-        div().flex_1().min_h(px(0.0)).child(e).into_any_element()
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(self.message(Icon::Agents, title, body, self.body_width()))
+            .into_any_element()
     }
 
     /// Nothing matches the filters.
@@ -502,11 +596,12 @@ impl AgentMapView {
             .items_center()
             .justify_center()
             .gap(px(10.0))
-            .child(
-                EmptyState::new(&t, "Sin resultados")
-                    .icon(Icon::Search)
-                    .body("Ninguna delegación coincide con la búsqueda o los filtros."),
-            )
+            .child(self.message(
+                Icon::Search,
+                "Sin resultados",
+                "Ninguna delegación coincide con la búsqueda o los filtros.",
+                self.body_width(),
+            ))
             .child(
                 ui_kit::Button::tonal("agentmap-clear", &t, "Quitar filtros")
                     .on_click(move |_, _, cx| this.update(cx, |v, cx| v.clear_filters(cx))),
@@ -600,6 +695,7 @@ impl Render for AgentMapView {
             .measured
             .width()
             .unwrap_or_else(|| f32::from(window.viewport_size().width));
+        self.laid_out_w.set(root_w);
         let narrow = root_w < 460.0;
         let split = root_w >= SPLIT_FROM;
         self.sync_root_select(cx);
@@ -704,6 +800,7 @@ impl Render for AgentMapView {
             .text_color(c.text)
             .track_focus(&self.focus)
             .child(self.measured.probe())
+            .child(self.redraw_if_resized())
             .when(!hide_header, |d| d.child(header))
             .child(content);
         ui_kit::layout_probe::mark(

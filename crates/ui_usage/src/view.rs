@@ -18,9 +18,9 @@ use ui_kit::{
 
 use crate::chart::{bar_chart, slot_tone};
 use crate::data::{
-    AGENT_ORDER, AgentTotals, LimitState, LimitWindow, UsageRange, UsageSnapshot, agent_mark,
-    agent_name, branch_cost_if, breakdown_tooltip_if, cost_label_if, forecast_lines,
-    freshness_label, limit_agents, limit_state, local_now, now_ms, reset_label,
+    AGENT_ORDER, AgentTotals, CostKind, LimitState, LimitWindow, UsageRange, UsageSnapshot,
+    agent_mark, agent_name, branch_cost_if, breakdown_tooltip_if, cache_read_note, cost_label_if,
+    forecast_lines, freshness_label, limit_agents, limit_state, local_now, now_ms, reset_label,
 };
 use crate::fmt::{compact_tokens, events_label};
 use crate::model::UsageModel;
@@ -283,10 +283,21 @@ fn agent_card(theme: &Theme, t: &AgentTotals, show_estimates: bool) -> AnyElemen
                             ty.ui_size_sm,
                             format!("tokens facturables · {}", events_label(t.events)),
                         ))
-                        .children(
-                            cost_label_if(&t.cost, show_estimates)
-                                .map(|l| muted_text(theme, ty.ui_size_sm, l)),
-                        ),
+                        .children(cache_read_note(t).map(|l| muted_text(theme, ty.ui_size_sm, l)))
+                        .children(cost_label_if(&t.cost, show_estimates).map(|l| {
+                            // A cost the agent reported itself is exact: it reads as a figure,
+                            // not as a muted footnote.
+                            if matches!(t.cost.kind, CostKind::Reported(_)) {
+                                div()
+                                    .w_full()
+                                    .text_size(px(ty.ui_size_sm))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c.text)
+                                    .child(l)
+                            } else {
+                                muted_text(theme, ty.ui_size_sm, l)
+                            }
+                        })),
                 ),
         )
         .into_any_element()
