@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use agents_driver::{AgentEvent, AgentKind, PermissionMode, ThreadConfig};
+use agents_driver::{AgentEvent, AgentKind, AgentStatus, PermissionMode, ThreadConfig};
 use agents_svc::PricingTable;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::StreamExt;
@@ -34,7 +34,7 @@ use crate::model::{
 };
 use crate::state::{
     message_from_row, Changed, CheckpointRef, CostPolicy, Effects, Message, Persist, Plan,
-    ThreadState,
+    QueuedMessage, ThreadState,
 };
 
 /// Minimum spacing between two [`ThreadUpdate`]s of the same thread.
@@ -96,6 +96,16 @@ enum Cmd {
     Send {
         text: String,
         attachments: Vec<PathBuf>,
+    },
+    /// Deliver the queued message `id` now, interrupting the current turn if it is running.
+    SendQueuedNow {
+        id: i64,
+    },
+    /// Clear the pause and let the queue go on after the current turn.
+    ResumeQueue,
+    /// The agent reported the end of a turn (`success`: `Done` vs `Error` / exit).
+    TurnFinished {
+        success: bool,
     },
     Interrupt,
     Approve {
@@ -198,6 +208,7 @@ impl ThreadRuntime {
             shared.policy,
         );
         state.auto_compact_off = shared.db.auto_compact_off(record.id).unwrap_or(false);
+        state.set_queue(shared.db.load_queue(record.id).unwrap_or_default());
         Ok(ThreadRuntime {
             core: Arc::new(Core {
                 id: record.id,
@@ -244,6 +255,39 @@ impl ThreadRuntime {
         self.core.state.read().revision
     }
 
+    /// Readable Markdown transcript of this thread (redacted, home directory as `~`).
+    pub fn export_markdown(&self) -> String {
+        let rec = self.record();
+        let st = self.snapshot();
+        crate::export::export_markdown(&crate::export::Conversation::new(
+            &rec,
+            &st.messages,
+            st.plan.as_ref(),
+        ))
+    }
+
+    /// Context pack to paste into another agent or person (redacted, home directory as `~`).
+    pub fn export_handoff_pack(&self) -> String {
+        let rec = self.record();
+        let st = self.snapshot();
+        crate::export::export_handoff_pack(&crate::export::Conversation::new(
+            &rec,
+            &st.messages,
+            st.plan.as_ref(),
+        ))
+    }
+
+    /// `selachi-chat/1` JSON of this thread, for [`crate::ChatStore::import_json`].
+    pub fn export_json(&self) -> String {
+        let rec = self.record();
+        let st = self.snapshot();
+        crate::export::export_json(&crate::export::Conversation::new(
+            &rec,
+            &st.messages,
+            st.plan.as_ref(),
+        ))
+    }
+
     /// Send a user message. Returns immediately: the message appears in the state right away; a
     /// checkpoint (when configured), the agent spawn and the delivery happen on the worker.
     /// Start failures show up as a system message plus `status == Error`.
@@ -257,7 +301,56 @@ impl ThreadRuntime {
         self.core.dispatch(Cmd::Send { text, attachments })
     }
 
-    /// Abort the current turn (the session stays alive). No-op when nothing is running.
+    /// Messages waiting for the current turn to finish, in delivery order.
+    pub fn queued(&self) -> Vec<QueuedMessage> {
+        self.core.state.read().queue.clone()
+    }
+
+    /// Whether automatic delivery of the queue is paused (the last turn failed or was
+    /// interrupted). See [`Self::resume_queue`].
+    pub fn queue_paused(&self) -> bool {
+        self.core.state.read().queue_paused
+    }
+
+    /// Replace the text of a queued message.
+    pub fn edit_queued(&self, id: i64, text: impl Into<String>) -> Result<()> {
+        let text = text.into();
+        if text.trim().is_empty() {
+            return Err(ChatError::Invalid("empty message".into()));
+        }
+        let fx = self.core.run_state(|st| match st.queue_edit(id, text) {
+            Some(fx) => (fx, Some(())),
+            None => (Effects::default(), None),
+        });
+        fx.ok_or_else(|| ChatError::NotFound(format!("queued message {id}")))
+    }
+
+    /// Remove a queued message.
+    pub fn remove_queued(&self, id: i64) -> Result<()> {
+        let found = self.core.run_state(|st| match st.queue_remove(id) {
+            Some(fx) => (fx, Some(())),
+            None => (Effects::default(), None),
+        });
+        found.ok_or_else(|| ChatError::NotFound(format!("queued message {id}")))
+    }
+
+    /// Interrupt the running turn (if any) and deliver this queued message right away. The rest
+    /// of the queue keeps its order after it.
+    pub fn send_queued_now(&self, id: i64) -> Result<()> {
+        if !self.core.state.read().queue.iter().any(|q| q.id == id) {
+            return Err(ChatError::NotFound(format!("queued message {id}")));
+        }
+        self.core.dispatch(Cmd::SendQueuedNow { id })
+    }
+
+    /// Resume automatic delivery after a failed / interrupted turn (sends the first queued
+    /// message when the thread is idle).
+    pub fn resume_queue(&self) -> Result<()> {
+        self.core.dispatch(Cmd::ResumeQueue)
+    }
+
+    /// Abort the current turn (the session stays alive). No-op when nothing is running. A
+    /// non-empty queue is paused (see [`Self::resume_queue`]).
     pub fn interrupt(&self) -> Result<()> {
         self.core.dispatch(Cmd::Interrupt)
     }
@@ -449,6 +542,11 @@ impl ThreadRuntime {
         self.core.state.write().mark_titled();
     }
 
+    /// Keep the live record in step with a pin done through the store.
+    pub(crate) fn set_pinned(&self, pinned: bool) {
+        self.core.record.lock().pinned = pinned;
+    }
+
     pub fn is_closed(&self) -> bool {
         matches!(*self.core.slot.lock(), Slot::Closed)
     }
@@ -484,6 +582,7 @@ impl Core {
                         driver: None,
                         job: None,
                         owner_open: false,
+                        pending_force: None,
                     }
                     .run()
                 })?;
@@ -572,6 +671,7 @@ impl Core {
                     self.record.lock().title = t.clone();
                     log("title", db.set_title(self.id, t.clone()));
                 }
+                Persist::Queue(q) => log("queue", db.save_queue(self.id, q.clone())),
             }
         }
     }
@@ -622,6 +722,13 @@ impl Core {
             _ => None,
         };
         let exited = matches!(ev, AgentEvent::Exited { .. });
+        // End of a turn that the queue reacts to (`None`: not a turn boundary).
+        let finished = match &ev {
+            AgentEvent::Status(AgentStatus::Done) => Some(true),
+            AgentEvent::Status(AgentStatus::Error(_)) => Some(false),
+            AgentEvent::Exited { .. } => Some(false),
+            _ => None,
+        };
         let (fx, ()) = self.mutate(|st| (st.apply(ev, now_ms()), ()));
         self.persist(&fx.persist);
         self.notify_waiters();
@@ -634,6 +741,9 @@ impl Core {
         }
         if exited {
             let _ = self.dispatch(Cmd::DriverExited { gen });
+        }
+        if let Some(success) = finished {
+            let _ = self.dispatch(Cmd::TurnFinished { success });
         }
         true
     }
@@ -688,6 +798,9 @@ struct Worker {
     driver: Option<Active>,
     job: Option<JobHandle>,
     owner_open: bool,
+    /// A message moved to the front by `send_queued_now`: delivered as soon as the turn it
+    /// interrupted is over.
+    pending_force: Option<(String, Vec<PathBuf>)>,
 }
 
 /// Prompt text plus the attachment paths.
@@ -713,6 +826,9 @@ impl Worker {
         while let Ok(cmd) = self.rx.recv() {
             match cmd {
                 Cmd::Send { text, attachments } => self.on_send(text, attachments),
+                Cmd::SendQueuedNow { id } => self.on_send_queued_now(id),
+                Cmd::ResumeQueue => self.on_resume_queue(),
+                Cmd::TurnFinished { success } => self.on_turn_finished(success),
                 Cmd::Interrupt => self.on_interrupt(),
                 Cmd::Approve {
                     request_id,
@@ -750,6 +866,9 @@ impl Worker {
         self.core.run_state(|st| {
             let mut fx = st.add_system_message(&msg, now_ms());
             fx.merge(st.set_status(ThreadStatus::Error, Some(msg.clone())));
+            if !st.queue.is_empty() {
+                fx.merge(st.set_queue_paused(true));
+            }
             (fx, ())
         });
     }
@@ -833,7 +952,18 @@ impl Worker {
         Err("El agente no responde".into())
     }
 
+    /// A user message. While a turn runs it is queued instead of delivered (the transcript does
+    /// not change until its turn starts).
     fn on_send(&mut self, text: String, attachments: Vec<PathBuf>) {
+        if self.core.state.read().status.is_busy() {
+            self.core
+                .run_state(|st| (st.enqueue(text, attachments, now_ms()), ()));
+            return;
+        }
+        self.deliver_turn(text, attachments);
+    }
+
+    fn deliver_turn(&mut self, text: String, attachments: Vec<PathBuf>) {
         let core = self.core.clone();
         // 1. The user message shows up immediately.
         let seq = core.run_state(|st| {
@@ -884,10 +1014,80 @@ impl Worker {
     }
 
     fn on_interrupt(&mut self) {
+        let busy = self.core.state.read().status.is_busy();
+        if busy && !self.core.state.read().queue.is_empty() {
+            self.core.run_state(|st| (st.set_queue_paused(true), ()));
+        }
         if let Some(d) = self.driver.as_mut() {
             if let Err(e) = d.control.interrupt() {
                 log::debug!("chat_core: interrupt: {e}");
             }
+        }
+    }
+
+    fn on_send_queued_now(&mut self, id: i64) {
+        let core = self.core.clone();
+        let msg = core.run_state(|st| {
+            let at = st.queue.iter().position(|q| q.id == id);
+            match at {
+                Some(_) => {
+                    let (msg, fx) = st.take_queued(id);
+                    (fx, msg)
+                }
+                None => (Effects::default(), None),
+            }
+        });
+        let Some(msg) = msg else { return };
+        let busy = core.state.read().status.is_busy();
+        if busy && self.driver.is_some() {
+            self.pending_force = Some((msg.text, msg.attachments));
+            if let Some(d) = self.driver.as_mut() {
+                if let Err(e) = d.control.interrupt() {
+                    log::debug!("chat_core: interrupt for send-now: {e}");
+                }
+            }
+        } else {
+            self.deliver_turn(msg.text, msg.attachments);
+        }
+    }
+
+    fn on_resume_queue(&mut self) {
+        let core = self.core.clone();
+        core.run_state(|st| (st.set_queue_paused(false), ()));
+        if core.state.read().status.is_busy() {
+            return;
+        }
+        let next = core.run_state(|st| {
+            let (msg, fx) = st.take_first_queued();
+            (fx, msg)
+        });
+        if let Some(msg) = next {
+            self.deliver_turn(msg.text, msg.attachments);
+        }
+    }
+
+    fn on_turn_finished(&mut self, success: bool) {
+        let core = self.core.clone();
+        if let Some((text, attachments)) = self.pending_force.take() {
+            self.deliver_turn(text, attachments);
+            return;
+        }
+        if !success {
+            if !core.state.read().queue.is_empty() {
+                core.run_state(|st| (st.set_queue_paused(true), ()));
+            }
+            return;
+        }
+        let paused = core.state.read().queue_paused;
+        if paused || core.state.read().status.is_busy() {
+            return;
+        }
+        let next = core.run_state(|st| {
+            let (msg, fx) = st.take_first_queued();
+            (fx, msg)
+        });
+        if let Some(msg) = next {
+            self.deliver_turn(msg.text, msg.attachments);
         }
     }
 

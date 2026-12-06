@@ -28,6 +28,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agents_svc::live_limits::LimitProvider;
 use agents_svc::{Agent, IngestConfig, Ingestor, LogWatcher, Range, Weekday};
 use gpui::{Context, Task};
 
@@ -402,7 +403,7 @@ impl UsageMonitor {
             last_summary: Instant::now(),
             model: cx
                 .try_global::<crate::services::Services>()
-                .map(|s| s.usage.clone()),
+                .and_then(|s| s.usage()),
             tick: None,
             week_start: Weekday::Mon,
             show_estimates: true,
@@ -461,14 +462,23 @@ impl UsageMonitor {
     }
 
     /// Applies `[agents]` at startup and on every config change: the first day of the week (the
-    /// numbers are read again, in the background, only when it changed) and whether estimated
-    /// figures show. Also tells the usage panel's model.
+    /// numbers are read again, in the background, only when it changed), whether estimated
+    /// figures show, and which providers the panel asks for live limits. Also tells the usage
+    /// panel's model.
     pub fn apply_agents_config(&mut self, agents: &store::config::Agents, cx: &mut Context<Self>) {
         let week_start = weekday_of(agents.usage_week_start);
         if let Some(model) = &self.model {
+            let live = agents.live_limits;
             model.update(cx, |m, cx| {
                 m.set_week_start(week_start, cx);
                 m.set_show_estimates(agents.show_estimates, cx);
+                for (provider, on) in [
+                    (LimitProvider::OpenCodeGo, live.opencode),
+                    (LimitProvider::Claude, live.claude),
+                    (LimitProvider::Codex, live.codex),
+                ] {
+                    m.set_live_enabled(provider, on, cx);
+                }
             });
         }
         if self.show_estimates != agents.show_estimates {

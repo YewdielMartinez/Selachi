@@ -71,7 +71,7 @@ impl Section {
             Section::Agents => "Agentes",
             Section::Git => "Git",
             Section::Processes => "Procesos",
-            Section::Plugins => "Plugins",
+            Section::Plugins => "Complementos",
             Section::Keyboard => "Teclado",
             Section::About => "Acerca de",
         }
@@ -86,7 +86,7 @@ impl Section {
             Section::Agents => "CLI detectados, permisos, uso y delegación.",
             Section::Git => "Confirmaciones, editor externo y estado del PR.",
             Section::Processes => "Qué pasa con los procesos de un hilo al cerrarlo.",
-            Section::Plugins => "Resaltado de código para más lenguajes.",
+            Section::Plugins => "Paneles opcionales y resaltado de código.",
             Section::Keyboard => "Atajos y conflictos.",
             Section::About => "Versión, carpetas y primer arranque.",
         }
@@ -191,6 +191,8 @@ pub enum SettingsEvent {
     CheckUpdates,
     /// "Reiniciar y actualizar" (General > Actualizaciones): the host installs the ready update.
     InstallUpdate,
+    /// "Reiniciar ahora" (Complementos > Paneles): restart to apply a panel change.
+    RestartRequested,
 }
 
 /// Pending confirmation of a plugin action.

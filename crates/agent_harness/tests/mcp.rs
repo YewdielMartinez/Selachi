@@ -38,6 +38,7 @@ impl Mcp {
         let mut c = Command::new(env!("CARGO_BIN_EXE_selachi-agent"));
         c.arg("mcp")
             .env("SELACHI_DATA_DIR", data_dir)
+            .env("SELACHI_TEST", "1")
             .env(
                 "USERNAME",
                 format!("mcp-test-nobody-{}", std::process::id()),
@@ -558,6 +559,53 @@ fn run_agent_blocking_then_status_and_result() {
 }
 
 #[test]
+fn run_agent_continue_from_takes_over_a_finished_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "proj");
+    let data = data_dir(&dir);
+    let mut m = Mcp::start(
+        &data,
+        Opts {
+            script: Some(
+                json!({"reply": "primera parte hecha", "write": {"src/b.rs": "fn b() {}\n"}}),
+            ),
+            ..Opts::default()
+        },
+    );
+    m.initialize();
+    let r = m.call(
+        "run_agent",
+        json!({"agent": "claude", "prompt": "haz la primera parte", "cwd": repo}),
+    );
+    assert!(!is_err(&r), "{r}");
+    let first = r["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(r["structuredContent"]["status"], "done");
+
+    let c = m.call(
+        "run_agent",
+        json!({"continue_from": first, "agent": "opencode", "prompt": "termina lo que falta", "cwd": repo}),
+    );
+    assert!(!is_err(&c), "{c}");
+    let second = c["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(second, first);
+
+    let rec = Registry::new(&data).load(&second).unwrap();
+    assert_eq!(rec.continued_from.as_deref(), Some(first.as_str()));
+    assert_eq!(rec.agent, "opencode");
+    let prompt = rec.final_prompt.as_deref().unwrap();
+    assert!(prompt.contains("primera parte hecha"), "{prompt}");
+    assert!(prompt.contains("src/b.rs"), "{prompt}");
+    assert!(prompt.contains("termina lo que falta"), "{prompt}");
+    assert!(prompt.contains("Continúa desde aquí"), "{prompt}");
+}
+
+#[test]
 fn worktree_run_diff_and_apply_changes_returns_the_plan_only() {
     let dir = tempfile::tempdir().unwrap();
     let repo = init_repo(dir.path(), "proj");
@@ -633,7 +681,9 @@ fn async_run_is_polled_and_can_be_cancelled() {
     let mut m = Mcp::start(
         &data_dir(&dir),
         Opts {
-            script: Some(json!({"reply": "slow but done", "delay_ms": 1500})),
+            // long enough that a loaded machine cannot confuse "async returned" with "the run
+            // finished": the assertion below is far below this delay
+            script: Some(json!({"reply": "slow but done", "delay_ms": 5000})),
             ..Opts::default()
         },
     );
@@ -650,7 +700,7 @@ fn async_run_is_polled_and_can_be_cancelled() {
         .unwrap()
         .to_string();
     assert!(
-        t0.elapsed() < Duration::from_millis(1400),
+        t0.elapsed() < Duration::from_millis(4500),
         "async must not wait for the agent ({:?})",
         t0.elapsed()
     );

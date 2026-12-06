@@ -79,6 +79,9 @@ pub struct RunRequest {
     /// Shell command globs approved on their own with `approvals = allowlist`, on top of the
     /// profile's `allowed_commands` (a team role brings its own).
     pub allowed_commands: Vec<String>,
+    /// Run this one continues (see [`ContinueRequest`]): only set by `continue`/`continue_run`, so
+    /// the new record links back to the run it took over from.
+    pub continued_from: Option<String>,
 }
 
 impl RunRequest {
@@ -102,6 +105,68 @@ impl RunRequest {
             approvals: None,
             wait_for_background: None,
             allowed_commands: Vec::new(),
+            continued_from: None,
+        }
+    }
+}
+
+/// What "continue this run with another agent/model" asks for (EX1-B).
+///
+/// Everything is optional except the previous run id: the new run keeps the original limits,
+/// permission, cwd and agent unless a field says otherwise. The prompt the new agent receives is
+/// the deterministic handoff of [`crate::handoff::build_handoff`] plus [`ContinueRequest::prompt`].
+#[derive(Debug, Clone)]
+pub struct ContinueRequest {
+    /// Run id of the run to take over from.
+    pub previous_run: String,
+    /// `None` = the previous run's agent.
+    pub agent: Option<String>,
+    /// `None` = the previous run's model.
+    pub model: Option<String>,
+    /// `None` = the previous run's effort.
+    pub effort: Option<String>,
+    /// Extra instruction appended to the handoff (may be empty).
+    pub prompt: String,
+    /// `None` = the previous run's cwd (or its project root when that one is gone).
+    pub cwd: Option<PathBuf>,
+    /// `None` = the permission the previous run had.
+    pub permission: Option<Permission>,
+    /// `None` = do not create a worktree: continue in the previous run's own directory.
+    pub worktree: Option<bool>,
+    /// `None` = the previous run's timeout.
+    pub timeout: Option<Duration>,
+    /// `None` = the previous run's per-run token budget.
+    pub budget_tokens: Option<u64>,
+    /// `None` = the previous run's approval mode.
+    pub approvals: Option<ApprovalMode>,
+    /// `None` = the previous run's profile.
+    pub profile: Option<String>,
+    /// `None` = the previous run's `allowed_commands`.
+    pub allowed_commands: Option<Vec<String>>,
+    /// `None` = the profile's / the default.
+    pub wait_for_background: Option<bool>,
+    /// If the previous run is still in flight, stop it first (required in that case).
+    pub cancel_previous: bool,
+}
+
+impl ContinueRequest {
+    pub fn new(previous_run: impl Into<String>) -> ContinueRequest {
+        ContinueRequest {
+            previous_run: previous_run.into(),
+            agent: None,
+            model: None,
+            effort: None,
+            prompt: String::new(),
+            cwd: None,
+            permission: None,
+            worktree: None,
+            timeout: None,
+            budget_tokens: None,
+            approvals: None,
+            profile: None,
+            allowed_commands: None,
+            wait_for_background: None,
+            cancel_previous: false,
         }
     }
 }
@@ -359,6 +424,85 @@ impl Harness {
         }
     }
 
+    /// Continue a finished run with another agent or model (EX1-B).
+    ///
+    /// Builds the deterministic handoff of the previous run (record + events log), appends
+    /// `req.prompt` when it is not empty, and starts a new run that keeps the previous run's
+    /// limits, permission, cwd, profile and agent unless `req` overrides them. The new record gets
+    /// `continued_from = Some(previous_run)`.
+    ///
+    /// A run that is still in flight is only taken over with `cancel_previous` (it is stopped and
+    /// waited for first); otherwise this returns a clear error and starts nothing.
+    pub fn continue_run(&self, req: ContinueRequest) -> Result<RunResult, String> {
+        let now = chat_core::now_ms();
+        let prev = self.registry.load_reconciled(&req.previous_run, now)?;
+        if prev.status == RunStatus::Running {
+            if !req.cancel_previous {
+                return Err(format!(
+                    "run {} is still in progress; wait for it to finish, or pass --cancel-previous \
+                     (cancel_previous = true) to stop it before continuing",
+                    req.previous_run
+                ));
+            }
+            self.cancel(&req.previous_run)?;
+            let again = self
+                .registry
+                .load_reconciled(&req.previous_run, chat_core::now_ms())?;
+            if again.status == RunStatus::Running {
+                return Err(format!(
+                    "run {} asked to stop but is still in flight; try again in a moment",
+                    req.previous_run
+                ));
+            }
+        }
+
+        let events_text = std::fs::read_to_string(self.registry.events_file(&req.previous_run))
+            .unwrap_or_default();
+        let events = crate::events::RunEvent::parse_all(&events_text);
+        let mut prompt = crate::handoff::build_handoff(&prev, &events);
+        let extra = req.prompt.trim();
+        if !extra.is_empty() {
+            prompt.push_str("\n\nInstrucción adicional del usuario:\n");
+            prompt.push_str(extra);
+            prompt.push('\n');
+        }
+
+        let agent = req.agent.clone().unwrap_or_else(|| prev.agent.clone());
+        let cwd = req
+            .cwd
+            .clone()
+            .or_else(|| prev.cwd.is_dir().then(|| prev.cwd.clone()))
+            .unwrap_or_else(|| prev.project_root.clone());
+        let mut out = RunRequest::new(agent, prompt, cwd);
+        out.continued_from = Some(req.previous_run.clone());
+        out.model = req.model.clone().or_else(|| prev.model.clone());
+        out.effort = req.effort.clone().or_else(|| prev.effort.clone());
+        out.permission = req
+            .permission
+            .or_else(|| Permission::parse(&prev.permission))
+            .unwrap_or(Permission::ReadOnly);
+        out.permission_explicit = true;
+        out.profile = req.profile.clone().or_else(|| prev.profile.clone());
+        out.worktree = req.worktree.unwrap_or(false);
+        let limits = prev.limits.as_ref();
+        out.timeout = req
+            .timeout
+            .or_else(|| limits.map(|l| Duration::from_secs(l.timeout_secs)));
+        out.budget_tokens = req
+            .budget_tokens
+            .or_else(|| limits.and_then(|l| l.budget_tokens));
+        out.approvals = req
+            .approvals
+            .or_else(|| limits.and_then(|l| ApprovalMode::parse(&l.approvals)));
+        out.allowed_commands = req
+            .allowed_commands
+            .clone()
+            .or_else(|| limits.map(|l| l.allowed_commands.clone()))
+            .unwrap_or_default();
+        out.wait_for_background = req.wait_for_background;
+        Ok(self.run(out))
+    }
+
     fn check_budgets(&self, agent: &str, now: i64) -> Result<(), Refusal> {
         if self.cfg.daily_token_budget > 0 {
             let used = self
@@ -589,6 +733,7 @@ impl Harness {
             effort: prep.effort.clone(),
             output_format: prep.output_format.map(|f| f.as_str().to_string()),
             context_files: prep.context_files.iter().map(|c| c.path.clone()).collect(),
+            continued_from: req.continued_from,
         };
         self.registry.clear_cancel(&run_id);
         if let Err(e) = self.registry.save(&record) {
@@ -706,6 +851,9 @@ impl Harness {
         // 9. stop the agent (kills its tree; the Job Object catches stragglers) and collect
         store.close_thread(thread.id);
         let state = rt.snapshot();
+        // The agent may have reported the real model it is running (Claude's init event, Codex's
+        // thread, an ACP session): prefer that over what was asked for.
+        let reported_model = state.model.clone();
         let totals = state.usage;
         let usage = UsageOut::new(
             totals.input,
@@ -852,6 +1000,8 @@ impl Harness {
                 _ => (Vec::new(), Default::default()),
             };
 
+        let finished_ms = chat_core::now_ms();
+        let run_model = reported_model.or_else(|| prep.model.clone());
         let result = RunResult {
             run_id: Some(run_id.clone()),
             status,
@@ -872,9 +1022,16 @@ impl Harness {
             notes,
             profile: prep.profile,
             permission_reason: Some(permission_reason),
+            model: run_model,
+            started_ms: Some(record.started_ms),
+            finished_ms: Some(finished_ms),
+            duration_ms: Some((finished_ms - record.started_ms).max(0)),
         };
         record.status = status;
-        record.finished_ms = Some(chat_core::now_ms());
+        record.finished_ms = Some(finished_ms);
+        if result.model.is_some() {
+            record.model = result.model.clone();
+        }
         record.result = Some(result.clone());
         if let Err(e) = self.registry.save(&record) {
             log::warn!("agent_harness: cannot write the final run record: {e}");

@@ -82,6 +82,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "ureq",
  "zstd",
 ]
 
@@ -2738,6 +2739,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "history_core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+ "rusqlite",
+ "secrets_core",
+ "store",
+ "tempfile",
+ "term_core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2795,6 +2810,18 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+]
+
+[[package]]
+name = "http_core"
+version = "0.1.0"
+dependencies = [
+ "secrets_core",
+ "serde",
+ "serde_json",
+ "store",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -5285,8 +5312,10 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 name = "secrets_core"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "store",
  "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -5326,9 +5355,12 @@ dependencies = [
  "futures",
  "git_svc",
  "gpui",
+ "history_core",
  "log",
+ "notes_core",
  "panel_api",
  "proc_svc",
+ "secrets_core",
  "serde",
  "serde_json",
  "store",
@@ -5342,6 +5374,7 @@ dependencies = [
  "ui_doctor",
  "ui_env",
  "ui_git",
+ "ui_http",
  "ui_kit",
  "ui_layout",
  "ui_notes",
@@ -6643,11 +6676,13 @@ name = "ui_agentmap"
 version = "0.1.0"
 dependencies = [
  "agents_driver",
+ "agents_svc",
  "chat_core",
  "futures",
  "gpui",
  "log",
  "panel_api",
+ "proc_svc",
  "serde_json",
  "store",
  "tempfile",
@@ -6662,6 +6697,7 @@ dependencies = [
  "agents_driver",
  "agents_svc",
  "chat_core",
+ "chrono",
  "futures",
  "gpui",
  "ignore",
@@ -6669,11 +6705,13 @@ dependencies = [
  "log",
  "panel_api",
  "rusqlite",
+ "secrets_core",
  "serde_json",
  "store",
  "tempfile",
  "theme",
  "ui_kit",
+ "ui_viewer",
  "viewer_svc",
  "windows 0.61.3",
 ]
@@ -6710,10 +6748,26 @@ dependencies = [
  "git_svc",
  "gpui",
  "panel_api",
+ "secrets_core",
  "tempfile",
  "theme",
  "ui_kit",
  "viewer_svc",
+]
+
+[[package]]
+name = "ui_http"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "http_core",
+ "log",
+ "panel_api",
+ "secrets_core",
+ "store",
+ "tempfile",
+ "theme",
+ "ui_kit",
 ]
 
 [[package]]
@@ -6855,6 +6909,7 @@ name = "ui_viewer"
 version = "0.1.0"
 dependencies = [
  "agents_svc",
+ "async-channel 2.5.0",
  "gpui",
  "ignore",
  "panel_api",
@@ -7138,10 +7193,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "viewer_svc"
 version = "0.1.0"
 dependencies = [
+ "globset",
+ "ignore",
  "libloading",
  "memchr",
  "memmap2",
  "pulldown-cmark",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",

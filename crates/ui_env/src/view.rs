@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
-    Window, div, px,
+    AnyElement, AnyView, App, AppContext as _, ClickEvent, ClipboardItem, Context, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use panel_api::{Icon, PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use secrets_core::{MASK, append_gitignore_line, gitignore_target};
 use theme::{Radius, Theme};
-use ui_kit::{Button, ButtonSize, Spinner};
+use ui_kit::{Button, ButtonSize, MenuItem, ReflowList, RowMenus, ScrollArea, Spinner};
 
 use crate::snapshot::{CellKind, EnvSnapshot, Risk, load};
 use crate::state::EnvState;
@@ -129,6 +129,8 @@ pub struct EnvPanel {
     pub(crate) state: EnvState,
     on_open: OpenTerminalFn,
     task: Option<Task<()>>,
+    /// Right-click menus of the variable rows.
+    menus: RowMenus,
 }
 
 impl EnvPanel {
@@ -140,6 +142,7 @@ impl EnvPanel {
             state,
             on_open,
             task: None,
+            menus: RowMenus::new(),
         };
         panel.reload(cx);
         panel
@@ -385,6 +388,56 @@ impl EnvPanel {
         el.into_any_element()
     }
 
+    /// The menu of a variable row: copy its name, reveal / hide its value in each file that has one.
+    fn row_menu(
+        &self,
+        theme: &Theme,
+        snap: &EnvSnapshot,
+        key: &str,
+        row: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = key.to_string();
+        let mut items = vec![
+            MenuItem::action("copy-name", "Copiar nombre")
+                .icon(Icon::Copy)
+                .on_select(move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                }),
+        ];
+        let view = cx.entity();
+        for (i, f) in snap.files.iter().enumerate() {
+            if !matches!(snap.cell(key, i), CellKind::Value | CellKind::Extra) {
+                continue;
+            }
+            let revealed = self.state.revealed() == Some((f.name.as_str(), key));
+            if items.len() == 1 {
+                items.push(MenuItem::separator());
+            }
+            let (view, file, k) = (view.clone(), f.name.clone(), key.to_string());
+            items.push(
+                MenuItem::action(
+                    format!("reveal-{i}"),
+                    format!(
+                        "{} en {}",
+                        if revealed { "Ocultar" } else { "Mostrar" },
+                        file_label(&f.name)
+                    ),
+                )
+                .icon(Icon::Lock)
+                .on_select(move |_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.state.toggle_reveal(&file, &k);
+                        cx.notify();
+                    });
+                }),
+            );
+        }
+        self.menus
+            .get(key.to_string())
+            .wrap(format!("ctx-env-{key}"), theme, items, row)
+    }
+
     /// Wide: a grid, one row per key.
     fn grid(&self, theme: &Theme, snap: &EnvSnapshot, cx: &mut Context<Self>) -> AnyElement {
         let c = theme.colors;
@@ -415,7 +468,7 @@ impl EnvPanel {
                     .child(file_label(&f.name))
             }));
         let rows = snap.comparison.rows.iter().map(|row| {
-            div()
+            let line = div()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -435,14 +488,21 @@ impl EnvPanel {
                         .text_size(px(ty.ui_size_xs))
                         .child(row.key.clone()),
                 )
-                .children((0..snap.files.len()).map(|i| self.cell(theme, snap, &row.key, i, cx)))
+                .children((0..snap.files.len()).map(|i| self.cell(theme, snap, &row.key, i, cx)));
+            let el = self.row_menu(theme, snap, &row.key, line, cx);
+            (row.key.clone(), el)
         });
         div()
             .flex()
             .flex_col()
             .gap(px(2.))
             .child(head)
-            .children(rows)
+            .child(
+                ReflowList::new("env-grid-rows")
+                    .w_full()
+                    .gap(px(2.))
+                    .items(rows),
+            )
             .into_any_element()
     }
 
@@ -451,7 +511,7 @@ impl EnvPanel {
         let c = theme.colors;
         let ty = theme.typography;
         let blocks = snap.comparison.rows.iter().map(|row| {
-            div()
+            let block = div()
                 .flex()
                 .flex_col()
                 .gap(px(3.))
@@ -485,9 +545,14 @@ impl EnvPanel {
                                 .child(file_label(&f.name)),
                         )
                         .child(self.cell(theme, snap, &row.key, i, cx))
-                }))
+                }));
+            let el = self.row_menu(theme, snap, &row.key, block, cx);
+            (row.key.clone(), el)
         });
-        div().flex().flex_col().children(blocks).into_any_element()
+        ReflowList::new("env-stack-rows")
+            .w_full()
+            .items(blocks)
+            .into_any_element()
     }
 
     fn reveal_line(
@@ -572,11 +637,10 @@ impl EnvPanel {
         } else {
             self.grid(theme, snap, cx)
         };
-        let table = div()
-            .id("env-table")
+        let table = ScrollArea::new("env-table", theme)
             .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
+            .min_h_0()
+            .w_full()
             .child(table);
 
         let summary = format!(

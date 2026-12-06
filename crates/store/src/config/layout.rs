@@ -44,6 +44,16 @@ pub mod panel_ids {
     pub const REVIEW: &str = "review";
     /// Not a docked panel: the layout popover.
     pub const LAYOUT: &str = "layout";
+    /// The environment panel (`ui_env`).
+    pub const ENV: &str = "env";
+    /// The notes panel (`ui_notes`).
+    pub const NOTES: &str = "notes";
+    /// The install diagnostics panel (`ui_doctor`).
+    pub const DOCTOR: &str = "doctor";
+    /// The chat panel and its thread list (`ui_chat`).
+    pub const CHAT: &str = "chat";
+    /// The settings screen (`ui_settings`).
+    pub const SETTINGS: &str = "settings";
 }
 
 /// Ids of the buttons the titlebar shows by default in the unified layout, in display order.
@@ -531,6 +541,20 @@ impl ResolvedLayout {
                 && !self.sidebar.nested_tabs;
         }
         self.tabs_position == TabsPosition::Top || narrow
+    }
+
+    /// Drops the references to panels that are switched off: a right panel that is disabled
+    /// falls back to "Ninguno" and its titlebar buttons disappear. Configured ids that are not
+    /// panels of this version (a plugin of another install) are left alone.
+    pub fn drop_disabled_panels(&mut self, panels: &super::Panels) {
+        if let Some(id) = &self.right_panel {
+            if super::panel_spec(id.as_str()).is_some() && !panels.enabled(id.as_str()) {
+                self.right_panel = None;
+            }
+        }
+        self.titlebar
+            .panel_buttons
+            .retain(|id| super::panel_spec(id.as_str()).is_none() || panels.enabled(id.as_str()));
     }
 
     /// Preset by id. A [`PresetId::Custom`] cannot be resolved without the
@@ -1056,14 +1080,19 @@ fn is_path_prefix(prefix: &str, path: &str) -> bool {
 }
 
 impl Config {
-    /// The layout for a terminal whose working directory is `cwd`.
+    /// The layout for a terminal whose working directory is `cwd`, with the panels that are off
+    /// dropped (a right panel that is disabled falls back to "Ninguno").
     pub fn layout_for(&self, cwd: &Path) -> ResolvedLayout {
-        self.layout.resolve_for(cwd)
+        let mut layout = self.layout.resolve_for(cwd);
+        layout.drop_disabled_panels(&self.panels);
+        layout
     }
 
-    /// The layout without any per-project override.
+    /// The layout without any per-project override, with disabled panels dropped.
     pub fn global_layout(&self) -> ResolvedLayout {
-        self.layout.resolve()
+        let mut layout = self.layout.resolve();
+        layout.drop_disabled_panels(&self.panels);
+        layout
     }
 
     /// Replace the `[layout]` section. Call [`Config::save`] to persist it

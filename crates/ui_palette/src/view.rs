@@ -1,24 +1,28 @@
-//! The `CommandPalette` entity: a centered overlay card with a search field, grouped results and
-//! the inline parameter form. All the logic lives in [`crate::model`]; this file schedules the
-//! source queries (background executor, 30 ms debounce for store-backed sources, stale queries
-//! cancelled) and paints.
+//! The `CommandPalette` entity: the shell's command surface on top of `mk_ui::CommandPalette`.
+//!
+//! All the logic lives in [`crate::model`]: this file schedules the source queries (background
+//! executor, 30 ms debounce for store-backed sources, stale queries cancelled) and turns the
+//! merged rows into [`CommandItem`]s. The card, the field, the grouped list, the scroll, the
+//! morph animation and the keyboard navigation come from motion-kit. The inline parameter form is
+//! the same card listing the parameters as rows, with the active value in the field.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, BoxShadow, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    IntoElement, KeyBinding, ListAlignment, ListOffset, ListState, MouseButton, ParentElement,
-    Render, SharedString, Styled, Subscription, Task, Window, actions, div, list, point,
-    prelude::*, px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, IntoElement, KeyBinding,
+    ParentElement, Render, SharedString, Subscription, Task, Window, actions, div, prelude::*,
 };
 use panel_api::{TabId, TabInfo};
 use store::StateDb;
-use theme::{Radius, Theme};
+use theme::Theme;
+use ui_kit::command_palette::{
+    CommandGroup, CommandItem, CommandNext, CommandPalette as MkCommandPalette, CommandPrev,
+};
 use ui_kit::text_field::act as text_act;
-use ui_kit::{Icon, ListRow, Nav, Pill, SectionLabel, TextField, TextFieldEvent, icon};
+use ui_kit::{TextField, TextFieldEvent};
 
-use crate::item::{Effect, PaletteEvent};
+use crate::item::{Effect, PaletteEvent, PaletteItem};
 use crate::model::{Confirmed, LayoutRow, PaletteModel, Section, plan, run_source};
 use crate::query::{Query, Scope};
 use crate::source::{Cancel, Latency, PaletteSource, SourceCtx};
@@ -40,27 +44,19 @@ actions!(
     ]
 );
 
-/// Key context of the palette card.
+/// Key context of the palette overlay. The motion-kit card adds its own
+/// (`mk_ui::command_palette::CONTEXT`) underneath.
 pub const CONTEXT: &str = "CommandPalette";
 
 /// Quiet period before the store-backed sources (history, tasks, snippets, projects) are queried
 /// after a keystroke. In-memory sources are queried on every keystroke without waiting.
 pub const DEBOUNCE: Duration = Duration::from_millis(30);
 
-const CARD_WIDTH: f32 = 640.0;
-const HEADER_H: f32 = 30.0;
-const ITEM_H: f32 = 44.0;
-const LIST_PAD: f32 = 8.0;
-const INPUT_ROW_H: f32 = 56.0;
-const FOOTER_H: f32 = 34.0;
-const PAGE: isize = 7;
-
-/// Registers the palette's key bindings (`Ctrl+P` / `Ctrl+N` / `PageUp` / `PageDown`) and the
-/// kit's. The search field is a `ui_kit::TextField` with navigation capture: `Up` / `Down` / `Tab`
-/// reach the palette as [`TextFieldEvent::Nav`], `Enter` as `Submit` and `Esc` as `Cancel`;
-/// `Ctrl+Enter`, `Shift+Tab` and (on a choice parameter) `Left` / `Right` are intercepted on the
-/// card, before the field. Call once at startup. Does **not** bind the opening shortcut: see
-/// [`bind_toggle_key`].
+/// Registers the palette's extra key bindings (`Ctrl+P` / `Ctrl+N` / `PageUp` / `PageDown`) and the
+/// kit's. Opening and dismissing are handled by the motion-kit card (`Up` / `Down` / `Home` /
+/// `End` / `Enter` / `Esc`); `Ctrl+Enter` (the alternative action), `Tab` / `Shift+Tab` (the scope
+/// prefixes) and the parameter form's keys are captured by the overlay before the field sees them.
+/// Call once at startup. Does **not** bind the opening shortcut: see [`bind_toggle_key`].
 pub fn init(cx: &mut App) {
     ui_kit::init(cx);
     cx.bind_keys([
@@ -137,8 +133,10 @@ pub struct CommandPalette {
     started: Instant,
     timings: Timings,
     model: PaletteModel,
-    list: ListState,
     prev_focus: Option<FocusHandle>,
+    /// The form was opened by the row the card just executed; the card's post-execution
+    /// dismissal (same tick) must not immediately close it.
+    form_just_opened: bool,
     _input_sub: Option<Subscription>,
 }
 
@@ -162,11 +160,9 @@ impl CommandPalette {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            let mut field = TextField::new(theme, cx)
+            TextField::new(theme, cx)
                 .bare()
-                .placeholder(Scope::All.placeholder());
-            field.set_capture_nav(true);
-            field
+                .placeholder(Scope::All.placeholder())
         });
         Self {
             theme,
@@ -183,14 +179,14 @@ impl CommandPalette {
             started: Instant::now(),
             timings: Timings::default(),
             model: PaletteModel::default(),
-            list: ListState::new(0, ListAlignment::Top, px(200.0)),
             prev_focus: None,
+            form_just_opened: false,
             _input_sub: None,
         }
     }
 
-    /// Listens to the search field. Needs the window (confirming and closing move the focus), so
-    /// it is done by the first [`open`](Self::open) rather than by the constructor.
+    /// Listens to the shared field (list query and form value). Needs the window (confirming and
+    /// closing move the focus), so it is done by the first [`open`](Self::open).
     fn listen_to_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self._input_sub.is_some() {
             return;
@@ -198,14 +194,17 @@ impl CommandPalette {
         self._input_sub = Some(cx.subscribe_in(
             &self.input,
             window,
-            |this, _, event: &TextFieldEvent, window, cx| match event {
+            |this, _field, event: &TextFieldEvent, window, cx| match event {
                 TextFieldEvent::Changed => this.on_text_changed(cx),
-                TextFieldEvent::Submit => this.confirm(false, window, cx),
-                TextFieldEvent::Cancel => this.dismiss(window, cx),
-                TextFieldEvent::Nav(Nav::Up) => this.move_selection(-1, false, cx),
-                TextFieldEvent::Nav(Nav::Down) => this.move_selection(1, false, cx),
-                TextFieldEvent::Nav(Nav::Tab) => this.tab(1, cx),
-                TextFieldEvent::SubmitReverse | TextFieldEvent::Blur => {}
+                TextFieldEvent::Submit => this.confirm_selected(false, window, cx),
+                TextFieldEvent::Cancel => {
+                    if this.in_form() {
+                        this.leave_form(window, cx);
+                    } else {
+                        this.on_mk_dismiss(window, cx);
+                    }
+                }
+                TextFieldEvent::SubmitReverse | TextFieldEvent::Blur | TextFieldEvent::Nav(_) => {}
             },
         ));
     }
@@ -293,7 +292,7 @@ impl CommandPalette {
         self.tasks.clear();
         self.pending = 0;
         self.model.clear();
-        self.list.reset(0);
+        self.form_just_opened = false;
         self.ctx = Arc::new(SourceCtx::default());
         for s in &self.sources {
             s.on_close();
@@ -347,7 +346,7 @@ impl CommandPalette {
             .begin(generation, |id| planned.iter().any(|(s, _)| s.id() == id));
         self.model.query_changed();
         self.pending = planned.len();
-        self.relayout(cx);
+        self.model.relayout(self.query.is_empty());
 
         for (source, limit) in planned {
             let query = self.query.clone();
@@ -384,35 +383,8 @@ impl CommandPalette {
         self.pending = self.pending.saturating_sub(1);
         self.timings.first_results.get_or_insert(elapsed);
         self.timings.per_source.push((id, elapsed));
-        self.relayout(cx);
-        cx.notify();
-    }
-
-    fn relayout(&mut self, _cx: &mut Context<Self>) {
         self.model.relayout(self.query.is_empty());
-        let old = self.list.item_count();
-        self.list.splice(0..old, self.model.rows.len());
-        self.reveal_selection();
-    }
-
-    fn reveal_selection(&self) {
-        let Some(row) = self.model.selected_row() else {
-            return;
-        };
-        // The first item sits under its section header: show the header too.
-        let first_item = self
-            .model
-            .rows
-            .iter()
-            .position(|r| matches!(r, LayoutRow::Item(_)));
-        if first_item == Some(row) {
-            self.list.scroll_to(ListOffset {
-                item_ix: 0,
-                offset_in_item: px(0.0),
-            });
-        } else {
-            self.list.scroll_to_reveal_item(row);
-        }
+        cx.notify();
     }
 
     // ---- actions ----------------------------------------------------------------------------
@@ -421,24 +393,15 @@ impl CommandPalette {
         self.model.form.is_some()
     }
 
-    fn move_selection(&mut self, delta: isize, page: bool, cx: &mut Context<Self>) {
-        if self.in_form() {
-            if let Some(f) = &mut self.model.form {
-                f.move_active(delta.signum());
-            }
-            self.sync_form_input(cx);
+    /// A row was activated (Enter or click in the motion-kit list): run its primary action.
+    fn pick_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.model.select_by_key(key) {
             return;
         }
-        if page {
-            self.model.page_selection(delta);
-        } else {
-            self.model.move_selection(delta);
-        }
-        self.reveal_selection();
-        cx.notify();
+        self.confirm_selected(false, window, cx);
     }
 
-    fn confirm(&mut self, alt: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_selected(&mut self, alt: bool, window: &mut Window, cx: &mut Context<Self>) {
         match self.model.confirm(alt) {
             Confirmed::Emit(event, effect) => {
                 if let Some(effect) = effect {
@@ -448,13 +411,12 @@ impl CommandPalette {
                 cx.emit(event);
                 cx.emit(PaletteEvent::Closed);
             }
-            Confirmed::FormOpened => {
-                // The list is replaced by the form: stop querying.
-                self.cancel.cancel();
-                self.tasks.clear();
+            Confirmed::FormOpened => self.open_form(cx),
+            Confirmed::NextField => {
                 self.sync_form_input(cx);
+                // Enter walked to the next field: the card's highlight follows it.
+                window.dispatch_action(Box::new(CommandNext), cx);
             }
-            Confirmed::NextField => self.sync_form_input(cx),
             Confirmed::FormInvalid | Confirmed::Nothing => cx.notify(),
         }
     }
@@ -473,27 +435,62 @@ impl CommandPalette {
         }
     }
 
-    /// Esc: leaves the form (back to the results) or closes the palette.
-    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.in_form() {
-            self.model.close_form();
-            let raw = self.query.rewritten(self.query.scope);
-            self.input.update(cx, |i, cx| {
-                i.set_text(&raw, cx);
-                i.set_read_only(false, cx);
-                i.set_placeholder(self.query.scope.placeholder(), cx);
-            });
-            self.run_query(true, cx);
-            cx.notify();
-        } else {
-            self.close(window, cx);
+    /// The motion-kit card dismissed itself (Esc, scrim click, or after running a row). While the
+    /// inline form is up, `Esc` returns to the list first; the dismissal that follows running the
+    /// row that opened the form only takes the focus back (see `form_just_opened`).
+    fn on_mk_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            return;
         }
+        if self.in_form() {
+            if self.form_just_opened {
+                // The card ran the row that opened the form and restores the focus to the opener
+                // right after; the field is still mounted, so take it back and keep the form.
+                self.form_just_opened = false;
+                self.input.read(cx).focus(window);
+                return;
+            }
+            // Esc: back to the list first.
+            self.leave_form(window, cx);
+            return;
+        }
+        self.close(window, cx);
+    }
+
+    /// Esc in the inline form: back to the list.
+    fn leave_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.close_form();
+        self.form_just_opened = false;
+        let raw = self.query.rewritten(self.query.scope);
+        self.input.update(cx, |i, cx| {
+            i.set_text(&raw, cx);
+            i.set_read_only(false, cx);
+            i.set_placeholder(self.query.scope.placeholder(), cx);
+        });
+        self.input.read(cx).focus(window);
+        self.run_query(true, cx);
+        cx.notify();
+    }
+
+    /// An item with a form was picked: the card keeps running and shows the parameters as rows;
+    /// the shared field holds the active value (the keyboard focus never leaves it).
+    fn open_form(&mut self, cx: &mut Context<Self>) {
+        self.form_just_opened = true;
+        self.sync_form_input(cx);
+        cx.notify();
     }
 
     /// `Tab` / `Shift+Tab`: the next / previous form field, or outside a form the next scope prefix.
-    fn tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         if self.in_form() {
-            self.move_selection(delta, false, cx);
+            self.move_form_field(delta, cx);
+            // Keep the card's own highlight on the same field.
+            let action = if delta >= 0 {
+                Box::new(CommandNext) as Box<dyn gpui::Action>
+            } else {
+                Box::new(CommandPrev) as Box<dyn gpui::Action>
+            };
+            window.dispatch_action(action, cx);
         } else {
             self.cycle_scope(delta, cx);
         }
@@ -511,7 +508,49 @@ impl CommandPalette {
         self.on_text_changed(cx);
     }
 
-    /// Puts the active form field's value into the shared input.
+    fn move_form_field(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(f) = &mut self.model.form {
+            f.move_active(delta.signum());
+        }
+        self.sync_form_input(cx);
+    }
+
+    /// `Home` / `End` in the form: first / last parameter.
+    fn form_edge(&mut self, last: bool, cx: &mut Context<Self>) {
+        if let Some(f) = &mut self.model.form
+            && !f.is_empty()
+        {
+            f.active = if last { f.len() - 1 } else { 0 };
+        }
+        self.sync_form_input(cx);
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if !self.in_form() {
+            self.model.move_selection(delta);
+        }
+    }
+
+    /// `PageUp` / `PageDown`: move the model selection and ask the motion-kit list to follow so
+    /// both stay on the same row (the alternative action uses the model selection).
+    fn page_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_form() {
+            return;
+        }
+        let before = self.model.selected_index() as isize;
+        self.model.page_selection(delta);
+        let steps = self.model.selected_index() as isize - before;
+        for _ in 0..steps.abs() {
+            let action = if steps > 0 {
+                Box::new(CommandNext) as Box<dyn gpui::Action>
+            } else {
+                Box::new(CommandPrev) as Box<dyn gpui::Action>
+            };
+            window.dispatch_action(action, cx);
+        }
+    }
+
+    /// Puts the active form field's value into the shared field.
     fn sync_form_input(&mut self, cx: &mut Context<Self>) {
         let Some(form) = &self.model.form else { return };
         let value = form.active_value().to_string();
@@ -549,398 +588,234 @@ impl CommandPalette {
         }
     }
 
-    fn select_field(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn select_field(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // This runs from the card's click handler, which dismisses right after: the form must
+        // survive that dismissal (Esc comes through `on_mk_dismiss` without this flag).
+        self.form_just_opened = true;
         if let Some(f) = &mut self.model.form {
             f.active = ix.min(f.len().saturating_sub(1));
         }
+        self.input.read(cx).focus(window);
         self.sync_form_input(cx);
     }
 
     // ---- painting ---------------------------------------------------------------------------
 
-    fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
-        let selected = self.model.selected_row() == Some(ix);
-        match self.model.rows.get(ix) {
-            Some(LayoutRow::Header(title)) => div()
-                .h(px(HEADER_H))
-                .px(px(18.0))
-                .pt(px(12.0))
-                .child(SectionLabel::new(&theme, *title))
-                .into_any_element(),
-            Some(LayoutRow::Item(item)) => {
-                let mut row = ListRow::new(
-                    SharedString::from(format!("palette-row-{}", item.key)),
-                    &theme,
-                )
-                .title(item.title.clone())
-                .selected(selected)
-                // The search field keeps the keyboard focus; the arrows move `selected`.
-                .focusable(false);
-                if let Some(s) = &item.subtitle {
-                    row = row.subtitle(s.clone());
+    /// The merged rows as motion-kit command groups, in display order (or the open form's fields).
+    fn command_groups(&self, this: &Entity<Self>) -> Vec<CommandGroup> {
+        if self.in_form() {
+            return self.form_groups(this);
+        }
+        let mut groups = Vec::new();
+        let mut title: SharedString = SharedString::default();
+        let mut items: Vec<CommandItem> = Vec::new();
+        for row in &self.model.rows {
+            match row {
+                LayoutRow::Header(section) => {
+                    if !items.is_empty() {
+                        groups.push(CommandGroup::new(title.clone(), std::mem::take(&mut items)));
+                    }
+                    title = SharedString::from(*section);
                 }
-                if let Some(m) = &item.meta {
-                    row = row.meta(m.clone());
-                }
-                if let Some(i) = item.icon {
-                    row = row.icon(i);
-                }
-                if let Some(s) = item.status {
-                    row = row.status(s);
-                }
-                let this = cx.entity();
-                row = row.on_click(move |ev: &ClickEvent, window, cx| {
-                    let alt = ev.modifiers().control;
-                    this.update(cx, |p, cx| {
-                        p.model.select_at_row(ix);
-                        p.confirm(alt, window, cx);
-                    });
-                });
-                div().px(px(6.0)).child(row).into_any_element()
+                LayoutRow::Item(item) => items.push(self.command_item(item, this)),
             }
-            None => div().into_any_element(),
         }
+        if !items.is_empty() {
+            groups.push(CommandGroup::new(title, items));
+        }
+        groups
     }
 
-    fn content_height(&self) -> f32 {
-        let rows: f32 = self
-            .model
-            .rows
-            .iter()
-            .map(|r| match r {
-                LayoutRow::Header(_) => HEADER_H,
-                LayoutRow::Item(_) => ITEM_H,
-            })
-            .sum();
-        rows + LIST_PAD
-    }
-
-    fn render_keys(&self) -> AnyElement {
-        let t = self.theme;
-        let c = t.colors;
-        let (enter, alt) = self.model.hints();
-        let mut hints: Vec<(&str, String)> = Vec::new();
-        if self.in_form() {
-            hints.push(("Tab", "siguiente".into()));
-        } else {
-            hints.push(("↑↓", "navegar".into()));
-        }
-        if let Some(e) = enter {
-            hints.push(("Enter", e.to_lowercase()));
-        }
-        if let Some(a) = alt {
-            hints.push(("Ctrl+Enter", a.to_lowercase()));
-        }
-        if self.in_form() {
-            hints.push(("Esc", "volver".into()));
-        } else {
-            hints.push(("Tab", "ámbito".into()));
-            hints.push(("Esc", "cerrar".into()));
-        }
-        div()
-            .h(px(FOOTER_H))
-            .flex_none()
-            .px(px(18.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(14.0))
-            .text_size(px(t.typography.ui_size_sm))
-            .text_color(c.muted)
-            .children(hints.into_iter().map(|(k, label)| {
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .h(px(18.0))
-                            .px(px(6.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(Radius::CHIP))
-                            .bg(c.surface_3)
-                            .text_size(px(t.typography.ui_size_xs))
-                            .text_color(c.text)
-                            .child(k),
-                    )
-                    .child(label)
-            }))
-            .into_any_element()
-    }
-
-    fn render_form(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let c = t.colors;
+    /// The parameters as rows: the active one is the card's highlighted row, the field above edits
+    /// it, and the preview is a disabled row at the bottom.
+    fn form_groups(&self, this: &Entity<Self>) -> Vec<CommandGroup> {
         let Some(form) = &self.model.form else {
-            return div().into_any_element();
+            return Vec::new();
         };
-        let preview = form.preview();
-        let this = cx.entity();
-        let mut col = div().flex().flex_col().gap(px(2.0)).p(px(10.0)).child(
-            div().px(px(8.0)).pb(px(6.0)).child(SectionLabel::new(
-                &t,
-                format!("{} · parámetros", form.spec.title),
-            )),
-        );
+        let mut rows = Vec::new();
         for (i, p) in form.spec.params.iter().enumerate() {
-            let active = i == form.active;
             let value = form.values.get(i).cloned().unwrap_or_default();
             let label: SharedString = p.name.replace(['_', '-'], " ").into();
-            let this = this.clone();
-            let field: AnyElement = if p.options.is_empty() {
-                let shown: SharedString = if value.is_empty() {
-                    "—".into()
+            let description: SharedString = if p.options.is_empty() {
+                if value.is_empty() {
+                    "Escribe un valor".into()
                 } else {
                     value.into()
-                };
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_color(if shown == "—" { c.muted } else { c.text })
-                    .child(shown)
-                    .into_any_element()
+                }
             } else {
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_row()
-                    .gap(px(6.0))
-                    .children(p.options.iter().map(|o| {
-                        Pill::compact(format!("palette-opt-{}-{o}", p.name), &t)
-                            .label(o.clone())
-                            .active(*o == value)
-                            .focusable(false)
-                    }))
-                    .into_any_element()
+                format!("{value}   ·   {}", p.options.join(" / ")).into()
             };
-            col = col.child(
-                div()
-                    .id(SharedString::from(format!("palette-field-{}", p.name)))
-                    .h(px(36.0))
-                    .px(px(10.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .rounded(px(Radius::PILL))
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(c.surface_3))
-                    .when(!active, |d| d.hover(move |s| s.bg(c.surface_2)))
-                    .on_click(move |_, _, cx| this.update(cx, |p, cx| p.select_field(i, cx)))
-                    .child(
-                        div()
-                            .w(px(110.0))
-                            .flex_none()
-                            .text_color(c.muted)
-                            .child(label),
-                    )
-                    .child(field),
+            let entity = this.clone();
+            rows.push(
+                CommandItem::new(format!("form:{i}"), label)
+                    .description(description)
+                    .on_select(move |window, cx| {
+                        entity.update(cx, |palette, cx| palette.select_field(i, window, cx));
+                    }),
             );
         }
-        let (text, color, mono) = match preview {
-            Ok(line) => (line, c.text, true),
-            Err(e) => (form.error.clone().unwrap_or(e), c.error, false),
+        let preview = match form.preview() {
+            Ok(line) => line,
+            Err(e) => form.error.clone().unwrap_or(e),
         };
-        col = col.child(
-            div()
-                .mt(px(8.0))
-                .mx(px(2.0))
-                .px(px(12.0))
-                .py(px(10.0))
-                .rounded(px(Radius::PILL))
-                .bg(c.surface_0)
-                .text_color(color)
-                .when(mono, |d| {
-                    d.font_family(t.typography.mono_family)
-                        .text_size(px(t.typography.mono_size))
-                })
-                .when(!mono, |d| d.text_size(px(t.typography.ui_size_md)))
-                .child(text),
-        );
-        col.into_any_element()
+        let preview = CommandItem::new("form:preview", preview).disabled(true);
+        vec![
+            CommandGroup::new("Parámetros", rows),
+            CommandGroup::new("Vista previa", [preview]),
+        ]
     }
-}
 
-impl Render for CommandPalette {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.open {
-            return div().hidden().into_any_element();
+    fn command_item(&self, item: &PaletteItem, this: &Entity<Self>) -> CommandItem {
+        let mut command = CommandItem::new(item.key.clone(), item.title.clone());
+        if let Some(subtitle) = &item.subtitle {
+            command = command.description(subtitle.clone());
         }
-        let t = self.theme;
-        let c = t.colors;
-        let vp = window.viewport_size();
-        let card_w = CARD_WIDTH.min(f32::from(vp.width) - 32.0).max(280.0);
-        let max_card_h = f32::from(vp.height) * 0.6;
-        let top = (f32::from(vp.height) * 0.14).max(24.0);
-        let in_form = self.in_form();
+        if let Some(meta) = &item.meta {
+            command = command.shortcut(meta.clone());
+        }
+        if let Some(icon) = item.icon {
+            command = command.icon(icon);
+        }
+        let entity = this.clone();
+        let key = item.key.clone();
+        command.on_select(move |window, cx| {
+            entity.update(cx, |palette, cx| palette.pick_key(&key, window, cx));
+        })
+    }
 
-        // Space left for the list: card max height minus input row, footer and margins.
-        let list_budget = (max_card_h - INPUT_ROW_H - FOOTER_H - 8.0).max(120.0);
-        let empty = !in_form && self.model.rows.is_empty();
-        let list_h = if empty {
-            72.0
+    fn empty_label(&self) -> SharedString {
+        if self.pending > 0 {
+            SharedString::from("Buscando…")
+        } else if self.query.is_empty() {
+            SharedString::from("Nada que mostrar")
         } else {
-            self.content_height().min(list_budget)
-        };
+            SharedString::from(format!("Sin resultados para «{}»", self.query.text))
+        }
+    }
 
-        let chip: Option<SharedString> = if let Some(f) = &self.model.form {
-            f.active_param()
-                .map(|p| SharedString::from(p.name.replace(['_', '-'], " ")))
-        } else if self.query.scope != Scope::All {
-            Some(self.query.scope.label().into())
-        } else {
-            None
-        };
+    fn render_palette(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let this = cx.entity();
+        let dismiss = this.clone();
+        // The sources already ranked and filtered the rows (and tokenise better: several words,
+        // accents, database ranking), so the card shows them as given (`filtered_externally`).
+        // Its query is only a signal: a new generation resets its highlight and scroll to the top.
+        let query_signal: SharedString = " ".repeat(self.generation as usize).into();
+        let groups = self.command_groups(&this);
+        let card = MkCommandPalette::new("selachi-command-palette", &theme)
+            .open(self.open)
+            .input(self.input.clone())
+            .query(query_signal)
+            .filtered_externally(true)
+            .groups(groups)
+            .empty_label(self.empty_label())
+            .on_dismiss(move |window, cx| {
+                dismiss.update(cx, |palette, cx| palette.on_mk_dismiss(window, cx));
+            });
 
-        let header = div()
-            .h(px(INPUT_ROW_H))
-            .flex_none()
-            .px(px(18.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .child(icon(Icon::Search, 16.0, c.muted))
-            .when_some(chip, |d, label| {
-                d.child(
-                    Pill::compact("palette-scope", &t)
-                        .label(label)
-                        .active(true)
-                        .focusable(false),
-                )
-            })
-            .child(self.input.clone());
-
-        let body: AnyElement = if in_form {
-            self.render_form(cx)
-        } else if empty {
-            let msg: SharedString = if self.pending > 0 || self.model.results.generation() == 0 {
-                SharedString::default()
-            } else if self.query.is_empty() {
-                "Nada que mostrar".into()
-            } else {
-                format!("Sin resultados para «{}»", self.query.text).into()
-            };
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(t.typography.ui_size_md))
-                .text_color(c.muted)
-                .child(msg)
-                .into_any_element()
-        } else {
-            div()
-                .size_full()
-                .pt(px(LIST_PAD / 2.0))
-                .child(
-                    list(
-                        self.list.clone(),
-                        cx.processor(|this, ix, _window, cx| this.render_row(ix, cx)),
-                    )
-                    .size_full(),
-                )
-                .into_any_element()
-        };
-
-        let panel = div()
-            .mx(px(8.0))
-            .rounded(px(Radius::SM))
-            .bg(c.surface_1)
-            .overflow_hidden()
-            .flex_none()
-            .when(!in_form, |d| d.h(px(list_h)))
-            .child(body);
-
-        let card = div()
-            .id("palette-card")
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
             .key_context(CONTEXT)
-            .occlude()
-            .w(px(card_w))
-            .max_h(px(max_card_h))
-            .flex()
-            .flex_col()
-            .rounded(px(Radius::LG))
-            .bg(c.surface_2)
-            .border_1()
-            .border_color(c.outline_soft)
-            .shadow(vec![BoxShadow {
-                color: gpui::Rgba { a: 0.35, ..c.scrim }.into(),
-                offset: point(px(0.0), px(18.0)),
-                blur_radius: px(48.0),
-                spread_radius: px(0.0),
-            }])
-            .overflow_hidden()
-            .font_family(t.typography.ui_family)
-            .text_size(px(t.typography.ui_size_md))
-            .text_color(c.text)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(1, false, cx)))
-            .on_action(
-                cx.listener(|this, _: &SelectPrev, _, cx| this.move_selection(-1, false, cx)),
-            )
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_selection(PAGE, true, cx)))
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_selection(-PAGE, true, cx)))
-            .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(false, window, cx)))
-            .on_action(
-                cx.listener(|this, _: &ConfirmAlt, window, cx| this.confirm(true, window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
-            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| this.close(window, cx)))
-            .on_action(cx.listener(|this, _: &NextScope, _, cx| this.tab(1, cx)))
-            .on_action(cx.listener(|this, _: &PrevScope, _, cx| this.tab(-1, cx)))
-            // The field is deeper in the tree, so its key bindings win; these four are taken on
-            // the way down (capture), before it sees them. What the field would do instead is
-            // either nothing useful in a palette (`Shift+Tab` moves focus away, `Ctrl+Enter` is
-            // a plain submit) or only wanted when the active parameter is a choice.
-            .capture_action(cx.listener(|this, _: &text_act::CtrlEnter, window, cx| {
-                this.confirm(true, window, cx);
+            // Mirror the list cursor so Ctrl+Enter (the alternative action) targets the row the
+            // motion-kit card has highlighted. The card handles the move right after this.
+            .capture_action(cx.listener(|this, _: &text_act::Up, _, cx| {
+                if this.in_form() {
+                    this.move_form_field(-1, cx);
+                } else {
+                    this.move_selection(-1);
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &text_act::Down, _, cx| {
+                if this.in_form() {
+                    this.move_form_field(1, cx);
+                } else {
+                    this.move_selection(1);
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &text_act::Home, _, cx| {
+                if this.in_form() {
+                    this.form_edge(false, cx);
+                } else {
+                    this.model.select_first();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &text_act::End, _, cx| {
+                if this.in_form() {
+                    this.form_edge(true, cx);
+                } else {
+                    this.model.select_last();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &text_act::TabKey, window, cx| {
+                this.tab(1, window, cx);
                 cx.stop_propagation();
             }))
-            .capture_action(cx.listener(|this, _: &text_act::BackTab, _, cx| {
-                this.tab(-1, cx);
+            .capture_action(cx.listener(|this, _: &text_act::BackTab, window, cx| {
+                this.tab(-1, window, cx);
+                cx.stop_propagation();
+            }))
+            // In the form, Enter walks the fields / submits; in the list the card executes the
+            // highlighted row on its own.
+            .capture_action(cx.listener(|this, _: &text_act::Enter, window, cx| {
+                if this.in_form() {
+                    this.confirm_selected(false, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &text_act::CtrlEnter, window, cx| {
+                this.confirm_selected(true, window, cx);
                 cx.stop_propagation();
             }))
             .capture_action(cx.listener(|this, _: &text_act::Left, _, cx| {
-                if this.on_choice() {
+                if this.in_form() && this.on_choice() {
                     this.cycle_choice(-1, cx);
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _: &text_act::Right, _, cx| {
-                if this.on_choice() {
+                if this.in_form() && this.on_choice() {
                     this.cycle_choice(1, cx);
                     cx.stop_propagation();
                 }
             }))
-            .child(header)
-            .child(panel)
-            .child(self.render_keys());
-
-        div()
-            .id("palette-scrim")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .bg(c.scrim)
-            .pt(px(top))
-            .flex()
-            .flex_col()
-            .items_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                this.move_selection(1);
+                window.dispatch_action(Box::new(CommandNext), cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectPrev, window, cx| {
+                this.move_selection(-1);
+                window.dispatch_action(Box::new(CommandPrev), cx);
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, window, cx| {
+                this.page_selection(7, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PageUp, window, cx| {
+                this.page_selection(-7, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                this.confirm_selected(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ConfirmAlt, window, cx| {
+                this.confirm_selected(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                this.on_mk_dismiss(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
+                this.close(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextScope, _, cx| this.cycle_scope(1, cx)))
+            .on_action(cx.listener(|this, _: &PrevScope, _, cx| this.cycle_scope(-1, cx)))
             .child(card)
             .into_any_element()
+    }
+}
+
+impl Render for CommandPalette {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_palette(cx)
     }
 }

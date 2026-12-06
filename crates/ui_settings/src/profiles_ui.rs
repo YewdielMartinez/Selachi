@@ -21,8 +21,8 @@ use gpui::{
 };
 use theme::{Radius, Theme};
 use ui_kit::{
-    AgentMark, Button, EnterMode, GhostButton, Icon, Select, SelectEvent, SelectOption, TextField,
-    TextFieldEvent, icon,
+    AgentMark, Button, EnterMode, GhostButton, Icon, MenuItem, RowMenus, ScrollArea, Select,
+    SelectEvent, SelectOption, TextField, TextFieldEvent, icon,
 };
 
 use crate::delegation_ui::DELEGATE_AGENTS;
@@ -96,6 +96,8 @@ pub struct ProfilesEditor {
     selects: HashMap<&'static str, SelectSlot>,
     notice: Option<(String, bool)>,
     confirm: Option<Confirm>,
+    /// Right-click menus of the rows of the list.
+    row_menus: RowMenus,
     attempted: bool,
     show_dry_run: bool,
     show_import: bool,
@@ -228,6 +230,7 @@ impl ProfilesEditor {
             selects: HashMap::new(),
             notice: None,
             confirm: None,
+            row_menus: RowMenus::new(),
             attempted: false,
             show_dry_run: false,
             show_import: false,
@@ -1108,11 +1111,9 @@ impl ProfilesEditor {
 fn mono_preview(theme: &Theme, id: &'static str, text: &str) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
-    div()
-        .id(id)
+    ScrollArea::new(id, theme)
         .w_full()
         .max_h(px(260.0))
-        .overflow_y_scroll()
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(Radius::CONTROL))
@@ -1154,56 +1155,102 @@ impl ProfilesEditor {
             };
             let invalid = e.profile.is_err();
             let badge = status_pill(&t, e.scope.label(), PillTone::Neutral);
+            let menu_items = {
+                let view = cx.entity();
+                let (v1, v2, v4) = (view.clone(), view.clone(), view);
+                let profile = e.profile.clone().ok();
+                let (dup, toml) = (profile.clone(), profile.clone());
+                vec![
+                    MenuItem::action("edit", "Editar")
+                        .icon(Icon::Edit)
+                        .on_select(move |_, cx| v1.update(cx, |s, cx| s.select_entry(i, cx))),
+                    MenuItem::action("duplicate", "Duplicar")
+                        .icon(Icon::Copy)
+                        .disabled(dup.is_none())
+                        .on_select(move |_, cx| {
+                            if let Some(p) = dup.clone() {
+                                v2.update(cx, |s, cx| s.start_new(Some(p), cx));
+                            }
+                        }),
+                    MenuItem::action("copy-toml", "Copiar TOML")
+                        .icon(Icon::Copy)
+                        .disabled(toml.is_none())
+                        .on_select(move |_, cx| {
+                            if let Some(p) = toml.as_ref() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    profiles::to_toml(p),
+                                ));
+                            }
+                        }),
+                    MenuItem::separator(),
+                    MenuItem::action("delete", "Eliminar")
+                        .icon(Icon::Trash)
+                        .danger(true)
+                        .on_select(move |_, cx| {
+                            // Opens the profile and asks, like the trash button of its form.
+                            v4.update(cx, |s, cx| {
+                                s.select_entry(i, cx);
+                                s.confirm = Some(Confirm::Delete);
+                                cx.notify();
+                            });
+                        }),
+                ]
+            };
+            let row_menu = self.row_menus.get(format!("profile-{i}"));
             rows.push(
-                div()
-                    .id(SharedString::from(format!("profile-row-{i}")))
-                    .min_w_0()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .mx(px(6.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .rounded(px(Radius::PILL))
-                    .cursor_pointer()
-                    .when(sel, |d| d.bg(c.surface_3))
-                    .when(!sel, |d| d.hover(|s| s.bg(c.surface_2)))
-                    .on_click(cx.listener(move |s, _, _, cx| s.select_entry(i, cx)))
-                    .child(match mark {
-                        Some(m) => ui_kit::agent_icon(m, 16.0, c.muted).into_any_element(),
-                        None => icon(Icon::Alert, 16.0, c.error).into_any_element(),
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(ty.ui_size_md))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if invalid { c.error } else { c.text })
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(SharedString::from(title)),
-                            )
-                            .when(!desc.is_empty(), |d| {
-                                d.child(
+                row_menu.wrap(
+                    format!("ctx-profile-row-{i}"),
+                    &t,
+                    menu_items,
+                    div()
+                        .id(SharedString::from(format!("profile-row-{i}")))
+                        .min_w_0()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .mx(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .rounded(px(Radius::PILL))
+                        .cursor_pointer()
+                        .when(sel, |d| d.bg(c.surface_3))
+                        .when(!sel, |d| d.hover(|s| s.bg(c.surface_2)))
+                        .on_click(cx.listener(move |s, _, _, cx| s.select_entry(i, cx)))
+                        .child(match mark {
+                            Some(m) => ui_kit::agent_icon(m, 16.0, c.muted).into_any_element(),
+                            None => icon(Icon::Alert, 16.0, c.error).into_any_element(),
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(
                                     div()
-                                        .text_size(px(ty.ui_size_sm))
-                                        .text_color(c.muted)
+                                        .text_size(px(ty.ui_size_md))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if invalid { c.error } else { c.text })
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()
-                                        .child(SharedString::from(desc)),
+                                        .child(SharedString::from(title)),
                                 )
-                            }),
-                    )
-                    .child(badge)
-                    .into_any_element(),
+                                .when(!desc.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(ty.ui_size_sm))
+                                            .text_color(c.muted)
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(SharedString::from(desc)),
+                                    )
+                                }),
+                        )
+                        .child(badge),
+                ),
             );
         }
 

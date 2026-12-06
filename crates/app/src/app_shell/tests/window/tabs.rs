@@ -256,8 +256,12 @@ fn the_strip_groups_by_project_and_a_chip_folds_its_group(cx: &mut TestAppContex
     add_run_tab(&shell, vcx, &a, None);
     add_run_tab(&shell, vcx, &a, None);
     add_run_tab(&shell, vcx, &b, None);
-    vcx.update(|window, _| window.refresh());
-    vcx.run_until_parked();
+    // New pills glide in (reflow): let the entrance finish before clicking.
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
     for p in [&a, &b] {
         assert!(
             testing::bounds_of(vcx, &format!("tab-group-{}", p.display())).is_some(),
@@ -459,6 +463,148 @@ fn the_file_limit_closes_the_least_recently_used_unpinned_file(cx: &mut TestAppC
     assert_eq!(viewer_paths(&shell, vcx), vec![f[0].clone(), f[2].clone()]);
     open_file(&shell, vcx, &f[3], false);
     assert_eq!(viewer_paths(&shell, vcx), vec![f[0].clone(), f[3].clone()]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Renaming (EX2-J): menu, F2's target method, Enter saves, Esc cancels
+// ---------------------------------------------------------------------------------------------
+
+/// A terminal tab whose shell has not started: it is never put in a pane, so nothing spawns.
+fn add_deferred_terminal(
+    shell: &Entity<AppShell>,
+    vcx: &mut VisualTestContext,
+    cwd: &Path,
+) -> TabId {
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            let theme = s.theme;
+            let tab = cx.new(|cx| {
+                crate::terminal_tab::TerminalTab::new_deferred(
+                    theme,
+                    Some(cwd.to_path_buf()),
+                    window,
+                    cx,
+                )
+            });
+            let handle = TabHandle::new(tab);
+            let id = handle.id();
+            s.push_tab(handle, Vec::new(), cx);
+            id
+        })
+    })
+}
+
+fn title_of(shell: &Entity<AppShell>, vcx: &mut VisualTestContext, id: TabId) -> String {
+    vcx.update(|_, cx| {
+        shell
+            .read(cx)
+            .slot(id)
+            .expect("tab")
+            .handle
+            .info(cx)
+            .title
+            .to_string()
+    })
+}
+
+#[gpui::test]
+fn the_tab_menu_offers_rename_with_a_unique_key(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig_top(cx, None, store::TabsConfig::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let a = mkdir(tmp.path(), "selachi");
+    let id = add_deferred_terminal(&shell, vcx, &a);
+    let at = gpui::point(gpui::px(200.0), gpui::px(48.0));
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.open_tab_menu(id, at, window, cx)));
+    let items = vcx.update(|_, cx| {
+        shell
+            .read(cx)
+            .projects
+            .menu
+            .as_ref()
+            .expect("the menu is open")
+            .items
+            .clone()
+    });
+    assert!(
+        items.iter().any(|i| i.title == "Renombrar pestaña"),
+        "the menu lists Renombrar"
+    );
+    let keys: std::collections::HashSet<char> = items.iter().map(|i| i.key).collect();
+    assert_eq!(keys.len(), items.len(), "every entry has its own key");
+}
+
+#[gpui::test]
+fn f2s_target_method_opens_the_editor_and_enter_saves_the_title(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig_top(cx, None, store::TabsConfig::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let a = mkdir(tmp.path(), "selachi");
+    let id = add_deferred_terminal(&shell, vcx, &a);
+    // F2 is bound to the action (registered with the first tab).
+    let bound = vcx.update(|_, cx| {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let typed = gpui::Keystroke::parse("f2").expect("f2");
+        keymap
+            .bindings_for_action(&crate::app_shell::shortcuts::RenameActiveTab)
+            .any(|b| b.match_keystrokes(std::slice::from_ref(&typed)).is_some())
+    });
+    assert!(bound, "F2 is bound to RenameActiveTab");
+    // The F2 action calls exactly this with the active tab.
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.splits.panes.open(id);
+            s.begin_rename_active(window, cx);
+        })
+    });
+    assert!(vcx.update(|_, cx| shell.read(cx).rename_editor_is_open(cx)));
+    assert_eq!(
+        vcx.update(|_, cx| shell.read(cx).rename_editor_text(cx)),
+        Some("selachi".to_string()),
+        "the field starts with the title the pill shows"
+    );
+
+    vcx.update(|_, cx| shell.update(cx, |s, cx| s.rename_editor_set_text("build", cx)));
+    vcx.simulate_keystrokes("enter");
+    assert_eq!(title_of(&shell, vcx, id), "build");
+    assert!(!vcx.update(|_, cx| shell.read(cx).rename_editor_is_open(cx)));
+}
+
+#[gpui::test]
+fn escape_cancels_the_rename_and_empty_goes_back_to_the_automatic_title(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig_top(cx, None, store::TabsConfig::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let a = mkdir(tmp.path(), "selachi");
+    let id = add_deferred_terminal(&shell, vcx, &a);
+    let at = gpui::point(gpui::px(200.0), gpui::px(48.0));
+
+    // Esc: the typed text is discarded.
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.begin_rename_tab(id, at, window, cx)));
+    vcx.update(|_, cx| shell.update(cx, |s, cx| s.rename_editor_set_text("nope", cx)));
+    vcx.simulate_keystrokes("escape");
+    assert_eq!(title_of(&shell, vcx, id), "selachi");
+
+    // Enter saves; a later empty title (or the automatic one) clears the override.
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.begin_rename_tab(id, at, window, cx)));
+    vcx.update(|_, cx| shell.update(cx, |s, cx| s.rename_editor_set_text("build", cx)));
+    vcx.simulate_keystrokes("enter");
+    assert_eq!(title_of(&shell, vcx, id), "build");
+
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.begin_rename_tab(id, at, window, cx)));
+    vcx.update(|_, cx| shell.update(cx, |s, cx| s.rename_editor_set_text("", cx)));
+    vcx.simulate_keystrokes("enter");
+    assert_eq!(title_of(&shell, vcx, id), "selachi", "vacío = automático");
+    assert!(vcx.update(|_, cx| {
+        shell
+            .read(cx)
+            .slot(id)
+            .expect("tab")
+            .handle
+            .downcast::<crate::terminal_tab::TerminalTab>()
+            .expect("terminal")
+            .read(cx)
+            .user_title()
+            .is_none()
+    }));
 }
 
 #[gpui::test]

@@ -200,3 +200,44 @@ async fn gitignore_change_waits_for_confirmation(cx: &mut TestAppContext) {
         "the warning goes away after the reload"
     );
 }
+
+#[gpui::test]
+async fn the_variable_list_is_idle_at_rest(cx: &mut TestAppContext) {
+    // The rows sit in a reflow list: once they have settled, nothing asks for frames.
+    let dir = project(&[
+        (".env.example", "API_KEY=\nDB=\n"),
+        (".env", &format!("API_KEY={FAKE}\nDB=x\n")),
+    ]);
+    let (_panel, _opened, vcx) = open_panel(cx, dir.path());
+    ui_kit::motion::testing::settle(vcx);
+    ui_kit::motion::testing::assert_idle(vcx);
+}
+
+#[gpui::test]
+async fn right_click_on_a_variable_row_opens_its_menu(cx: &mut TestAppContext) {
+    let dir = project(&[
+        (".env.example", "API_KEY=\n"),
+        (".env", &format!("API_KEY={FAKE}\n")),
+    ]);
+    let (panel, _opened, vcx) = open_panel(cx, dir.path());
+    let row = ui_kit::testing::bounds_of(vcx, "ctx-env-API_KEY").expect("row painted");
+    vcx.simulate_mouse_down(
+        row.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        row.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    assert!(ui_kit::testing::bounds_of(vcx, "ctx-env-API_KEY-menu-copy-name").is_some());
+    click_id(vcx, "ctx-env-API_KEY-menu-reveal-0");
+    vcx.run_until_parked();
+    assert_eq!(
+        panel.read_with(vcx, |p, _| p.state.revealed().map(|(_, k)| k.to_string())),
+        Some("API_KEY".to_string())
+    );
+}

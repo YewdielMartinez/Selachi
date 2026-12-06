@@ -218,6 +218,7 @@ mod tests {
             command_line: prompt,
             output_start: out_start,
             output_end: out_end,
+            origin: Default::default(),
         }
     }
 

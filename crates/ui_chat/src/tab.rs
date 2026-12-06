@@ -26,6 +26,8 @@ pub struct ChatTab {
     view: Entity<ChatView>,
     thread: Option<ThreadId>,
     thread_sub: Option<Subscription>,
+    /// Opaque tag of a draft started for a task (see [`ChatEvent::ThreadStarted`]).
+    origin: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -41,7 +43,7 @@ impl ChatTab {
         cx: &mut Context<Self>,
     ) -> Self {
         let view = cx.new(|cx| ChatView::loading(hub.clone(), theme, cx));
-        let mut tab = Self::with_view(hub.clone(), view, cx);
+        let mut tab = Self::with_view(hub.clone(), view, None, cx);
         tab.listen(id, cx);
         let task = cx.background_spawn(async move { store.open(id) });
         cx.spawn(async move |this, cx| {
@@ -61,18 +63,37 @@ impl ChatTab {
     }
 
     /// A tab with the "¿Qué construimos?" screen (the thread is created on the first message).
-    pub(crate) fn draft(
+    pub(crate) fn draft_with(
         hub: Entity<ChatHub>,
         theme: Theme,
         project: Option<PathBuf>,
-        permission: agents_driver::PermissionMode,
+        start: crate::options::ChatStart,
         cx: &mut Context<Self>,
     ) -> Self {
-        let view = cx.new(|cx| ChatView::draft_with(hub.clone(), theme, project, permission, cx));
-        Self::with_view(hub, view, cx)
+        let view = cx.new(|cx| ChatView::draft_with_start(hub.clone(), theme, project, start, cx));
+        Self::with_view(hub, view, None, cx)
     }
 
-    fn with_view(hub: Entity<ChatHub>, view: Entity<ChatView>, cx: &mut Context<Self>) -> Self {
+    /// Like [`Self::draft_with`] with an opaque `origin` tag: when the first message is sent and
+    /// the thread exists, the hub emits [`ChatEvent::ThreadStarted`] with it.
+    pub(crate) fn tagged_draft_with(
+        hub: Entity<ChatHub>,
+        theme: Theme,
+        project: Option<PathBuf>,
+        start: crate::options::ChatStart,
+        origin: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let view = cx.new(|cx| ChatView::draft_with_start(hub.clone(), theme, project, start, cx));
+        Self::with_view(hub, view, Some(origin), cx)
+    }
+
+    fn with_view(
+        hub: Entity<ChatHub>,
+        view: Entity<ChatView>,
+        origin: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let bound = cx.subscribe(&view, |this, _v, ev: &ChatViewEvent, cx| match ev {
             ChatViewEvent::Bound(id) => {
                 let id = *id;
@@ -81,6 +102,10 @@ impl ChatTab {
                 }
                 let me = cx.entity().downgrade();
                 this.hub.update(cx, |h, _| h.register_tab(id, me));
+                if let Some(origin) = this.origin.take() {
+                    this.hub
+                        .update(cx, |h, cx| h.note_thread_started(id, origin, cx));
+                }
                 cx.emit(TabEvent::TitleChanged);
                 cx.emit(TabEvent::StatusChanged);
                 cx.emit(TabEvent::SubtitleChanged);
@@ -91,6 +116,7 @@ impl ChatTab {
             view,
             thread: None,
             thread_sub: None,
+            origin,
             _subs: vec![bound],
         }
     }

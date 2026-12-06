@@ -6,24 +6,25 @@
 //! the tabs' own `TabInfo`. Nothing here ticks: the elapsed time is recomputed on render and the
 //! only animation is the shark-bars spinner of a tab that is running a command.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    App, Bounds, ClickEvent, Div, Entity, Hsla, IntoElement, MouseButton, Pixels, Point,
-    SharedString, Stateful, Transformation, Window, canvas, div, point, prelude::*, px, radians,
+    App, Bounds, ClickEvent, Div, Entity, Hsla, IntoElement, Pixels, SharedString, Stateful,
+    Transformation, Window, canvas, div, prelude::*, px, radians,
 };
 use panel_api::{TabId, TabInfo};
 use store::ResolvedLayout;
 use theme::{Radius, Theme};
 use ui_kit::{
-    Button, DitherMeter, EmptyState, Icon, IconButton, SectionLabel, StatusGlyph, glass_hover,
-    glass_selected, icon,
+    Button, DitherMeter, EmptyState, Icon, IconButton, RowMenu, RowMenus, SectionLabel,
+    StatusGlyph, glass_hover, glass_selected, icon,
 };
 
+use crate::menus::{MenuItem, MenuPick, TabMenuFacts, child_items, space_items, to_mk_items};
 use crate::paths::same_path;
 use crate::projects::Dest;
 use crate::rail::RailItem;
@@ -66,6 +67,10 @@ pub struct UnifiedProps<'a> {
     /// Where each project header was painted (for the keyboard menu).
     pub header_bounds: &'a Rc<RefCell<HashMap<PathBuf, Bounds<Pixels>>>>,
     pub usage: Usage,
+    /// The context menu of every row (right click and its "..." button share it).
+    pub menus: &'a RowMenus,
+    /// What each tab's menu depends on (computed by the shell).
+    pub tab_menu: &'a HashMap<TabId, TabMenuFacts>,
 }
 
 /// The compact usage meter of the footer.
@@ -110,6 +115,48 @@ pub fn hover_transition<K: PartialEq + Copy>(
 }
 
 type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// What a menu entry reports: the shell runs the action.
+fn pick(view: &Entity<SidebarView>) -> MenuPick {
+    let view = view.clone();
+    Rc::new(move |action, _, cx| send(&view, cx, SidebarEvent::Menu(action)))
+}
+
+/// A small button that opens (and closes) `menu` under itself: the same menu as the right click.
+fn menu_button(
+    theme: &Theme,
+    glass: bool,
+    id: String,
+    ic: Icon,
+    tip: &'static str,
+    menu: &RowMenu,
+) -> impl IntoElement + use<> {
+    let handle = menu.handle().clone();
+    let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
+    let track = bounds.clone();
+    div()
+        .relative()
+        .flex_none()
+        .child(
+            IconButton::new(SharedString::from(id), theme, ic)
+                .glass(glass)
+                .passthrough(true)
+                .size(22.0)
+                .icon_size(12.0)
+                .tooltip(tip)
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(b) = bounds.get() {
+                        handle.toggle_below(b, window);
+                    }
+                }),
+        )
+        .child(
+            canvas(move |b, _, _| track.set(Some(b)), |_, (), _, _| {})
+                .absolute()
+                .size_full(),
+        )
+}
 
 /// "Nueva pestaña  Ctrl+N" / "Buscar  Ctrl+K". `detail` is a muted second line ("en TRON Project").
 fn action_row(
@@ -215,10 +262,13 @@ fn tab_row(
         p.view.clone(),
         p.view.clone(),
     );
-    let view_menu = p.view.clone();
+    let menu = p.menus.get(format!("tab-{}", id.as_u64()));
+    let facts = p.tab_menu.get(&id).copied().unwrap_or_default();
     let flags = p.flags.get(&id).copied().unwrap_or_default();
     let has_children = p.lineage.children.contains_key(&id) || p.lineage.mapped.contains(&id);
     let show_close = close_visible(selected, p.hovered_row, id);
+    // The "..." stays while its menu is open (the pointer is over the menu, not the row).
+    let show_actions = show_close || menu.handle().is_open();
     let lead = crate::agents::lead_icon(&info.icon, 16.0, if selected { c.text } else { c.muted });
     let bg = pill_bg(t, p.glass, selected);
     let close_bg: Hsla = if p.glass {
@@ -226,146 +276,170 @@ fn tab_row(
     } else {
         c.surface_4.into()
     };
-    div().when(nested, |d| d.pl(px(12.0))).child(
-        div()
-            .id(("urow", id))
-            .relative()
-            .occlude()
-            .w_full()
-            .h(px(if subtitle.is_some() { 40.0 } else { 32.0 }))
-            .my(px(1.0))
-            .px(px(10.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .rounded(px(Radius::PILL))
-            .cursor_pointer()
-            .when(selected, move |d| d.bg(bg))
-            .when(!selected, move |d| d.hover(move |s| s.bg(bg)))
-            .on_hover(move |hovered, _, cx| {
-                view_hover.update(cx, |v, cx| v.set_row_hover(id, *hovered, cx))
-            })
-            .on_click(move |e, _, cx| {
-                send(&view_sel, cx, SidebarEvent::Select(id));
-                if e.click_count() >= 2 {
-                    send(&view_sel, cx, SidebarEvent::KeepPreview(id));
-                }
-            })
-            .on_mouse_down(MouseButton::Right, move |e, _, cx| {
-                cx.stop_propagation();
-                send(&view_menu, cx, SidebarEvent::TabMenu { id, at: e.position });
-            })
-            // Keyboard: a tab stop; Delete closes it (the shell asks first when it is running).
-            .key_context("SidebarRow")
-            .on_action(move |_: &CloseFocusedRow, _, cx| {
-                send(&view_key, cx, SidebarEvent::Close(id));
-            })
-            .tab_stop_row(focus_bg(t, p.glass))
-            .debug_selector(move || format!("urow-{}", id.as_u64()))
-            .child(lead)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_size(px(ty.ui_size_md))
-                            .text_color(c.text)
-                            .when(flags.preview, |d| d.italic())
-                            .child(info.title.clone()),
-                    )
-                    .children(subtitle.map(|s| {
-                        div()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_size(px(ty.ui_size_sm))
-                            .text_color(c.muted)
-                            .child(SharedString::from(s))
-                    })),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(1.0))
-                    // Swap, not stack: the glyph and the time keep their space (no reflow of
-                    // the title) but are not painted while the x takes their place.
-                    .when(show_close, |d| d.invisible())
-                    .children(flags.pinned.then(|| icon(Icon::Pin, 12.0, c.muted)))
-                    .children(info.status.map(|s| StatusGlyph::new(t, s)))
-                    .children(time.map(|tm| {
-                        div()
-                            .text_size(px(ty.ui_size_sm))
-                            .text_color(c.muted)
-                            .child(SharedString::from(tm))
-                    })),
-            )
-            // A parent that delegated: the subagent map of its session (next to the close x).
-            .children((show_close && has_children).then(|| {
-                div()
-                    .absolute()
-                    .right(px(32.0))
-                    .top_0()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div().rounded(px(Radius::CHIP)).bg(close_bg).child(
-                            IconButton::new(
-                                SharedString::from(format!("urow-map-{}", id.as_u64())),
-                                t,
-                                ui_agentmap::MAP_ICON,
-                            )
-                            .glass(p.glass)
-                            .passthrough(true)
-                            .size(22.0)
-                            .icon_size(12.0)
-                            .tooltip("Mapa de subagentes")
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                send(&view_map, cx, SidebarEvent::OpenAgentMap(id));
-                            }),
-                        ),
-                    )
-            }))
-            .children(show_close.then(|| {
-                div()
-                    .absolute()
-                    .right(px(6.0))
-                    .top_0()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div().rounded(px(Radius::CHIP)).bg(close_bg).child(
-                            IconButton::new(
-                                SharedString::from(format!("urow-close-{}", id.as_u64())),
-                                t,
-                                Icon::Close,
-                            )
-                            .glass(p.glass)
-                            .passthrough(true)
-                            .size(22.0)
-                            .icon_size(10.0)
-                            .tooltip("Cerrar (Ctrl+W)")
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                send(&view_close, cx, SidebarEvent::Close(id));
-                            }),
-                        ),
-                    )
-            })),
-    )
+    let row = div()
+        .id(("urow", id))
+        .relative()
+        .occlude()
+        .w_full()
+        .h(px(if subtitle.is_some() { 40.0 } else { 32.0 }))
+        .my(px(1.0))
+        .px(px(10.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .rounded(px(Radius::PILL))
+        .cursor_pointer()
+        .when(selected, move |d| d.bg(bg))
+        .when(!selected, move |d| d.hover(move |s| s.bg(bg)))
+        .on_hover(move |hovered, _, cx| {
+            view_hover.update(cx, |v, cx| v.set_row_hover(id, *hovered, cx))
+        })
+        .on_click(move |e, _, cx| {
+            send(&view_sel, cx, SidebarEvent::Select(id));
+            if e.click_count() >= 2 {
+                send(&view_sel, cx, SidebarEvent::KeepPreview(id));
+            }
+        })
+        // Keyboard: a tab stop; Delete closes it (the shell asks first when it is running).
+        .key_context("SidebarRow")
+        .on_action(move |_: &CloseFocusedRow, _, cx| {
+            send(&view_key, cx, SidebarEvent::Close(id));
+        })
+        .tab_stop_row(focus_bg(t, p.glass))
+        .debug_selector(move || format!("urow-{}", id.as_u64()))
+        .child(lead)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(ty.ui_size_md))
+                        .text_color(c.text)
+                        .when(flags.preview, |d| d.italic())
+                        .child(info.title.clone()),
+                )
+                .children(subtitle.map(|s| {
+                    div()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(c.muted)
+                        .child(SharedString::from(s))
+                })),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(1.0))
+                // Swap, not stack: the glyph and the time keep their space (no reflow of
+                // the title) but are not painted while the x takes their place.
+                .when(show_close, |d| d.invisible())
+                .children(flags.pinned.then(|| icon(Icon::Pin, 12.0, c.muted)))
+                .children(info.status.map(|s| StatusGlyph::new(t, s)))
+                .children(time.map(|tm| {
+                    div()
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(c.muted)
+                        .child(SharedString::from(tm))
+                })),
+        )
+        // A parent that delegated: the subagent map of its session (next to the close x).
+        .children((show_actions && has_children).then(|| {
+            div()
+                .absolute()
+                .right(px(58.0))
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(
+                    div().rounded(px(Radius::CHIP)).bg(close_bg).child(
+                        IconButton::new(
+                            SharedString::from(format!("urow-map-{}", id.as_u64())),
+                            t,
+                            ui_agentmap::MAP_ICON,
+                        )
+                        .glass(p.glass)
+                        .passthrough(true)
+                        .size(22.0)
+                        .icon_size(12.0)
+                        .tooltip("Mapa de subagentes")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            send(&view_map, cx, SidebarEvent::OpenAgentMap(id));
+                        }),
+                    ),
+                )
+        }))
+        // The same menu as the right click.
+        .children(show_actions.then(|| {
+            div()
+                .absolute()
+                .right(px(32.0))
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .rounded(px(Radius::CHIP))
+                        .bg(close_bg)
+                        .child(menu_button(
+                            t,
+                            p.glass,
+                            format!("urow-more-{}", id.as_u64()),
+                            Icon::Dots,
+                            "Más opciones de la pestaña",
+                            &menu,
+                        )),
+                )
+        }))
+        .children(show_close.then(|| {
+            div()
+                .absolute()
+                .right(px(6.0))
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(
+                    div().rounded(px(Radius::CHIP)).bg(close_bg).child(
+                        IconButton::new(
+                            SharedString::from(format!("urow-close-{}", id.as_u64())),
+                            t,
+                            Icon::Close,
+                        )
+                        .glass(p.glass)
+                        .passthrough(true)
+                        .size(22.0)
+                        .icon_size(10.0)
+                        .tooltip("Cerrar (Ctrl+W)")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            send(&view_close, cx, SidebarEvent::Close(id));
+                        }),
+                    ),
+                )
+        }));
+    let items = to_mk_items(&facts.items(id, flags.pinned), pick(p.view));
+    div().when(nested, |d| d.pl(px(12.0))).child(menu.wrap(
+        format!("urow-ctx-{}", id.as_u64()),
+        t,
+        items,
+        row,
+    ))
 }
 
 /// A delegated thread nested under its parent tab: agent mark, title, state line and status glyph.
@@ -377,19 +451,33 @@ struct ChildRowEl {
     view: Entity<SidebarView>,
     row: ChildRow,
     selected: bool,
-    /// The tab it is listed under.
-    parent: TabId,
+    /// Its menu (right click and the "..." button).
+    items: Vec<MenuItem>,
+    menu: RowMenu,
 }
 
 impl ChildRowEl {
     fn new(p: &UnifiedProps, row: &ChildRow, parent: TabId) -> Self {
+        let finished: Vec<i64> = p
+            .lineage
+            .children
+            .get(&parent)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| r.finished)
+                    .map(|r| r.thread)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let items = child_items(row.thread, row.running, finished);
         Self {
             theme: *p.theme,
             glass: p.glass,
             view: p.view.clone(),
             selected: row.tab.is_some() && row.tab == p.active,
             row: row.clone(),
-            parent,
+            items,
+            menu: p.menus.get(format!("child-{}", row.thread)),
         }
     }
 }
@@ -569,15 +657,19 @@ impl RenderOnce for ChildRowEl {
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
-        let (thread, tab, parent) = (self.row.thread, self.row.tab, self.parent);
+        let (thread, tab) = (self.row.thread, self.row.tab);
         let id = gpui::ElementId::from(SharedString::from(format!("uchild-{thread}")));
-        let view_menu = self.view.clone();
         let handle = ui_kit::focus::handle(window, cx, &id);
+        let group = SharedString::from(format!("uchild-g-{thread}"));
+        let menu = self.menu.clone();
+        let more_visible = menu.handle().is_open();
         let bg = pill_bg(&t, self.glass, self.selected);
         let view = self.view.clone();
         let mark = ui_kit::AgentMark::from_name(&self.row.agent);
         let el = div()
             .id(id.clone())
+            .group(group.clone())
+            .relative()
             .occlude()
             .w_full()
             .h(px(34.0))
@@ -595,17 +687,6 @@ impl RenderOnce for ChildRowEl {
             .on_click(move |_, _, cx| match tab {
                 Some(tab) => send(&view, cx, SidebarEvent::Select(tab)),
                 None => send(&view, cx, SidebarEvent::OpenThread(thread)),
-            })
-            .on_mouse_down(gpui::MouseButton::Right, move |e, _, cx| {
-                send(
-                    &view_menu,
-                    cx,
-                    SidebarEvent::ChildMenu {
-                        thread,
-                        parent,
-                        at: e.position,
-                    },
-                );
             })
             .child(ui_kit::agent_icon(
                 mark,
@@ -637,8 +718,34 @@ impl RenderOnce for ChildRowEl {
                             .child(self.row.subtitle.clone()),
                     ),
             )
-            .children(self.row.status.map(|s| StatusGlyph::new(&t, s)));
-        ui_kit::focus::wire(el, Some(handle), &id, Radius::PILL, c.accent)
+            .children(self.row.status.map(|s| StatusGlyph::new(&t, s)))
+            // The same menu as the right click, shown while the pointer is over the row.
+            .child(
+                div()
+                    .absolute()
+                    .right(px(4.0))
+                    .top_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .opacity(if more_visible { 1.0 } else { 0.0 })
+                    .group_hover(group, |s| s.opacity(1.0))
+                    .child(menu_button(
+                        &t,
+                        self.glass,
+                        format!("uchild-more-{thread}"),
+                        Icon::Dots,
+                        "Más opciones del hilo",
+                        &menu,
+                    )),
+            );
+        let el = ui_kit::focus::wire(el, Some(handle), &id, Radius::PILL, c.accent);
+        menu.wrap(
+            format!("uchild-ctx-{thread}"),
+            &t,
+            to_mk_items(&self.items, pick(&self.view)),
+            el,
+        )
     }
 }
 
@@ -663,15 +770,14 @@ fn space_header(p: &UnifiedProps, s: &Space, folded: bool) -> impl IntoElement +
         ..Hsla::from(c.accent)
     };
     let show_buttons = project && p.hovered_space.as_ref() == Some(&key);
-    let (view, view_chev, view_plus, view_more, view_hover, view_right, view_menu) = (
-        p.view.clone(),
-        p.view.clone(),
-        p.view.clone(),
+    let (view, view_chev, view_plus, view_hover) = (
         p.view.clone(),
         p.view.clone(),
         p.view.clone(),
         p.view.clone(),
     );
+    let menu = p.menus.get(format!("space-{}", key.to_string_lossy()));
+    let key_handle = menu.handle().clone();
     let chevron = {
         let tone = if selected { c.accent } else { c.muted };
         let g = icon(Icon::ChevronRight, 12.0, tone);
@@ -704,11 +810,11 @@ fn space_header(p: &UnifiedProps, s: &Space, folded: bool) -> impl IntoElement +
     };
     let bounds = p.header_bounds.clone();
     let bounds_key = root.clone();
-    let (root_click, root_key, root_menu) = (root.clone(), root.clone(), root.clone());
-    let (root_plus, root_more) = (root.clone(), root.clone());
+    let (root_click, root_menu) = (root.clone(), root.clone());
+    let root_plus = root.clone();
     let click_key = key.clone();
     let chev_key = key;
-    div()
+    let header = div()
         .id(SharedString::from(format!("space:{key_str}")))
         .relative()
         .occlude()
@@ -737,40 +843,16 @@ fn space_header(p: &UnifiedProps, s: &Space, folded: bool) -> impl IntoElement +
                 },
             );
         })
-        .on_mouse_down(gpui::MouseButton::Right, move |e, _, cx| {
-            if project {
-                send(
-                    &view_right,
-                    cx,
-                    SidebarEvent::SpaceMenu {
-                        root: root_menu.clone(),
-                        at: e.position,
-                        full: true,
-                    },
-                );
-            }
-        })
         .tab_stop_row(focus)
         .key_context("SidebarSpace")
-        .on_action(move |_: &OpenSpaceMenu, _, cx| {
+        .on_action(move |_: &OpenSpaceMenu, window, _| {
             if !project {
                 return;
             }
-            let at = bounds
-                .borrow()
-                .get(&bounds_key)
-                .map_or_else(Point::default, |b| {
-                    b.bottom_left() + point(px(16.0), px(2.0))
-                });
-            send(
-                &view_menu,
-                cx,
-                SidebarEvent::SpaceMenu {
-                    root: root_key.clone(),
-                    at,
-                    full: true,
-                },
-            );
+            let b = bounds.borrow().get(&bounds_key).copied();
+            if let Some(b) = b {
+                key_handle.open_below(b, window);
+            }
         })
         .debug_selector({
             let k = key_str.clone();
@@ -904,32 +986,25 @@ fn space_header(p: &UnifiedProps, s: &Space, folded: bool) -> impl IntoElement +
                                 }),
                             )
                         })
-                        .child(
-                            IconButton::new(
-                                SharedString::from(format!("space-more:{key_str}")),
-                                t,
-                                Icon::Dots,
-                            )
-                            .glass(p.glass)
-                            .passthrough(true)
-                            .size(22.0)
-                            .icon_size(12.0)
-                            .tooltip("Más opciones del proyecto")
-                            .on_click(move |e, _, cx| {
-                                cx.stop_propagation();
-                                send(
-                                    &view_more,
-                                    cx,
-                                    SidebarEvent::SpaceMenu {
-                                        root: root_more.clone(),
-                                        at: e.position(),
-                                        full: true,
-                                    },
-                                );
-                            }),
-                        ),
+                        .child(menu_button(
+                            t,
+                            p.glass,
+                            format!("space-more:{key_str}"),
+                            Icon::Dots,
+                            "Más opciones del proyecto",
+                            &menu,
+                        )),
                 )
-        }))
+        }));
+    let items = if project {
+        to_mk_items(
+            &space_items(&root_menu, true, missing, !s.tabs.is_empty()),
+            pick(p.view),
+        )
+    } else {
+        Vec::new()
+    };
+    menu.wrap(format!("space-ctx:{key_str}"), t, items, header)
 }
 
 /// The "+" of the "Espacios" header: add a project (the menu opens under it).
@@ -1099,28 +1174,36 @@ pub fn unified_content(p: &UnifiedProps, panel_items: Vec<RailItem>) -> Stateful
     for s in &p.spaces {
         let folded = p.folded.contains(&s.key());
         let mut block = div().flex().flex_col();
+        // Rows glide when a tab opens, closes or moves (reflow); nothing runs at rest.
+        let rows_of = |nested: bool| {
+            let rows: Vec<(SharedString, gpui::AnyElement)> = s
+                .tabs
+                .iter()
+                .filter(|ti| !p.lineage.nested.contains(&p.tabs[**ti].id))
+                .map(|&ti| {
+                    let id = p.tabs[ti].id;
+                    let row = div()
+                        .flex()
+                        .flex_col()
+                        .child(tab_row(p, &p.tabs[ti], nested, now))
+                        .children(kids_block(p, id))
+                        .into_any_element();
+                    (SharedString::from(format!("t{}", id.as_u64())), row)
+                })
+                .collect();
+            ui_kit::motion::ReflowList::new(SharedString::from(format!(
+                "sb-rows-{}",
+                s.key().to_string_lossy()
+            )))
+            .items(rows)
+        };
         if s.headless {
-            for &ti in &s.tabs {
-                if p.lineage.nested.contains(&p.tabs[ti].id) {
-                    continue;
-                }
-                block = block.child(tab_row(p, &p.tabs[ti], false, now));
-            }
-            spaces = spaces.child(block);
+            spaces = spaces.child(block.child(rows_of(false)));
             continue;
         }
         block = block.child(space_header(p, s, folded));
         if s.is_open() && !folded {
-            for &ti in &s.tabs {
-                let id = p.tabs[ti].id;
-                if p.lineage.nested.contains(&id) {
-                    continue;
-                }
-                block = block.child(tab_row(p, &p.tabs[ti], true, now));
-                for el in kids_block(p, id) {
-                    block = block.child(el);
-                }
-            }
+            block = block.child(rows_of(true));
         }
         spaces = spaces.child(block);
     }

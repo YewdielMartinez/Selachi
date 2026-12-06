@@ -18,7 +18,7 @@ use gpui::{
 };
 use theme::{Radius, Rgba, Theme};
 use ui_kit::{
-    AgentMark, Button, EmptyState, Gap, Icon, RowStatus, SegmentedControl, Segments,
+    AgentMark, Button, EmptyState, Gap, Icon, RowStatus, ScrollArea, SegmentedControl, Segments,
     SelectableText, SelectionGroup, StatusGlyph, agent_icon, icon,
 };
 
@@ -28,6 +28,7 @@ use crate::activity::{
 };
 use crate::fmt;
 use crate::inspector::approval_mode_label;
+use crate::parts::model_chip;
 use crate::tree::{MapNode, NodeKey};
 use crate::view::AgentMapView;
 
@@ -290,6 +291,12 @@ impl AgentMapView {
                 .gap(px(6.0))
                 .text_size(px(ty.ui_size_xs))
                 .text_color(c.muted)
+                .when(!wrap_filters, |d| {
+                    d.when_some(
+                        fmt::model_effort(node.model.as_deref(), node.effort.as_deref()),
+                        |d, m| d.child(model_chip(&t, m, 150.0)),
+                    )
+                })
                 .when(live, |d| {
                     d.child(StatusGlyph::new(&t, RowStatus::Working))
                         .child(div().text_color(c.accent).child("En vivo"))
@@ -321,12 +328,19 @@ impl AgentMapView {
                 self.empty_note("Nada con este filtro", "Prueba con «Todo».")
             }
         } else {
-            list(
-                self.act.list.clone(),
-                cx.processor(|this, ix: usize, _w, cx| this.activity_row(ix, cx)),
-            )
-            .size_full()
-            .into_any_element()
+            div()
+                .id("agentmap-activity-feed")
+                .debug_selector(|| "agentmap-activity-feed".to_string())
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    list(
+                        self.act.list.clone(),
+                        cx.processor(|this, ix: usize, _w, cx| this.activity_row(ix, cx)),
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
         };
 
         let to_end = self.act.scrolled.then(|| {
@@ -569,22 +583,21 @@ impl AgentMapView {
             let s_out = has_output.then(|| segs.push(cmd.output.clone(), Gap::Block));
             g.set_segments(segs);
             let out_el = s_out.map(|s| {
-                div()
-                    .id(SharedString::from(format!("act-out-{id}")))
+                ScrollArea::new(SharedString::from(format!("act-out-{id}")), &t)
                     .w_full()
                     .max_h(px(220.0))
-                    .overflow_y_scroll()
                     .mt(px(4.0))
                     .px(px(8.0))
                     .py(px(6.0))
                     .rounded(px(Radius::CONTROL))
                     .bg(c.surface_1)
                     .text_color(c.muted)
-                    .child(SelectableText::new(
+                    .fade_edges(true)
+                    .child(div().w_full().child(SelectableText::new(
                         &g,
                         s,
                         SharedString::from(cmd.output.clone()),
-                    ))
+                    )))
             });
             g.container(SharedString::from(format!("act-cmd-sel-{id}")), &t)
                 .w_full()

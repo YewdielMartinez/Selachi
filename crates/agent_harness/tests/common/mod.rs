@@ -160,6 +160,12 @@ impl DriverFactory for FactoryHandle {
 pub fn working() -> AgentEvent {
     AgentEvent::Status(agents_driver::AgentStatus::Working)
 }
+pub fn session(model: &str) -> AgentEvent {
+    AgentEvent::SessionStarted {
+        session_id: "test-session".into(),
+        model: Some(model.into()),
+    }
+}
 pub fn done() -> AgentEvent {
     AgentEvent::Status(agents_driver::AgentStatus::Done)
 }
@@ -281,9 +287,21 @@ impl Setup {
     }
 }
 
+/// Never let a test process fall back to the real `%APPDATA%\Selachi` (`store` then uses a
+/// throwaway temp folder even if a test forgets `SELACHI_DATA_DIR`).
+pub fn mark_test_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: set once, before any test touches the data folder; it only redirects where the
+        // test process' stores live.
+        unsafe { std::env::set_var(store::paths::TEST_ENV, "1") };
+    });
+}
+
 pub fn setup(
     script: impl Fn(&ThreadConfig, usize, &str) -> Vec<AgentEvent> + Send + Sync + 'static,
 ) -> Setup {
+    mark_test_env();
     Setup {
         dir: tempfile::tempdir().unwrap(),
         factory: FakeFactory::new(script),

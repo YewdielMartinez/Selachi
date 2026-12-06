@@ -21,11 +21,15 @@ use crate::activity::{
     ActivityEvent, ActivityFilter, ActivityKind, CommandStatus, ExternalChild, LiveHint,
 };
 use crate::events::AgentMapEvent;
-use crate::inspector::{EXTERNAL_EXPLANATION, available, external_facts, limit_rows};
+use crate::inspector::{
+    EXTERNAL_EXPLANATION, available, external_facts, external_facts_with_meta, limit_rows,
+};
 use crate::model::{AgentMapModel, CHAT_DEBOUNCE, InspectorTab, PromptSource};
 use crate::registry::ApprovalEntry;
 use crate::source::SessionSource;
-use crate::tree::{ExternalProc, MAX_EXTERNAL_PER_SESSION, NodeKey, NodeKind, NodeStatus};
+use crate::tree::{
+    ExternalMeta, ExternalProc, MAX_EXTERNAL_PER_SESSION, NodeKey, NodeKind, NodeStatus,
+};
 use crate::view::{AgentMapPanelProvider, AgentMapView, MapMode, PANEL_ID};
 
 // ---------------------------------------------------------------------------------------------
@@ -47,6 +51,7 @@ fn record(id: i64, title: &str, agent: AgentKind, link: ThreadLink) -> ThreadRec
         updated_ms: 1_000 * id + 500,
         agent_session_id: None,
         archived: false,
+        pinned: false,
         checkpoint_before_turn: false,
         link,
     }
@@ -59,6 +64,19 @@ fn child_of(parent: i64) -> ThreadLink {
         depth: 1,
         delegated_by: Some("mcp".into()),
     }
+}
+
+/// [`record`] in another project folder.
+fn record_in(
+    id: i64,
+    title: &str,
+    agent: AgentKind,
+    link: ThreadLink,
+    project: &str,
+) -> ThreadRecord {
+    let mut r = record(id, title, agent, link);
+    r.project_root = project.into();
+    r
 }
 
 #[derive(Default)]
@@ -260,6 +278,104 @@ fn the_model_builds_the_tree_from_links_and_the_registry(cx: &mut TestAppContext
         let three = &f.nodes[f.index_of(&NodeKey::Thread(ThreadId(3))).unwrap()];
         assert_eq!(three.status, NodeStatus::Running);
         assert_eq!(f.totals(root).running, 1);
+    });
+}
+
+#[gpui::test]
+fn the_map_follows_the_project_of_the_active_tab(cx: &mut TestAppContext) {
+    let (tx, rx) = unbounded();
+    let source = Arc::new(FakeSource::default());
+    *source.threads.lock().unwrap() = vec![
+        record_in(
+            1,
+            "Orquestador p1",
+            AgentKind::ClaudeCode,
+            ThreadLink::default(),
+            "C:/p1",
+        ),
+        record_in(2, "Hijo p1", AgentKind::Codex, child_of(1), "C:/p1"),
+        record_in(
+            3,
+            "Orquestador p2",
+            AgentKind::ClaudeCode,
+            ThreadLink::default(),
+            "C:/p2",
+        ),
+        record_in(4, "Hijo p2", AgentKind::Codex, child_of(3), "C:/p2"),
+    ];
+    *source.live.lock().unwrap() = Some(rx);
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig {
+        source,
+        dir,
+        updates: tx,
+    };
+    write_run(
+        &rig.runs(),
+        2,
+        r#"{"run_id":"2","thread_id":2,"agent":"codex","status":"done","started_ms":2000,"finished_ms":3000,"parent_thread_id":1}"#,
+    );
+    write_run(
+        &rig.runs(),
+        4,
+        r#"{"run_id":"4","thread_id":4,"agent":"codex","status":"running","started_ms":4000,"parent_thread_id":3}"#,
+    );
+
+    let m = model(cx, &rig);
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+
+    // the active tab is in C:/p1: only that project, and the p2 agents are counted as elsewhere
+    m.update(cx, |m, cx| {
+        m.set_active_project(Some(PathBuf::from("C:/p1")), cx)
+    });
+    settle(cx);
+    cx.read_entity(&m, |m, _| {
+        let roots = m.visible_roots();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(m.forest().nodes[roots[0]].title, "Orquestador p1");
+        assert_eq!(
+            m.root_index(),
+            m.forest().index_of(&NodeKey::Thread(ThreadId(1)))
+        );
+        assert_eq!(m.root_choices().len(), 1);
+        assert_eq!(m.active_project(), Some(std::path::Path::new("C:/p1")));
+    });
+
+    // switching the active tab to C:/p2 moves the filter (event, no timer)
+    m.update(cx, |m, cx| {
+        m.set_active_project(Some(PathBuf::from("C:/p2")), cx)
+    });
+    settle(cx);
+    cx.read_entity(&m, |m, _| {
+        let roots = m.visible_roots();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(m.forest().nodes[roots[0]].title, "Orquestador p2");
+        assert_eq!(
+            m.root_index(),
+            m.forest().index_of(&NodeKey::Thread(ThreadId(3)))
+        );
+    });
+
+    // «Todos los proyectos» brings both sessions back
+    m.update(cx, |m, cx| m.update_prefs(|p| p.all_projects = true, cx));
+    cx.read_entity(&m, |m, _| {
+        assert_eq!(m.visible_roots().len(), 2);
+        assert!(m.project_filter().is_none());
+        // and the choice is remembered
+        assert!(crate::prefs::MapPrefs::from_json(&m.prefs().to_json()).all_projects);
+    });
+
+    // an active tab without a project means "Sin proyecto": nothing here belongs to it
+    m.update(cx, |m, cx| {
+        m.update_prefs(|p| p.all_projects = false, cx);
+        m.set_active_project(None, cx);
+    });
+    settle(cx);
+    cx.read_entity(&m, |m, _| {
+        assert!(m.visible_roots().is_empty());
+        assert_eq!(m.root_index(), None);
+        assert_eq!(m.project_filter().unwrap().label, "Sin proyecto");
     });
 }
 
@@ -572,6 +688,97 @@ fn clicking_a_row_opens_the_inspector_and_actions_emit_events(cx: &mut TestAppCo
             AgentMapEvent::DuplicateAsProfile("2".into()),
         ]
     );
+}
+
+#[gpui::test]
+fn right_click_on_a_tree_row_opens_its_menu_and_its_actions_emit_events(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    let log = events(cx, &m);
+    let (view, vcx) = open_view(cx, &m);
+    m.update(vcx, |m, cx| m.refresh(cx));
+    vcx.run_until_parked();
+    let row = testing::bounds_of(vcx, "agentmap-row-2").expect("row painted");
+    vcx.simulate_mouse_down(
+        row.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        row.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    assert!(testing::bounds_of(vcx, "agentmap-ctx-2-menu-detail").is_some());
+    testing::click_id(vcx, "agentmap-ctx-2-menu-thread");
+    vcx.run_until_parked();
+    assert_eq!(*log.borrow(), vec![AgentMapEvent::OpenThread(ThreadId(2))]);
+    // "Ver detalle" selects the node like a click
+    let row = testing::bounds_of(vcx, "agentmap-row-2").expect("row painted");
+    vcx.simulate_mouse_down(
+        row.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        row.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    testing::click_id(vcx, "agentmap-ctx-2-menu-detail");
+    assert_eq!(
+        view.read_with(vcx, |v, cx| v.selected(cx)),
+        Some(NodeKey::Thread(ThreadId(2)))
+    );
+}
+
+#[gpui::test]
+fn the_node_and_the_inspector_show_the_model_and_the_duration(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    let (_view, vcx) = open_view(cx, &m);
+    m.update(vcx, |m, cx| m.refresh(cx));
+    vcx.run_until_parked();
+
+    // the tree row: the model chip and the live/final duration
+    gpui::text_probe::start();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let tree: Vec<String> = gpui::text_probe::take()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert!(tree.iter().any(|t| t == "gpt-5 · alto"), "{tree:?}");
+    assert!(
+        tree.iter().any(|t| t == "7 s"),
+        "run 2 lasted 7 s: {tree:?}"
+    );
+
+    // the inspector: model, start, end and duration (plus tokens)
+    testing::click_id(vcx, "agentmap-row-2");
+    vcx.run_until_parked();
+    gpui::text_probe::start();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let inspector: Vec<String> = gpui::text_probe::take()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    for label in ["Modelo", "Inicio", "Fin", "Duración", "Tokens"] {
+        assert!(
+            inspector.iter().any(|t| t == label),
+            "missing {label}: {inspector:?}"
+        );
+    }
+    assert!(
+        inspector.iter().any(|t| t == "gpt-5 · alto"),
+        "{inspector:?}"
+    );
+    assert!(inspector.iter().any(|t| t == "7 s"), "{inspector:?}");
 }
 
 #[gpui::test]
@@ -898,6 +1105,36 @@ fn external_procs_stay_after_exit_redact_secrets_cap_at_200_and_prune_with_paren
 }
 
 #[gpui::test]
+fn cleanup_terminated_includes_interrupted_runs(cx: &mut TestAppContext) {
+    let rig = rig();
+    // The registry reconciled child 3 to `interrupted`: «Limpiar terminados» must hide it too.
+    write_run(
+        &rig.runs(),
+        3,
+        r#"{"run_id":"3","thread_id":3,"agent":"opencode","started_ms":3000,
+        "finished_ms":4000,"status":"interrupted","parent_thread_id":1,
+        "result":{"status":"interrupted","summary":"el proceso ya no existe",
+          "reason":"el proceso ya no existe","files_changed":[],
+          "diff_stat":{"files":0,"insertions":0,"deletions":0,"text":""},
+          "usage":{"input":0,"output":0,"cache_create":0,"cache_read":0,"total":0,"billable":0},
+          "cost":{"usd":0.0,"exact":false,"source":"none"},"worktree_path":null}}"#,
+    );
+    let m = model(cx, &rig);
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    let key = NodeKey::Thread(ThreadId(3));
+    cx.read_entity(&m, |m, _| {
+        let idx = m.forest().index_of(&key).expect("child 3 is in the map");
+        assert_eq!(m.forest().nodes[idx].status, NodeStatus::Interrupted);
+        assert!(m.forest().nodes[idx].status.is_terminated());
+    });
+    m.update(cx, |m, cx| m.cleanup_terminated(cx));
+    cx.read_entity(&m, |m, _| {
+        assert!(m.session().cleaned.contains(&key));
+    });
+}
+
+#[gpui::test]
 fn cleanup_terminated_and_show_terminated_operate_on_the_session(cx: &mut TestAppContext) {
     let rig = rig();
     let m = model(cx, &rig);
@@ -991,6 +1228,55 @@ fn one_timer_waits_for_the_next_expiration_and_none_runs_when_nothing_is_due(
 }
 
 #[gpui::test]
+fn the_live_clock_only_ticks_while_something_runs_and_the_map_is_open(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    // hidden map: no clock despite the running run in the registry
+    cx.read_entity(&m, |m, _| {
+        assert!(!m.has_running());
+        assert!(!m.live_timer_armed());
+    });
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    cx.read_entity(&m, |m, _| {
+        assert!(m.has_running());
+        assert!(m.live_timer_armed(), "the running child needs a clock");
+    });
+
+    // the last run ends: the next reload leaves nothing in flight and drops the timer
+    write_run(
+        &rig.runs(),
+        3,
+        r#"{"run_id":"3","thread_id":3,"agent":"opencode",
+            "model":"opencode-go/deepseek-v4.1-flash","started_ms":3000,"finished_ms":5000,
+            "status":"done","parent_thread_id":1}"#,
+    );
+    m.update(cx, |m, cx| m.refresh(cx));
+    settle(cx);
+    cx.read_entity(&m, |m, _| {
+        assert!(!m.has_running());
+        assert!(!m.live_timer_armed(), "nothing runs: no frames at rest");
+    });
+
+    // a new external process in flight re-arms it
+    let now = store::now_ms();
+    let ext = make_ext(
+        7777,
+        now,
+        "opencode run -m opencode-go/deepseek-v4.1-flash x",
+    );
+    m.update(cx, |m, cx| {
+        m.set_external_at(NodeKey::Thread(ThreadId(1)), vec![ext.clone()], now, cx)
+    });
+    settle(cx);
+    cx.read_entity(&m, |m, _| assert!(m.live_timer_armed()));
+
+    // hiding the map drops it, even though the process is still running
+    m.update(cx, |m, cx| m.detach(cx));
+    cx.read_entity(&m, |m, _| assert!(!m.live_timer_armed()));
+}
+
+#[gpui::test]
 fn sessions_split_by_project_and_the_toolbar_cleans_finished_agents(cx: &mut TestAppContext) {
     let rig = rig();
     let m = model(cx, &rig);
@@ -1042,6 +1328,41 @@ fn sessions_split_by_project_and_the_toolbar_cleans_finished_agents(cx: &mut Tes
     show_graph(&view, vcx);
     assert!(testing::bounds_of(vcx, "agentmap-group-g:project:c:/p").is_some());
     assert!(testing::bounds_of(vcx, "agentmap-group-g:project:c:/otro").is_some());
+}
+
+#[gpui::test]
+fn an_empty_project_offers_every_project_and_the_toggle_is_remembered(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    let (_view, vcx) = open_view(cx, &m);
+    m.update(vcx, |m, cx| {
+        m.set_active_project(Some(PathBuf::from("C:/otro")), cx)
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // no agent in C:/otro: the empty state says where we are and offers the other project
+    assert!(m.read_with(vcx, |m, _| m.visible_roots().is_empty()));
+    assert!(m.read_with(vcx, |m, _| m.project_filter().is_some()));
+    assert!(testing::bounds_of(vcx, "agentmap-show-all-projects").is_some());
+
+    testing::click_id(vcx, "agentmap-show-all-projects");
+    vcx.run_until_parked();
+    assert!(m.read_with(vcx, |m, _| m.prefs().all_projects));
+    assert!(m.read_with(vcx, |m, _| m.project_filter().is_none()));
+    assert_eq!(m.read_with(vcx, |m, _| m.visible_roots().len()), 1);
+
+    // the toolbar pill switches back to «Este proyecto» (and the choice is a preference)
+    testing::click_id(vcx, "agentmap-projects");
+    vcx.run_until_parked();
+    assert!(!m.read_with(vcx, |m, _| m.prefs().all_projects));
+    assert!(m.read_with(vcx, |m, _| m.project_filter().is_some()));
+    assert!(m.read_with(vcx, |m, _| m.visible_roots().is_empty()));
+    assert!(
+        !crate::prefs::MapPrefs::from_json(&m.read_with(vcx, |m, _| m.prefs().to_json()))
+            .all_projects
+    );
 }
 
 #[gpui::test]
@@ -1162,7 +1483,12 @@ fn external_inspector_facts_and_available_actions() {
             .map(|(_, v)| v.as_str())
     };
     assert_eq!(find_done("Estado"), Some("Falló (código 2)"));
-    assert_eq!(find_done("Duración"), Some("1 min 05"));
+    assert_eq!(find_done("Duración"), Some("1 min 05 s"));
+    assert!(
+        find_done("Inicio").is_some(),
+        "the inspector shows the start"
+    );
+    assert!(find_done("Fin").is_some(), "the inspector shows the end");
     assert_eq!(find_done("CPU"), None);
     assert_eq!(find_done("RAM"), None);
 }
@@ -1701,6 +2027,144 @@ fn external_usage_lands_on_the_node_survives_reloads_and_is_not_kept_hidden(
     assert_eq!(cx.read_entity(&m, |m, _| m.external_usage(&key)), None);
 }
 
+#[gpui::test]
+fn external_meta_renames_the_node_shows_the_last_step_and_the_log(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    let ext = ExternalProc {
+        agent: "opencode".into(),
+        pid: 4242,
+        cmdline_redacted: "opencode run --dir C:/p".into(),
+        cwd: Some(PathBuf::from("C:/p")),
+        model: Some("opencode-go/deepseek-v4.1-flash".into()),
+        effort: None,
+        started_ms: 4_000,
+        ended_ms: None,
+        exit_code: None,
+        cpu_pct: Some(3.0),
+        rss_bytes: 90 << 20,
+    };
+    let key = ext.key();
+    let meta = ExternalMeta {
+        title: Some("EX4-T".into()),
+        last_step: Some("bash: cargo test -p proc_svc".into()),
+        log_path: Some(PathBuf::from("C:/logs/ex4t.log")),
+        parent_title: Some("Orquestador".into()),
+    };
+    // hidden: nothing is stored
+    m.update(cx, |m, cx| {
+        m.set_external_meta(key.clone(), meta.clone(), cx)
+    });
+    assert!(cx.read_entity(&m, |m, _| m.external_meta(&key).is_none()));
+
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    m.update(cx, |m, cx| {
+        m.set_external_at(NodeKey::Thread(ThreadId(1)), vec![ext.clone()], 4_500, cx)
+    });
+    settle(cx);
+    m.update(cx, |m, cx| {
+        m.set_external_meta(key.clone(), meta.clone(), cx)
+    });
+
+    let (title, live, node) = cx.read_entity(&m, |m, _| {
+        let f = m.forest();
+        let n = &f.nodes[f.index_of(&key).unwrap()];
+        (
+            n.title.clone(),
+            m.live_line(&key).map(str::to_string),
+            n.clone(),
+        )
+    });
+    assert_eq!(title, "EX4-T", "the title from the session names the node");
+    assert_eq!(
+        live.as_deref(),
+        Some("bash: cargo test -p proc_svc"),
+        "the running external agent shows its last step"
+    );
+
+    // the inspector lists the last step, the parent session and the log
+    let facts = external_facts_with_meta(&node, &meta, 10_000);
+    let value = |label: &str| {
+        facts
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(value("Último paso"), Some("bash: cargo test -p proc_svc"));
+    assert_eq!(value("Sesión padre"), Some("Orquestador"));
+    assert_eq!(value("Log"), Some("C:/logs/ex4t.log"));
+
+    // a fresh reload keeps the title and the meta (the host refeeds it); detaching drops it
+    m.update(cx, |m, cx| m.refresh(cx));
+    settle(cx);
+    assert_eq!(
+        cx.read_entity(&m, |m, _| m.external_meta(&key).cloned()),
+        Some(meta)
+    );
+    m.update(cx, |m, cx| m.detach(cx));
+    assert!(cx.read_entity(&m, |m, _| m.external_meta(&key).is_none()));
+}
+
+#[gpui::test]
+fn external_history_never_ends_the_live_processes_of_the_parent(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    let live = make_ext(4242, 4_000, "opencode run --dir C:/p");
+    m.update(cx, |m, cx| {
+        m.set_external_at(NodeKey::Thread(ThreadId(1)), vec![live.clone()], 4_500, cx)
+    });
+    settle(cx);
+    let hist = ExternalProc {
+        agent: "opencode".into(),
+        pid: 0,
+        cmdline_redacted: "opencode run --title EX4-N".into(),
+        cwd: Some(PathBuf::from("C:/p")),
+        model: None,
+        effort: None,
+        started_ms: 1_000,
+        ended_ms: Some(2_000),
+        exit_code: None,
+        cpu_pct: None,
+        rss_bytes: 0,
+    };
+    // Feeding history must not mark the running process as finished (a separate `set_external`
+    // with only history rows would).
+    m.update(cx, |m, cx| {
+        m.set_external_history(NodeKey::Thread(ThreadId(1)), vec![hist.clone()], cx)
+    });
+    settle(cx);
+    let state = cx.read_entity(&m, |m, _| {
+        let f = m.forest();
+        let live = &f.nodes[f.index_of(&live.key()).unwrap()];
+        (
+            live.status,
+            live.finished_ms,
+            f.index_of(&hist.key()).is_some(),
+        )
+    });
+    assert_eq!(state.0, NodeStatus::Running);
+    assert_eq!(state.1, None);
+    assert!(state.2, "the finished session is on the map");
+
+    // An empty history drops the finished session and keeps the live one.
+    m.update(cx, |m, cx| {
+        m.set_external_history(NodeKey::Thread(ThreadId(1)), Vec::new(), cx)
+    });
+    settle(cx);
+    let state = cx.read_entity(&m, |m, _| {
+        let f = m.forest();
+        (
+            f.index_of(&live.key()).map(|i| f.nodes[i].status),
+            f.index_of(&hist.key()).is_some(),
+        )
+    });
+    assert_eq!(state.0, Some(NodeStatus::Running));
+    assert!(!state.1);
+}
+
 /// The three lines of a graph card (title, model, meta) are each fully inside the card and never
 /// overlap: with gpui's default 1.618 line height they used to add up to more than the card.
 #[gpui::test]
@@ -1995,18 +2459,36 @@ fn the_graph_zooms_pans_and_moves_between_nodes_with_the_keyboard(cx: &mut TestA
 
 /// The map asks for no animation frame once drawn, in every mode, and the "redraw if the panel
 /// width changed" probe converges: after the first frames the width the blocks were laid out with
-/// is the real one, so the probe has nothing left to ask for (it never oscillates).
+/// is the real one, so the probe has nothing left to ask for (it never oscillates). "At rest" is a
+/// map with nothing in flight: a running node has the single low-frequency clock (see
+/// [`the_live_clock_only_ticks_while_something_runs_and_the_map_is_open`]).
 #[gpui::test]
 fn the_open_map_requests_no_frames_at_rest(cx: &mut TestAppContext) {
-    use ui_kit::motion::testing::{FrameProbe, assert_idle, render_frame};
+    use ui_kit::motion::testing::{FrameProbe, assert_idle, freeze_clock, render_frame};
+    // the mode switch eases its indicator: freeze the clock so `settle` can finish it
+    let _clock = freeze_clock();
     let rig = rig();
+    // finish the one running child: no live clock, nothing to animate
+    write_run(
+        &rig.runs(),
+        3,
+        r#"{"run_id":"3","thread_id":3,"agent":"opencode","started_ms":3000,
+            "finished_ms":5000,"status":"done","parent_thread_id":1}"#,
+    );
     let m = model(cx, &rig);
     m.update(cx, |m, cx| m.attach(cx));
     settle(cx);
+    cx.read_entity(&m, |m, _| {
+        assert!(!m.has_running(), "the fixture must be at rest");
+        assert!(!m.live_timer_armed(), "no live clock at rest");
+        assert!(!m.cleanup_timer_armed(), "no cleanup at rest");
+    });
     let (view, vcx) = open_view(cx, &m);
     for mode in [MapMode::Tree, MapMode::Graph, MapMode::Timeline] {
         view.update(vcx, |v, cx| v.set_mode(mode, cx));
         vcx.run_until_parked();
+        // let the mode-switch motion finish (the clock is frozen: settle advances it)
+        ui_kit::motion::testing::settle(vcx);
         // the width of the first frames is a fallback: let the probes converge
         for _ in 0..4 {
             render_frame(vcx);
@@ -2026,4 +2508,297 @@ fn the_open_map_requests_no_frames_at_rest(cx: &mut TestAppContext) {
         probe.assert_none("agent map at rest");
         assert_idle(vcx);
     }
+}
+
+#[gpui::test]
+fn continuation_model_choices_come_from_the_host(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    cx.update(|cx| {
+        m.update(cx, |m, cx| {
+            let mut map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+            map.insert("codex".into(), vec![("gpt-5".into(), "GPT-5".into())]);
+            m.set_model_choices(map, cx);
+        });
+    });
+    cx.read_entity(&m, |m, _| {
+        assert_eq!(
+            m.model_choices("codex"),
+            &[("gpt-5".to_string(), "GPT-5".to_string())]
+        );
+        assert!(m.model_choices("claude").is_empty());
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scroll with many subagents
+// ---------------------------------------------------------------------------------------------
+
+/// One orchestrator with `n` finished delegations: enough rows to overflow any panel.
+fn rig_many(n: i64) -> Rig {
+    let (tx, rx) = unbounded();
+    let source = Arc::new(FakeSource::default());
+    let mut threads = vec![record(
+        1,
+        "Orquestador",
+        AgentKind::ClaudeCode,
+        ThreadLink::default(),
+    )];
+    for i in 0..n {
+        let mut r = record(
+            10 + i,
+            &format!("Subagente {}", i + 1),
+            AgentKind::Codex,
+            child_of(1),
+        );
+        r.status = ThreadStatus::Working;
+        threads.push(r);
+    }
+    *source.threads.lock().unwrap() = threads;
+    *source.live.lock().unwrap() = Some(rx);
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..n {
+        let id = 10 + i;
+        write_run(
+            &dir.path().join("agent-runs"),
+            id,
+            &format!(
+                r#"{{"run_id":"{id}","thread_id":{id},"agent":"codex","model":"gpt-5",
+                "started_ms":{},"status":"running","parent_thread_id":1,"depth":1}}"#,
+                1_000 + i
+            ),
+        );
+    }
+    Rig {
+        source,
+        dir,
+        updates: tx,
+    }
+}
+
+fn wheel(vcx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>, lines: f32) {
+    vcx.simulate_event(gpui::ScrollWheelEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(lines * 20.0))),
+        ..Default::default()
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+}
+
+fn pump(vcx: &mut VisualTestContext) {
+    for _ in 0..3 {
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn the_tree_scrolls_with_the_wheel_through_many_subagents(cx: &mut TestAppContext) {
+    let rig = rig_many(40);
+    let m = model(cx, &rig);
+    let (view, vcx) = open_view(cx, &m);
+    m.update(vcx, |m, cx| m.refresh(cx));
+    pump(vcx);
+    let at = testing::bounds_of(vcx, "agentmap-row-1")
+        .expect("the tree is on screen")
+        .center();
+    assert!(
+        testing::bounds_of(vcx, "agentmap-row-49").is_none(),
+        "the last subagent does not fit in the first frame"
+    );
+    for _ in 0..40 {
+        wheel(vcx, at, -5.0);
+    }
+    let offset = view.read_with(vcx, |v, _| {
+        f32::from(v.tree_scroll.0.borrow().base_handle.offset().y)
+    });
+    assert!(offset < -1.0, "the tree did not scroll (offset {offset})");
+    assert!(
+        testing::bounds_of(vcx, "agentmap-row-49").is_some(),
+        "the last subagent is still out of view after scrolling"
+    );
+}
+
+#[gpui::test]
+fn the_timeline_scrolls_with_the_wheel_through_many_subagents(cx: &mut TestAppContext) {
+    let rig = rig_many(40);
+    let m = model(cx, &rig);
+    let (view, vcx) = open_view(cx, &m);
+    m.update(vcx, |m, cx| m.refresh(cx));
+    view.update(vcx, |v, cx| v.set_mode(MapMode::Timeline, cx));
+    pump(vcx);
+    let at = testing::bounds_of(vcx, "agentmap-bar-10")
+        .expect("the timeline is on screen")
+        .center();
+    assert!(
+        testing::bounds_of(vcx, "agentmap-bar-49").is_none(),
+        "the last bar does not fit in the first frame"
+    );
+    for _ in 0..40 {
+        wheel(vcx, at, -5.0);
+    }
+    let offset = view.read_with(vcx, |v, _| {
+        f32::from(v.timeline_scroll.0.borrow().base_handle.offset().y)
+    });
+    assert!(
+        offset < -1.0,
+        "the timeline did not scroll (offset {offset})"
+    );
+    assert!(
+        testing::bounds_of(vcx, "agentmap-bar-49").is_some(),
+        "the last bar is still out of view after scrolling"
+    );
+    let focus = view.read_with(vcx, |v, _| v.timeline_focus.clone());
+    vcx.update(|window, _| window.focus(&focus));
+    testing::press(vcx, "pageup");
+    pump(vcx);
+    let after_up = view.read_with(vcx, |v, _| {
+        f32::from(v.timeline_scroll.0.borrow().base_handle.offset().y)
+    });
+    assert!(
+        after_up > offset,
+        "PageUp did not bring the timeline back up ({offset} -> {after_up})"
+    );
+}
+
+#[gpui::test]
+fn the_inspector_scrolls_with_the_wheel_and_keeps_its_bar(cx: &mut TestAppContext) {
+    let rig = rig();
+    // Enough approvals to overflow the inspector column by a lot.
+    let mut approvals = Vec::new();
+    for i in 0..80 {
+        approvals.push(ApprovalEntry {
+            tool: "Bash".into(),
+            detail: format!("cargo test -p auth --lib -- --nocapture (paso {i})"),
+            decision: "allowed".into(),
+            at_ms: Some(2_500 + i as i64),
+        });
+    }
+    rig.source.approvals.lock().unwrap().insert(2, approvals);
+    let m = model(cx, &rig);
+    let (view, vcx) = open_view(cx, &m);
+    m.update(vcx, |m, cx| m.set_show_terminated(true, cx));
+    view.update(vcx, |v, cx| {
+        v.select(Some(NodeKey::Thread(ThreadId(2))), cx)
+    });
+    m.update(vcx, |m, cx| m.refresh(cx));
+    let loaded = {
+        vcx.executor().allow_parking();
+        let mut loaded = false;
+        for _ in 0..400 {
+            vcx.run_until_parked();
+            if m.read_with(vcx, |m, _| {
+                m.detail(&NodeKey::Thread(ThreadId(2))).is_some()
+            }) {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        loaded
+    };
+    assert!(loaded, "the inspector never read the detail of the run");
+    pump(vcx);
+    let at = testing::bounds_of(vcx, "agentmap-inspector-summary")
+        .expect("the inspector summary is on screen")
+        .center();
+    for _ in 0..10 {
+        wheel(vcx, at, -5.0);
+    }
+    let offset = view.read_with(vcx, |v, _| f32::from(v.inspector_scroll.offset().y));
+    assert!(
+        offset < -1.0,
+        "the inspector did not scroll (offset {offset})"
+    );
+    let focus = view.read_with(vcx, |v, _| v.inspector_focus.clone());
+    vcx.update(|window, _| window.focus(&focus));
+    testing::press(vcx, "pageup");
+    pump(vcx);
+    let after_up = view.read_with(vcx, |v, _| f32::from(v.inspector_scroll.offset().y));
+    assert!(
+        after_up > offset,
+        "PageUp did not bring the inspector back up ({offset} -> {after_up})"
+    );
+}
+
+#[gpui::test]
+fn the_activity_feed_scrolls_with_the_wheel(cx: &mut TestAppContext) {
+    let rig = rig();
+    let mut log = String::new();
+    for i in 0..120 {
+        log.push_str(&format!(
+            "{{\"t\":{},\"type\":\"file_edit\",\"path\":\"src/file{i}.rs\",\"added\":1,\"removed\":0}}\n",
+            2_000 + i
+        ));
+    }
+    write_events(&rig.runs(), 3, &log);
+    let m = model(cx, &rig);
+    let (view, vcx) = open_view(cx, &m);
+    m.update(vcx, |m, cx| {
+        m.select(Some(NodeKey::Thread(ThreadId(3))), cx);
+        m.set_inspector_tab(InspectorTab::Activity, cx);
+    });
+    vcx.executor().allow_parking();
+    let mut loaded = false;
+    for _ in 0..400 {
+        vcx.run_until_parked();
+        if view.read_with(vcx, |v, _| v.act.shown_len()) >= 100 {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(loaded, "the activity feed never loaded the fixture");
+    pump(vcx);
+    let at = testing::bounds_of(vcx, "agentmap-activity-feed")
+        .expect("the activity feed is on screen")
+        .center();
+    for _ in 0..10 {
+        wheel(vcx, at, 5.0);
+    }
+    assert!(
+        view.read_with(vcx, |v, _| v.act.scrolled),
+        "the activity feed did not scroll up"
+    );
+}
+
+#[gpui::test]
+fn page_keys_move_the_tree_selection_and_keep_it_visible(cx: &mut TestAppContext) {
+    let rig = rig_many(40);
+    let m = model(cx, &rig);
+    let (view, vcx) = open_view(cx, &m);
+    m.update(vcx, |m, cx| m.refresh(cx));
+    pump(vcx);
+    testing::click_id(vcx, "agentmap-row-1");
+    let focus = view.read_with(vcx, |v, _| v.tree_focus.clone());
+    vcx.update(|window, _| window.focus(&focus));
+    testing::press(vcx, "pagedown");
+    pump(vcx);
+    let selected = view
+        .read_with(vcx, |v, cx| v.selected(cx))
+        .expect("PageDown selects a node");
+    let id = match selected {
+        NodeKey::Thread(id) => id.0,
+        other => panic!("unexpected selection {other:?}"),
+    };
+    let row = format!("agentmap-row-{id}");
+    assert!(
+        testing::bounds_of(vcx, &row).is_some(),
+        "the node selected with PageDown must stay on screen"
+    );
+    let after_down = view.read_with(vcx, |v, _| {
+        f32::from(v.tree_scroll.0.borrow().base_handle.offset().y)
+    });
+    assert!(after_down < -1.0, "PageDown did not scroll the tree");
+    testing::press(vcx, "pageup");
+    pump(vcx);
+    let after_up = view.read_with(vcx, |v, _| {
+        f32::from(v.tree_scroll.0.borrow().base_handle.offset().y)
+    });
+    assert!(
+        after_up > after_down,
+        "PageUp did not bring the view back up ({after_down} -> {after_up})"
+    );
 }

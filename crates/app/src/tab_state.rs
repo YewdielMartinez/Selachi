@@ -47,6 +47,8 @@ pub struct TabsState {
     cycle: Option<Cycle>,
     /// The last click on a preview file (a second one soon after keeps it).
     last_click: Option<(TabId, Instant)>,
+    /// The last click that selected a tab (two of them on the same tab are a double click).
+    last_select: Option<(TabId, Instant)>,
     /// Groups of the tab strip that are folded (keys of [`StripGroup::key`]).
     pub folded: HashSet<PathBuf>,
 }
@@ -99,6 +101,7 @@ impl TabsState {
     pub fn forget(&mut self, id: TabId) {
         self.pinned.remove(&id);
         self.preview.remove(&id);
+        self.last_select = self.last_select.filter(|(t, _)| *t != id);
         self.mru.retain(|t| *t != id);
         if let Some(c) = &mut self.cycle {
             c.order.retain(|t| *t != id);
@@ -166,6 +169,17 @@ impl TabsState {
             .last_click
             .is_some_and(|(t, at)| t == id && now.saturating_duration_since(at) <= within);
         self.last_click = if double { None } else { Some((id, now)) };
+        double
+    }
+
+    /// A click on a tab. `true` when it is the second one on the same tab within `within` (a
+    /// double click): the shell then opens the tab's title editor. The pair is consumed, so a
+    /// third click starts over.
+    pub fn select_click(&mut self, id: TabId, now: Instant, within: Duration) -> bool {
+        let double = self
+            .last_select
+            .is_some_and(|(t, at)| t == id && now.saturating_duration_since(at) <= within);
+        self.last_select = if double { None } else { Some((id, now)) };
         double
     }
 
@@ -529,6 +543,23 @@ mod tests {
         // another file, or too late, is a single click
         assert!(!s.preview_click(id(2), t0 + Duration::from_millis(500), w));
         assert!(!s.preview_click(id(2), t0 + Duration::from_millis(2000), w));
+    }
+
+    #[test]
+    fn two_selects_on_the_same_tab_soon_after_are_a_double_click() {
+        let t0 = Instant::now();
+        let w = Duration::from_millis(500);
+        let mut s = TabsState::default();
+        assert!(!s.select_click(id(1), t0, w));
+        assert!(s.select_click(id(1), t0 + Duration::from_millis(300), w));
+        // the pair is consumed: the next click starts again
+        assert!(!s.select_click(id(1), t0 + Duration::from_millis(400), w));
+        // another tab, or too late, is a single click
+        assert!(!s.select_click(id(2), t0 + Duration::from_millis(500), w));
+        assert!(!s.select_click(id(2), t0 + Duration::from_millis(2000), w));
+        // closing the tab drops a pending click
+        s.forget(id(2));
+        assert!(!s.select_click(id(2), t0 + Duration::from_millis(2100), w));
     }
 
     #[test]

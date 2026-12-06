@@ -234,6 +234,38 @@ fn worktree_run_end_to_end() {
 }
 
 #[test]
+fn the_model_the_agent_reports_wins_and_the_run_exports_its_times() {
+    let s = setup(|_, _, _| vec![session("claude-opus-5-5"), working(), text("listo"), done()]);
+    let repo = init_repo(s.dir.path(), "proj");
+    let h = s.harness(caller(Permission::ReadOnly), cfg());
+    let mut req = RunRequest::new("claude", "hola", &repo);
+    req.model = Some("sonnet".into());
+    let r = h.run(req);
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    // the requested model reaches the thread, but the one the agent reports is what counts
+    assert_eq!(r.model.as_deref(), Some("claude-opus-5-5"));
+    let started = r.started_ms.expect("started_ms");
+    let finished = r.finished_ms.expect("finished_ms");
+    assert!(finished >= started, "{started} -> {finished}");
+    assert_eq!(r.duration_ms, Some(finished - started));
+    let run_id = r.run_id.clone().unwrap();
+    let rec = h.record(&run_id).unwrap();
+    assert_eq!(rec.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(rec.finished_ms, Some(finished));
+    let st = h.status(&run_id).unwrap();
+    assert_eq!(st.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(st.duration_ms, finished - started);
+    let v: serde_json::Value = serde_json::from_str(&r.to_json()).unwrap();
+    assert_eq!(v["model"], "claude-opus-5-5");
+    assert_eq!(v["started_ms"], started);
+    assert_eq!(v["finished_ms"], finished);
+    assert_eq!(v["duration_ms"], finished - started);
+    let text = r.to_text();
+    assert!(text.contains("model: claude-opus-5-5"), "{text}");
+    assert!(text.contains("duration: "), "{text}");
+}
+
+#[test]
 fn read_only_run_in_place_changes_nothing_and_has_no_worktree() {
     let s = setup(|_, _, _| {
         vec![
@@ -539,6 +571,7 @@ fn seeded(id: &str, started_ms: i64, billable: u64) -> RunRecord {
         effort: None,
         output_format: None,
         context_files: Vec::new(),
+        continued_from: None,
     }
 }
 
@@ -722,7 +755,7 @@ fn cancel_from_another_thread_stops_the_run() {
 }
 
 #[test]
-fn a_dead_runner_is_reported_as_an_error_not_running_forever() {
+fn a_dead_runner_is_reported_as_interrupted_not_running_forever() {
     let s = editing_agent();
     let h = s.harness(caller(Permission::ReadOnly), cfg());
     let mut rec = seeded("777", chat_core::now_ms(), 0);
@@ -732,16 +765,16 @@ fn a_dead_runner_is_reported_as_an_error_not_running_forever() {
     rec.runner_pid = 0x7fff_f000; // no such process
     h.registry().save(&rec).unwrap();
     let st = h.status("777").unwrap();
-    assert_eq!(st.status, RunStatus::Error);
+    assert_eq!(st.status, RunStatus::Interrupted);
     assert!(h
         .result("777")
         .unwrap()
         .reason
         .unwrap()
-        .contains("ended without reporting"));
+        .contains("ya no existe"));
     assert_eq!(
         h.registry().load("777").unwrap().status,
-        RunStatus::Error,
+        RunStatus::Interrupted,
         "reconciled on disk"
     );
 }

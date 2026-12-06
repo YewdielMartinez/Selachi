@@ -15,7 +15,8 @@ use gpui::{Context, Hsla, IntoElement, SharedString, Window, div, prelude::*, px
 use panel_api::{PanelId, TabId};
 use theme::Radius;
 use ui_agentmap::{
-    AgentMapEvent, AgentMapModel, ExternalProc, MapPlacement, NodeKey, PANEL_ID, PrefsChanged,
+    AgentMapEvent, AgentMapModel, ExternalMeta, ExternalProc, MapPlacement, NodeKey, PANEL_ID,
+    PrefsChanged,
 };
 use ui_kit::{Button, Card};
 use ui_review::ReviewSource;
@@ -76,7 +77,7 @@ pub(crate) fn projects_of(infos: &[panel_api::TabInfo]) -> HashMap<String, PathB
 
 impl AppShell {
     fn agentmap_model(&self, cx: &gpui::App) -> Option<gpui::Entity<AgentMapModel>> {
-        cx.try_global::<Services>().map(|s| s.agentmap.clone())
+        cx.try_global::<Services>().and_then(|s| s.agentmap())
     }
 
     /// Subscribes to the map's events (once, at startup).
@@ -144,14 +145,18 @@ impl AppShell {
         self.agentmap_feed.task = Some(cx.spawn(async move |this, cx| {
             loop {
                 // `[delegation] extra_agents` is read every round: a settings change applies at once
-                let Ok(extra) = this.update(cx, |s, _| s.config.delegation.extra_agents.clone())
-                else {
+                let Ok((extra, projects)) = this.update(cx, |s, cx| {
+                    (
+                        s.config.delegation.extra_agents.clone(),
+                        s.agentmap_projects(cx),
+                    )
+                }) else {
                     break;
                 };
                 let (t, c) = (tracker.clone(), cpu.clone());
                 let sample = cx
                     .background_executor()
-                    .spawn(async move { agentmap_feed::sample(&t, &c, &extra) })
+                    .spawn(async move { agentmap_feed::sample(&t, &c, &extra, &projects) })
                     .await;
                 if this
                     .update(cx, |shell, cx| shell.apply_sample(sample, cx))
@@ -166,19 +171,214 @@ impl AppShell {
         }));
     }
 
+    /// Open projects and the map node each one hangs from: where agent CLIs launched outside a
+    /// session (orphans, another terminal) are looked for. A chat tab maps to its thread, a
+    /// terminal tab to the tab itself.
+    pub(super) fn agentmap_projects(&self, cx: &gpui::App) -> Vec<(PathBuf, NodeKey)> {
+        let mut out: Vec<(PathBuf, NodeKey)> = Vec::new();
+        for info in self.infos(cx) {
+            let Some(folder) = info.project_root.clone().or_else(|| info.cwd.clone()) else {
+                continue;
+            };
+            let key = self
+                .slot(info.id)
+                .and_then(|s| s.handle.downcast::<ui_chat::ChatTab>())
+                .and_then(|t| t.read(cx).thread_id())
+                .map_or_else(|| tab_key(info.id), NodeKey::Thread);
+            out.push((folder, key));
+        }
+        if let Some(model) = self.agentmap_model(cx) {
+            for (key, project) in model.read(cx).roots_with_project() {
+                if let Some(p) = project {
+                    out.push((p, key));
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.0.to_string_lossy()
+                .to_lowercase()
+                .cmp(&b.0.to_string_lossy().to_lowercase())
+        });
+        out.dedup_by(|a, b| {
+            a.0.to_string_lossy()
+                .eq_ignore_ascii_case(&b.0.to_string_lossy())
+                && a.1 == b.1
+        });
+        out
+    }
+
     /// One sample arrived: the agents of every parent, the processes under each of them and (for the
     /// ones whose usage is ingested) their tokens and estimated cost.
     pub(super) fn apply_sample(&mut self, sample: agentmap_feed::Sample, cx: &mut Context<Self>) {
-        let agentmap_feed::Sample { rows, children } = sample;
+        let agentmap_feed::Sample {
+            rows,
+            children,
+            metas,
+        } = sample;
         self.apply_external_rows(rows, cx);
         if let Some(model) = self.agentmap_model(cx) {
             model.update(cx, |m, cx| {
                 for (key, kids) in children {
                     m.set_external_children(key, kids, cx);
                 }
+                for (key, meta) in metas {
+                    m.set_external_meta(key, meta, cx);
+                }
             });
         }
         self.sync_external_usage(cx);
+        // The finished OpenCode sessions of the open projects are read once, as soon as the map
+        // has loaded (they do not depend on the process snapshot).
+        if !self.agentmap_feed.sessions_loaded
+            && self
+                .agentmap_model(cx)
+                .is_some_and(|m| m.read(cx).is_loaded())
+        {
+            self.agentmap_feed.sessions_loaded = true;
+            self.load_agentmap_sessions(cx);
+        }
+    }
+
+    /// Reads the OpenCode sessions that finished in the last 24 h in an open project and feeds
+    /// them to the map under their project's root, so they appear under «Terminados» even though
+    /// their process is gone. Read on the background executor, once per run of the feed.
+    fn load_agentmap_sessions(&mut self, cx: &mut Context<Self>) {
+        if self.agentmap_model(cx).is_none() {
+            return;
+        }
+        let projects = self.agentmap_projects(cx);
+        let folders: Vec<PathBuf> = {
+            let mut v: Vec<PathBuf> = projects.iter().map(|(p, _)| p.clone()).collect();
+            v.sort_by(|a, b| {
+                a.to_string_lossy()
+                    .to_lowercase()
+                    .cmp(&b.to_string_lossy().to_lowercase())
+            });
+            v.dedup_by(|a, b| {
+                a.to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy())
+            });
+            v
+        };
+        if folders.is_empty() {
+            return;
+        }
+        let Some(data) = agents_svc::opencode::default_data_dir() else {
+            return;
+        };
+        let since = chat_core::now_ms() - 24 * 60 * 60 * 1000;
+        let job = cx.background_executor().spawn(async move {
+            let db = agents_svc::opencode::find_dbs(&data).into_iter().next()?;
+            Some(agents_svc::sessions_in_projects(&db, &folders, since))
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(sessions) = job.await else {
+                return;
+            };
+            this.update(cx, |shell, cx| {
+                if !shell.agentmap_feed.is_running() {
+                    return;
+                }
+                let Some(model) = shell.agentmap_model(cx) else {
+                    return;
+                };
+                // Parent per session: the deepest open project that contains its directory.
+                let parent_of = |dir: &std::path::Path| -> Option<NodeKey> {
+                    projects
+                        .iter()
+                        .filter(|(p, _)| {
+                            let r = p.to_string_lossy().replace('\\', "/").to_lowercase();
+                            let d = dir.to_string_lossy().replace('\\', "/").to_lowercase();
+                            let r = r.trim_end_matches('/');
+                            d == r || d.strip_prefix(r).is_some_and(|rest| rest.starts_with('/'))
+                        })
+                        .max_by_key(|(p, _)| p.components().count())
+                        .map(|(_, k)| k.clone())
+                };
+                let by_id: HashMap<String, String> =
+                    sessions.iter().map(|s| (s.id.clone(), s.name())).collect();
+                let mut grouped: HashMap<NodeKey, Vec<ExternalProc>> = HashMap::new();
+                let mut metas: Vec<(NodeKey, ExternalMeta, (u64, Option<f64>))> = Vec::new();
+                for s in &sessions {
+                    let Some(parent) = parent_of(&s.directory) else {
+                        continue;
+                    };
+                    if !s.finished {
+                        // A session still working shows through its live process: give that node
+                        // its last step (matched by the title the live row already carries).
+                        if let Some(step) = s.last_step.clone()
+                            && let Some(ext) = model
+                                .read(cx)
+                                .external_procs(&parent)
+                                .iter()
+                                .find(|e| {
+                                    e.pid > 0
+                                        && e.agent == "opencode"
+                                        && model
+                                            .read(cx)
+                                            .external_meta(&e.key())
+                                            .and_then(|m| m.title.as_deref())
+                                            == Some(s.name().as_str())
+                                })
+                                .cloned()
+                        {
+                            metas.push((
+                                ext.key(),
+                                ExternalMeta {
+                                    last_step: Some(step),
+                                    ..ExternalMeta::default()
+                                },
+                                (0, None),
+                            ));
+                        }
+                        continue;
+                    }
+                    let ext = ExternalProc {
+                        agent: "opencode".into(),
+                        pid: 0,
+                        cmdline_redacted: format!(
+                            "opencode run --title {} --dir {}",
+                            s.name(),
+                            s.directory.display()
+                        ),
+                        cwd: Some(s.directory.clone()),
+                        model: s.model.clone(),
+                        effort: None,
+                        started_ms: s.created_ms,
+                        ended_ms: Some(s.updated_ms.max(s.created_ms)),
+                        exit_code: None,
+                        cpu_pct: None,
+                        rss_bytes: 0,
+                    };
+                    let key = ext.key();
+                    grouped.entry(parent).or_default().push(ext);
+                    metas.push((
+                        key,
+                        ExternalMeta {
+                            title: Some(s.name()),
+                            last_step: s.last_step.clone(),
+                            log_path: None,
+                            parent_title: s.parent_id.as_ref().and_then(|p| by_id.get(p)).cloned(),
+                        },
+                        (s.tokens, s.cost_usd),
+                    ));
+                }
+                model.update(cx, |m, cx| {
+                    for (parent, procs) in grouped {
+                        // History only: never mark the live processes of the parent as ended.
+                        m.set_external_history(parent, procs, cx);
+                    }
+                    for (key, meta, usage) in metas {
+                        m.set_external_meta(key.clone(), meta, cx);
+                        if usage.0 > 0 || usage.1.is_some() {
+                            m.set_external_usage(key, Some(usage), cx);
+                        }
+                    }
+                });
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// One sample arrived: hand every parent its external agents (an empty list marks the ones that
@@ -428,9 +628,10 @@ impl AppShell {
         };
         let (tracker, cpu) = (services.tracker, self.agentmap_feed.cpu.clone());
         let extra = self.config.delegation.extra_agents.clone();
+        let projects = self.agentmap_projects(cx);
         let job = cx
             .background_executor()
-            .spawn(async move { agentmap_feed::sample(&tracker, &cpu, &extra) });
+            .spawn(async move { agentmap_feed::sample(&tracker, &cpu, &extra, &projects) });
         cx.spawn(async move |this, cx| {
             let sample = job.await;
             this.update(cx, |shell, cx| {
@@ -462,6 +663,25 @@ impl AppShell {
         self.show_hint(Hint::text("Comando copiado"), cx);
     }
 
+    /// "Abrir log": the file the external agent's command redirects to (`> ruta.log`), in the
+    /// default app. The file is opened as-is (it is the agent's own output, never modified).
+    fn agentmap_open_log(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !path.is_file() {
+            self.show_hint(
+                Hint::text(format!("El log ya no existe: {}", path.display())),
+                cx,
+            );
+            return;
+        }
+        let shown = path.display().to_string();
+        let text =
+            match ui_viewer::open_in_shell(ui_viewer::OpenAction::DefaultApp, &path, &self.theme) {
+                Ok(()) => format!("Abriendo {shown}"),
+                Err(e) => format!("No se pudo abrir el log: {e}"),
+            };
+        self.show_hint(Hint::text(text), cx);
+    }
+
     // ------------------------------------------------------------------------------------
     // Entry points
     // ------------------------------------------------------------------------------------
@@ -474,6 +694,7 @@ impl AppShell {
     pub(super) fn show_agentmap(&mut self, cx: &mut Context<Self>) {
         self.chat.update(cx, |c, cx| c.ensure(cx));
         self.sync_agentmap_context(cx);
+        self.sync_agentmap_models(cx);
         if self.agentmap_placement(cx) == MapPlacement::Tab {
             self.show_agentmap_tab_soon(cx);
             return;
@@ -481,6 +702,47 @@ impl AppShell {
         if !self.right_panel_active(&panel_id()) {
             self.toggle_right_panel(panel_id(), cx);
         }
+    }
+
+    /// Feeds the "Continuar con otro" selector with the models known for each agent: Claude's
+    /// fixed catalogue plus the cache the chat model picker fills. Read off the UI thread; no
+    /// process is started here.
+    fn sync_agentmap_models(&mut self, cx: &mut Context<Self>) {
+        let Some(model) = self.agentmap_model(cx) else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            let cached = store::paths::app_data_dir()
+                .map(|dir| agents_driver::catalog::load(&dir))
+                .ok();
+            let mut choices: HashMap<String, Vec<(String, String)>> = HashMap::new();
+            for (id, _) in ui_agentmap::RETRY_AGENTS {
+                let list = if id == "claude" {
+                    ui_chat::claude_catalog()
+                        .into_iter()
+                        .map(|m| (m.id, m.label))
+                        .collect()
+                } else {
+                    cached
+                        .as_ref()
+                        .and_then(|c| c.get(id))
+                        .map(|a| {
+                            a.models
+                                .iter()
+                                .map(|m| (m.id.clone(), m.label.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                choices.insert(id.to_string(), list);
+            }
+            choices
+        });
+        cx.spawn(async move |_this, cx| {
+            let choices = task.await;
+            let _ = model.update(cx, |m, cx| m.set_model_choices(choices, cx));
+        })
+        .detach();
     }
 
     fn agentmap_placement(&self, cx: &gpui::App) -> MapPlacement {
@@ -650,12 +912,29 @@ impl AppShell {
         self.show_agentmap(cx);
     }
 
+    /// Feeds the map the project of the active tab (the root of its project; `None` = "Sin
+    /// proyecto"). The map filters to it by default. Event-driven: called when the active tab or
+    /// its project changes. A map tab does not replace the project of the tab it was opened from.
+    fn sync_agentmap_project(&mut self, cx: &mut Context<Self>) {
+        let Some(model) = self.agentmap_model(cx) else {
+            return;
+        };
+        if self.agentmap_tab_id().is_some() && self.agentmap_tab_id() == self.active_id() {
+            return;
+        }
+        let project = self.active_info(cx).and_then(|i| i.project_root.or(i.cwd));
+        model.update(cx, |m, cx| m.set_active_project(project, cx));
+    }
+
     /// Feeds the map the names of the terminal tabs (so a terminal parent reads "api" and not an
     /// opaque id). Only while a map view is on screen: with the map closed this costs one read.
     pub(super) fn sync_agentmap_context(&mut self, cx: &mut Context<Self>) {
         let Some(model) = self.agentmap_model(cx) else {
             return;
         };
+        // The project filter follows the active tab even when the map is closed: opening it must
+        // already be on the right project.
+        self.sync_agentmap_project(cx);
         if model.read(cx).viewers() == 0 && !self.right_panel_active(&panel_id()) {
             return;
         }
@@ -680,7 +959,9 @@ impl AppShell {
         services
             .agentmap_source
             .set(ui_agentmap::ChatStoreSource::new(store));
-        services.agentmap.update(cx, |m, cx| m.source_ready(cx));
+        if let Some(agentmap) = services.agentmap() {
+            agentmap.update(cx, |m, cx| m.source_ready(cx));
+        }
     }
 
     // ------------------------------------------------------------------------------------
@@ -703,6 +984,11 @@ impl AppShell {
                 agent,
                 model,
             } => self.agentmap_retry(run_id, agent, model, cx),
+            AgentMapEvent::Continue {
+                run_id,
+                agent,
+                model,
+            } => self.agentmap_continue(run_id, agent, model, cx),
             AgentMapEvent::OpenWorktree(path) => self.agentmap_open_worktree(path, cx),
             AgentMapEvent::ApplyChanges(run_id) => self.agentmap_plan_apply(run_id, cx),
             AgentMapEvent::DuplicateAsProfile(run_id) => {
@@ -711,6 +997,7 @@ impl AppShell {
             AgentMapEvent::StopExternal(pid) => self.agentmap_stop_external(pid, cx),
             AgentMapEvent::OpenInProcesses(pid) => self.agentmap_open_in_processes(pid, cx),
             AgentMapEvent::CopyCommand(command) => self.agentmap_copy_command(command, cx),
+            AgentMapEvent::OpenLog(path) => self.agentmap_open_log(path, cx),
             AgentMapEvent::OpenInTab => self.agentmap_to_tab(window, cx),
             AgentMapEvent::DockRight => self.agentmap_to_dock(window, cx),
         }
@@ -820,6 +1107,45 @@ impl AppShell {
             let text = match job.await {
                 Ok(()) => format!("Reintentando con {label} en un worktree nuevo"),
                 Err(e) => format!("No se pudo reintentar: {e}"),
+            };
+            this.update(cx, |shell, cx| shell.show_hint(Hint::text(text), cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// "Continuar con otro agente": a new run takes over the finished one's task with a handoff
+    /// (same directory, never more permission). The record is linked as its continuation.
+    fn agentmap_continue(
+        &mut self,
+        run_id: String,
+        agent: String,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(dir), Ok(exe)) = (data_dir(), crate::cli::agent_exe()) else {
+            return;
+        };
+        if !exe.is_file() {
+            self.show_hint(
+                Hint::text(format!(
+                    "No se encontró {} junto a Selachi: reinstala para continuar",
+                    crate::cli::AGENT_EXE
+                )),
+                cx,
+            );
+            return;
+        }
+        let label = agent.clone();
+        let job = cx.background_executor().spawn(async move {
+            let rec = Registry::new(&dir).load(&run_id)?;
+            let plan = agentmap_host::continue_plan(&rec, &agent, model.as_deref());
+            agentmap_host::spawn_continue(&exe, &plan).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let text = match job.await {
+                Ok(()) => format!("Continuando con {label}: recibirá el traspaso del anterior"),
+                Err(e) => format!("No se pudo continuar: {e}"),
             };
             this.update(cx, |shell, cx| shell.show_hint(Hint::text(text), cx))
                 .ok();

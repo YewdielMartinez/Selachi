@@ -278,6 +278,8 @@ pub fn role_spec(i: &SpecInput<'_>) -> Spec {
         approvals: i.role.approvals,
         allowed_commands: i.role.allowed_commands.clone(),
         background: false,
+        continue_from: None,
+        cancel_previous: false,
     }
 }
 
@@ -311,6 +313,7 @@ fn state_of(s: RunStatus) -> RoleState {
         RunStatus::Cancelled => RoleState::Cancelled,
         RunStatus::TimedOut => RoleState::TimedOut,
         RunStatus::BudgetExceeded => RoleState::BudgetExceeded,
+        RunStatus::Interrupted => RoleState::Error,
         RunStatus::Refused => RoleState::Refused,
     }
 }
@@ -508,6 +511,9 @@ impl Shared<'_> {
             }
             if let Some(a) = &result.agent {
                 e.agent = Some(a.clone());
+            }
+            if let Some(m) = &result.model {
+                e.model = Some(m.clone());
             }
             e.finished_ms = Some(chat_core::now_ms());
             r.tokens_used = r.billable_tokens();

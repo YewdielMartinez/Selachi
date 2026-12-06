@@ -2,11 +2,14 @@
 //! database (those live in the event handlers; see the module docs of `app_shell`).
 
 use super::*;
+use crate::app_shell::layout::{
+    BOTTOM_HOST_MAX, BOTTOM_HOST_MIN, PanelsUi, SIDEBAR_HOST_MAX, SIDEBAR_HOST_MIN, zone_key,
+};
 use crate::hint::hint_card;
 use crate::rail::rail;
 use crate::status_bar::bar_height;
 use crate::titlebar::{title_row, window_controls};
-use ui_kit::{Button, Card, icon};
+use ui_kit::{Align, Button, Card, Icon, IconButton, Positioned, ResizablePane, icon};
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -82,29 +85,19 @@ impl AppShell {
         } else {
             outer.w_full()
         };
-        if !animate {
-            return if horizontal {
-                outer.w(px(to))
-            } else {
-                outer.h(px(to))
-            }
-            .into_any_element();
-        }
-        let epoch = self.anim.transition.as_ref().map_or(0, |t| t.epoch);
-        let outer = if horizontal {
-            outer.w(px(from))
-        } else {
-            outer.h(px(from))
+        // Always the same element (no animation wrapper that comes and goes): the size is computed
+        // for this frame. A wrapper re-keys its whole subtree when it appears or disappears, which
+        // re-mounts the rail or the status bar and restarts their own animations.
+        let size = match &self.anim.transition {
+            Some(t) if animate => transition_size(from, to, t.elapsed),
+            _ => to,
         };
-        outer
-            .with_animation(
-                ElementId::from((name, epoch as usize)),
-                Animation::new(BASE).with_easing(|t| SHEET.solve(t).clamp(0.0, 1.0)),
-                move |el, t| {
-                    let v = from + (to - from) * t;
-                    if horizontal { el.w(px(v)) } else { el.h(px(v)) }
-                },
-            )
+        let outer = if horizontal {
+            outer.w(px(size))
+        } else {
+            outer.h(px(size))
+        };
+        ui_kit::layout_probe::mark(outer, ui_kit::layout_probe::BoxKind::Region, name, false)
             .into_any_element()
     }
 
@@ -217,42 +210,16 @@ impl AppShell {
         }
     }
 
-    /// A resize handle between two panes.
-    fn gutter(
-        &self,
-        vertical_bar: bool,
-        drag: Drag,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let shell = cx.entity();
-        let d = div().flex_none();
-        let d = if vertical_bar {
-            d.w(px(GUTTER)).h_full().cursor_col_resize()
-        } else {
-            d.h(px(GUTTER)).w_full().cursor_row_resize()
-        };
-        d.on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, _, cx| {
-            shell.update(cx, |s, _| s.start_drag(drag));
-        })
-    }
-
-    /// A flex child that takes `share` of its parent's main axis.
-    fn share(share: f32) -> Div {
-        let mut d = div().min_w_0().min_h_0().flex().flex_col();
-        let s = d.style();
-        s.flex_grow = Some(share);
-        s.flex_shrink = Some(1.0);
-        s.flex_basis = Some(relative(0.0).into());
-        d
-    }
-
-    /// The split area, laid out as `layout.splits`.
+    /// The split area, laid out as `layout.splits` with `mk_ui::Resizable`: real splitters
+    /// (drag, keyboard, double-click reset) instead of the old home-made gutters.
     fn pane_area(
         &self,
         infos: &[TabInfo],
         m: Metrics,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        use ui_kit::{Resizable, ResizablePane, SplitDirection};
+
         let (rx, ry) = (
             clamp_ratio(self.splits.ratio_x),
             clamp_ratio(self.splits.ratio_y),
@@ -261,81 +228,205 @@ impl AppShell {
         let tracker = canvas(move |b, _, _| bounds.set(b), |_, (), _, _| {})
             .absolute()
             .size_full();
-        let row = || div().size_full().min_w_0().min_h_0().flex().flex_row();
-        let col = || div().size_full().min_w_0().min_h_0().flex().flex_col();
+        let theme = self.theme;
+        let min = crate::splits::MIN_RATIO;
+        let max = 1.0 - min;
+
+        let shell_x = cx.entity();
+        let on_x = move |ratios: Vec<f32>, _: &mut Window, cx: &mut App| {
+            let Some(&r) = ratios.first() else { return };
+            let r = clamp_ratio(r);
+            shell_x.update(cx, |s, cx| {
+                if (s.splits.ratio_x - r).abs() > 1e-4 {
+                    s.splits.ratio_x = r;
+                    s.mark_session_dirty(cx);
+                    s.refresh(cx);
+                }
+            });
+        };
+        let shell_x2 = cx.entity();
+        let on_x2 = move |ratios: Vec<f32>, _: &mut Window, cx: &mut App| {
+            let Some(&r) = ratios.first() else { return };
+            let r = clamp_ratio(r);
+            shell_x2.update(cx, |s, cx| {
+                if (s.splits.ratio_x - r).abs() > 1e-4 {
+                    s.splits.ratio_x = r;
+                    s.mark_session_dirty(cx);
+                    s.refresh(cx);
+                }
+            });
+        };
+        let shell_y = cx.entity();
+        let on_y = move |ratios: Vec<f32>, _: &mut Window, cx: &mut App| {
+            let Some(&r) = ratios.first() else { return };
+            let r = clamp_ratio(r);
+            shell_y.update(cx, |s, cx| {
+                if (s.splits.ratio_y - r).abs() > 1e-4 {
+                    s.splits.ratio_y = r;
+                    s.mark_session_dirty(cx);
+                    s.refresh(cx);
+                }
+            });
+        };
+        let shell_y2 = cx.entity();
+        let on_y2 = move |ratios: Vec<f32>, _: &mut Window, cx: &mut App| {
+            let Some(&r) = ratios.first() else { return };
+            let r = clamp_ratio(r);
+            shell_y2.update(cx, |s, cx| {
+                if (s.splits.ratio_y - r).abs() > 1e-4 {
+                    s.splits.ratio_y = r;
+                    s.mark_session_dirty(cx);
+                    s.refresh(cx);
+                }
+            });
+        };
+
         let body: AnyElement = match self.eff.layout.splits {
             Splits::Single => self.pane(0, infos, m, cx).into_any_element(),
-            Splits::TwoVertical => row()
-                .child(Self::share(rx).child(self.pane(0, infos, m, cx)))
-                .child(self.gutter(true, Drag::SplitX, cx))
-                .child(Self::share(1.0 - rx).child(self.pane(1, infos, m, cx)))
-                .into_any_element(),
-            Splits::TwoHorizontal => col()
-                .child(Self::share(ry).child(self.pane(0, infos, m, cx)))
-                .child(self.gutter(false, Drag::SplitY, cx))
-                .child(Self::share(1.0 - ry).child(self.pane(1, infos, m, cx)))
-                .into_any_element(),
-            Splits::OneAndTwoStacked => row()
-                .child(Self::share(rx).child(self.pane(0, infos, m, cx)))
-                .child(self.gutter(true, Drag::SplitX, cx))
-                .child(
-                    Self::share(1.0 - rx)
-                        .child(Self::share(ry).child(self.pane(1, infos, m, cx)))
-                        .child(self.gutter(false, Drag::SplitY, cx))
-                        .child(Self::share(1.0 - ry).child(self.pane(2, infos, m, cx))),
+            Splits::TwoVertical => Resizable::new("split-x", &theme, vec![rx, 1.0 - rx])
+                .direction(SplitDirection::Horizontal)
+                .pane(
+                    ResizablePane::new(self.pane(0, infos, m, cx))
+                        .min_ratio(min)
+                        .max_ratio(max),
                 )
-                .into_any_element(),
-            Splits::Grid2x2 => col()
-                .child(
-                    Self::share(ry).child(
-                        row()
-                            .child(Self::share(rx).child(self.pane(0, infos, m, cx)))
-                            .child(self.gutter(true, Drag::SplitX, cx))
-                            .child(Self::share(1.0 - rx).child(self.pane(1, infos, m, cx))),
-                    ),
+                .pane(
+                    ResizablePane::new(self.pane(1, infos, m, cx))
+                        .min_ratio(min)
+                        .max_ratio(max),
                 )
-                .child(self.gutter(false, Drag::SplitY, cx))
-                .child(
-                    Self::share(1.0 - ry).child(
-                        row()
-                            .child(Self::share(rx).child(self.pane(2, infos, m, cx)))
-                            .child(self.gutter(true, Drag::SplitX, cx))
-                            .child(Self::share(1.0 - rx).child(self.pane(3, infos, m, cx))),
-                    ),
-                )
+                .on_resize(on_x)
                 .into_any_element(),
+            Splits::TwoHorizontal => Resizable::new("split-y", &theme, vec![ry, 1.0 - ry])
+                .direction(SplitDirection::Vertical)
+                .pane(
+                    ResizablePane::new(self.pane(0, infos, m, cx))
+                        .min_ratio(min)
+                        .max_ratio(max),
+                )
+                .pane(
+                    ResizablePane::new(self.pane(1, infos, m, cx))
+                        .min_ratio(min)
+                        .max_ratio(max),
+                )
+                .on_resize(on_y)
+                .into_any_element(),
+            Splits::OneAndTwoStacked => {
+                let right = Resizable::new("split-y", &theme, vec![ry, 1.0 - ry])
+                    .direction(SplitDirection::Vertical)
+                    .pane(
+                        ResizablePane::new(self.pane(1, infos, m, cx))
+                            .min_ratio(min)
+                            .max_ratio(max),
+                    )
+                    .pane(
+                        ResizablePane::new(self.pane(2, infos, m, cx))
+                            .min_ratio(min)
+                            .max_ratio(max),
+                    )
+                    .on_resize(on_y)
+                    .into_any_element();
+                Resizable::new("split-x", &theme, vec![rx, 1.0 - rx])
+                    .direction(SplitDirection::Horizontal)
+                    .pane(
+                        ResizablePane::new(self.pane(0, infos, m, cx))
+                            .min_ratio(min)
+                            .max_ratio(max),
+                    )
+                    .pane(ResizablePane::new(right).min_ratio(min).max_ratio(max))
+                    .on_resize(on_x)
+                    .into_any_element()
+            }
+            Splits::Grid2x2 => {
+                let top = Resizable::new("split-x-top", &theme, vec![rx, 1.0 - rx])
+                    .direction(SplitDirection::Horizontal)
+                    .pane(
+                        ResizablePane::new(self.pane(0, infos, m, cx))
+                            .min_ratio(min)
+                            .max_ratio(max),
+                    )
+                    .pane(
+                        ResizablePane::new(self.pane(1, infos, m, cx))
+                            .min_ratio(min)
+                            .max_ratio(max),
+                    )
+                    .on_resize(on_x)
+                    .into_any_element();
+                let bottom = Resizable::new("split-x-bottom", &theme, vec![rx, 1.0 - rx])
+                    .direction(SplitDirection::Horizontal)
+                    .pane(
+                        ResizablePane::new(self.pane(2, infos, m, cx))
+                            .min_ratio(min)
+                            .max_ratio(max),
+                    )
+                    .pane(
+                        ResizablePane::new(self.pane(3, infos, m, cx))
+                            .min_ratio(min)
+                            .max_ratio(max),
+                    )
+                    .on_resize(on_x2)
+                    .into_any_element();
+                Resizable::new("split-y", &theme, vec![ry, 1.0 - ry])
+                    .direction(SplitDirection::Vertical)
+                    .pane(ResizablePane::new(top).min_ratio(min).max_ratio(max))
+                    .pane(ResizablePane::new(bottom).min_ratio(min).max_ratio(max))
+                    .on_resize(on_y2)
+                    .into_any_element()
+            }
         };
         div()
             .relative()
             .flex_1()
+            .w(relative(1.0))
             .min_w_0()
             .min_h_0()
             .child(body)
             .child(tracker)
     }
 
-    /// The right panel: header (title, window controls) and the provider's view. `overlay`: it is
-    /// the S overlay / XS drawer (no resize handle, near-opaque glass).
-    fn right_card(
+    /// The legacy split variants are no longer built (the splitters are `mk_ui::Resizable`); the
+    /// private `Drag` enum and its helpers live in `app_shell.rs` (the integrator's file), so keep
+    /// them referenced until it prunes them.
+    #[allow(dead_code)]
+    fn legacy_split_drag_variants() {
+        let _ = [
+            Drag::Sidebar {
+                side: SidebarSide::Left,
+                start_x: 0.0,
+                start_w: 0,
+            },
+            Drag::Right {
+                start_x: 0.0,
+                start_w: 0.0,
+            },
+            Drag::DockRight {
+                start_x: 0.0,
+                start_w: 0.0,
+            },
+            Drag::DockBottom {
+                start_y: 0.0,
+                start_h: 0.0,
+            },
+            Drag::SplitX,
+            Drag::SplitY,
+        ];
+        let _ = AppShell::start_drag;
+        let _: Option<MouseDownEvent> = None;
+        let _ = dragged_width(SidebarSide::Left, 0, 0.0);
+        let _ = dragged_right_width(0.0, 0.0);
+    }
+
+    /// The header bar shared by the right card and the Sidebar / Main / Bottom hosts: title and
+    /// icon (when known), a spacer, and the window controls on the right when this zone is the
+    /// outermost one. Callers append their own buttons after it.
+    fn panel_header(
         &self,
+        title: Option<(SharedString, Icon)>,
         window: &Window,
         with_controls: bool,
-        m: Metrics,
-        overlay: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> Div {
         let c = self.theme.colors;
         let ty = self.theme.typography;
-        let tint = if overlay {
-            Some(self.overlay_bg())
-        } else {
-            self.glass(&self.eff.layout)
-        };
-        let registry_info = self.right.as_ref().and_then(|r| {
-            cx.try_global::<PanelRegistry>()
-                .and_then(|reg| reg.get(&r.id))
-                .map(|p| (p.title(), p.icon()))
-        });
         let mut header = div()
             .h(px(TITLEBAR_H))
             .w_full()
@@ -348,7 +439,7 @@ impl AppShell {
             .window_control_area(gpui::WindowControlArea::Drag)
             .text_size(px(ty.ui_size_md))
             .text_color(c.muted);
-        if let Some((title, ic)) = registry_info {
+        if let Some((title, ic)) = title {
             // one row, cut with an ellipsis: a title squeezed by the window controls used to
             // wrap into two lines of the panel title bar
             header = header.child(icon(ic, 16.0, c.muted)).child(
@@ -364,6 +455,37 @@ impl AppShell {
         if with_controls {
             header = header.child(window_controls(&self.theme, window.is_maximized()));
         }
+        header
+    }
+
+    /// The right panel: header (title, window controls) and the provider's view. `overlay`: it is
+    /// the S overlay / XS drawer (no resize handle, near-opaque glass).
+    fn right_card(
+        &self,
+        window: &Window,
+        with_controls: bool,
+        m: Metrics,
+        overlay: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // The docked right zone can host several panels (tabs), like the other hosts. The
+        // drawer/overlay path stays single-panel (`self.right`).
+        if !overlay && self.panel_hosts.has_any(PanelZone::Right) {
+            return self.zone_host_card(PanelZone::Right, with_controls, window, cx);
+        }
+        let c = self.theme.colors;
+        let ty = self.theme.typography;
+        let tint = if overlay {
+            Some(self.overlay_bg())
+        } else {
+            self.glass(&self.eff.layout)
+        };
+        let registry_info = self.right.as_ref().and_then(|r| {
+            cx.try_global::<PanelRegistry>()
+                .and_then(|reg| reg.get(&r.id))
+                .map(|p| (p.title(), p.icon()))
+        });
+        let header = self.panel_header(registry_info, window, with_controls);
         let is_tree = self
             .right
             .as_ref()
@@ -396,27 +518,6 @@ impl AppShell {
                 .into_any_element(),
             None => div().into_any_element(),
         };
-        let shell = cx.entity();
-        let w = self.right_mounted_width();
-        // The drag handle: the 8 px gutter on the card's left edge.
-        let handle = div()
-            .w(px(GUTTER))
-            .h_full()
-            .flex_none()
-            .when(!overlay, |d| {
-                d.cursor_col_resize().on_mouse_down(
-                    MouseButton::Left,
-                    move |e: &MouseDownEvent, _, cx| {
-                        let x = f32::from(e.position.x);
-                        shell.update(cx, |s, _| {
-                            s.start_drag(Drag::Right {
-                                start_x: x,
-                                start_w: w,
-                            })
-                        });
-                    },
-                )
-            });
         let mut col = div().size_full().flex().flex_col().child(header);
         if let Some(t) = tint {
             col = col.bg(t);
@@ -428,8 +529,7 @@ impl AppShell {
                 .mb(px(m.margin))
                 .mr(px(m.margin))
                 .flex()
-                .flex_row()
-                .child(handle)
+                .flex_col()
                 .child(
                     div()
                         .flex_1()
@@ -442,6 +542,486 @@ impl AppShell {
                         .track_focus(&self.chrome.right_focus)
                         .child(body),
                 ),
+        )
+        .into_any_element()
+    }
+
+    /// One panel host (Sidebar / Main / Bottom): the shared header with its close / move buttons,
+    /// a tab strip when several panels share the zone, and the active panel's view. An empty zone
+    /// paints nothing at all, so there is no empty gap and no idle work.
+    fn zone_host_card(
+        &self,
+        zone: PanelZone,
+        with_controls: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hosts = &self.panel_hosts;
+        let ids = hosts.ids(zone);
+        if ids.is_empty() {
+            return div().into_any_element();
+        }
+        let active = hosts.active_id(zone).unwrap_or_else(|| ids[0].clone());
+        let view = hosts.active_view(zone);
+        let registry = cx.try_global::<PanelRegistry>();
+        let info_of = |id: &PanelId| {
+            registry
+                .as_ref()
+                .and_then(|r| r.get(id))
+                .map(|p| (p.title(), p.icon()))
+        };
+        let active_info = info_of(&active);
+        let title = active_info
+            .clone()
+            .map(|(t, _)| t)
+            .unwrap_or_else(|| SharedString::from(active.as_str().to_owned()));
+        let theme = self.theme;
+        let c = theme.colors;
+        let ty = theme.typography;
+        let shell = cx.entity();
+
+        let header = self.panel_header(
+            Some((title, active_info.map_or(Icon::Layers, |(_, i)| i))),
+            window,
+            with_controls,
+        );
+
+        let close_shell = shell.clone();
+        let close_id = active.clone();
+        let close = IconButton::new(
+            format!("panel-close-{}", zone_key(zone)),
+            &theme,
+            Icon::Close,
+        )
+        .size(24.0)
+        .icon_size(12.0)
+        .tooltip("Cerrar el panel")
+        .on_click(move |_, _, cx| {
+            close_shell.update(cx, |s, cx| s.close_panel_in(zone, &close_id, cx));
+        });
+
+        let move_shell = shell.clone();
+        let move_id = active.clone();
+        let move_btn = IconButton::new(
+            format!("panel-move-{}", zone_key(zone)),
+            &theme,
+            Icon::Layers,
+        )
+        .size(24.0)
+        .icon_size(14.0)
+        .tooltip("Mover a…")
+        .on_click(move |e, window, cx| {
+            let anchor = Bounds::new(e.position(), gpui::size(px(0.0), px(0.0)));
+            move_shell.update(cx, |s, cx| {
+                s.open_panel_move_menu(move_id.clone(), zone, anchor, window, cx)
+            });
+        });
+        let header = header.child(close).child(move_btn);
+
+        let mut col = div()
+            .id(ElementId::Name(
+                format!("panel-host-{}", zone_key(zone)).into(),
+            ))
+            .debug_selector(|| format!("panel-host-{}", zone_key(zone)))
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .rounded(px(Radius::MD))
+            .bg(c.surface_0)
+            .overflow_hidden()
+            .child(header);
+
+        if ids.len() > 1 {
+            let active_ix = ids.iter().position(|i| i == &active).unwrap_or(0);
+            let items: Vec<ui_kit::TabItem> = ids
+                .iter()
+                .map(|id| {
+                    let (title, ic) = info_of(id)
+                        .map(|(t, i)| (t, Some(i)))
+                        .unwrap_or_else(|| (SharedString::from(id.as_str().to_owned()), None));
+                    let mut item = ui_kit::TabItem::new(title);
+                    if let Some(i) = ic {
+                        item = item.icon(i);
+                    }
+                    item
+                })
+                .collect();
+            let change_ids = ids;
+            let tab_shell = shell;
+            col = col.child(
+                div()
+                    .id(ElementId::Name(
+                        format!("host-tabs-{}", zone_key(zone)).into(),
+                    ))
+                    .debug_selector(|| format!("host-tabs-{}", zone_key(zone)))
+                    .px(px(6.0))
+                    .pb(px(4.0))
+                    .flex_none()
+                    .overflow_hidden()
+                    .child(
+                        ui_kit::Tabs::new(format!("host-tabs-{}", zone_key(zone)), &theme, items)
+                            .compact(true)
+                            .selected(active_ix)
+                            .on_change(move |ix, window, cx| {
+                                if let Some(id) = change_ids.get(ix) {
+                                    let id = id.clone();
+                                    tab_shell.update(cx, |s, cx| {
+                                        s.activate_hosted_panel(zone, &id, window, cx)
+                                    });
+                                }
+                            }),
+                    ),
+            );
+        }
+
+        let body: AnyElement = match view {
+            Some(v) => {
+                if zone == PanelZone::Right && active.as_str() == ui_viewer::FILES_PANEL_ID {
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(v)
+                        .child(self.viewer_drop_zone("tree-drop", Radius::MD, cx))
+                        .into_any_element()
+                } else {
+                    v.into_any_element()
+                }
+            }
+            None => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.muted)
+                .child("Panel no disponible")
+                .into_any_element(),
+        };
+        col.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(body),
+        )
+        .into_any_element()
+    }
+
+    /// The centre column with the Main host as a tab of the area: a strip with «Terminal» plus a
+    /// tab per main-zone panel; picking a panel replaces the panes, «Terminal» brings them back.
+    fn main_area(&self, panes: AnyElement, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let hosts = &self.panel_hosts;
+        let ids = hosts.ids(PanelZone::Main);
+        if ids.is_empty() {
+            return panes;
+        }
+        let show_terminal = hosts.show_terminal(PanelZone::Main);
+        let active = hosts.active_id(PanelZone::Main);
+        let theme = self.theme;
+        let c = theme.colors;
+        let shell = cx.entity();
+        let registry = cx.try_global::<PanelRegistry>();
+        let info_of = |id: &PanelId| {
+            registry
+                .as_ref()
+                .and_then(|r| r.get(id))
+                .map(|p| (p.title(), p.icon()))
+        };
+
+        let mut items: Vec<ui_kit::TabItem> = Vec::with_capacity(ids.len() + 1);
+        items.push(ui_kit::TabItem::new("Terminal").icon(Icon::Terminal));
+        for id in &ids {
+            let (title, ic) = info_of(id)
+                .map(|(t, i)| (t, Some(i)))
+                .unwrap_or_else(|| (SharedString::from(id.as_str().to_owned()), None));
+            let mut item = ui_kit::TabItem::new(title);
+            if let Some(i) = ic {
+                item = item.icon(i);
+            }
+            items.push(item);
+        }
+        let selected = if show_terminal {
+            0
+        } else {
+            active
+                .as_ref()
+                .and_then(|a| ids.iter().position(|i| i == a))
+                .map(|ix| ix + 1)
+                .unwrap_or(0)
+        };
+        let tab_ids = ids;
+        let tab_shell = shell;
+        let strip = div()
+            .id("main-zone-strip")
+            .debug_selector(|| "main-zone-strip".to_string())
+            .flex_none()
+            .px(px(6.0))
+            .pb(px(4.0))
+            .bg(c.surface_0)
+            .rounded(px(Radius::MD))
+            .mb(px(4.0))
+            .overflow_hidden()
+            .child(
+                ui_kit::Tabs::new("main-zone-tabs", &theme, items)
+                    .compact(true)
+                    .selected(selected)
+                    .on_change(move |ix, window, cx| {
+                        let id = if ix == 0 {
+                            None
+                        } else {
+                            tab_ids.get(ix - 1).cloned()
+                        };
+                        tab_shell.update(cx, |s, cx| match id {
+                            Some(id) => s.activate_hosted_panel(PanelZone::Main, &id, window, cx),
+                            None => {
+                                s.panel_hosts.set_show_terminal(PanelZone::Main, true);
+                                s.refresh(cx);
+                            }
+                        });
+                    }),
+            );
+
+        let content: AnyElement = if show_terminal {
+            panes
+        } else {
+            self.zone_host_card(PanelZone::Main, false, window, cx)
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(strip)
+            .child(div().flex_1().min_h_0().min_w_0().flex().child(content))
+            .into_any_element()
+    }
+
+    /// Adds the Bottom host under the centre content with the shared `Resizable` split (min/max
+    /// ratios, double click resets to the session ratio). Nothing when the zone is empty.
+    fn with_bottom_host(
+        &self,
+        center: AnyElement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // The centre always sits under this split, host or not: GPUI keys element state by the
+        // path of components, so the centre must not change its path when the first panel arrives.
+        // An empty zone is a split with one pane (no splitter; the centre fills it).
+        let occupied = self.panel_hosts.has_any(PanelZone::Bottom);
+        let b = self.panel_hosts.bottom_ratio();
+        let theme = self.theme;
+        let shell = cx.entity();
+        let on_resize = move |ratios: Vec<f32>, _: &mut Window, cx: &mut App| {
+            let Some(&r) = ratios.get(1) else { return };
+            shell.update(cx, |s, cx| {
+                if (s.panel_hosts.bottom_ratio() - r).abs() > 1e-4 {
+                    s.panel_hosts.set_bottom_ratio(r);
+                    s.mark_session_dirty(cx);
+                    s.refresh(cx);
+                }
+            });
+        };
+        // The pane wraps its content in a plain (non-flex) box, so the centre's `flex_1` would
+        // collapse to its content height: give it a flex row to stretch in, like before the split.
+        let center = div()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .child(center);
+        let mut panes = vec![
+            ResizablePane::new(center)
+                .min_ratio(1.0 - BOTTOM_HOST_MAX)
+                .max_ratio(1.0 - BOTTOM_HOST_MIN),
+        ];
+        let ratios = if occupied {
+            let host = div()
+                .h_full()
+                .w_full()
+                .min_h_0()
+                .pt(px(4.0))
+                .child(self.zone_host_card(PanelZone::Bottom, false, window, cx));
+            panes.push(
+                ResizablePane::new(host)
+                    .min_ratio(BOTTOM_HOST_MIN)
+                    .max_ratio(BOTTOM_HOST_MAX),
+            );
+            vec![1.0 - b, b]
+        } else {
+            vec![1.0]
+        };
+        use ui_kit::{Resizable, SplitDirection};
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .h_full()
+            .flex()
+            .child(
+                Resizable::new("split-bottom-host", &theme, ratios)
+                    .direction(SplitDirection::Vertical)
+                    .panes(panes)
+                    .on_resize(on_resize),
+            )
+            .into_any_element()
+    }
+
+    /// Adds the Sidebar host next to the tree with the shared `Resizable` split. Nothing when the
+    /// zone is empty (the centre keeps all the width).
+    fn with_sidebar_host(
+        &self,
+        center: AnyElement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Same as the bottom host: the centre always sits under this split (one pane while the
+        // zone is empty), so its element path does not change when the first panel arrives.
+        let occupied = self.panel_hosts.has_any(PanelZone::Sidebar);
+        let s = self.panel_hosts.sidebar_ratio();
+        let theme = self.theme;
+        let shell = cx.entity();
+        let on_resize = move |ratios: Vec<f32>, _: &mut Window, cx: &mut App| {
+            let Some(&r) = ratios.first() else { return };
+            shell.update(cx, |s, cx| {
+                if (s.panel_hosts.sidebar_ratio() - r).abs() > 1e-4 {
+                    s.panel_hosts.set_sidebar_ratio(r);
+                    s.mark_session_dirty(cx);
+                    s.refresh(cx);
+                }
+            });
+        };
+        let mut panes = Vec::with_capacity(2);
+        let ratios = if occupied {
+            let host = div()
+                .h_full()
+                .min_w_0()
+                .pr(px(4.0))
+                .child(self.zone_host_card(PanelZone::Sidebar, false, window, cx));
+            panes.push(
+                ResizablePane::new(host)
+                    .min_ratio(SIDEBAR_HOST_MIN)
+                    .max_ratio(SIDEBAR_HOST_MAX),
+            );
+            vec![s, 1.0 - s]
+        } else {
+            vec![1.0]
+        };
+        panes.push(
+            ResizablePane::new(center)
+                .min_ratio(1.0 - SIDEBAR_HOST_MAX)
+                .max_ratio(1.0 - SIDEBAR_HOST_MIN),
+        );
+        use ui_kit::{Resizable, SplitDirection};
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .child(
+                Resizable::new("split-sidebar-host", &theme, ratios)
+                    .direction(SplitDirection::Horizontal)
+                    .panes(panes)
+                    .on_resize(on_resize),
+            )
+            .into_any_element()
+    }
+
+    /// The "move to…" menu opened from a host header: the zones the provider allows, except the
+    /// one it is in. Esc or a click outside closes it.
+    fn panel_move_menu(&self, _window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self
+            .panel_hosts
+            .move_menu
+            .borrow()
+            .as_ref()
+            .map(|m| (m.id.clone(), m.zone, m.anchor, m.focus.clone()))?;
+        let (id, from, anchor, focus) = menu;
+        let zones = cx
+            .try_global::<PanelRegistry>()
+            .and_then(|r| r.get(&id))
+            .map(|p| p.allowed_zones().to_vec())
+            .unwrap_or_default();
+        let theme = self.theme;
+        let c = theme.colors;
+        let ty = theme.typography;
+        let shell = cx.entity();
+        let mut any = false;
+        let mut list = div().flex().flex_col().gap(px(2.0)).w(px(210.0));
+        for zone in zones.into_iter().filter(|z| *z != from) {
+            any = true;
+            let pick = shell.clone();
+            let pick_id = id.clone();
+            list = list.child(
+                Button::ghost(
+                    format!("move-to-{}", zone_key(zone)),
+                    &theme,
+                    panel_api::zone_label(zone),
+                )
+                .on_click(move |_, window, cx| {
+                    pick.update(cx, |s, cx| {
+                        s.close_panel_move_menu(cx);
+                        s.move_panel(pick_id.clone(), zone, window, cx);
+                    });
+                }),
+            );
+        }
+        if !any {
+            list = list.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child("No hay otra zona"),
+            );
+        }
+        let card = Card::new(&theme)
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child("Mover a"),
+            )
+            .child(list);
+        let panel = Positioned::new(anchor)
+            .preferred_side(ui_kit::Side::Bottom)
+            .align(Align::Start)
+            .offset(px(4.0))
+            .margin(px(8.0))
+            .flip(true)
+            .clamp(true)
+            .child(card);
+        Some(
+            div()
+                .id("panel-move-layer")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    shell.update(cx, |s, cx| s.close_panel_move_menu(cx));
+                })
+                .child(
+                    div()
+                        .track_focus(&focus)
+                        .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                            if e.keystroke.key == "escape" {
+                                this.close_panel_move_menu(cx);
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(panel),
+                )
+                .into_any_element(),
         )
     }
 
@@ -529,81 +1109,40 @@ impl AppShell {
         let from = z.from.clone();
         let shell = cx.entity();
 
-        // ---- rail (its buttons come from the panel registry)
+        // ---- rail (its buttons come from the panel registry) ----
         let rail_shell = shell.clone();
+        let rail_content = div().relative().h_full().child(rail(
+            &theme,
+            self.rail_items(cx),
+            move |action, anchor, window, cx| {
+                rail_shell.update(cx, |s, cx| {
+                    // A click on the rail opens an anchored menu to the right of its button.
+                    s.run_rail_action_at(action, anchor, ui_kit::Side::Right, window, cx)
+                });
+            },
+        ));
         let rail_el = self.zone(
             "zone-rail",
             true,
             Self::rail_w(&from),
             Self::rail_w(&l),
-            rail(&theme, self.rail_items(cx), move |action, window, cx| {
-                rail_shell.update(cx, |s, cx| s.run_rail_action(action, window, cx));
-            }),
+            rail_content,
         );
 
-        // ---- sidebars (left / right): entities that paint themselves
-        let collapsed = |sl: &ResolvedLayout| sl.sidebar.width_px == COLLAPSED_SIDEBAR_W;
-        let left_el = (z.left_w > 0.0 || z.left_from > 0.0).then(|| {
-            self.zone(
-                "zone-left",
-                true,
-                z.left_from,
-                z.left_w,
-                cached(&self.chrome.left),
-            )
-        });
-        let right_sb_el = (z.rsb_w > 0.0 || z.rsb_from > 0.0).then(|| {
-            self.zone(
-                "zone-rsb",
-                true,
-                z.rsb_from,
-                z.rsb_w,
-                cached(&self.chrome.right),
-            )
-        });
+        // ---- sidebars (left / right) and the right panel: one `mk_ui::Resizable` split over
+        // the whole body (rail excluded). Widths are persisted in px; the split works in ratios,
+        // so each frame converts px <-> ratio against the measured body width.
+        let collapsed = l.sidebar.width_px == COLLAPSED_SIDEBAR_W;
         let left_visible = z.left_w > 0.0;
-        let right_visible = z.right_w > 0.0 || z.rsb_w > 0.0;
-        let sidebar_gutter = |side: SidebarSide| {
-            let shell2 = shell.clone();
-            let w = l.sidebar.width_px;
-            let resizable = !collapsed(&l);
-            div()
-                .w(px(GUTTER))
-                .h_full()
-                .flex_none()
-                .when(resizable, |d| {
-                    d.cursor_col_resize().on_mouse_down(
-                        MouseButton::Left,
-                        move |e: &MouseDownEvent, _, cx| {
-                            let x = f32::from(e.position.x);
-                            shell2.update(cx, |s, _| {
-                                s.start_drag(Drag::Sidebar {
-                                    side,
-                                    start_x: x,
-                                    start_w: w,
-                                })
-                            });
-                        },
-                    )
-                })
-        };
-        let gutter_left = left_visible.then(|| sidebar_gutter(l.sidebar.side));
-        let gutter_right = (z.rsb_w > 0.0).then(|| sidebar_gutter(SidebarSide::Right));
-
-        // ---- right panel (docked; the overlay / drawer is drawn over the body below)
-        let right_el = (z.right_w > 0.0 || z.right_from > 0.0).then(|| {
-            self.zone(
-                "zone-right",
-                true,
-                z.right_from,
-                z.right_w,
-                self.right_card(window, z.controls_in_right, m, false, cx),
-            )
-        });
+        let rsb_visible = z.rsb_w > 0.0;
+        let right_visible = z.right_w > 0.0;
 
         // ---- center: title row + panes
         let title_row_el = (!l.zen).then(|| cached_titlebar(&self.chrome.titlebar));
         let panes = self.pane_area(&infos, m, cx);
+        let docked = self.with_dock(panes, window, cx);
+        let main_content = self.main_area(docked, window, cx);
+        let center_content = self.with_bottom_host(main_content, window, cx);
         // Zen: while the top bar is revealed the terminal is pushed down by its height, so the bar
         // never covers the first line (the push is instant and only lasts while it is shown).
         let zen_push = if l.zen
@@ -631,10 +1170,123 @@ impl AppShell {
                     .flex_col()
                     .mb(px(m.margin))
                     .ml(px(if left_visible { 0.0 } else { m.margin }))
-                    .mr(px(if right_visible { 0.0 } else { m.margin }))
+                    .mr(px(if right_visible || rsb_visible {
+                        0.0
+                    } else {
+                        m.margin
+                    }))
                     .mt(px(if l.zen { m.margin + zen_push } else { 0.0 }))
-                    .child(self.with_dock(panes, window, cx)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .flex()
+                            .child(center_content),
+                    ),
             );
+        let center_el: AnyElement = self.with_sidebar_host(center.into_any_element(), window, cx);
+
+        // ---- body: rail, then the split over the docked zones
+        let sidebar_left = l.sidebar.side != SidebarSide::Right;
+        let body_w = (self.host.width - Self::rail_w(&l)).max(1.0);
+        let translucent = self.host.blurred;
+        let m_margin = m.margin;
+        let sb_min = f32::from(store::config::SIDEBAR_MIN_WIDTH);
+        let sb_max = f32::from(store::config::SIDEBAR_MAX_WIDTH);
+        // Role: 0 = sidebar, 1 = centre, 2 = right panel, 3 = right sidebar.
+        let mut entries: Vec<(u8, AnyElement, f32, f32, f32)> = Vec::new();
+        if left_visible && sidebar_left {
+            let w = z.left_w;
+            let (mn, mx) = if collapsed {
+                (w, w)
+            } else {
+                (sb_min + m_margin, sb_max + m_margin)
+            };
+            entries.push((
+                0,
+                div()
+                    .h_full()
+                    .when(!translucent, |d| d.bg(c.bg))
+                    .child(cached(&self.chrome.left))
+                    .into_any_element(),
+                w,
+                mn,
+                mx,
+            ));
+        }
+        entries.push((1, center_el, 0.0, 120.0, f32::INFINITY));
+        if right_visible {
+            let w = (z.right_w - GUTTER).max(1.0);
+            entries.push((
+                2,
+                div()
+                    .h_full()
+                    .when(!translucent, |d| d.bg(c.bg))
+                    .child(self.right_card(window, z.controls_in_right, m, false, cx))
+                    .into_any_element(),
+                w,
+                RIGHT_MIN_W + m_margin,
+                RIGHT_MAX_W + m_margin,
+            ));
+        }
+        if rsb_visible {
+            let w = z.rsb_w;
+            let (mn, mx) = if collapsed {
+                (w, w)
+            } else {
+                (sb_min + m_margin, sb_max + m_margin)
+            };
+            entries.push((
+                3,
+                div()
+                    .h_full()
+                    .when(!translucent, |d| d.bg(c.bg))
+                    .child(cached(&self.chrome.right))
+                    .into_any_element(),
+                w,
+                mn,
+                mx,
+            ));
+        }
+        let handles_px = GUTTER * entries.len().saturating_sub(1) as f32;
+        let available = (body_w - handles_px).max(1.0);
+        let fixed: f32 = entries
+            .iter()
+            .filter(|(role, ..)| *role != 1)
+            .map(|(_, _, w, ..)| *w)
+            .sum();
+        let center_w = (available - fixed).max(120.0);
+        let roles: Vec<u8> = entries.iter().map(|(role, ..)| *role).collect();
+        let mut ratios: Vec<f32> = Vec::with_capacity(entries.len());
+        let mut built: Vec<ResizablePane> = Vec::with_capacity(entries.len());
+        for (role, content, width, mn, mx) in entries {
+            let w = if role == 1 { center_w } else { width };
+            ratios.push((w / available).max(0.001));
+            built.push(
+                ResizablePane::new(content)
+                    .min_ratio((mn / available).clamp(0.0, 1.0))
+                    .max_ratio((mx / available).clamp(0.0, 1.0)),
+            );
+        }
+        let resize_shell = shell.clone();
+        let on_body_resize = move |next: Vec<f32>, _: &mut Window, cx: &mut App| {
+            resize_shell.update(cx, |s, cx| {
+                s.apply_body_split(&next, &roles, sidebar_left, cx)
+            });
+        };
+        let body_split = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .child(
+                ui_kit::Resizable::new("shell-body-split", &self.theme, ratios)
+                    .direction(ui_kit::SplitDirection::Horizontal)
+                    .panes(built)
+                    .on_resize(on_body_resize),
+            )
+            .into_any_element();
 
         // ---- bottom bar (its mode follows the layout: see `sync_chrome`)
         let status_el =
@@ -652,7 +1304,6 @@ impl AppShell {
         let zen_overlays = l.zen.then(|| self.zen_overlays(cx));
         let drawers = self.drawers(window, m, cx);
 
-        let translucent = self.host.blurred;
         let mut body = div()
             .relative()
             .flex_1()
@@ -661,23 +1312,10 @@ impl AppShell {
             .flex()
             .flex_row();
         body = body.child(div().h_full().bg(c.bg).child(rail_el));
-        if l.sidebar.side != SidebarSide::Right || left_el.is_some() {
-            body = body.children(left_el.map(|e| {
-                // Transparent only here: the blurred backdrop shows through the glass column.
-                div().h_full().when(!translucent, |d| d.bg(c.bg)).child(e)
-            }));
-            body = body.children(gutter_left.map(|g| div().h_full().bg(c.bg).child(g)));
-        }
-        body = body.child(center);
-        body = body
-            .children(right_el.map(|e| div().h_full().when(!translucent, |d| d.bg(c.bg)).child(e)));
-        if z.rsb_w > 0.0 || z.rsb_from > 0.0 {
-            body = body.children(gutter_right.map(|g| div().h_full().bg(c.bg).child(g)));
-            body = body.children(
-                right_sb_el.map(|e| div().h_full().when(!translucent, |d| d.bg(c.bg)).child(e)),
-            );
-        }
+        body = body.child(body_split);
         body = body.children(drawers);
+        let panels_picker = cx.try_global::<PanelsUi>().map(|ui| ui.panel.clone());
+        let move_menu = self.panel_move_menu(window, cx);
 
         let mut key_context = String::from("AppShell");
         if self.prompts.confirm_close.is_some()
@@ -722,7 +1360,8 @@ impl AppShell {
         let whats_new_el = self.whats_new_overlay(cx);
         let frame_stats = cx
             .try_global::<Services>()
-            .map(|s| s.doctor.read(cx).frame_stats());
+            .and_then(|s| s.doctor())
+            .map(|d| d.read(cx).frame_stats());
         div()
             .id("app-shell")
             .size_full()
@@ -775,6 +1414,9 @@ impl AppShell {
             .on_action(cx.listener(|this, _: &ToggleLayoutPanel, window, cx| {
                 this.toggle_layout_panel(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &TogglePanelsPanel, window, cx| {
+                this.toggle_panels_picker(window, cx)
+            }))
             .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
             .on_action(cx.listener(|this, _: &NextAttention, _, cx| this.next_attention(cx)))
             .on_action(
@@ -798,6 +1440,9 @@ impl AppShell {
                     this.toggle_palette(window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &ToggleHistory, window, cx| {
+                this.toggle_history_browser(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &CancelOverlay, _, cx| this.close_overlay(cx)))
             .on_action(cx.listener(|this, _: &ConfirmClose, window, cx| {
                 if let Some((id, _)) = this.prompts.confirm_close.clone() {
@@ -873,8 +1518,12 @@ impl AppShell {
                     .map(|d| self.schedule_overlay(d, cx)),
             )
             .children(self.sched.list.then(|| self.schedule_list_overlay(cx)))
-            // The palette is the last child: an absolute full-window overlay (nothing while closed).
+            // The palette and the history search are the last children: absolute full-window
+            // overlays (nothing while closed).
+            .child(self.history_browser.clone())
             .child(self.palette.clone())
+            .children(panels_picker)
+            .children(move_menu)
             .children(frame_stats.map(ui_doctor::frame_end))
             .into_any_element()
     }

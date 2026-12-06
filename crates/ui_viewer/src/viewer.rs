@@ -22,8 +22,8 @@ use gpui::{
 };
 use theme::{Radius, Theme};
 use ui_kit::{
-    GhostButton, Icon, IconButton, Menu, Pill, Segment, SegmentedControl, Spinner, TextField,
-    TextFieldEvent, UniformListScrollHandle, VirtualList, icon,
+    GhostButton, Icon, IconButton, Menu, Pill, ScrollArea, ScrollAxis, Segment, SegmentedControl,
+    Spinner, TextField, TextFieldEvent, UniformListScrollHandle, VirtualList, icon,
 };
 use viewer_svc::{Document, FileKind, GitBase, Hunk, Limits, MdBlock, QueryHit, QueryOutcome};
 
@@ -37,6 +37,7 @@ use crate::minimap::row_at;
 use crate::minimap_view::{MinimapShared, MinimapSource, STRIP_W, minimap as minimap_el};
 use crate::open_with::file_menu_items;
 use crate::rows::{self, DATA_ROW_H, ROW_H};
+use crate::selection_actions::{copy_with_path, line_range, locate_lines};
 use crate::spans::{LineSpans, MAX_LINE_BYTES, prepare_line};
 use crate::state::{
     Body, FindState, PluginHint, body_for_size, default_body, has_minimap, new_cancel, parse_goto,
@@ -67,6 +68,7 @@ pub const CONTEXT: &str = "FileViewer";
 pub fn bind_keys(cx: &mut App) {
     ui_kit::init(cx);
     crate::tree_panel::bind_keys(cx);
+    crate::search_panel::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("ctrl-f", OpenFind, Some(CONTEXT)),
         KeyBinding::new("ctrl-g", OpenGoto, Some(CONTEXT)),
@@ -756,6 +758,74 @@ impl FileViewer {
         }
     }
 
+    // ---- text selection actions --------------------------------------------------------------
+
+    /// 1-based, inclusive line range covered by the current text selection. In the code body a
+    /// segment is a file line; in rendered Markdown the segments are text runs, so the range is
+    /// resolved against the source text.
+    pub fn selection_lines(&self) -> Option<(u32, u32)> {
+        let sel = self.sel.selection()?;
+        match self.body {
+            Body::Code | Body::Diff => Some(line_range(sel)),
+            _ => {
+                let text = self.sel.selected_text()?;
+                let doc = self.doc.as_ref()?;
+                locate_lines(&doc.to_text(), &text)
+            }
+        }
+    }
+
+    /// The line range and text of the current selection.
+    fn selection_parts(&self) -> Option<((u32, u32), String)> {
+        let lines = self.selection_lines()?;
+        let text = self.sel.selected_text()?;
+        Some((lines, text))
+    }
+
+    /// Selects every segment of the current body (demo / tests; the pointer does it by dragging).
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.sel.select_all();
+        cx.notify();
+    }
+
+    /// "Enviar al agente": the host quotes `@path:first-last` plus the text in the active chat.
+    pub fn send_selection_to_agent(&mut self, cx: &mut Context<Self>) {
+        if let Some((lines, text)) = self.selection_parts() {
+            cx.emit(ViewerEvent::SendSelection {
+                path: self.path.clone(),
+                lines,
+                text,
+                root: self.root.clone(),
+            });
+        }
+    }
+
+    /// "Enviar a nota": the host appends the selection to a note.
+    pub fn send_selection_to_note(&mut self, cx: &mut Context<Self>) {
+        if let Some((lines, text)) = self.selection_parts() {
+            cx.emit(ViewerEvent::SendToNote {
+                path: self.path.clone(),
+                lines,
+                text,
+            });
+        }
+    }
+
+    /// "Copiar con ruta": the text plus `ruta:línea-línea`, ready to paste in a prompt.
+    pub fn copy_selection_with_path(&mut self, cx: &mut Context<Self>) {
+        if let Some((lines, text)) = self.selection_parts() {
+            let payload = copy_with_path(self.root.as_deref(), &self.path, lines, &text);
+            cx.write_to_clipboard(ClipboardItem::new_string(payload));
+        }
+    }
+
+    /// "Buscar en el proyecto": the host searches the project for the selected text.
+    pub fn search_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.sel.selected_text() {
+            cx.emit(ViewerEvent::SearchText { text });
+        }
+    }
+
     /// Runs the jq-like filter over the document in the background. An empty filter shows the tree.
     pub fn run_query(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.trim().to_owned();
@@ -1342,6 +1412,81 @@ impl FileViewer {
         )
     }
 
+    /// The floating actions of a text selection (code or rendered Markdown): send to the agent /
+    /// to a note, copy with its `path:line`, search the project. A popover, so the 1 px
+    /// `outline_soft` edge is allowed.
+    fn selection_bar(&self, this: &Entity<Self>) -> AnyElement {
+        let theme = self.theme;
+        let c = theme.colors;
+        // The code body knows its lines without touching the document; a rendered body would have
+        // to scan the source every frame, so its chip just says "Selección".
+        let lines = match self.body {
+            Body::Code | Body::Diff => self
+                .sel
+                .selection()
+                .map(|s| crate::selection_actions::line_span(line_range(s)))
+                .unwrap_or_default(),
+            _ => "Selección".to_owned(),
+        };
+        let (t1, t2, t3, t4) = (this.clone(), this.clone(), this.clone(), this.clone());
+        div()
+            .absolute()
+            .bottom(px(16.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .p(px(4.0))
+                    .rounded(px(Radius::PILL))
+                    .bg(c.surface_2)
+                    .border_1()
+                    .border_color(c.outline_soft)
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(8.0))
+                            .text_size(px(theme.typography.ui_size_sm))
+                            .text_color(c.muted)
+                            .child(SharedString::from(lines)),
+                    )
+                    .child(
+                        GhostButton::new("sel-send-agent", &theme, "Enviar al agente")
+                            .icon(Icon::Send)
+                            .on_click(move |_, _, cx| {
+                                t1.update(cx, |v, cx| v.send_selection_to_agent(cx));
+                            }),
+                    )
+                    .child(
+                        GhostButton::new("sel-send-note", &theme, "Enviar a nota")
+                            .icon(Icon::Note)
+                            .on_click(move |_, _, cx| {
+                                t2.update(cx, |v, cx| v.send_selection_to_note(cx));
+                            }),
+                    )
+                    .child(
+                        GhostButton::new("sel-copy-path", &theme, "Copiar con ruta")
+                            .icon(Icon::Copy)
+                            .on_click(move |_, _, cx| {
+                                t3.update(cx, |v, cx| v.copy_selection_with_path(cx));
+                            }),
+                    )
+                    .child(
+                        GhostButton::new("sel-search", &theme, "Buscar en el proyecto")
+                            .icon(Icon::Search)
+                            .on_click(move |_, _, cx| {
+                                t4.update(cx, |v, cx| v.search_selection(cx));
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// The floating find / go-to-line bar (a popover: the one place a 1 px `outline_soft` is allowed).
     fn bar(&self, this: &Entity<Self>) -> Option<AnyElement> {
         let theme = self.theme;
@@ -1537,11 +1682,9 @@ impl FileViewer {
             MdRender::new(theme, base_dir, &self.md.highlights).with_group(self.sel.clone());
         let children = md_view::render_blocks(&blocks, &render);
         render.finish();
-        let scroller = div()
-            .id("viewer-md")
+        let scroller = ScrollArea::new("viewer-md", &theme)
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.md_scroll)
+            .track_scroll(self.md_scroll.clone())
             .child(
                 div()
                     .w_full()
@@ -1602,8 +1745,6 @@ impl FileViewer {
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
-            .border_b_1()
-            .border_color(c.outline_soft)
             .child(
                 div()
                     .flex_1()
@@ -1854,11 +1995,10 @@ impl FileViewer {
             if let Some((w, h)) = self.image_dims {
                 image = image.w(px(w as f32)).h(px(h as f32));
             }
-            div()
-                .id("viewer-image-scroll")
+            ScrollArea::new("viewer-image-scroll", &theme)
+                .axis(ScrollAxis::Both)
                 .absolute()
                 .size_full()
-                .overflow_scroll()
                 .child(div().p(px(20.0)).child(image))
                 .into_any_element()
         };
@@ -2135,6 +2275,10 @@ impl Render for FileViewer {
             .child(self.header(&this, compact))
             .children(self.banner(&this))
             .child(div().flex_1().min_h_0().child(body))
+            .children(
+                (matches!(self.body, Body::Code | Body::Markdown) && self.sel.has_selection())
+                    .then(|| self.selection_bar(&this)),
+            )
             .children(self.bar(&this))
     }
 }
@@ -2499,7 +2643,9 @@ mod tests {
 mod selection_tests {
     use super::*;
     use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, point};
+    use std::cell::RefCell;
     use std::fs;
+    use std::rc::Rc;
     use ui_kit::SelPos;
 
     fn open_window<'a>(
@@ -2646,6 +2792,62 @@ mod selection_tests {
             g.selected_text().as_deref(),
             Some("Title\n\nHello bold world.\n\na\nb\n\ncode line")
         );
+        // The rendered segments are not lines: the source range comes from the text.
+        assert_eq!(
+            v.read_with(vcx, |v, _| v.selection_lines()),
+            Some((1, 9)),
+            "from `# Title` down to `code line`"
+        );
+    }
+
+    #[gpui::test]
+    fn selection_actions_use_the_line_range_and_the_path(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let body: String = (1..=10).map(|i| format!("line {i}\n")).collect();
+        let path = dir.path().join("big.txt");
+        fs::write(&path, body).unwrap();
+        let (v, vcx) = open_window(cx, &path);
+        v.update(vcx, |v, _| v.root = Some(dir.path().to_path_buf()));
+        let g = v.read_with(vcx, |v, _| v.sel.clone());
+        g.set_selection(SelPos::new(1, 0), SelPos::new(2, 3));
+        assert_eq!(v.read_with(vcx, |v, _| v.selection_lines()), Some((2, 3)));
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&v, move |_, ev: &ViewerEvent, _| {
+                sink.borrow_mut().push(ev.clone())
+            })
+        });
+        v.update(vcx, |v, cx| v.send_selection_to_agent(cx));
+        assert_eq!(
+            events.borrow().as_slice(),
+            [ViewerEvent::SendSelection {
+                path: path.clone(),
+                lines: (2, 3),
+                text: "line 2\nlin".to_string(),
+                root: Some(dir.path().to_path_buf()),
+            }]
+        );
+
+        v.update(vcx, |v, cx| v.send_selection_to_note(cx));
+        assert!(matches!(
+            events.borrow().last(),
+            Some(ViewerEvent::SendToNote { lines: (2, 3), .. })
+        ));
+        v.update(vcx, |v, cx| v.search_selection(cx));
+        assert_eq!(
+            events.borrow().last(),
+            Some(&ViewerEvent::SearchText {
+                text: "line 2\nlin".to_string()
+            })
+        );
+
+        v.update(vcx, |v, cx| v.copy_selection_with_path(cx));
+        let copied = vcx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        assert!(copied.starts_with("line 2\nlin"), "{copied}");
+        let rel = Path::new("big.txt").display().to_string();
+        assert!(copied.ends_with(&format!("{rel}:2-3")), "{copied}");
     }
 }
 

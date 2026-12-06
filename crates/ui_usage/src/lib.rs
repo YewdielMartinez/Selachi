@@ -21,6 +21,7 @@
 mod chart;
 mod data;
 mod fmt;
+mod live;
 mod model;
 mod source;
 mod view;
@@ -32,13 +33,20 @@ pub use data::{
     agent_name, aggregate_agents, branch_cost_if, breakdown_tooltip, breakdown_tooltip_if,
     chart_day_bounds, cost_label, cost_label_if, cost_short, day_tooltip, forecast_line,
     forecast_lines, freshness_label, limit_agents, limit_state, reset_label, stack_cells,
+    window_state,
 };
 pub use fmt::{
     compact_tokens, day_label, events_label, format_age, format_cost, format_duration, format_when,
     full_tokens,
 };
+pub use live::{
+    LIVE_INTERVAL, LIVE_MAX_BACKOFF, LimitCard, LimitRow, LiveEntry, UsageTone, build_cards,
+    chip_text, clock_label, counts_as_failure, live_delay, usage_tone, window_name,
+};
 pub use model::UsageModel;
-pub use source::{FORECAST_RECENT, StoreSource, UsageSource, load_from};
+pub use source::{
+    FORECAST_RECENT, LiveLimitSource, OnlineLimits, StoreSource, UsageSource, load_from,
+};
 pub use view::{PANEL_ID, UsagePanel, UsagePanelProvider, thumbnail};
 
 #[cfg(test)]

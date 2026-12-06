@@ -15,16 +15,18 @@ pub enum Step {
     Agents,
     Projects,
     Appearance,
+    Panels,
     Terminal,
     Done,
 }
 
 impl Step {
-    pub const ALL: [Step; 6] = [
+    pub const ALL: [Step; 7] = [
         Step::Welcome,
         Step::Agents,
         Step::Projects,
         Step::Appearance,
+        Step::Panels,
         Step::Terminal,
         Step::Done,
     ];
@@ -49,6 +51,7 @@ impl Step {
             Step::Agents => "Agentes",
             Step::Projects => "Proyectos",
             Step::Appearance => "Apariencia",
+            Step::Panels => "Paneles",
             Step::Terminal => "Terminal",
             Step::Done => "Listo",
         }
@@ -183,6 +186,7 @@ mod tests {
             Step::Agents,
             Step::Projects,
             Step::Appearance,
+            Step::Panels,
             Step::Terminal,
             Step::Done,
         ] {
@@ -247,8 +251,9 @@ mod tests {
     #[test]
     fn step_numbers_are_one_based() {
         assert_eq!(Step::from_number(1), Some(Step::Welcome));
-        assert_eq!(Step::from_number(6), Some(Step::Done));
+        assert_eq!(Step::from_number(6), Some(Step::Terminal));
+        assert_eq!(Step::from_number(7), Some(Step::Done));
         assert_eq!(Step::from_number(0), None);
-        assert_eq!(Step::from_number(7), None);
+        assert_eq!(Step::from_number(8), None);
     }
 }

@@ -16,6 +16,7 @@
 //! | `settings:teams` | Settings -> Agentes -> Equipos with the starter roles and teams written to the (throwaway) data folder and the review team open with its dry run |
 //! | `tabs-many` / `tabs-list` / `tabs-menu` / `tabs-empty` | Three projects with terminals and files (one pinned, one preview) / the searchable list of all tabs open (`SELACHI_DEMO_QUERY` types in its box) / the menu of a tab / every tab closed (the empty state) |
 //! | `whatsnew` | The "Novedades" screen with sample release notes |
+//! | `panels` | The «Paneles» picker open (every registered panel); `SELACHI_DEMO_QUERY` types in its search box |
 //!
 //! The demo threads are written to the data folder like real delegations (chat.db + `agent-runs`),
 //! so what is on screen goes through the same code paths as a real run.
@@ -133,6 +134,7 @@ fn seed(store: &ChatStore, root: PathBuf) -> Option<(ThreadId, ThreadId, ThreadI
             effort: None,
             output_format: None,
             context_files: Vec::new(),
+            continued_from: None,
         }
     };
     let c = ThreadRecordLite {
@@ -244,6 +246,7 @@ HARD RULES
             effort: Some("medium".into()),
             output_format: None,
             context_files: Vec::new(),
+            continued_from: None,
         };
         let _ = reg.save(&rec);
     }
@@ -424,6 +427,11 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> bool {
         match name {
+            "panels" => {
+                // The «Paneles» picker over the real shell (`SELACHI_DEMO_QUERY` types in it).
+                self.open_panels_picker(window, cx);
+                true
+            }
             "delegation" | "approval" | "agentmap" | "agentmap-many" | "agentmap-team"
             | "approval-team" => {
                 self.demo_delegation(
@@ -458,7 +466,7 @@ impl AppShell {
                 self.show_agentmap(cx);
                 if let Some(model) = cx
                     .try_global::<crate::services::Services>()
-                    .map(|s| s.agentmap.clone())
+                    .and_then(|s| s.agentmap())
                 {
                     model.update(cx, demo_map_mode);
                 }
@@ -694,7 +702,7 @@ impl AppShell {
                     }
                     if let Some(model) = cx
                         .try_global::<crate::services::Services>()
-                        .map(|s| s.agentmap.clone())
+                        .and_then(|s| s.agentmap())
                     {
                         model.update(cx, |m, cx| {
                             if std::env::var("SELACHI_DEMO_NODE").as_deref() != Ok("none") {
@@ -708,7 +716,7 @@ impl AppShell {
                 if team
                     && let Some(model) = cx
                         .try_global::<crate::services::Services>()
-                        .map(|s| s.agentmap.clone())
+                        .and_then(|s| s.agentmap())
                 {
                     // the group node exists once the map has read the registry: select it then
                     cx.spawn_in(window, async move |_, cx| {

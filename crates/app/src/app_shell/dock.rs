@@ -7,14 +7,9 @@
 //! host it too; until then the dock lives in the center column, which costs nothing at rest.
 
 use super::*;
-use ui_kit::{Icon, IconButton};
+use ui_kit::{Icon, IconButton, ResizablePane};
 
-/// Where the dock sits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DockPlace {
-    Right,
-    Bottom,
-}
+pub(crate) use crate::menus::DockPlace;
 
 /// Default width / height of the dock.
 const RIGHT_W: f32 = 400.0;
@@ -157,61 +152,101 @@ impl AppShell {
         let Some(d) = &self.dock else {
             return panes.into_any_element();
         };
-        let c = self.theme.colors;
-        let shell = cx.entity();
+        let theme = self.theme;
+        let c = theme.colors;
         let place = d.place;
         let size = d.size;
         let card = self.dock_card(window, cx);
-        let gutter = {
-            let start = size;
-            div()
-                .flex_none()
-                .when(place == DockPlace::Right, |g| {
-                    g.w(px(GUTTER)).h_full().cursor_col_resize()
-                })
-                .when(place == DockPlace::Bottom, |g| {
-                    g.h(px(GUTTER)).w_full().cursor_row_resize()
-                })
-                .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| {
-                    let drag = match place {
-                        DockPlace::Right => Drag::DockRight {
-                            start_x: f32::from(e.position.x),
-                            start_w: start,
-                        },
-                        DockPlace::Bottom => Drag::DockBottom {
-                            start_y: f32::from(e.position.y),
-                            start_h: start,
-                        },
-                    };
-                    shell.update(cx, |s, _| s.start_drag(drag));
-                })
+        let right = place == DockPlace::Right;
+        let measured = self.panel_hosts.dock_axis(right);
+        let fallback = if right {
+            self.center_width_estimate()
+        } else {
+            f32::from(self.splits.bounds.get().size.height)
         };
-        let panes = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
+        let total = if measured > 1.0 { measured } else { fallback }.max(size + GUTTER + 1.0);
+        let ratio = (size / total).clamp(0.01, 0.95);
+        let min_px = match place {
+            DockPlace::Right => MIN_W,
+            DockPlace::Bottom => MIN_H,
+        };
+        let min_ratio = (min_px / total).clamp(0.01, 0.95);
+        let max_ratio = 0.65_f32.max(min_ratio).min(0.95);
+        let axis = if right {
+            self.panel_hosts.dock_w.clone()
+        } else {
+            self.panel_hosts.dock_h.clone()
+        };
+        let probe = canvas(
+            move |b, _, _| {
+                let v = if right {
+                    f32::from(b.size.width)
+                } else {
+                    f32::from(b.size.height)
+                };
+                axis.set(v);
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        let shell = cx.entity();
+        let on_resize = move |ratios: Vec<f32>, _: &mut Window, cx: &mut App| {
+            let Some(&r) = ratios.get(1) else { return };
+            let next = (r * total).round().clamp(
+                if right { MIN_W } else { MIN_H },
+                (total * 0.65).max(if right { MIN_W } else { MIN_H }),
+            );
+            shell.update(cx, |s, cx| {
+                if let Some(d) = &mut s.dock
+                    && (d.size - next).abs() > 0.5
+                {
+                    d.size = next;
+                    s.mark_session_dirty(cx);
+                    s.refresh(cx);
+                }
+            });
+        };
+        let panes_pane = ResizablePane::new(panes)
+            .min_ratio((1.0 - max_ratio).clamp(0.01, 0.99))
+            .max_ratio((1.0 - min_ratio).clamp(0.01, 0.99));
+        let dock_pane =
+            ResizablePane::new(div().size_full().min_w_0().min_h_0().bg(c.bg).child(card))
+                .min_ratio(min_ratio)
+                .max_ratio(max_ratio);
+        let direction = if right {
+            ui_kit::SplitDirection::Horizontal
+        } else {
+            ui_kit::SplitDirection::Vertical
+        };
+        div()
+            .relative()
+            .size_full()
             .flex()
-            .flex_col()
-            .child(panes);
-        match place {
-            DockPlace::Right => div()
-                .size_full()
-                .flex()
-                .flex_row()
-                .child(panes)
-                .child(gutter)
-                .child(div().w(px(size)).h_full().flex_none().min_h_0().child(card))
-                .into_any_element(),
-            DockPlace::Bottom => div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .bg(c.bg)
-                .child(panes)
-                .child(gutter)
-                .child(div().h(px(size)).w_full().flex_none().min_w_0().child(card))
-                .into_any_element(),
-        }
+            .child(
+                ui_kit::Resizable::new("chat-dock-split", &theme, vec![1.0 - ratio, ratio])
+                    .direction(direction)
+                    .pane(panes_pane)
+                    .pane(dock_pane)
+                    .on_resize(on_resize),
+            )
+            .child(probe)
+            .into_any_element()
+    }
+
+    /// Approximate width of the centre column (the dock is a split inside it).
+    fn center_width_estimate(&self) -> f32 {
+        let l = &self.eff.layout;
+        let m = Metrics::of(l.density).margin;
+        (self.host.width
+            - Self::rail_w(l)
+            - Self::sidebar_zone_w(l, SidebarSide::Left)
+            - Self::sidebar_zone_w(l, SidebarSide::Right)
+            - self.right_zone_w(l)
+            - 2.0 * m)
+            .max(1.0)
     }
 
     /// The dock's card: a header (agent mark, title, project, the buttons) and the chat.

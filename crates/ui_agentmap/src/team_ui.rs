@@ -5,11 +5,11 @@
 //! [`AgentMapEvent::CancelTeam`]; the host writes the team's cancel marker.
 
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
+    AnyElement, Context, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
+    prelude::*, px,
 };
 use theme::{Radius, Theme};
-use ui_kit::GhostButton;
+use ui_kit::{GhostButton, ScrollArea};
 
 use crate::fmt;
 use crate::inspector::{button, fact, muted, section};
@@ -22,12 +22,10 @@ use chat_core::ThreadId;
 fn report_block(theme: &Theme, id: SharedString, text: &str) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
-    div()
-        .id(id)
+    ScrollArea::new(gpui::ElementId::from(id), theme)
         .flex_none()
         .w_full()
         .max_h(px(240.0))
-        .overflow_y_scroll()
         .px(px(10.0))
         .py(px(8.0))
         .rounded(px(Radius::CONTROL))
@@ -143,13 +141,13 @@ impl AgentMapView {
         top: AnyElement,
         now: i64,
         this: &Entity<AgentMapView>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
         let stack = self.facts_stacked();
         let c = t.colors;
         let ty = t.typography;
-        let confirm = self.confirm_strip(node, this);
+        let confirm = self.confirm_strip(node, this, cx);
 
         let (status_text, mode_chip): (String, Option<&'static str>) =
             match (node.team_group(), node.team_role()) {
@@ -340,11 +338,9 @@ impl AgentMapView {
             .into_iter()
             .map(|e| div().flex_none().w_full().child(e).into_any_element())
             .collect();
-        let body: AnyElement = div()
-            .id("agentmap-inspector-team")
+        let body: AnyElement = ScrollArea::new("agentmap-inspector-team", &self.theme)
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.inspector_scroll)
+            .track_scroll(self.inspector_scroll.clone())
             .child(
                 div()
                     .w_full()

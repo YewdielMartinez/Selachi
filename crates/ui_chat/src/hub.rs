@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use agents_driver::{AgentKind, DetectedAgent, PermissionMode};
 use chat_core::{
-    ChatStore, DeleteOptions, DeletePreview, DeleteReport, ThreadFilter, ThreadId, ThreadRecord,
-    ThreadUpdate, now_ms,
+    Archived, ChatStore, DeleteOptions, DeletePreview, DeleteReport, ThreadFilter, ThreadId,
+    ThreadRecord, ThreadUpdate, now_ms,
 };
 use futures::StreamExt as _;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task, WeakEntity};
@@ -24,7 +24,7 @@ use theme::Theme;
 use crate::copy::CopySettings;
 use crate::lineage::DelegationRun;
 use crate::mentions::{MAX_FILES, walk_files};
-use crate::options::{AgentOption, default_agents};
+use crate::options::{AgentOption, ChatStart, default_agents};
 use crate::tab::ChatTab;
 
 /// A draft moved from one composer into a new thread: the agent, model and project of the thread
@@ -63,8 +63,18 @@ pub enum ChatEvent {
     RestoreCheckpoint { thread: ThreadId, id: String },
     /// A thread was deleted: close its tab.
     ThreadRemoved(ThreadId),
+    /// The first message of a draft created for a task was sent and the thread now exists.
+    /// `origin` is the opaque tag the host gave the draft (e.g. a note task); the host can link
+    /// the task to `thread`.
+    ThreadStarted { thread: ThreadId, origin: String },
     /// "Ver en el mapa" on a "Delegó en…" row: show the subagent map on this delegated thread.
     OpenAgentMap(ThreadId),
+    /// A usage limit ended a turn of `thread` (or a window reached 100 %). The host finds the agents
+    /// that can take over and answers with [`ChatHub::set_limit_options`] (keyed by `hit.detected_ms`).
+    LimitReached {
+        thread: ThreadId,
+        hit: chat_core::LimitHit,
+    },
     /// The user flipped "Ocultar secretos al copiar" in a chat menu: the host saves it to `[chat]`.
     CopySettingsChanged(CopySettings),
     /// The picker's pins, default or recents of an agent changed (`key` = [`agent_key`]): the host
@@ -81,12 +91,53 @@ pub enum ChatEvent {
         text: String,
         at_ms: i64,
     },
+    /// A file path in a message was clicked: open it in the viewer at `line` when known. `path`
+    /// is absolute (relative ones were resolved against the thread's project).
+    OpenPath { path: String, line: Option<u32> },
+    /// Shift+click on a file path: reveal it in the file explorer.
+    RevealPath { path: String },
+    /// "Abrir con la app de Windows" in the image viewer: open `path` with the OS default app.
+    OpenExternally { path: String },
+    /// Ctrl+click on a file path: open it in the user's external editor.
+    OpenInEditor { path: String, line: Option<u32> },
+    /// "Enviar a nota" of a selection or "Guardar como nota" of a reply: create a note under
+    /// `root` (the thread's project) with `text`.
+    SendToNote { text: String, root: PathBuf },
+    /// "Enviar a la terminal": type `text` into the active terminal (the host decides whether
+    /// it is typed or run).
+    SendToTerminal { text: String },
+    /// "Nuevo chat igual que este": open a new chat with the agent, model, effort and permission
+    /// of `thread` (the host may call [`ChatHub::new_like_tab`]).
+    NewLike { thread: ThreadId },
+    /// The start configuration remembered in `[chat]` changed (`remember_last`, `default` or
+    /// `last`): the host writes it back to the config.
+    ChatConfigChanged(store::ChatConfig),
 }
 
-/// A file path in a message or in a command's output was clicked (`src/x.ts:12`): open `path`
-/// (relative to `cwd`, or absolute) in the viewer, at `line` when there is one. A separate event
-/// from [`ChatEvent`] so hosts that match `ChatEvent` exhaustively keep compiling: subscribe with
-/// `cx.subscribe(&hub, |_, ev: &ui_chat::OpenFile, cx| ...)`.
+/// Which file a "Exportar…" action produces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    /// Readable transcript as Markdown.
+    Markdown,
+    /// Context pack to paste into another agent.
+    Handoff,
+    /// `selachi-chat/1` JSON (re-importable).
+    Json,
+}
+
+/// Which action a click on a file path asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathAction {
+    /// Plain click: the viewer.
+    Open,
+    /// Shift+click: the file explorer.
+    Reveal,
+    /// Ctrl+click: the external editor.
+    OpenInEditor,
+}
+
+/// Retired: a file path click is now [`ChatEvent::OpenPath`]. Kept internally so the old
+/// `EventEmitter` impl does not change other bounds; it is no longer exported nor emitted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenFile {
     pub thread: ThreadId,
@@ -151,6 +202,8 @@ pub struct ChatHub {
     files: HashMap<String, FileSlot>,
     /// What the harness run registry says about each delegated thread (fed by the host).
     runs: HashMap<ThreadId, DelegationRun>,
+    /// The agents a usage limit of a thread leaves as alternatives (fed by the host).
+    limit_options: HashMap<ThreadId, LimitOptions>,
     /// Agents a thread's session launched outside Selachi (fed by the host from the map's feed).
     externals: HashMap<ThreadId, crate::lineage::ExternalNote>,
     /// Models each agent told us (`agents_driver::probe_models`), by [`agent_key`].
@@ -162,6 +215,12 @@ pub struct ChatHub {
     probe_models: bool,
     /// "Ocultar secretos al copiar" (`[chat]` in config.toml; the host loads it and hears changes).
     copy: CopySettings,
+    /// New chats start with [`Self::chat_last`] (`[chat] remember_last`).
+    remember_last: bool,
+    /// Configuration pinned by the user (`[chat] default`); it wins over `remember_last`.
+    chat_default: Option<ChatStart>,
+    /// Configuration last used in a chat (`[chat] last`).
+    chat_last: Option<ChatStart>,
     /// Automatic compaction per agent key ([`compact_key`]); missing = the defaults.
     compact: HashMap<String, chat_core::compact::CompactSetting>,
     error: Option<String>,
@@ -182,6 +241,20 @@ impl EventEmitter<FilesReady> for ChatHub {}
 impl EventEmitter<OpenFile> for ChatHub {}
 impl EventEmitter<ModelsReady> for ChatHub {}
 impl EventEmitter<SchedulesChanged> for ChatHub {}
+impl EventEmitter<LimitOptionsChanged> for ChatHub {}
+
+/// The agents a usage limit of a thread leaves as alternatives: what the host found when the limit
+/// was reported. Only the lookup of `detected_ms` is shown; an older one is ignored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LimitOptions {
+    pub detected_ms: i64,
+    /// The agents that can take over, the least used first (see `chat_core::limit`).
+    pub alternatives: Vec<chat_core::limit::Alternative>,
+}
+
+/// The limit options of a thread changed; the chat views re-read them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitOptionsChanged(pub ThreadId);
 
 /// Fired when [`ChatHub::ensure_models`] or [`ChatHub::refresh_models`] learned (or failed to learn)
 /// the models of an agent.
@@ -254,12 +327,20 @@ impl ChatHub {
             default_permission: PermissionMode::Ask,
             files: HashMap::new(),
             runs: HashMap::new(),
+            limit_options: HashMap::new(),
             externals: HashMap::new(),
-            models: HashMap::new(),
+            // Claude Code cannot list its models: seed its fixed catalogue so the picker shows it.
+            models: HashMap::from([(
+                agent_key(&AgentKind::ClaudeCode),
+                crate::options::claude_catalog(),
+            )]),
             model_status: HashMap::new(),
             model_prefs: HashMap::new(),
             probe_models: true,
             copy: CopySettings::default(),
+            remember_last: true,
+            chat_default: None,
+            chat_last: None,
             compact: HashMap::new(),
             error: None,
             _pump: pump,
@@ -333,6 +414,102 @@ impl ChatHub {
     pub fn set_copy_settings(&mut self, settings: CopySettings, cx: &mut Context<Self>) {
         if self.copy != settings {
             self.copy = settings;
+            cx.notify();
+        }
+    }
+
+    /// Loads the whole `[chat]` section: the copy toggles and the remembered start configuration.
+    /// The host calls it from the config loader and on hot-reload.
+    pub fn set_chat_config(&mut self, cfg: &store::ChatConfig, cx: &mut Context<Self>) {
+        let next_copy = CopySettings {
+            redact_commands: cfg.redact_copy_commands,
+            redact_text: cfg.redact_copy_text,
+        };
+        let next_default = cfg.default.as_ref().and_then(ChatStart::from_store);
+        let next_last = cfg.last.as_ref().and_then(ChatStart::from_store);
+        let mut changed = false;
+        if self.copy != next_copy {
+            self.copy = next_copy;
+            changed = true;
+        }
+        if self.remember_last != cfg.remember_last {
+            self.remember_last = cfg.remember_last;
+            changed = true;
+        }
+        if self.chat_default != next_default {
+            self.chat_default = next_default;
+            changed = true;
+        }
+        if self.chat_last != next_last {
+            self.chat_last = next_last;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// The current `[chat]` section (copy toggles + remembered start configuration).
+    pub fn chat_config(&self) -> store::ChatConfig {
+        store::ChatConfig {
+            redact_copy_commands: self.copy.redact_commands,
+            redact_copy_text: self.copy.redact_text,
+            remember_last: self.remember_last,
+            default: self.chat_default.as_ref().map(ChatStart::to_store),
+            last: self.chat_last.as_ref().map(ChatStart::to_store),
+        }
+    }
+
+    /// The configuration a new chat starts with: the pinned default, else the last used (when
+    /// `remember_last`), else the agent's default with the permission of Ajustes → Agentes.
+    pub fn effective_start(&self) -> ChatStart {
+        if let Some(d) = &self.chat_default {
+            return d.clone();
+        }
+        if self.remember_last
+            && let Some(l) = &self.chat_last
+        {
+            return l.clone();
+        }
+        ChatStart {
+            agent: AgentKind::ClaudeCode,
+            model: None,
+            effort: None,
+            permission: self.default_permission,
+        }
+    }
+
+    /// Pins `start` as the configuration of every new chat (`[chat] default`) and tells the host
+    /// to persist it.
+    pub fn set_default_start(&mut self, start: ChatStart, cx: &mut Context<Self>) {
+        if self.chat_default.as_ref() != Some(&start) {
+            self.chat_default = Some(start);
+            cx.emit(ChatEvent::ChatConfigChanged(self.chat_config()));
+            cx.notify();
+        }
+    }
+
+    /// "Nuevo chat igual que este" at hub level: a draft tab with the same agent, model, effort and
+    /// permission as `thread`. `None` when the thread is not in the list.
+    pub fn new_like_tab(&mut self, thread: ThreadId, cx: &mut Context<Self>) -> Option<TabHandle> {
+        let rec = self.thread(thread)?.clone();
+        let start = ChatStart {
+            agent: rec.agent,
+            model: rec.model,
+            effort: rec.effort,
+            permission: rec.permission,
+        };
+        Some(self.new_thread_tab_with(Some(rec.project_root), start, cx))
+    }
+
+    /// Records the configuration a chat is using as the last one (`[chat] last`) and tells the
+    /// host to persist it when `remember_last` is on. No-op when it did not change.
+    pub fn note_start_used(&mut self, start: ChatStart, cx: &mut Context<Self>) {
+        if self.chat_last.as_ref() != Some(&start) {
+            self.chat_last = Some(start);
+            if self.remember_last {
+                cx.emit(ChatEvent::ChatConfigChanged(self.chat_config()));
+            }
             cx.notify();
         }
     }
@@ -469,10 +646,49 @@ impl ChatHub {
         project: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> TabHandle {
+        let start = self.effective_start();
+        self.new_thread_tab_with(project, start, cx)
+    }
+
+    /// [`Self::new_thread_tab`] with an explicit starting configuration.
+    pub fn new_thread_tab_with(
+        &mut self,
+        project: Option<PathBuf>,
+        start: ChatStart,
+        cx: &mut Context<Self>,
+    ) -> TabHandle {
         let hub = cx.entity();
         let project = project.or_else(|| self.default_project().map(Path::to_path_buf));
-        let (theme, permission) = (self.theme, self.default_permission);
-        TabHandle::new(cx.new(|cx| ChatTab::draft(hub, theme, project, permission, cx)))
+        let theme = self.theme;
+        TabHandle::new(cx.new(|cx| ChatTab::draft_with(hub, theme, project, start, cx)))
+    }
+
+    /// [`Self::new_thread_tab_with`] carrying an opaque `origin` tag: when the draft's first
+    /// message is sent and the thread exists, the hub emits
+    /// [`ChatEvent::ThreadStarted`] with that tag (a note task can then be linked to it).
+    pub fn new_tagged_thread_tab_with(
+        &mut self,
+        project: Option<PathBuf>,
+        start: ChatStart,
+        origin: String,
+        cx: &mut Context<Self>,
+    ) -> TabHandle {
+        let hub = cx.entity();
+        let project = project.or_else(|| self.default_project().map(Path::to_path_buf));
+        let theme = self.theme;
+        TabHandle::new(
+            cx.new(|cx| ChatTab::tagged_draft_with(hub, theme, project, start, origin, cx)),
+        )
+    }
+
+    /// Called by a tagged draft once it became a thread: tells the host.
+    pub(crate) fn note_thread_started(
+        &mut self,
+        thread: ThreadId,
+        origin: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(ChatEvent::ThreadStarted { thread, origin });
     }
 
     /// What the agent told us about its models (empty until asked, or when it has none).
@@ -680,6 +896,22 @@ impl ChatHub {
         self.tabs.remove(&id);
     }
 
+    /// The alternatives the host found for a usage limit of `thread`.
+    pub fn set_limit_options(
+        &mut self,
+        thread: ThreadId,
+        options: LimitOptions,
+        cx: &mut Context<Self>,
+    ) {
+        self.limit_options.insert(thread, options);
+        cx.emit(LimitOptionsChanged(thread));
+    }
+
+    /// The alternatives last set for `thread` (`None` until the host answers).
+    pub fn limit_options(&self, thread: ThreadId) -> Option<&LimitOptions> {
+        self.limit_options.get(&thread)
+    }
+
     /// Emits a [`ChatEvent`] to the host.
     pub fn emit_event(&mut self, ev: ChatEvent, cx: &mut Context<Self>) {
         cx.emit(ev);
@@ -840,6 +1072,82 @@ impl ChatHub {
             });
         })
         .detach();
+    }
+
+    /// Pins or unpins a thread (pinned threads get their own «Fijadas» group and sort first).
+    pub fn pin_thread(&mut self, id: ThreadId, pinned: bool, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let task = cx.background_spawn(async move { store.pin_thread(id, pinned) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |hub, cx| match res {
+                Ok(()) => hub.refresh(cx),
+                Err(e) => hub.report_error("no se pudo fijar el hilo", e, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Restores an archived thread to the list.
+    pub fn restore_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let task = cx.background_spawn(async move { store.archive_thread(id, false) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |hub, cx| match res {
+                Ok(()) => hub.refresh(cx),
+                Err(e) => hub.report_error("no se pudo restaurar el hilo", e, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// The archived threads (the «Archivadas» view).
+    pub fn archived_threads(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Task<chat_core::Result<Vec<ThreadRecord>>> {
+        let store = self.store.clone();
+        cx.background_spawn(async move {
+            store.list_threads(&ThreadFilter {
+                archived: Archived::Only,
+                ..ThreadFilter::default()
+            })
+        })
+    }
+
+    /// Imports a `selachi-chat/1` JSON as a new thread.
+    pub fn import_json(
+        &mut self,
+        json: String,
+        cx: &mut Context<Self>,
+    ) -> Task<chat_core::Result<ThreadRecord>> {
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            let res = store.import_json(&json);
+            if res.is_ok() {
+                let _ = this.update(cx, |hub, cx| hub.refresh(cx));
+            }
+            res
+        })
+    }
+
+    /// Exports one thread (by id) as Markdown, handoff pack or JSON.
+    pub fn export_thread(
+        &self,
+        id: ThreadId,
+        format: ExportFormat,
+        cx: &mut Context<Self>,
+    ) -> Task<chat_core::Result<String>> {
+        let store = self.store.clone();
+        cx.background_spawn(async move {
+            let rt = store.open(id)?;
+            Ok(match format {
+                ExportFormat::Markdown => rt.export_markdown(),
+                ExportFormat::Handoff => rt.export_handoff_pack(),
+                ExportFormat::Json => rt.export_json(),
+            })
+        })
     }
 
     /// What deleting `id` involves (message count, worktree state). Runs in the background.

@@ -16,7 +16,7 @@ use gpui::{
     Styled, div, prelude::*, px,
 };
 use theme::{Radius, Theme};
-use ui_kit::{Button, Icon, IconButton, Pill, Spinner, VirtualList};
+use ui_kit::{Button, ContextMenu, Icon, IconButton, MenuItem, Pill, Spinner, VirtualList};
 
 use super::{GitPanel, Tab};
 use crate::fmt::{plural, relative_time, truncate_end, truncate_middle, unix_secs};
@@ -190,7 +190,8 @@ impl GitPanel {
             .theme(&theme)
             .w_full()
             .flex_1()
-            .min_h(px(120.0))
+            .min_h_0()
+            .track_scroll(self.repos_scroll.clone())
             .has_more(false)
             .end_label("")
         });
@@ -376,7 +377,8 @@ fn repo_row(
         .child(history);
 
     let row_dbg = format!("repo-row-{key}");
-    div()
+    let menu_items = repo_menu_items(model, panel, r);
+    let row = div()
         .id(SharedString::from(format!("repo-row-{key}")))
         .debug_selector(move || row_dbg)
         .w_full()
@@ -407,8 +409,71 @@ fn repo_row(
                         .child(meta)
                         .child(actions),
                 ),
-        )
+        );
+    ContextMenu::new(format!("repo-ctx-{key}"), theme)
+        .fill(true)
+        .items(menu_items)
+        .target(row)
         .into_any_element()
+}
+
+/// The right-click actions of a repository row: the same four as its buttons, plus the path.
+fn repo_menu_items(
+    model: &Entity<GitModel>,
+    panel: &Entity<GitPanel>,
+    r: &RepoSummary,
+) -> Vec<MenuItem> {
+    let event =
+        |id: &'static str, label: &'static str, icon: Icon, make: fn(PathBuf) -> RepoEvent| {
+            let (model, path) = (model.clone(), r.root.clone());
+            MenuItem::action(id, label)
+                .icon(icon)
+                .on_select(move |_, cx| {
+                    let event = make(path.clone());
+                    model.update(cx, |m, cx| m.emit_repo_event(event, cx));
+                })
+        };
+    let history = {
+        let (model, panel, path) = (model.clone(), panel.clone(), r.root.clone());
+        MenuItem::action("repo-ctx-history", "Ver historial")
+            .icon(Icon::History)
+            .on_select(move |_, cx| {
+                let path = path.clone();
+                model.update(cx, |m, cx| m.open_repo_history(path, cx));
+                panel.update(cx, |p, cx| p.open_explorer(Tab::History, cx));
+            })
+    };
+    let copy = {
+        let text = r.root.display().to_string();
+        MenuItem::action("repo-ctx-copy", "Copiar ruta")
+            .icon(Icon::Copy)
+            .on_select(move |_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
+            })
+    };
+    vec![
+        event(
+            "repo-ctx-project",
+            "Abrir como proyecto",
+            Icon::FolderPlus,
+            |path| RepoEvent::OpenProject { path },
+        ),
+        event(
+            "repo-ctx-terminal",
+            "Abrir terminal aquí",
+            Icon::Terminal,
+            |path| RepoEvent::OpenTerminal { path },
+        ),
+        event(
+            "repo-ctx-explorer",
+            "Mostrar en el Explorador",
+            Icon::FolderOpen,
+            |path| RepoEvent::RevealInExplorer { path },
+        ),
+        history,
+        MenuItem::separator(),
+        copy,
+    ]
 }
 
 #[cfg(test)]

@@ -11,11 +11,12 @@ use gpui::{
     Styled as _, div, prelude::*, px, relative,
 };
 use theme::Radius;
-use ui_kit::{Button, ContextMenu, Gap, Icon, Segments, SelectableText, Spinner, Tooltip, icon};
+use ui_kit::{
+    Button, ContextMenu, Gap, Icon, ScrollArea, Segments, SelectableText, Spinner, Tooltip, icon,
+};
 
 use crate::chat_view::ChatView;
 use crate::copy::CopyKind;
-use crate::md::render_md_selectable;
 use crate::rows::{ChatRow, RowKey, RowKind, approval_outcome};
 use crate::util::{file_name, format_cost, format_duration_ms, format_tokens};
 use crate::widgets::{file_chip, file_glyph, tool_line, working_bars};
@@ -31,7 +32,7 @@ impl ChatView {
     pub(crate) fn render_row(
         &mut self,
         ix: usize,
-        window: &gpui::Window,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(row) = self.rows.get(ix).cloned() else {
@@ -44,7 +45,11 @@ impl ChatView {
         let id = row_id(&row.key);
         let bar = self.message_bar(&row, id, window, cx);
         let hoverable = matches!(row.kind, RowKind::Text { .. } | RowKind::User { .. });
+        let selection_bar = hoverable
+            .then(|| self.selection_bar(&row.key, id, cx))
+            .flatten();
         let key = row.key.clone();
+        let has_selection = selection_bar.is_some();
         let hover = div()
             .id(("row-hover", id))
             .debug_selector(move || format!("row-hover-{id}"))
@@ -52,7 +57,9 @@ impl ChatView {
             .w_full()
             .min_w_0()
             .when(hoverable, |d| d.child(self.hover_probe(&key, cx)))
+            .when(has_selection, |d| d.pb(px(32.0)))
             .child(body)
+            .children(selection_bar)
             .children(bar)
             // A right press rebuilds this frame, so the menu sees the selection as it is now (the
             // selection engine does not notify the view).
@@ -93,6 +100,60 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// [`Self::render_row`] without the virtualized list or the hover bar: demos paint every row
+    /// in one scroll column so a screenshot captures the conversation.
+    pub(crate) fn render_static_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(row) = self.rows.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        self.frame_rows.insert(row.key.clone());
+        let expanded = self.expanded.contains(&row.key);
+        let body = self.row_body(&row, expanded, cx);
+        let id = row_id(&row.key);
+        let hoverable = matches!(row.kind, RowKind::Text { .. } | RowKind::User { .. });
+        let selection_bar = hoverable
+            .then(|| self.selection_bar(&row.key, id, cx))
+            .flatten();
+        let key = row.key.clone();
+        let has_selection = selection_bar.is_some();
+        let hover = div()
+            .id(("static-row", id))
+            .relative()
+            .w_full()
+            .min_w_0()
+            .when(has_selection, |d| d.pb(px(32.0)))
+            .child(body)
+            .children(selection_bar);
+        let body = if hoverable {
+            let selected = self.selected_text_of(&key);
+            let items = self.message_menu(&key, selected, cx);
+            ContextMenu::new(format!("static-ctx-{id}"), &self.theme)
+                .fill(true)
+                .items(items)
+                .target(hover)
+                .into_any_element()
+        } else {
+            hover.into_any_element()
+        };
+        let col_max = self.column_max();
+        div()
+            .w_full()
+            .min_w_0()
+            .py(px(4.0))
+            .flex()
+            .flex_row()
+            .justify_center()
+            .px(px(24.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .when_some(col_max, |d, w| d.max_w(px(w)))
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
     fn row_body(
         &mut self,
         row: &Rc<ChatRow>,
@@ -110,59 +171,74 @@ impl ChatView {
             Some(Box::new(f))
         };
         match &row.kind {
-            RowKind::User { text, attachments } => div()
-                .w_full()
-                .min_w_0()
-                .pt(px(14.0))
-                .pb(px(6.0))
-                .flex()
-                .flex_row()
-                .justify_end()
-                .child(
-                    div()
-                        .debug_selector(move || format!("user-bubble-{id}"))
-                        .max_w(relative(0.82))
-                        .min_w_0()
-                        .overflow_hidden()
-                        .px(px(16.0))
-                        .py(px(11.0))
-                        .rounded(px(Radius::MD))
-                        .bg(c.surface_2)
-                        .font_family(ty.ui_family)
-                        .text_size(px(14.5))
-                        .line_height(relative(1.55))
-                        .text_color(c.text)
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(div().w_full().min_w_0().child(self.selectable_block(
-                            &key,
-                            0,
-                            CopyKind::Text,
-                            text,
-                            id,
-                            cx,
-                        )))
-                        .when(!attachments.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .children(attachments.iter().map(|p| {
-                                        let name = p
-                                            .file_name()
-                                            .map(|n| n.to_string_lossy().to_string())
-                                            .unwrap_or_default();
-                                        file_chip(&t, &name, c.muted)
-                                    })),
-                            )
-                        }),
-                )
-                .into_any_element(),
+            RowKind::User { text, attachments } => {
+                let cwd = self.cwd();
+                let paths = self.paths.clone();
+                let group = self.group_for(&key, 0, CopyKind::Text, cx);
+                let text_el = crate::md::render_plain_selectable(text, t, id, &group, &cwd, &paths);
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(14.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .child(
+                        div()
+                            .debug_selector(move || format!("user-bubble-{id}"))
+                            .max_w(relative(0.82))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px(px(16.0))
+                            .py(px(11.0))
+                            .rounded(px(Radius::MD))
+                            .bg(c.surface_2)
+                            .font_family(ty.ui_family)
+                            .text_size(px(14.5))
+                            .line_height(relative(1.55))
+                            .text_color(c.text)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(div().w_full().min_w_0().child(text_el))
+                            .when(!attachments.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .children(attachments.iter().map(|p| {
+                                            let name = p
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().to_string())
+                                                .unwrap_or_default();
+                                            if crate::composer::is_image_path(p) {
+                                                let open = p.clone();
+                                                file_chip(&t, &name, c.muted)
+                                                    .id(SharedString::from(format!(
+                                                        "msg-att-{}",
+                                                        p.display()
+                                                    )))
+                                                    .on_click(cx.listener(
+                                                        move |this, _: &ClickEvent, _, cx| {
+                                                            this.pending_image = Some(open.clone());
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .into_any_element()
+                                            } else {
+                                                file_chip(&t, &name, c.muted).into_any_element()
+                                            }
+                                        })),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
             RowKind::Checkpoint { id: cp, label } => {
                 let cp = cp.clone();
                 let thread = self.thread_id();
@@ -196,12 +272,50 @@ impl ChatView {
             }
             RowKind::Text { body, .. } => {
                 let group = self.group_for(&key, 0, CopyKind::Text, cx);
+                let cwd = self.cwd();
+                let paths = self.paths.clone();
+                let md_images = crate::md::local_images(body.parsed(), &cwd);
                 div()
                     .w_full()
                     .min_w_0()
                     .py(px(2.0))
                     .font_family(ty.ui_family)
-                    .child(render_md_selectable(body.parsed(), t, id, &group))
+                    .child(crate::md::render_md_selectable_in(
+                        body.parsed(),
+                        t,
+                        id,
+                        &group,
+                        &cwd,
+                        &paths,
+                    ))
+                    .when(!md_images.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .pb(px(4.0))
+                                .children(md_images.into_iter().map(|p| {
+                                    let name = p
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    let open = p.clone();
+                                    file_chip(&t, &name, c.muted)
+                                        .id(SharedString::from(format!("md-img-{}", p.display())))
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.pending_image = Some(open.clone());
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .into_any_element()
+                                })),
+                        )
+                    })
                     .into_any_element()
             }
             RowKind::Thinking { text, streaming } => {
@@ -421,23 +535,23 @@ impl ChatView {
                     None if *status == ToolStatus::Running => "…".into(),
                     None => "(sin salida)".into(),
                 };
+                let paths = self.paths.clone();
                 let expanded_parts = expanded.then(|| {
                     let g = self.group_for(&key, 0, CopyKind::Command, cx);
                     let mut segs = Segments::new();
                     let seg = segs.push(out_text.clone(), Gap::Block);
                     g.set_segments(segs);
-                    let (out_hl, out_links) = crate::md::output_tint(&out_text, &t);
+                    let (out_hl, out_links) =
+                        crate::md::output_tint_in(&out_text, &t, Some(&cwd), Some(&paths));
                     let out_el = g
                         .container(("cmd-sel", id), &t)
                         .w_full()
                         .min_w_0()
                         .child(
-                            div()
-                                .id(("cmd-out", id))
+                            ScrollArea::new(("cmd-out", id), &t)
                                 .w_full()
                                 .min_w_0()
                                 .max_h(px(220.0))
-                                .overflow_y_scroll()
                                 .px(px(14.0))
                                 .pt(px(10.0))
                                 .pb(px(6.0))
@@ -806,6 +920,7 @@ impl ChatView {
                         .into_any_element()
                 }
             }
+            RowKind::Limit { card } => self.limit_card_el(card, cx),
             RowKind::System { text } => div()
                 .w_full()
                 .min_w_0()

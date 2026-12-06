@@ -10,14 +10,20 @@
 //! `send_path_to_agent`, and it runs [`NotesModel::capture`] for [`CAPTURE_PREFIX`] actions.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod editor;
 mod model;
 mod palette;
 mod view;
 
 use std::path::PathBuf;
 
+pub use editor::{CONTEXT as EDITOR_KEY_CONTEXT, WRAPPER_CONTEXT as EDITOR_CONTEXT, install_keys};
 pub use model::{Entry, NoteScope, NotesEvent, NotesModel, now_stamp};
-pub use palette::{ACTION_QUICK, CAPTURE_PREFIX, NotesSource, capture_text};
+pub use palette::{
+    ACTION_QUICK, ACTION_SEND_SELECTION, ACTION_SHORTCUTS, CAPTURE_PREFIX, DEFAULT_NOTE,
+    NoteTarget, NotesSource, SEND_NEW_PREFIX, SEND_PREFIX, SendToNoteSource, capture_text,
+    derived_name, parse_send_action,
+};
 pub use view::{NotesPanel, NotesPanelProvider, PANEL_ID, snippet};
 
 #[cfg(test)]

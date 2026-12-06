@@ -18,6 +18,9 @@ pub fn status_color(theme: &Theme, status: NodeStatus) -> Rgba {
         | NodeStatus::TimedOut
         | NodeStatus::OverBudget
         | NodeStatus::Refused => c.error,
+        // Not a failure of the agent: the run lost its process (warning hue). Distinct from the
+        // running accent, the done green and the failed red.
+        NodeStatus::Interrupted => c.warning,
         NodeStatus::Cancelled | NodeStatus::Idle => c.muted,
     }
 }
@@ -39,7 +42,11 @@ pub fn status_mark(theme: &Theme, status: NodeStatus) -> Option<AnyElement> {
     if let Some(g) = status.glyph() {
         return Some(StatusGlyph::new(theme, g).into_any_element());
     }
-    (status == NodeStatus::Cancelled).then(|| icon(Icon::Close, 16.0, c.muted).into_any_element())
+    match status {
+        NodeStatus::Interrupted => Some(icon(Icon::Stop, 16.0, c.warning).into_any_element()),
+        NodeStatus::Cancelled => Some(icon(Icon::Close, 16.0, c.muted).into_any_element()),
+        _ => None,
+    }
 }
 
 /// The leading mark of a node: the agent's, or the terminal icon for a terminal tab.

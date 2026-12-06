@@ -7,9 +7,9 @@
 use gpui::{
     AnyElement, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px,
 };
-use theme::{Radius, Rgba, Theme};
+use theme::{Radius, Theme};
 use ui_kit::layout_probe::{BoxKind, mark};
-use ui_kit::{Icon, SettingRow, icon};
+use ui_kit::{Badge, BadgeSize, BadgeTone, Icon, SettingRow, icon};
 
 /// Content width above which the content column stops growing (docs/DESIGN.md, Responsive: XL).
 pub const MAX_CONTENT_WIDTH: f32 = 860.0;
@@ -159,36 +159,20 @@ pub fn plain_row(content: impl IntoElement) -> Div {
 /// Small rounded label ("Listo", "v0.24.2", "Instalado"). It is as wide as its label and never
 /// stretches to the width of the column it sits in (a stacked row's control column is full width).
 pub fn status_pill(theme: &Theme, text: impl Into<SharedString>, tone: PillTone) -> Div {
-    let c = theme.colors;
-    let ty = theme.typography;
-    let (bg, fg): (Rgba, Rgba) = match tone {
-        PillTone::Neutral => (c.surface_3, c.muted),
-        PillTone::Ok => (c.surface_3, c.text),
-        PillTone::Warn => (c.surface_3, c.text),
-    };
-    let mut d = div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .gap(px(5.0))
-        .h(px(22.0))
-        .whitespace_nowrap()
-        .px(px(9.0))
-        .rounded(px(Radius::CONTROL))
-        .bg(bg)
-        .text_size(px(ty.ui_size_sm))
-        .text_color(fg);
-    if tone == PillTone::Ok {
-        // A signal dot (progress / ready) is where the accent belongs.
-        d = d.child(div().size(px(6.0)).rounded_full().bg(c.accent));
-    }
+    let badge = Badge::new(theme, text)
+        .size(BadgeSize::Md)
+        .tone(match tone {
+            PillTone::Neutral => BadgeTone::Neutral,
+            // A signal dot (progress / ready) is where the accent belongs.
+            PillTone::Ok => BadgeTone::Accent,
+            PillTone::Warn => BadgeTone::Warning,
+        });
     // A flex row around the pill: its own width is its content, whatever the parent does.
     div()
         .flex()
         .flex_row()
         .min_w_0()
-        .child(d.child(text.into()))
+        .child(badge.dot(tone == PillTone::Ok))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

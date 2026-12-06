@@ -18,6 +18,10 @@ pub enum RunStatus {
     Cancelled,
     TimedOut,
     BudgetExceeded,
+    /// The record still said `running` but its process was gone or its deadline had long passed
+    /// (the app or `selachi-agent` was closed mid-run). Distinct from [`RunStatus::Error`]: it was
+    /// not the agent that failed, it was interrupted.
+    Interrupted,
     Refused,
 }
 
@@ -31,6 +35,7 @@ impl RunStatus {
                 "cancelled" | "canceled" => RunStatus::Cancelled,
                 "timed_out" | "timedout" => RunStatus::TimedOut,
                 "budget_exceeded" => RunStatus::BudgetExceeded,
+                "interrupted" => RunStatus::Interrupted,
                 "refused" => RunStatus::Refused,
                 _ => return None,
             },
@@ -313,9 +318,106 @@ impl RunInfo {
     }
 }
 
+/// Why a record that still says `running` is actually abandoned, or `None` while it is alive and
+/// its deadline (plus a margin) has not passed. Never touches the process.
+fn abandoned_reason(
+    pid: u32,
+    started_ms: Option<i64>,
+    deadline_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<String> {
+    #[cfg(windows)]
+    {
+        proc_svc::interrupted_reason(pid, started_ms, deadline_ms, now_ms)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, started_ms);
+        const MARGIN_MS: i64 = 60_000;
+        deadline_ms
+            .filter(|d| now_ms > d.saturating_add(MARGIN_MS))
+            .map(|_| "el plazo de la ejecución terminó sin que se cerrara".to_string())
+    }
+}
+
+/// If `path` is a run that still says `running` but is abandoned, writes it as `interrupted` with a
+/// finished result (atomically) and returns `true`. Never kills anything.
+fn reconcile_file(path: &Path, now_ms: i64) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    if !value.is_object() {
+        return false;
+    }
+    let is_running = value
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("running"));
+    if !is_running {
+        return false;
+    }
+    let pid = u(&value, "runner_pid")
+        .unwrap_or(0)
+        .min(u64::from(u32::MAX)) as u32;
+    let started = i(&value, "runner_start_ms");
+    let deadline = i(&value, "deadline_ms");
+    let Some(reason) = abandoned_reason(pid, started, deadline, now_ms) else {
+        return false;
+    };
+    let started_ms = i(&value, "started_ms");
+    let run_id = value.get("run_id").cloned().unwrap_or(Value::Null);
+    let worktree = value.get("worktree_path").cloned().unwrap_or(Value::Null);
+    let agent = value.get("agent").cloned().unwrap_or(Value::Null);
+    let permission = value.get("permission").cloned().unwrap_or(Value::Null);
+    let thread_id = value.get("thread_id").cloned().unwrap_or(Value::Null);
+    let result = serde_json::json!({
+        "run_id": run_id,
+        "status": "interrupted",
+        "summary": reason.as_str(),
+        "files_changed": [],
+        "diff_stat": {"files": 0, "insertions": 0, "deletions": 0, "text": ""},
+        "usage": {"input": 0, "output": 0, "cache_create": 0, "cache_read": 0, "total": 0, "billable": 0},
+        "cost": {"usd": 0.0, "exact": false, "source": "none"},
+        "worktree_path": worktree,
+        "agent": agent,
+        "permission": permission,
+        "thread_id": thread_id,
+        "reason": reason,
+        "started_ms": started_ms,
+        "finished_ms": now_ms,
+        "duration_ms": started_ms.map(|s| (now_ms - s).max(0)),
+    });
+    let Some(obj) = value.as_object_mut() else {
+        return false;
+    };
+    obj.insert("status".into(), Value::String("interrupted".into()));
+    obj.insert("finished_ms".into(), Value::from(now_ms));
+    obj.insert("result".into(), result);
+    let Ok(json) = serde_json::to_vec_pretty(&value) else {
+        return false;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_err() {
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
 /// Reads every `*.json` of `dir` (cancel markers and temp files are ignored), newest first.
 /// A missing folder is an empty registry.
 pub fn read_runs(dir: &Path) -> Vec<RunInfo> {
+    read_runs_at(dir, store::now_ms())
+}
+
+/// [`read_runs`] with an explicit clock (tests): reconciles abandoned `running` records first.
+pub fn read_runs_at(dir: &Path, now_ms: i64) -> Vec<RunInfo> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -323,7 +425,10 @@ pub fn read_runs(dir: &Path) -> Vec<RunInfo> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|path| path.extension().is_some_and(|x| x == "json"))
-        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|path| {
+            reconcile_file(&path, now_ms);
+            std::fs::read_to_string(path).ok()
+        })
         .filter_map(|text| RunInfo::from_json(&text))
         .collect();
     out.sort_by_key(|r| std::cmp::Reverse(r.started_ms.unwrap_or(0)));
@@ -406,5 +511,134 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["2", "1"]);
         assert!(read_runs(&dir.path().join("nope")).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+
+    fn current_start_ms() -> i64 {
+        proc_svc::start_time_of(std::process::id())
+            .and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_millis() as i64)
+            })
+            .expect("the current process has a start time")
+    }
+
+    fn write_running(dir: &Path, id: &str, pid: u32, start: Option<i64>, deadline: i64, now: i64) {
+        let v = serde_json::json!({
+            "run_id": id,
+            "thread_id": id.parse::<i64>().unwrap(),
+            "agent": "codex",
+            "permission": "read-only",
+            "cwd": "C:/p",
+            "project_root": "C:/p",
+            "prompt": "p",
+            "depth": 1,
+            "started_ms": now - 5_000,
+            "status": "running",
+            "runner_pid": pid,
+            "runner_start_ms": start,
+            "deadline_ms": deadline,
+        });
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            serde_json::to_vec_pretty(&v).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_running_record_whose_pid_is_gone_is_shown_and_saved_as_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = store::now_ms();
+        write_running(
+            dir.path(),
+            "1",
+            u32::MAX,
+            Some(now - 3_600_000),
+            now + 600_000,
+            now,
+        );
+        let runs = read_runs_at(dir.path(), now);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, Some(RunStatus::Interrupted));
+        assert!(
+            runs[0]
+                .result
+                .as_ref()
+                .and_then(|r| r.reason.as_deref())
+                .is_some_and(|r| r.contains("ya no existe")),
+            "{:?}",
+            runs[0].result
+        );
+        // persisted on disk, still a valid record for the harness
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("1.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["status"], "interrupted");
+        assert!(saved["finished_ms"].as_i64().is_some());
+        assert_eq!(saved["result"]["status"], "interrupted");
+        // a second read keeps it interrupted, not running
+        assert_eq!(
+            read_runs_at(dir.path(), now)[0].status,
+            Some(RunStatus::Interrupted)
+        );
+    }
+
+    #[test]
+    fn a_running_record_past_its_deadline_is_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = store::now_ms();
+        let deadline = now - proc_svc::RUN_DEADLINE_MARGIN_MS - 5_000;
+        write_running(
+            dir.path(),
+            "2",
+            std::process::id(),
+            Some(current_start_ms()),
+            deadline,
+            now,
+        );
+        let runs = read_runs_at(dir.path(), now);
+        assert_eq!(runs[0].status, Some(RunStatus::Interrupted));
+        assert!(
+            runs[0]
+                .result
+                .as_ref()
+                .and_then(|r| r.reason.as_deref())
+                .is_some_and(|r| r.contains("plazo")),
+            "{:?}",
+            runs[0].result
+        );
+    }
+
+    #[test]
+    fn a_really_running_record_stays_running_and_is_not_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = store::now_ms();
+        write_running(
+            dir.path(),
+            "3",
+            std::process::id(),
+            Some(current_start_ms()),
+            now + 600_000,
+            now,
+        );
+        let before = std::fs::read_to_string(dir.path().join("3.json")).unwrap();
+        let runs = read_runs_at(dir.path(), now);
+        assert_eq!(runs[0].status, Some(RunStatus::Running));
+        let after = std::fs::read_to_string(dir.path().join("3.json")).unwrap();
+        assert_eq!(before, after, "a live run must not be touched");
+    }
+
+    #[test]
+    fn interrupted_parses() {
+        assert_eq!(
+            RunStatus::parse("interrupted"),
+            Some(RunStatus::Interrupted)
+        );
     }
 }

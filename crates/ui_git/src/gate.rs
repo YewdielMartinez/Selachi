@@ -45,7 +45,14 @@ pub struct Review {
     pub blocked: Option<String>,
     /// Destructive: the card is tinted with the error color.
     pub danger: bool,
+    /// Secrets found in the staged diff (docs/ECOSISTEMA.md 5.13).
+    pub secrets: Vec<secrets_core::Finding>,
+    /// The user chose "Commitear igualmente": the secret block is lifted on purpose.
+    pub secret_override: bool,
 }
+
+/// Prefix of the block message of [`Review::sync_secret_block`].
+const SECRET_BLOCK: &str = "Posibles secretos en lo preparado";
 
 impl Review {
     fn line(&mut self, kind: LineKind, text: impl Into<String>) {
@@ -57,6 +64,41 @@ impl Review {
 
     pub fn warnings(&self) -> impl Iterator<Item = &ReviewLine> {
         self.lines.iter().filter(|l| l.kind == LineKind::Warn)
+    }
+
+    /// Attaches the findings of the staged diff and blocks the commit while any remains.
+    pub fn apply_secrets(&mut self, findings: Vec<secrets_core::Finding>) {
+        if findings.is_empty() {
+            return;
+        }
+        self.secrets = findings;
+        self.secret_override = false;
+        self.sync_secret_block();
+    }
+
+    /// Recomputes [`Review::blocked`] from the secret list and the explicit override.
+    pub fn sync_secret_block(&mut self) {
+        if !self.secrets.is_empty() && !self.secret_override {
+            let n = self.secrets.len();
+            self.blocked = Some(format!(
+                "{SECRET_BLOCK}: {} · revisa la lista antes de confirmar",
+                plural(n, "hallazgo", "hallazgos")
+            ));
+        } else if self
+            .blocked
+            .as_deref()
+            .is_some_and(|b| b.starts_with(SECRET_BLOCK))
+        {
+            self.blocked = None;
+        }
+    }
+
+    /// "Ignorar este" after the finding was written to the allowlist.
+    pub fn allow_secret_at(&mut self, index: usize) {
+        if index < self.secrets.len() {
+            self.secrets.remove(index);
+            self.sync_secret_block();
+        }
     }
 }
 
@@ -135,6 +177,8 @@ pub fn build_review(
         stat: pf.diff_stat.clone(),
         blocked: None,
         danger: false,
+        secrets: Vec::new(),
+        secret_override: false,
     };
     let commit_checks = |r: &mut Review| {
         if status.staged.is_empty() {

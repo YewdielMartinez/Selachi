@@ -5,7 +5,7 @@ use super::*;
 use crate::paths::same_path;
 use crate::projects::Known;
 use crate::session::SavedTab;
-use crate::terminal_tab::TermRequest;
+use crate::terminal_tab::{TermRequest, TerminalAction};
 
 impl AppShell {
     // ------------------------------------------------------------------------------------
@@ -22,15 +22,30 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let deferred = std::env::var_os("SELACHI_EAGER_RESTORE").is_none();
+        // The zone each panel was last opened in (the picker and the palette reuse it).
+        self.apply_panel_zones(&state.panel_zones, cx);
+        self.apply_panel_ratios(state.panel_sidebar_ratio, state.panel_bottom_ratio, cx);
         // One entry per saved tab; a chat tab that cannot be reopened leaves a hole.
         let mut ids: Vec<Option<TabId>> = Vec::new();
         for tab in &state.tabs {
-            ids.push(match tab.kind {
-                TabKind::Terminal => Some(self.add_tab(tab.cwd.clone(), deferred, window, cx)),
+            let id = match tab.kind {
+                TabKind::Terminal => {
+                    let id = self.add_tab(tab.cwd.clone(), deferred, window, cx);
+                    // A title the user chose survives the restart (chats get theirs from the
+                    // thread).
+                    if let Some(title) = tab.title.clone()
+                        && let Some(slot) = self.slot(id)
+                        && let Some(model) = slot.handle.downcast::<TerminalTab>()
+                    {
+                        model.update(cx, |t, cx| t.set_user_title(Some(title), cx));
+                    }
+                    Some(id)
+                }
                 TabKind::Chat => tab
                     .thread
                     .and_then(|t| self.restore_chat_tab(ThreadId(t), window, cx)),
-            });
+            };
+            ids.push(id);
         }
         if ids.iter().all(Option::is_none) {
             // Nothing could be reopened (a session of chats and the chat database is gone).
@@ -64,6 +79,8 @@ impl AppShell {
         let json = state.to_json();
         self.session.update(cx, |s, _| s.set_baseline(json));
         self.after_active_changed(window, cx);
+        // Put back the panels the session had in the Sidebar / Main / Bottom hosts.
+        self.restore_panel_hosts(window, cx);
     }
 
     /// The tabs worth saving, with their ids: terminals and chat threads that exist (a chat draft
@@ -74,8 +91,10 @@ impl AppShell {
             .chain(self.dock.as_ref().map(|d| &d.slot))
             .filter_map(|t| {
                 let info = t.handle.info(cx);
-                if t.handle.downcast::<TerminalTab>().is_some() {
-                    return Some((t.handle.id(), SavedTab::terminal(info.cwd)));
+                if let Some(terminal) = t.handle.downcast::<TerminalTab>() {
+                    let mut saved = SavedTab::terminal(info.cwd);
+                    saved.title = terminal.read(cx).user_title().map(str::to_string);
+                    return Some((t.handle.id(), saved));
                 }
                 let thread = t.handle.downcast::<ChatTab>()?.read(cx).thread_id()?;
                 Some((t.handle.id(), SavedTab::chat(thread.0, info.cwd)))
@@ -87,6 +106,7 @@ impl AppShell {
     fn capture_session(&self, cx: &App) -> SessionState {
         let saved = self.saved_tabs(cx);
         let ids: Vec<TabId> = saved.iter().map(|(id, _)| *id).collect();
+        let (panel_sidebar_ratio, panel_bottom_ratio) = self.session_panel_ratios(cx);
         SessionState {
             v: crate::session::VERSION,
             tabs: saved.into_iter().map(|(_, t)| t).collect(),
@@ -103,6 +123,9 @@ impl AppShell {
             sidebar_w: Some(self.layout.sidebar.width_px),
             right_w: self.splits.right_w,
             sidebar_collapsed: self.sidebar_collapsed,
+            panel_zones: self.session_panel_zones(cx),
+            panel_sidebar_ratio,
+            panel_bottom_ratio,
         }
     }
 
@@ -170,6 +193,10 @@ impl AppShell {
         extra: Vec<Subscription>,
         cx: &mut Context<Self>,
     ) {
+        // The F2 handler (rename the active tab) is registered with the first tab; the chord
+        // itself is the rebindable catalog action `tab.rename`.
+        let weak_shell = cx.weak_entity();
+        super::shortcuts::init_rename_shortcut(cx, weak_shell);
         let shell = cx.weak_entity();
         let sub = handle.subscribe(cx, move |_, cx| {
             shell.update(cx, |this, cx| this.on_tab_event(cx)).ok();
@@ -239,7 +266,15 @@ impl AppShell {
                 this.on_term_request(id, req.clone(), window, cx);
             },
         );
-        self.push_tab(handle, vec![requests], cx);
+        // Selections and blocks sent from the terminal (chat, notes, explain, reveal).
+        let actions = cx.subscribe_in(
+            &entity,
+            window,
+            move |this, _, act: &TerminalAction, window, cx| {
+                this.on_terminal_action(act.clone(), window, cx);
+            },
+        );
+        self.push_tab(handle, vec![requests, actions], cx);
         self.update_doctor_stats(cx);
         id
     }
@@ -293,9 +328,9 @@ impl AppShell {
             .with_shells(shells)
             .with_grammars(self.grammars.clone())
             .with_tree_tracked(tree_tracked);
-        services
-            .doctor
-            .update(cx, |d, cx| d.set_app_stats(stats, cx));
+        if let Some(doctor) = services.doctor() {
+            doctor.update(cx, |d, cx| d.set_app_stats(stats, cx));
+        }
     }
 
     /// Starts a terminal in `cwd` and shows it (first empty pane, else the focused pane).
@@ -363,7 +398,16 @@ impl AppShell {
     pub fn select_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         // Choosing a tab any other way than the Ctrl+Tab walk ends that walk.
         self.end_mru_walk();
+        // A double click on the pill or the sidebar row (both arrive here as two selects) opens
+        // the in-place title editor.
+        let double = self
+            .tabstate
+            .select_click(id, Instant::now(), super::tabmgmt::DOUBLE_CLICK);
         self.select_tab_in_walk(id, window, cx);
+        // Only tabs with a name to change: the double click on a preview file still just keeps it.
+        if double && self.is_renamable(id, cx) {
+            self.begin_rename_tab(id, window.mouse_position(), window, cx);
+        }
     }
 
     /// [`Self::select_tab`] for a step of the MRU walk (the history stays frozen).
@@ -420,6 +464,8 @@ impl AppShell {
         }
         // a map tab only listens while it is on screen
         self.sync_agentmap_tab_visibility(cx);
+        // the map follows the project of the tab that is now in front
+        self.sync_agentmap_context(cx);
         self.refresh(cx);
     }
 
@@ -460,11 +506,9 @@ impl AppShell {
         {
             self.chat.update(cx, |c, _| c.set_attention(thread, None));
         }
-        if let Some(services) = cx.try_global::<Services>().cloned() {
+        if let Some(attention) = cx.try_global::<Services>().and_then(|s| s.attention()) {
             let target = FocusTarget::new(id.as_u64().to_string());
-            services
-                .attention
-                .update(cx, |m, cx| m.remove_target(&target, cx));
+            attention.update(cx, |m, cx| m.remove_target(&target, cx));
         }
         // The owner stays in the tracker: closing the tab ends the shell (its root), so whatever
         // the shell started and left running becomes an orphan of that owner and shows up in the

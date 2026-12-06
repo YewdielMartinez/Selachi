@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::compact::{CompactFacts, CompactSetting};
+use crate::limit::{self, LimitHit, LimitWindow};
 use crate::model::{ApprovalDecision, CostSource, Role, ThreadId, ThreadRecord, ThreadStatus};
 
 /// Tool inputs are capped at this many bytes (serialized) before they enter the model.
@@ -282,6 +283,17 @@ pub struct CheckpointRef {
     pub label: String,
 }
 
+/// A user message sent while the agent was still working. It waits in order and is delivered as
+/// a normal turn once the current one finishes successfully (see [`crate::ThreadRuntime`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedMessage {
+    /// Per-thread id (monotonic while the message waits).
+    pub id: i64,
+    pub text: String,
+    pub attachments: Vec<PathBuf>,
+    pub created_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     /// Index in the thread (`ThreadState::messages[seq]`), also the persisted `seq`.
@@ -448,8 +460,10 @@ pub struct Changed {
     pub rate_limits: bool,
     /// Commands / MCP servers / modes / exact context report.
     pub info: bool,
-    /// Thread list metadata (title, archived, created, deleted).
+    /// Thread list metadata (title, archived, pinned, created, deleted).
     pub list: bool,
+    /// The `queued` messages of the thread changed.
+    pub queue: bool,
 }
 
 impl Changed {
@@ -462,6 +476,7 @@ impl Changed {
             || self.rate_limits
             || self.info
             || self.list
+            || self.queue
     }
 
     pub fn merge(&mut self, o: Changed) {
@@ -473,6 +488,7 @@ impl Changed {
         self.rate_limits |= o.rate_limits;
         self.info |= o.info;
         self.list |= o.list;
+        self.queue |= o.queue;
     }
 }
 
@@ -532,6 +548,8 @@ pub enum Persist {
     Status(ThreadStatus),
     Session(String),
     Title(String),
+    /// The whole pending queue of the thread (already redacted).
+    Queue(Vec<QueuedMessage>),
 }
 
 /// Result of a transition.
@@ -606,6 +624,9 @@ pub struct ThreadState {
     pub model: Option<String>,
     /// Message of the last `Status(Error)` (cleared when a new turn starts).
     pub error: Option<String>,
+    /// The usage limit that ended the turn, or a window at 100 % the CLI reported. Cleared when a
+    /// new turn starts or the agent changes. Set by [`ThreadState::note_limit`].
+    pub limit: Option<LimitHit>,
     /// Requests the driver refused by itself during the current turn (the last
     /// [`MAX_POLICY_DENIALS`]); cleared when a new user turn starts.
     pub policy_denials: Vec<PolicyDenial>,
@@ -619,6 +640,11 @@ pub struct ThreadState {
     pub compacted_at_turn: Option<usize>,
     /// The user turned automatic compaction off for this thread (`thread_prefs`).
     pub auto_compact_off: bool,
+    /// Messages the user sent while a turn was running, in delivery order.
+    pub queue: Vec<QueuedMessage>,
+    /// Automatic delivery stopped (the last turn failed or was interrupted). `resume_queue`
+    /// clears it.
+    pub queue_paused: bool,
 
     agent: AgentKind,
     pricing: Arc<PricingTable>,
@@ -670,12 +696,15 @@ impl ThreadState {
             session_id: None,
             model,
             error: None,
+            limit: None,
             policy_denials: Vec::new(),
             policy_denied_total: 0,
             stop_reason: None,
             revision: 0,
             compacted_at_turn: None,
             auto_compact_off: false,
+            queue: Vec::new(),
+            queue_paused: false,
             agent,
             pricing,
             policy,
@@ -741,6 +770,7 @@ impl ThreadState {
     /// total restarts (a new process starts at zero).
     pub fn set_agent(&mut self, agent: AgentKind, model: Option<String>, keep_session: bool) {
         self.agent = agent;
+        self.limit = None;
         self.model = model;
         self.claude_last_total = 0.0;
         self.context = None;
@@ -857,6 +887,7 @@ impl ThreadState {
     ) -> Effects {
         let mut fx = self.finalize_open(now_ms);
         self.error = None;
+        self.limit = None;
         self.policy_denials.clear();
         self.policy_denied_total = 0;
         self.stop_reason = None;
@@ -914,6 +945,139 @@ impl ThreadState {
         fx.changed.messages = true;
         fx.persist
             .push(Persist::Message(self.write_of(self.messages.len() - 1)));
+        self.bump(&fx);
+        fx
+    }
+
+    // ----- queue (messages sent while the agent is busy) -------------------
+
+    /// The redacted copy stored in `chat.db`.
+    fn queued_write(&self) -> Vec<QueuedMessage> {
+        self.queue
+            .iter()
+            .map(|q| QueuedMessage {
+                text: redact_text(&q.text),
+                ..q.clone()
+            })
+            .collect()
+    }
+
+    fn queue_effects(&self) -> Effects {
+        Effects {
+            changed: Changed {
+                queue: true,
+                ..Changed::default()
+            },
+            persist: vec![Persist::Queue(self.queued_write())],
+        }
+    }
+
+    /// Add a message to the end of the queue.
+    pub fn enqueue(&mut self, text: String, attachments: Vec<PathBuf>, now_ms: i64) -> Effects {
+        let id = self.queue.iter().map(|q| q.id).max().unwrap_or(0) + 1;
+        self.queue.push(QueuedMessage {
+            id,
+            text,
+            attachments,
+            created_ms: now_ms,
+        });
+        let fx = self.queue_effects();
+        self.bump(&fx);
+        fx
+    }
+
+    /// Replace the text of a queued message (`None`: unknown id).
+    pub fn queue_edit(&mut self, id: i64, text: String) -> Option<Effects> {
+        self.queue.iter_mut().find(|q| q.id == id)?.text = text;
+        let fx = self.queue_effects();
+        self.bump(&fx);
+        Some(fx)
+    }
+
+    /// Drop a queued message (`None`: unknown id).
+    pub fn queue_remove(&mut self, id: i64) -> Option<Effects> {
+        let at = self.queue.iter().position(|q| q.id == id)?;
+        self.queue.remove(at);
+        let fx = self.queue_effects();
+        self.bump(&fx);
+        Some(fx)
+    }
+
+    /// Take the first queued message out (to deliver it as a normal turn).
+    pub fn take_first_queued(&mut self) -> (Option<QueuedMessage>, Effects) {
+        if self.queue.is_empty() {
+            return (None, Effects::default());
+        }
+        let msg = self.queue.remove(0);
+        let fx = self.queue_effects();
+        self.bump(&fx);
+        (Some(msg), fx)
+    }
+
+    /// Take one concrete queued message out (`None`: unknown id).
+    pub fn take_queued(&mut self, id: i64) -> (Option<QueuedMessage>, Effects) {
+        let Some(at) = self.queue.iter().position(|q| q.id == id) else {
+            return (None, Effects::default());
+        };
+        let msg = self.queue.remove(at);
+        let fx = self.queue_effects();
+        self.bump(&fx);
+        (Some(msg), fx)
+    }
+
+    /// Load the persisted queue (no effects: the caller is rebuilding the state).
+    pub fn set_queue(&mut self, queue: Vec<QueuedMessage>) {
+        self.queue = queue;
+        self.queue_paused = false;
+    }
+
+    /// Pause or resume automatic delivery of the queue.
+    pub fn set_queue_paused(&mut self, paused: bool) -> Effects {
+        let mut fx = Effects::default();
+        if self.queue_paused != paused {
+            self.queue_paused = paused;
+            fx.changed.queue = true;
+            fx.persist.push(Persist::Queue(self.queued_write()));
+        }
+        self.bump(&fx);
+        fx
+    }
+
+    /// Records the usage limit that ended the turn (or clears it with `None`). Only the changes
+    /// count: the same hit again is not a change.
+    pub fn note_limit(&mut self, hit: Option<LimitHit>) -> Effects {
+        let mut fx = Effects::default();
+        match hit {
+            // The same agent's limit again (a failed turn and the window the CLI reported, say):
+            // keep the first detection (the host looks its alternatives up by that time) and only
+            // fill in what it did not know: the window and the reset.
+            Some(h) => match self.limit.as_mut().filter(|cur| cur.agent == h.agent) {
+                Some(cur) => {
+                    let window = if h.window == LimitWindow::Other {
+                        cur.window
+                    } else {
+                        h.window
+                    };
+                    if window != cur.window {
+                        cur.window = window;
+                        fx.changed.status = true;
+                    }
+                    if cur.resets_at_ms.is_none() && h.resets_at_ms.is_some() {
+                        cur.resets_at_ms = h.resets_at_ms;
+                        fx.changed.status = true;
+                    }
+                }
+                None => {
+                    self.limit = Some(h);
+                    fx.changed.status = true;
+                }
+            },
+            None if self.limit.is_some() => {
+                self.limit = None;
+                fx.changed.status = true;
+            }
+            None => {}
+        }
         self.bump(&fx);
         fx
     }
@@ -1131,10 +1295,15 @@ impl ThreadState {
                     }
                 }
                 fx.changed.rate_limits = true;
+                // A window at 100 % is a limit even before a turn fails; a lower one clears nothing.
+                if let Some(hit) = limit::detect_rate_windows(&self.agent, &self.rate_limits, now_ms) {
+                    fx.merge(self.note_limit(Some(hit)));
+                }
             }
             AgentEvent::Status(s) => match s {
                 AgentStatus::Working => {
                     self.error = None;
+                    self.limit = None;
                     fx.merge(self.set_status(ThreadStatus::Working, None));
                 }
                 AgentStatus::WaitingForInput => {
@@ -1146,7 +1315,9 @@ impl ThreadState {
                 }
                 AgentStatus::Error(msg) => {
                     fx.merge(self.finalize_open(now_ms));
+                    let hit = limit::detect_error(&self.agent, &msg, now_ms);
                     fx.merge(self.set_status(ThreadStatus::Error, Some(msg)));
+                    fx.merge(self.note_limit(hit));
                 }
             },
             AgentEvent::PolicyDenied {
@@ -1627,7 +1798,7 @@ fn redacted_run(r: &ToolRun) -> ToolRun {
     }
 }
 
-fn redacted_block(b: &Block) -> Block {
+pub(crate) fn redacted_block(b: &Block) -> Block {
     match b {
         Block::Text { text } => Block::Text {
             text: redact_text(text),
@@ -2146,6 +2317,74 @@ mod tests {
         );
         assert_eq!(s.rate_limits.len(), 2);
         assert_eq!(s.rate_limits[0].used_percent, 20.0);
+    }
+
+    #[test]
+    fn a_limit_error_is_noted_and_a_new_turn_clears_it() {
+        let mut s = st(AgentKind::ClaudeCode, None);
+        s.begin_user_message("refactoriza el parser", vec![], None, 1);
+        s.apply(AgentEvent::Status(AgentStatus::Working), 2);
+        s.apply(
+            AgentEvent::Status(AgentStatus::Error(
+                "Claude AI usage limit reached|1796500000".into(),
+            )),
+            3,
+        );
+        let hit = s.limit.clone().expect("the limit is noted");
+        assert_eq!(hit.agent, AgentKind::ClaudeCode);
+        assert_eq!(hit.resets_at_ms, Some(1_796_500_000_000));
+        assert_eq!(hit.detected_ms, 3);
+        assert_eq!(s.status, ThreadStatus::Error);
+        // Another error with the same window keeps the first detection (the host's key).
+        s.apply(AgentEvent::Status(AgentStatus::Error("usage limit reached".into())), 9);
+        assert_eq!(s.limit.as_ref().map(|h| h.detected_ms), Some(3));
+        // The window the CLI reported fills in the window the text did not name.
+        s.apply(
+            AgentEvent::RateLimits {
+                windows: vec![RateWindow {
+                    name: "seven_day".into(),
+                    used_percent: 100.0,
+                    window_mins: Some(10_080),
+                    resets_at: Some(1_796_900_000),
+                }],
+            },
+            10,
+        );
+        let merged = s.limit.clone().expect("still the same limit");
+        assert_eq!(merged.window, LimitWindow::Weekly);
+        assert_eq!(merged.detected_ms, 3);
+        assert_eq!(merged.resets_at_ms, Some(1_796_500_000_000), "the first reset is kept");
+        s.begin_user_message("sigue", vec![], None, 10);
+        assert!(s.limit.is_none());
+    }
+
+    #[test]
+    fn an_ordinary_error_is_not_a_limit() {
+        let mut s = st(AgentKind::Codex, None);
+        s.apply(AgentEvent::Status(AgentStatus::Error("connection reset".into())), 1);
+        assert!(s.limit.is_none());
+        assert_eq!(s.error.as_deref(), Some("connection reset"));
+    }
+
+    #[test]
+    fn a_window_at_100_percent_is_a_limit_and_leaving_the_agent_clears_it() {
+        let mut s = st(AgentKind::Codex, None);
+        let w = |n: &str, p: f64| RateWindow {
+            name: n.into(),
+            used_percent: p,
+            window_mins: Some(10_080),
+            resets_at: Some(1_796_900_000),
+        };
+        s.apply(AgentEvent::RateLimits { windows: vec![w("secondary", 60.0)] }, 1);
+        assert!(s.limit.is_none(), "60 % is not a limit");
+        s.apply(AgentEvent::RateLimits { windows: vec![w("secondary", 100.0)] }, 2);
+        let hit = s.limit.clone().expect("100 % is a limit");
+        assert_eq!(hit.agent, AgentKind::Codex);
+        assert_eq!(hit.resets_at_ms, Some(1_796_900_000_000));
+        s.apply(AgentEvent::RateLimits { windows: vec![w("secondary", 100.0)] }, 3);
+        assert_eq!(s.limit.as_ref().map(|h| h.detected_ms), Some(2), "same window, same hit");
+        s.set_agent(AgentKind::OpenCode, None, false);
+        assert!(s.limit.is_none());
     }
 
     #[test]

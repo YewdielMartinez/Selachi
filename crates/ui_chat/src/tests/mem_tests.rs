@@ -168,3 +168,29 @@ fn composer_thumbnails_are_small_and_leave_with_the_attachment(cx: &mut TestAppC
     vcx.run_until_parked();
     assert_eq!(c.read_with(vcx, |c, _| c.thumb_count()), 0);
 }
+
+#[gpui::test]
+fn the_image_viewer_keeps_a_window_sized_bitmap_and_drops_it(cx: &mut TestAppContext) {
+    let e = env(cx, FakeFactory::silent());
+    let (view, vcx, _rt) = thread_view(cx, &e);
+    vcx.simulate_resize(size(px(1100.0), px(800.0)));
+    let path = e.dir.path().join("huge.png");
+    image::RgbaImage::from_fn(6000, 4000, |x, y| image::Rgba([x as u8, y as u8, 5, 255]))
+        .save(&path)
+        .unwrap();
+    view.update(vcx, |v, cx| v.debug_attach(vec![path], cx));
+    view.update_in(vcx, |v, window, cx| v.debug_open_viewer(0, window, cx));
+    settle(vcx, "the viewer decodes", |vcx| {
+        vcx.update(|w, _| w.refresh());
+        view.read_with(vcx, |v, _| v.viewer_has_image())
+    });
+    let (w, h) = view
+        .read_with(vcx, |v, _| v.viewer_image_px())
+        .expect("decoded");
+    assert!(
+        w < 4000.0 && h < 4000.0,
+        "a 6000x4000 image is downscaled, got {w}x{h}"
+    );
+    view.update_in(vcx, |v, window, cx| v.close_viewer(window, cx));
+    assert!(!view.read_with(vcx, |v, _| v.viewer_has_image()));
+}

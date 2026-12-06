@@ -9,10 +9,10 @@
 //! `store::redact` before returning.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::runtime::{classify, RuntimeKind};
+use crate::runtime::{RuntimeKind, classify};
 use crate::snapshot::ProcInfo;
 
 /// Built-in agent CLI executable stems recognized as external subagents.
@@ -29,8 +29,10 @@ pub struct ParsedAgentArgs {
     pub model: Option<String>,
     /// Reasoning effort from `--effort`.
     pub effort: Option<String>,
-    /// Working directory if passed via `--cwd` / `-C`.
+    /// Working directory if passed via `--dir` / `--cwd` / `-C`.
     pub cwd: Option<PathBuf>,
+    /// Node title from `--title` (opencode).
+    pub title: Option<String>,
 }
 
 /// A coding-agent CLI process found descending from a session root outside the Selachi harness.
@@ -50,8 +52,12 @@ pub struct ExternalAgentProc {
     pub model: Option<String>,
     /// Effort parsed from `--effort`, if present.
     pub effort: Option<String>,
-    /// Working directory parsed from `--cwd` / `-C`, if present.
+    /// Working directory parsed from `--dir` / `--cwd` / `-C`, if present.
     pub cwd: Option<PathBuf>,
+    /// Node title parsed from `--title` (opencode), if present.
+    pub title: Option<String>,
+    /// Log file a shell redirection in the command line writes to (`> path.log`), if any.
+    pub log_path: Option<PathBuf>,
     /// Process creation time, if known.
     pub start_time: Option<SystemTime>,
     /// CPU usage percentage of this agent's subtree (`None` if no pid in the subtree was in `cpu_by_pid`).
@@ -163,6 +169,8 @@ pub fn find_external_agents_with(
             // Defensively redact parsed flag values too in case a secret was passed there.
             let model = parsed.model.map(|m| store::redact(&m).text);
             let effort = parsed.effort.map(|e| store::redact(&e).text);
+            let title = parsed.title.map(|t| store::redact(&t).text);
+            let log_path = info.cmdline.as_deref().and_then(parse_log_redirect);
             ExternalAgentProc {
                 agent,
                 pid: info.pid,
@@ -172,6 +180,8 @@ pub fn find_external_agents_with(
                 model,
                 effort,
                 cwd: parsed.cwd,
+                title,
+                log_path,
                 start_time: info.start_time,
                 cpu_pct,
                 rss_bytes,
@@ -423,16 +433,28 @@ pub fn parse_agent_cli_args(cmdline: &str) -> ParsedAgentArgs {
                 }
             }
         } else if let Some(val) = tok
-            .strip_prefix("--cwd=")
+            .strip_prefix("--dir=")
+            .or_else(|| tok.strip_prefix("--cwd="))
             .or_else(|| tok.strip_prefix("-C="))
         {
             if !val.is_empty() {
                 out.cwd = Some(PathBuf::from(val));
             }
-        } else if tok == "--cwd" || tok == "-C" {
+        } else if tok == "--dir" || tok == "--cwd" || tok == "-C" {
             if let Some(next) = tokens.get(i + 1) {
                 if !next.is_empty() && !next.starts_with('-') {
                     out.cwd = Some(PathBuf::from(next));
+                    i += 1;
+                }
+            }
+        } else if let Some(val) = tok.strip_prefix("--title=") {
+            if !val.is_empty() {
+                out.title = Some(val.to_string());
+            }
+        } else if tok == "--title" {
+            if let Some(next) = tokens.get(i + 1) {
+                if !next.is_empty() && !next.starts_with('-') {
+                    out.title = Some(next.clone());
                     i += 1;
                 }
             }
@@ -440,6 +462,49 @@ pub fn parse_agent_cli_args(cmdline: &str) -> ParsedAgentArgs {
         i += 1;
     }
     out
+}
+
+/// Path a shell redirection in the command line writes to (`> ruta.log`, `>> ruta.log`),
+/// or `None` when there is no detectable file redirect.
+///
+/// Only a token that starts with `>` is considered (and its optional `&1` stream alias), and the
+/// next token must look like a file (has an extension or a path separator) so `> nul` / `> /dev/null`
+/// are not offered as logs.
+pub fn parse_log_redirect(cmdline: &str) -> Option<PathBuf> {
+    let tokens = split_cmdline(cmdline);
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == ">" || tok == ">>" || tok == "1>" || tok == "2>" {
+            let next = tokens.get(i + 1)?;
+            if looks_like_log_file(next) {
+                return Some(PathBuf::from(next));
+            }
+        } else if let Some(rest) = tok
+            .strip_prefix(">>")
+            .or_else(|| tok.strip_prefix("1>"))
+            .or_else(|| tok.strip_prefix("2>"))
+            .or_else(|| tok.strip_prefix('>'))
+        {
+            // `>file.log`, `>>file.log`: the path is glued to the operator.
+            if looks_like_log_file(rest) {
+                return Some(PathBuf::from(rest));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn looks_like_log_file(token: &str) -> bool {
+    let t = token.trim().trim_matches(|c| c == '"' || c == '\'');
+    if t.is_empty() || t.eq_ignore_ascii_case("nul") || t == "/dev/null" {
+        return false;
+    }
+    t.contains(['\\', '/'])
+        || t.rsplit('.')
+            .next()
+            .is_some_and(|ext| !ext.is_empty() && ext != t)
 }
 
 /// Splits a command line into arguments, honoring double and single quotes.
@@ -568,6 +633,196 @@ pub fn find_external_agents_cfg<S: AsRef<str>>(
     let stems = extra_agent_stems(configured_extra);
     let refs: Vec<&str> = stems.iter().map(String::as_str).collect();
     find_external_agents_with(root_pid, procs, cpu_by_pid, &refs, exclude_pids)
+}
+
+/// A coding-agent CLI process that does **not** hang from a Selachi session (an orphan left by a
+/// launcher whose parent died, or one started from another terminal) and works inside an open
+/// project.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LooseAgentProc {
+    /// The process and its parsed command line.
+    pub agent: ExternalAgentProc,
+    /// The open project (one of the `project_roots` passed in) its working directory belongs to.
+    pub project: PathBuf,
+}
+
+/// Finds agent CLI processes that work inside one of `project_roots` but do not descend from any
+/// `session_roots`.
+///
+/// This is the complement of [`find_external_agents_with`]: that walks *down* from a session root,
+/// so an `opencode run` launched by a shell whose parent already died (`nohup ... &`) is invisible
+/// to it. Here the whole snapshot is scanned:
+///
+/// * `session_roots` are the roots of the sessions Selachi already tracks; everything below them is
+///   skipped (those agents are already on the map under their session).
+/// * `exclude_pids` drops processes already matched as external by the tree walk (and their
+///   subtrees), so nothing is listed twice.
+/// * Any subtree under a Selachi harness binary is skipped (harness runs live in the registry).
+/// * The working directory is the one from `--dir` / `--cwd` / `-C`, else the process's real cwd
+///   (read with [`crate::cwd::cwd_of`]); a process whose cwd is not inside a project root is ignored.
+/// * A launcher and the native binary it starts (`node ...\opencode ...` -> `opencode.exe`) are one
+///   agent: the inner one is absorbed.
+///
+/// Pure over `procs` except for the cheap cwd read, only done when the command line has no `--dir`.
+pub fn find_loose_agents(
+    procs: &[ProcInfo],
+    cpu_by_pid: &HashMap<u32, f32>,
+    project_roots: &[PathBuf],
+    extra_agents: &[&str],
+    session_roots: &[u32],
+    exclude_pids: &HashSet<u32>,
+) -> Vec<LooseAgentProc> {
+    if project_roots.is_empty() {
+        return Vec::new();
+    }
+    let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut children: HashMap<u32, Vec<&ProcInfo>> = HashMap::new();
+    for p in procs {
+        if p.pid != p.ppid && p.pid > 4 {
+            children.entry(p.ppid).or_default().push(p);
+        }
+    }
+    let extras = normalize_extra_agents(extra_agents);
+
+    // Everything below a session root (or a harness binary) is already accounted for: skip it.
+    let mut inside_session: HashSet<u32> = HashSet::new();
+    for root in session_roots.iter().copied() {
+        mark_subtree(root, &by_pid, &children, &mut inside_session, false);
+    }
+    for p in procs {
+        if is_harness_exe(p) {
+            mark_subtree(p.pid, &by_pid, &children, &mut inside_session, false);
+        }
+    }
+    // A process already matched as external by the tree walk takes its descendants with it (the
+    // launcher and the native binary it starts are one agent; its children are not new agents).
+    for pid in exclude_pids.iter().copied() {
+        mark_subtree(pid, &by_pid, &children, &mut inside_session, true);
+    }
+    let stop: HashSet<u32> = inside_session;
+
+    // 1. Match every loose agent, absorbing a wrapper and the binary it launches into one.
+    let mut agent_of: HashMap<u32, String> = HashMap::new();
+    let mut matched: Vec<(&ProcInfo, String, PathBuf)> = Vec::new();
+    for p in procs {
+        if p.pid <= 4 || stop.contains(&p.pid) || exclude_pids.contains(&p.pid) || is_harness_exe(p)
+        {
+            continue;
+        }
+        let Some(agent) = match_agent_exe_inner(p, &extras) else {
+            continue;
+        };
+        let Some(cwd) = parsed_cwd(p) else {
+            continue;
+        };
+        let Some(project) = deepest_project(project_roots, &cwd) else {
+            continue;
+        };
+        let wrapped = agent_of.get(&p.ppid).is_some_and(|a| *a == agent);
+        agent_of.insert(p.pid, agent.clone());
+        if !wrapped {
+            matched.push((p, agent, project));
+        }
+    }
+    let matched_pids: HashSet<u32> = matched.iter().map(|(p, _, _)| p.pid).collect();
+
+    // 2. Build the rows with subtree resources, capped at the nested agents / session processes.
+    let mut out: Vec<LooseAgentProc> = matched
+        .into_iter()
+        .map(|(info, agent, project)| {
+            let (rss_bytes, cpu_pct) = subtree_resources(
+                info.pid,
+                &by_pid,
+                &children,
+                cpu_by_pid,
+                &matched_pids,
+                &stop,
+            );
+            let parsed = info
+                .cmdline
+                .as_deref()
+                .map(parse_agent_cli_args)
+                .unwrap_or_default();
+            let (cmdline_redacted, redacted_secrets) = match info.cmdline.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let r = store::redact(raw);
+                    (r.text, r.count)
+                }
+                _ => (String::new(), 0),
+            };
+            let model = parsed.model.map(|m| store::redact(&m).text);
+            let effort = parsed.effort.map(|e| store::redact(&e).text);
+            let title = parsed.title.map(|t| store::redact(&t).text);
+            let log_path = info.cmdline.as_deref().and_then(parse_log_redirect);
+            LooseAgentProc {
+                agent: ExternalAgentProc {
+                    agent,
+                    pid: info.pid,
+                    ppid: info.ppid,
+                    cmdline_redacted,
+                    redacted_secrets,
+                    model,
+                    effort,
+                    cwd: Some(project.clone()),
+                    title,
+                    log_path,
+                    start_time: info.start_time,
+                    cpu_pct,
+                    rss_bytes,
+                },
+                project,
+            }
+        })
+        .collect();
+
+    out.sort_by_key(|p| (p.agent.start_time, p.agent.pid));
+    out
+}
+
+/// Marks `root` and every descendant (pid-reuse guarded) in `out`. `skip_root` leaves `root` out.
+fn mark_subtree(
+    root: u32,
+    by_pid: &HashMap<u32, &ProcInfo>,
+    children: &HashMap<u32, Vec<&ProcInfo>>,
+    out: &mut HashSet<u32>,
+    skip_root: bool,
+) {
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        if (pid != root || !skip_root) && !out.insert(pid) {
+            continue;
+        }
+        for child in valid_children(pid, by_pid, children) {
+            stack.push(child);
+        }
+    }
+}
+
+/// The working directory of a loose agent: the flag it was given, else its real cwd.
+fn parsed_cwd(p: &ProcInfo) -> Option<PathBuf> {
+    let parsed = p
+        .cmdline
+        .as_deref()
+        .map(parse_agent_cli_args)
+        .unwrap_or_default();
+    parsed.cwd.or_else(|| crate::cwd::cwd_of(p.pid))
+}
+
+/// The deepest project root that contains `path`.
+fn deepest_project(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
+    roots
+        .iter()
+        .filter(|r| path_within(r, path))
+        .max_by_key(|r| r.components().count())
+        .cloned()
+}
+
+/// Case-insensitive, component-aware containment (`C:\repo` contains `C:\repo\src\a`).
+fn path_within(root: &Path, path: &Path) -> bool {
+    let r = root.to_string_lossy().replace('\\', "/").to_lowercase();
+    let p = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let r = r.trim_end_matches('/');
+    p == r || p.strip_prefix(r).is_some_and(|rest| rest.starts_with('/'))
 }
 
 #[cfg(test)]
@@ -888,6 +1143,172 @@ mod tests {
         let c = parse_agent_cli_args(r#"claude --model --effort medium"#);
         assert_eq!(c.model, None, "must not swallow next flag as model");
         assert_eq!(c.effort.as_deref(), Some("medium"));
+
+        // OpenCode gets the provider-qualified id after `-m`
+        let d = parse_agent_cli_args(
+            r#"opencode run -m opencode-go/deepseek-v4.1-flash "revisa el auth""#,
+        );
+        assert_eq!(d.model.as_deref(), Some("opencode-go/deepseek-v4.1-flash"));
+        let e = parse_agent_cli_args("opencode --model=opencode-go/deepseek-v4.1-flash");
+        assert_eq!(e.model.as_deref(), Some("opencode-go/deepseek-v4.1-flash"));
+    }
+
+    #[test]
+    fn parses_dir_and_title_and_log_redirect() {
+        let a = parse_agent_cli_args(
+            r#"opencode run --auto -m opencode-go/deepseek-v4.1-flash --dir "C:/Users/venta/Desktop/Terminal" --title EX4-N "hazlo""#,
+        );
+        assert_eq!(a.model.as_deref(), Some("opencode-go/deepseek-v4.1-flash"));
+        assert_eq!(
+            a.cwd,
+            Some(PathBuf::from("C:/Users/venta/Desktop/Terminal"))
+        );
+        assert_eq!(a.title.as_deref(), Some("EX4-N"));
+
+        let b = parse_agent_cli_args(r#"opencode --dir=C:\repo --title=Pulido -m opencode/x"#);
+        assert_eq!(b.cwd, Some(PathBuf::from(r"C:\repo")));
+        assert_eq!(b.title.as_deref(), Some("Pulido"));
+        assert_eq!(b.model.as_deref(), Some("opencode/x"));
+
+        assert_eq!(
+            parse_log_redirect(r#"opencode run x > C:\logs\agente.log 2>&1"#),
+            Some(PathBuf::from(r"C:\logs\agente.log"))
+        );
+        assert_eq!(
+            parse_log_redirect("agy -p x >>run.log"),
+            Some(PathBuf::from("run.log"))
+        );
+        assert_eq!(parse_log_redirect("agy -p x > nul"), None);
+        assert_eq!(parse_log_redirect("opencode run x"), None);
+    }
+
+    #[test]
+    fn finds_an_orphan_opencode_whose_parent_died_inside_an_open_project() {
+        // The launcher's parent (bash) is gone: ppid 999 is not in the snapshot at all.
+        let procs = vec![
+            proc_entry(
+                120,
+                999,
+                "opencode.exe",
+                Some(
+                    r#"opencode run --auto -m opencode-go/deepseek-v4.1-flash --dir "C:/work/proj" --title EX4-N "hazlo""#,
+                ),
+                30,
+                220,
+            ),
+            // Its own child: bot resources roll up into it.
+            proc_entry(121, 120, "rg.exe", Some("rg foo"), 31, 20),
+            // A session root and its descendants must never be listed as loose.
+            proc_entry(200, 4, "claude.exe", Some("claude"), 10, 100),
+            proc_entry(201, 200, "bash.exe", Some("bash"), 11, 10),
+            proc_entry(
+                202,
+                201,
+                "opencode.exe",
+                Some(r#"opencode run --dir C:/work/proj --title inside "x""#),
+                12,
+                100,
+            ),
+            // Harness-launched opencode: in the registry, not loose.
+            proc_entry(
+                300,
+                4,
+                "selachi-agent.exe",
+                Some("selachi-agent run"),
+                9,
+                20,
+            ),
+            proc_entry(
+                301,
+                300,
+                "opencode.exe",
+                Some("opencode run --dir C:/work/proj"),
+                10,
+                80,
+            ),
+            // Agent outside any open project: not listed.
+            proc_entry(
+                400,
+                4,
+                "codex.exe",
+                Some("codex --cwd C:/elsewhere"),
+                20,
+                60,
+            ),
+        ];
+        let mut cpu = HashMap::new();
+        cpu.insert(120, 9.0);
+        let roots = [PathBuf::from(r"C:\work\proj")];
+        let found = find_loose_agents(&procs, &cpu, &roots, &[], &[200], &HashSet::new());
+        assert_eq!(found.len(), 1, "{found:#?}");
+        let a = &found[0];
+        assert_eq!(a.agent.agent, "opencode");
+        assert_eq!(a.agent.pid, 120);
+        assert_eq!(a.project, PathBuf::from(r"C:\work\proj"));
+        assert_eq!(a.agent.title.as_deref(), Some("EX4-N"));
+        assert_eq!(
+            a.agent.model.as_deref(),
+            Some("opencode-go/deepseek-v4.1-flash")
+        );
+        assert_eq!(a.agent.rss_bytes, 240 * 1024 * 1024);
+        assert!((a.agent.cpu_pct.unwrap() - 9.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn loose_agents_already_matched_by_a_session_are_not_duplicated() {
+        // The same process the tree walk already found is passed in `exclude_pids`.
+        let procs = vec![proc_entry(
+            120,
+            999,
+            "opencode.exe",
+            Some("opencode run --dir C:/work/proj"),
+            30,
+            100,
+        )];
+        let found = find_loose_agents(
+            &procs,
+            &HashMap::new(),
+            &[PathBuf::from("C:/work/proj")],
+            &[],
+            &[],
+            &HashSet::from([120]),
+        );
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn a_launcher_and_its_native_binary_are_one_loose_agent() {
+        let procs = vec![
+            proc_entry(
+                120,
+                999,
+                "node.exe",
+                Some(
+                    r#"node C:\u\npm\node_modules\opencode-ai\bin\opencode run --dir C:/work/proj"#,
+                ),
+                12,
+                40,
+            ),
+            proc_entry(
+                121,
+                120,
+                "opencode-windows-x64.exe",
+                Some("opencode-windows-x64.exe run --dir C:/work/proj"),
+                13,
+                160,
+            ),
+        ];
+        let found = find_loose_agents(
+            &procs,
+            &HashMap::new(),
+            &[PathBuf::from("C:/work/proj")],
+            &[],
+            &[],
+            &HashSet::new(),
+        );
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].agent.pid, 120);
+        assert_eq!(found[0].agent.rss_bytes, 200 * 1024 * 1024);
     }
 
     #[test]

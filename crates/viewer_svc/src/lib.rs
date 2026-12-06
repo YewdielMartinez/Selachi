@@ -10,6 +10,7 @@
 //! * [`markdown_blocks`]: a small block/inline model for rendering.
 //! * [`grammars`]: language grammars as installable plugins (registry, index, installer).
 //! * [`find_paths`] / [`resolve`]: Ctrl+click path detection for terminal output.
+//! * [`search_project`]: project-wide text search (gitignore-aware, streamed, cancellable).
 
 mod detect;
 mod diff;
@@ -21,6 +22,7 @@ mod highlight;
 mod markdown;
 mod paths;
 mod query;
+mod search;
 mod structured;
 
 pub use detect::{
@@ -34,6 +36,10 @@ pub use markdown::{markdown_blocks, plain_text, MdAlign, MdBlock, MdInline, MdLi
 pub use paths::{find_paths, resolve, PathMatch, Resolved};
 pub use query::{
     format_path, query_bytes, PathSeg, Query, QueryHit, QueryOutcome, MAX_HITS as MAX_QUERY_HITS,
+};
+pub use search::{
+    search_project, FileHits, SearchHit, SearchOptions, SearchOutcome, MAX_FILES,
+    MAX_FILE_BYTES, MAX_MATCHES,
 };
 pub use structured::{
     json_tree, toml_tree, yaml_tree, Format, Node, NodeKind, Structured, MAX_CHILDREN, NODE_BUDGET,

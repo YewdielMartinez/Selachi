@@ -10,7 +10,7 @@ use ui_kit::{Button, DitherMeter, GhostButton, Icon, Placement, Popover, Spinner
 use crate::fmt;
 use crate::plugins::{Group, IndexState, Op, PluginRow, PluginState};
 use crate::ui::{self, PillTone, banner, group, plain_row, row, status_pill};
-use crate::view::{ConfirmKind, SettingsView};
+use crate::view::{ConfirmKind, SettingsEvent, SettingsView};
 
 impl SettingsView {
     pub(crate) fn plugins_section(
@@ -26,6 +26,7 @@ impl SettingsView {
             (m.rows(), m.index_state().clone(), m.needs_restart())
         };
         let mut blocks: Vec<AnyElement> = Vec::new();
+        blocks.extend(self.panels_group(narrow, cx));
 
         if needs_restart {
             blocks.push(
@@ -145,6 +146,44 @@ impl SettingsView {
             .into_any_element(),
         );
         blocks
+    }
+
+    /// Complementos › Paneles: one toggle per panel. Core panels are shown disabled (they cannot
+    /// be switched off); the rest need a restart because the registry and the services are built at
+    /// startup.
+    fn panels_group(&mut self, narrow: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = self.theme;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for spec in store::config::PANEL_CATALOG {
+            let on = self.cfg.panel_enabled(spec.id);
+            let id = spec.id;
+            let toggle = self
+                .toggle(cx, format!("panel-{}", spec.id), on, move |s, on, cx| {
+                    s.edit_cfg(cx, |c| c.panels.set_enabled(id, on));
+                })
+                .disabled(spec.core);
+            let desc = if spec.core {
+                format!("{} Núcleo: siempre activo.", spec.description)
+            } else {
+                format!("{} Se aplica al reiniciar.", spec.description)
+            };
+            rows.push(
+                row(&t, narrow, spec.title, Some(desc.into()), toggle, None).into_any_element(),
+            );
+        }
+        let restart = Button::tonal("panels-restart", &t, "Reiniciar ahora")
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::RestartRequested)));
+        vec![
+            banner(
+                &t,
+                Icon::Alert,
+                "Los paneles se aplican al reiniciar",
+                "Al apagar un panel no se carga su servicio (menos memoria y CPU). Vuelve a abrir Selachi para aplicarlo.",
+                Some(restart.into_any_element()),
+            )
+            .into_any_element(),
+            group(&t, Some("Paneles"), rows).into_any_element(),
+        ]
     }
 
     fn plugin_row(&mut self, r: &PluginRow, narrow: bool, cx: &mut Context<Self>) -> AnyElement {

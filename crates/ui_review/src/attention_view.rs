@@ -10,12 +10,12 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Context, Entity, FontWeight, Hsla, SharedString,
-    Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Hsla,
+    KeyDownEvent, ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use panel_api::{PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::{Radius, Theme};
-use ui_kit::{AgentMark, Icon, IconButton, SectionLabel, agent_icon, icon};
+use ui_kit::{AgentMark, EmptyState, Icon, IconButton, ScrollArea, SectionLabel, agent_icon, icon};
 
 use crate::attention::{AttentionItem, AttentionKind, AttentionModel, format_wait};
 use crate::tone::{Tone, ink};
@@ -39,6 +39,9 @@ pub struct AttentionView {
     ticking: bool,
     task: Option<Task<()>>,
     ticks: usize,
+    /// The queue pane: its scroll position and its focus (PageUp / PageDown / Home / End).
+    scroll: ScrollHandle,
+    focus: FocusHandle,
     _observe: Subscription,
 }
 
@@ -59,6 +62,8 @@ impl AttentionView {
             ticking: false,
             task: None,
             ticks: 0,
+            scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
             _observe: observe,
         }
     }
@@ -79,6 +84,17 @@ impl AttentionView {
     pub fn set_header(&mut self, header: bool, cx: &mut Context<Self>) {
         self.header = header;
         cx.notify();
+    }
+
+    /// The scroll position of the queue and its focus handle (tests).
+    #[cfg(test)]
+    pub(crate) fn scroll_handle(&self) -> ScrollHandle {
+        self.scroll.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     /// Whether the elapsed-time timer is armed.
@@ -216,6 +232,7 @@ impl AttentionView {
             .child(
                 div()
                     .flex_none()
+                    .whitespace_nowrap()
                     .text_size(px(ty.ui_size_sm))
                     .text_color(c.muted)
                     .child(elapsed),
@@ -224,6 +241,8 @@ impl AttentionView {
                 IconButton::new(format!("attention-x-{}", item.id), &theme, Icon::Close)
                     .size(24.0)
                     .icon_size(12.0)
+                    // A row inside the scrolling list: the wheel must keep working over the button.
+                    .passthrough(true)
                     .tooltip("Descartar")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.model.update(cx, |m, cx| m.dismiss(&dismiss_id, cx));
@@ -242,40 +261,48 @@ impl Render for AttentionView {
         let ty = theme.typography;
         let items: Vec<AttentionItem> = self.model.read(cx).items().into_iter().cloned().collect();
 
-        let mut list = div()
-            .id("attention-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+        let mut rows = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(2.0))
             .px(px(6.0))
             .pb(px(8.0));
         if items.is_empty() {
-            list = list.child(
-                div()
-                    .w_full()
-                    .py(px(24.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_size(px(ty.ui_size_md))
-                    .text_color(c.muted)
-                    .child(icon(Icon::Check, 20.0, c.outline))
-                    .child("Nadie te está esperando"),
+            rows = rows.child(
+                EmptyState::new(&theme, "Nadie te está esperando")
+                    .icon(Icon::Check)
+                    .padding_y(24.0),
             );
         }
         for item in &items {
-            list = list.child(self.row(item, cx));
+            rows = rows.child(self.row(item, cx));
         }
+        let list = ScrollArea::new("attention-list", &theme)
+            .track_scroll(self.scroll.clone())
+            .flex_1()
+            .min_h_0()
+            .child(rows);
 
         div()
             .size_full()
             .min_h_0()
             .flex()
             .flex_col()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.modifiers == gpui::Modifiers::none()
+                    && ui_kit::scroll_by_key(
+                        &this.scroll,
+                        &ev.keystroke.key,
+                        ev.keystroke.modifiers,
+                        ui_kit::ScrollAxis::Vertical,
+                    )
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .rounded(px(Radius::MD))
             .font_family(ty.ui_family)
             .text_color(c.text)
@@ -487,6 +514,57 @@ mod tests {
         vcx.executor().advance_clock(Duration::from_millis(1_100));
         vcx.run_until_parked();
         view.read_with(vcx, |v, _| assert!(!v.tick_active()));
+    }
+
+    #[gpui::test]
+    fn the_queue_scrolls_with_the_wheel_even_over_a_dismiss_button(cx: &mut TestAppContext) {
+        use ui_kit::testing::bounds_of;
+        let (model, view, vcx) = setup(cx);
+        model.update(vcx, |m, cx| {
+            for i in 0..30 {
+                m.upsert(waiting(&format!("q{i:02}"), 5), cx);
+            }
+        });
+        vcx.run_until_parked();
+        let scroll = view.read_with(vcx, |v, _| v.scroll_handle());
+        let max = scroll.max_offset().height;
+        assert!(max > gpui::px(0.0), "30 items do not fit: {max:?}");
+
+        let first = model.read_with(vcx, |m, _| m.items()[0].id.to_string());
+        let button = bounds_of(vcx, &format!("attention-x-{first}")).expect("dismiss button");
+        vcx.simulate_event(gpui::ScrollWheelEvent {
+            position: button.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-100_000.0))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            scroll.offset().y,
+            -max,
+            "the wheel over a button still scrolls"
+        );
+    }
+
+    #[gpui::test]
+    fn page_keys_scroll_the_queue_when_it_has_the_focus(cx: &mut TestAppContext) {
+        use ui_kit::testing::press;
+        let (model, view, vcx) = setup(cx);
+        model.update(vcx, |m, cx| {
+            for i in 0..30 {
+                m.upsert(waiting(&format!("q{i:02}"), 5), cx);
+            }
+        });
+        vcx.run_until_parked();
+        let scroll = view.read_with(vcx, |v, _| v.scroll_handle());
+        let focus = view.read_with(vcx, |v, _| v.focus_handle());
+        vcx.update(|window, _| focus.focus(window));
+        press(vcx, "pagedown");
+        assert!(
+            scroll.offset().y < gpui::px(0.0),
+            "PageDown scrolls the queue"
+        );
+        press(vcx, "home");
+        assert_eq!(scroll.offset().y, gpui::px(0.0));
     }
 
     #[gpui::test]

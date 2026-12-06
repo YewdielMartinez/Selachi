@@ -34,8 +34,11 @@ pub struct RunRecord {
     pub finished_ms: Option<i64>,
     pub status: RunStatus,
     /// Pid of the `selachi-agent` process that runs it, and when that process started (to tell a
-    /// reused pid from the real one).
+    /// reused pid from the real one). Records written before these two fields existed load with
+    /// `0` / `None`; a run cannot be declared gone from a pid it never stored.
+    #[serde(default)]
     pub runner_pid: u32,
+    #[serde(default)]
     pub runner_start_ms: Option<i64>,
     pub deadline_ms: i64,
     pub result: Option<RunResult>,
@@ -66,6 +69,10 @@ pub struct RunRecord {
     /// Context files that were attached (project-relative, forward slashes).
     #[serde(default)]
     pub context_files: Vec<String>,
+    /// Id of the run this one continues with another agent/model, if any (EX1-B). Records written
+    /// before this field existed load with `None`.
+    #[serde(default)]
+    pub continued_from: Option<String>,
 }
 
 /// Longest `final_prompt` kept in a run record (characters).
@@ -150,6 +157,48 @@ impl RunRecord {
     pub fn billable_tokens(&self) -> u64 {
         self.result.as_ref().map_or(0, |r| r.usage.billable)
     }
+
+    /// Why this record is actually abandoned even though it still says `running`: its process is
+    /// gone (a reused pid is detected with `runner_start_ms`) or its deadline passed more than
+    /// [`proc_svc::RUN_DEADLINE_MARGIN_MS`] ago. `None` for finished runs and live ones.
+    pub fn interrupted_reason(&self, now_ms: i64) -> Option<String> {
+        if self.status != RunStatus::Running {
+            return None;
+        }
+        proc_svc::interrupted_reason(
+            self.runner_pid,
+            self.runner_start_ms,
+            Some(self.deadline_ms),
+            now_ms,
+        )
+    }
+
+    /// Marks a `running` record as [`RunStatus::Interrupted`] with `reason`, filling its result.
+    /// Returns `false` when it was not running (nothing changed).
+    pub fn mark_interrupted(&mut self, now_ms: i64, reason: &str) -> bool {
+        if self.status != RunStatus::Running {
+            return false;
+        }
+        self.status = RunStatus::Interrupted;
+        self.finished_ms = Some(now_ms);
+        self.result = Some(RunResult {
+            run_id: Some(self.run_id.clone()),
+            summary: reason.to_string(),
+            reason: Some(reason.to_string()),
+            agent: Some(self.agent.clone()),
+            permission: Some(self.permission.clone()),
+            thread_id: Some(self.thread_id),
+            worktree_path: self
+                .worktree_path
+                .as_ref()
+                .map(|p| store::paths::clean_display(&p.to_string_lossy())),
+            started_ms: Some(self.started_ms),
+            finished_ms: Some(now_ms),
+            duration_ms: Some((now_ms - self.started_ms).max(0)),
+            ..RunResult::empty(RunStatus::Interrupted)
+        });
+        true
+    }
 }
 
 /// `<data dir>\agent-runs`.
@@ -224,6 +273,39 @@ impl Registry {
         out
     }
 
+    /// Loads one record and, if it still says `running` but its process is gone or its deadline is
+    /// long past, marks it [`RunStatus::Interrupted`] and saves it. Never kills anything.
+    pub fn load_reconciled(&self, run_id: &str, now_ms: i64) -> Result<RunRecord, String> {
+        let mut rec = self.load(run_id)?;
+        self.reconcile(&mut rec, now_ms);
+        Ok(rec)
+    }
+
+    /// Reads every record, reconciling (and saving) the abandoned `running` ones.
+    pub fn list_reconciled(&self, now_ms: i64) -> Vec<RunRecord> {
+        let mut out = self.list();
+        for rec in &mut out {
+            self.reconcile(rec, now_ms);
+        }
+        out
+    }
+
+    fn reconcile(&self, rec: &mut RunRecord, now_ms: i64) {
+        let Some(reason) = rec.interrupted_reason(now_ms) else {
+            return;
+        };
+        if !rec.mark_interrupted(now_ms, &reason) {
+            return;
+        }
+        if let Err(e) = self.save(rec) {
+            log::warn!(
+                "agent_harness: cannot save the reconciled (interrupted) record of run {}: {e}",
+                rec.run_id
+            );
+        }
+        self.clear_cancel(&rec.run_id);
+    }
+
     /// Ask the runner of `run_id` to stop (it checks between events).
     pub fn request_cancel(&self, run_id: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
@@ -283,6 +365,7 @@ mod tests {
             effort: None,
             output_format: None,
             context_files: Vec::new(),
+            continued_from: None,
         }
     }
 
@@ -334,5 +417,97 @@ mod tests {
         assert!(reg.cancel_requested("5"));
         reg.clear_cancel("5");
         assert!(!reg.cancel_requested("5"));
+    }
+
+    fn current_start_ms() -> i64 {
+        proc_svc::start_time_of(std::process::id())
+            .and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_millis() as i64)
+            })
+            .expect("the current process has a start time")
+    }
+
+    fn running(id: &str, now: i64) -> RunRecord {
+        let mut r = rec(id, now - 1_000, 0);
+        r.status = RunStatus::Running;
+        r.finished_ms = None;
+        r.result = None;
+        r.deadline_ms = now + 600_000;
+        r.runner_pid = std::process::id();
+        r.runner_start_ms = Some(current_start_ms());
+        r
+    }
+
+    #[test]
+    fn a_running_record_whose_process_is_gone_is_interrupted_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::new(dir.path());
+        let now = chat_core::now_ms();
+        let mut r = running("1", now);
+        // A pid that cannot exist: the record cannot be a live run.
+        r.runner_pid = u32::MAX;
+        r.runner_start_ms = Some(now - 3_600_000);
+        reg.save(&r).unwrap();
+
+        let loaded = reg.load_reconciled("1", now).unwrap();
+        assert_eq!(loaded.status, RunStatus::Interrupted);
+        assert!(loaded.finished_ms.is_some());
+        let reason = loaded
+            .result
+            .as_ref()
+            .and_then(|x| x.reason.as_deref())
+            .unwrap_or_default();
+        assert!(reason.contains("ya no existe"), "{reason}");
+
+        // persisted, not only in memory
+        let on_disk = reg.load("1").unwrap();
+        assert_eq!(on_disk.status, RunStatus::Interrupted);
+        assert_eq!(on_disk.finished_ms, loaded.finished_ms);
+    }
+
+    #[test]
+    fn a_running_record_past_its_deadline_is_interrupted_even_if_the_pid_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::new(dir.path());
+        let now = chat_core::now_ms();
+        let mut r = running("2", now);
+        r.deadline_ms = now - proc_svc::RUN_DEADLINE_MARGIN_MS - 1_000;
+        assert_eq!(r.status, RunStatus::Running);
+        assert!(
+            r.interrupted_reason(now)
+                .is_some_and(|x| x.contains("plazo")),
+            "deadline long past must interrupt even with a live pid"
+        );
+        reg.save(&r).unwrap();
+        let all = reg.list_reconciled(now);
+        assert_eq!(all[0].status, RunStatus::Interrupted);
+        assert_eq!(reg.load("2").unwrap().status, RunStatus::Interrupted);
+    }
+
+    #[test]
+    fn a_really_running_record_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::new(dir.path());
+        let now = chat_core::now_ms();
+        let r = running("3", now);
+        assert_eq!(r.interrupted_reason(now), None);
+        reg.save(&r).unwrap();
+        assert_eq!(
+            reg.load_reconciled("3", now).unwrap().status,
+            RunStatus::Running
+        );
+        assert_eq!(reg.load("3").unwrap().status, RunStatus::Running);
+    }
+
+    #[test]
+    fn a_finished_record_is_never_reconciled() {
+        let now = chat_core::now_ms();
+        let mut r = rec("4", now - 10_000, 0);
+        r.runner_pid = u32::MAX;
+        r.deadline_ms = now - 10_000;
+        assert_eq!(r.interrupted_reason(now), None);
+        assert!(!r.mark_interrupted(now, "x"));
     }
 }

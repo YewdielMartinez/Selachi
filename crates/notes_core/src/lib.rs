@@ -10,19 +10,30 @@
 //!   on Windows (no separators, no reserved device names, no traversal).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod append;
+mod format;
 mod fs;
 mod links;
 mod name;
 mod note;
 mod search;
+mod tasks;
 
 use std::path::{Path, PathBuf};
 
+pub use append::{NoteSource, append_to_note};
+pub use format::{
+    COMMANDS, Command, Edit, ListKind, add_table_row, apply_command, commands_matching,
+    continue_list, in_table, indent_list, insert_table, looks_like_url, realign_table, slash_range,
+    table_tab, toggle_code, toggle_heading, toggle_inline, toggle_link, toggle_list,
+    toggle_note_link, toggle_task_at,
+};
 pub use fs::{NoteError, capture, create, delete, list, read, rename, save, set_pinned};
 pub use links::{find_link, links};
 pub use name::sanitize_name;
 pub use note::{Note, parse, serialize};
 pub use search::{fuzzy_score, search};
+pub use tasks::{Task, assign, assign_with_link, set_task_done, tasks, tasks_in, toggle_task};
 
 #[cfg(test)]
 mod tests;

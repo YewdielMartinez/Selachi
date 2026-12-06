@@ -125,7 +125,11 @@ pub fn tab_pill(
                 .child(SharedString::from(title)),
         )
         .active(active)
-        .on_click(on_select);
+        .on_click(on_select)
+        // With a title the user chose, the folder (and the automatic title) stay one hover away.
+        .when_some(info.cwd.as_ref(), |p, cwd| {
+            p.tooltip(SharedString::from(cwd.to_string_lossy().into_owned()))
+        });
     if let Some(status) = info.status {
         pill = pill.child(StatusGlyph::new(theme, status));
     }

@@ -292,14 +292,18 @@ mod tests {
         let uport = u.local_addr().expect("addr").port();
         let me = std::process::id();
         let ports = listening_ports();
-        assert!(ports
-            .iter()
-            .any(|p| p.pid == me && p.proto == Proto::Udp && p.port == uport));
+        assert!(
+            ports
+                .iter()
+                .any(|p| p.pid == me && p.proto == Proto::Udp && p.port == uport)
+        );
         if let Ok(l6) = l6 {
             let p6 = l6.local_addr().expect("addr").port();
-            assert!(ports
-                .iter()
-                .any(|p| p.pid == me && p.port == p6 && p.local_addr.is_ipv6()));
+            assert!(
+                ports
+                    .iter()
+                    .any(|p| p.pid == me && p.port == p6 && p.local_addr.is_ipv6())
+            );
         }
     }
 }

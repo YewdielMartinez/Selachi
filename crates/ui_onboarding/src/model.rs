@@ -1,5 +1,5 @@
 //! What the user picked ([`Draft`]) and how it becomes a `store::Config` (comment-preserving
-//! save), the projects/favorites to import and the summary of step 6. Pure: no gpui.
+//! save), the projects/favorites to import and the summary of the last step. Pure: no gpui.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -147,6 +147,8 @@ pub struct Draft {
     pub tab: TabMode,
     pub prediction: PredictionSource,
     pub restore_session: bool,
+    /// Optional panels (`[panels] disabled`): the ones switched off.
+    pub panels: store::Panels,
 }
 
 impl Draft {
@@ -177,6 +179,7 @@ impl Draft {
             tab: config.terminal.completion.tab,
             prediction: config.terminal.completion.prediction,
             restore_session: config.session.restore,
+            panels: config.panels.clone(),
         }
     }
 
@@ -205,6 +208,10 @@ impl Draft {
             target.density = self.density;
             target.sidebar_translucency = self.translucency;
             cfg.layout.set_resolved(&target);
+        }
+        if !skipped.contains(&Step::Panels) {
+            cfg.panels = self.panels.clone();
+            cfg.panels.normalize();
         }
         if !skipped.contains(&Step::Terminal) {
             cfg.terminal.completion.tab = self.tab;
@@ -284,6 +291,21 @@ pub struct SummaryLine {
 pub struct ProjectCounts {
     pub selected: usize,
     pub favorites: usize,
+}
+
+/// "Todo", "Desarrollo" or "Mínimo", with the count of optional panels that are on.
+pub fn panels_value(panels: &store::Panels) -> String {
+    let on = store::config::PANEL_CATALOG
+        .iter()
+        .filter(|p| !p.core && panels.enabled(p.id))
+        .count();
+    let total = store::config::PANEL_CATALOG
+        .iter()
+        .filter(|p| !p.core)
+        .count();
+    let preset = store::config::PanelPreset::detect(panels)
+        .map_or("Personalizado".to_string(), |p| p.label().to_string());
+    format!("{preset} · {on} de {total} complementos")
 }
 
 /// The summary of what will be configured.
@@ -371,6 +393,7 @@ pub fn summary_lines(
         line(Step::Agents, "Agentes", format!("{agents_value}{hook}")),
         line(Step::Projects, "Proyectos", projects_value),
         line(Step::Appearance, "Apariencia", appearance_value),
+        line(Step::Panels, "Paneles", panels_value(&draft.panels)),
         line(
             Step::Terminal,
             "Terminal",
@@ -656,7 +679,7 @@ mod tests {
             },
             "PowerShell 7",
         );
-        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.len(), 5);
         assert_eq!(lines[0].value, "Claude Code listos · 1 por configurar");
         assert!(lines[1].value.starts_with("5 proyectos · 1 favorito"));
         assert!(
@@ -664,7 +687,8 @@ mod tests {
                 && lines[2].value.contains("#00AAFF")
                 && lines[2].value.contains("Espacios unificados")
         );
-        assert!(lines[3].skipped && lines[3].value.starts_with("Omitido"));
+        assert!(lines[3].value.starts_with("Todo"));
+        assert!(lines[4].skipped && lines[4].value.starts_with("Omitido"));
         let none = summary_lines(&d, &BTreeSet::new(), &[], ProjectCounts::default(), "auto");
         assert_eq!(none[0].value, "Sin agentes detectados");
     }

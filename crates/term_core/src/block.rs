@@ -64,6 +64,20 @@ pub enum BlockState {
     Unknown,
 }
 
+/// Who started a command. The shell cannot tell this apart (it only sees bytes), so the app says
+/// it: text the app itself submits (an agent, the chat, a scheduled message) is tagged before it is
+/// written, and the next block that starts takes the tag. Anything else is the user's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommandOrigin {
+    /// Typed or chosen by the user in an interactive terminal (the default).
+    #[default]
+    User,
+    /// Started by an agent, the harness or the chat ("Abrir en terminal", "claude", schedules).
+    Agent,
+    /// Started by a task or a script run by Selachi.
+    Task,
+}
+
 /// One command: where it lives in the scrollback, what ran, and how it ended.
 #[derive(Clone, Debug)]
 pub struct Block {
@@ -95,6 +109,8 @@ pub struct Block {
     pub output_start: AbsLine,
     /// End of the output, exclusive; `None` while the command runs.
     pub output_end: Option<AbsLine>,
+    /// Who started the command (see [`CommandOrigin`]).
+    pub origin: CommandOrigin,
 }
 
 impl Block {
@@ -163,6 +179,8 @@ pub(crate) struct BlockTracker {
     just_started: bool,
     /// The running block's command came from OSC 633;E.
     running_exact: bool,
+    /// Origin announced for the next command (see [`BlockTracker::expect_origin`]).
+    expected_origin: Option<CommandOrigin>,
 }
 
 /// History length the terminal should be created with for a user scrollback of `scrollback`.
@@ -182,6 +200,7 @@ impl BlockTracker {
             next_id: 1,
             just_started: false,
             running_exact: false,
+            expected_origin: None,
         }
     }
 
@@ -371,6 +390,8 @@ impl BlockTracker {
             OscEvent::Cwd(_) => {}
             OscEvent::Mark(Mark::PromptStart) => {
                 self.just_started = false;
+                // A stale announcement (its command never started) must not reach the next one.
+                self.expected_origin = None;
                 self.finish_running(None, excl, clock, &mut out);
                 // A prompt at or above an old block means the screen was cleared over it.
                 self.blocks.retain(|b| b.prompt_line < line);
@@ -390,7 +411,9 @@ impl BlockTracker {
                 p.cmd_start = Some((line, col));
             }
             OscEvent::Command(text) => {
-                let text = cap_command(text.trim());
+                // Keep a leading space: it is the shell convention for "do not add this to the
+                // history", and `history_core` checks it when capturing the block.
+                let text = cap_command(text.trim_end());
                 if self.just_started
                     && self
                         .blocks
@@ -418,6 +441,12 @@ impl BlockTracker {
             }
         }
         out
+    }
+
+    /// Announces who the next command belongs to. Called by the session right before the app
+    /// writes a command it submits itself; the next block that starts takes it.
+    pub(crate) fn expect_origin(&mut self, origin: CommandOrigin) {
+        self.expected_origin = Some(origin);
     }
 
     fn start_block<L: EventListener>(
@@ -461,6 +490,7 @@ impl BlockTracker {
             command_line,
             output_start: if col == 0 { line } else { line + 1 },
             output_end: None,
+            origin: self.expected_origin.take().unwrap_or_default(),
         });
         while self.blocks.len() > MAX_BLOCKS {
             self.blocks.pop_front();
@@ -761,6 +791,43 @@ mod tests {
         h.feed(&format!("{A}PS> {B}{cmd}\r\n{C}{output}{}", d(code)));
     }
 
+    /// Announces `origin` to the tracker, as `Session::mark_next_command` does.
+    fn expect(h: &mut Harness, origin: CommandOrigin) {
+        h.hooks.0.lock().unwrap().tracker.expect_origin(origin);
+    }
+
+    #[test]
+    fn a_block_is_the_user_unless_an_origin_was_announced() {
+        let mut h = Harness::new(40, 10, 100);
+        run(&mut h, "ls", "", 0);
+        assert_eq!(h.blocks()[0].origin, CommandOrigin::User);
+    }
+
+    #[test]
+    fn an_announced_origin_belongs_to_the_next_command_only() {
+        let mut h = Harness::new(40, 10, 100);
+        h.feed(A);
+        expect(&mut h, CommandOrigin::Agent);
+        h.feed(&format!("PS> {B}git status
+{C}{}", d(0)));
+        run(&mut h, "git log", "", 0);
+        let blocks = h.blocks();
+        assert_eq!(blocks[0].origin, CommandOrigin::Agent);
+        assert_eq!(blocks[1].origin, CommandOrigin::User);
+    }
+
+    #[test]
+    fn a_stale_announcement_is_dropped_at_the_next_prompt() {
+        // The announced command never started (the shell was busy): it must not tag a later
+        // command the user runs.
+        let mut h = Harness::new(40, 10, 100);
+        h.feed(A);
+        expect(&mut h, CommandOrigin::Task);
+        h.feed(&format!("{A}PS> "));
+        run(&mut h, "cargo test", "", 0);
+        assert_eq!(h.blocks()[0].origin, CommandOrigin::User);
+    }
+
     #[test]
     fn a_finished_command_becomes_a_block() {
         let mut h = Harness::new(40, 10, 100);
@@ -843,6 +910,16 @@ mod tests {
         // An E without any following C does not leak into the next block.
         h.feed(&format!("{A}PS> {B}y\r\n{C}z\r\n{}", d(0)));
         assert_eq!(h.blocks()[2].command.as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn exact_command_keeps_a_leading_space() {
+        let mut h = Harness::new(40, 10, 100);
+        h.feed(&format!(
+            "{A}PS> {B}\r\n\x1b]633;E;\x20secret-cmd\x07{C}\r\n{}",
+            d(0)
+        ));
+        assert_eq!(h.blocks()[0].command.as_deref(), Some(" secret-cmd"));
     }
 
     #[test]

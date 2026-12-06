@@ -417,7 +417,7 @@ impl OnboardingView {
             Step::Agents => self.ensure_detection(window, cx),
             Step::Projects => self.ensure_scan(window, cx),
             Step::Terminal => self.ensure_shells(window, cx),
-            Step::Appearance | Step::Done => {}
+            Step::Appearance | Step::Panels | Step::Done => {}
         }
         // The CLI probes are cheap and finish while the user reads the welcome screen. WSL (it can
         // wake a VM) and the disk scan wait for their own step.

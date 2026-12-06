@@ -13,6 +13,8 @@ use crate::state::{redact_text, touched_paths, truncate_chars, Message, Plan, To
 
 /// Longest quoted user goal.
 pub const MAX_GOAL_CHARS: usize = 800;
+/// Longest excerpt of the last assistant message ("en qué se quedó").
+pub const MAX_ASSISTANT_CHARS: usize = 1500;
 /// Most files listed.
 pub const MAX_FILES: usize = 25;
 
@@ -52,6 +54,18 @@ pub fn last_user_goal(messages: &[Message]) -> Option<String> {
         .filter(|t| !t.trim().is_empty())
 }
 
+/// The most recent assistant message text, trimmed to [`MAX_ASSISTANT_CHARS`].
+/// `None` when the assistant has not answered yet.
+pub fn last_assistant_text(messages: &[Message]) -> Option<String> {
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .map(|m| m.plain_text())
+        .map(|t| truncate_chars(t.trim(), MAX_ASSISTANT_CHARS))
+        .filter(|t| !t.trim().is_empty())
+}
+
 /// Build the handoff text, or `None` when the thread has no user message yet (nothing to hand
 /// over).
 pub fn build_handoff(input: &HandoffInput<'_>) -> Option<String> {
@@ -72,6 +86,15 @@ pub fn build_handoff(input: &HandoffInput<'_>) -> Option<String> {
         out.push_str("> ");
         out.push_str(line);
         out.push('\n');
+    }
+
+    if let Some(last) = last_assistant_text(input.messages) {
+        out.push_str("\nEn qué se quedó (último mensaje del asistente):\n");
+        for line in last.lines() {
+            out.push_str("> ");
+            out.push_str(line);
+            out.push('\n');
+        }
     }
 
     out.push_str("\nArchivos tocados hasta ahora:\n");
@@ -173,6 +196,9 @@ mod tests {
                 3,
                 Role::Assistant,
                 vec![
+                    Block::Text {
+                        text: "Dejé los tests a medias: falta el caso de `>>>`.".into(),
+                    },
                     edit("b", "src/lib.rs", ToolStatus::Ok),
                     edit("c", "SRC/PARSER.rs", ToolStatus::Ok), // duplicate, other case
                     edit("d", "src/fail.rs", ToolStatus::Failed),
@@ -207,12 +233,48 @@ mod tests {
         assert!(text.starts_with("Traspaso de hilo: hasta ahora trabajaba Claude Code; ahora continúas tú (Codex · gpt-6)."));
         assert!(text.contains("> Ahora añade tests\n> y documenta\n"));
         assert!(!text.contains("Primero arregla"), "only the last goal");
+        assert!(
+            text.contains("En qué se quedó (último mensaje del asistente):\n> Dejé los tests a medias"),
+            "{text}"
+        );
         assert!(text.contains("- src/parser.rs\n- src/lib.rs\n"));
         assert!(!text.contains("fail.rs"));
         assert_eq!(text.matches("parser.rs").count(), 1);
         assert!(text.contains("- [en curso] Escribir tests\n- [pendiente] Publicar\n"));
         assert!(!text.contains("- [pendiente] Parser") && !text.contains("] Parser"));
         assert!(text.contains("git status"));
+    }
+
+    #[test]
+    fn the_assistant_excerpt_is_trimmed() {
+        let messages = vec![
+            msg(
+                0,
+                Role::User,
+                vec![Block::Text {
+                    text: "sigue".into(),
+                }],
+            ),
+            msg(
+                1,
+                Role::Assistant,
+                vec![Block::Text {
+                    text: "x".repeat(MAX_ASSISTANT_CHARS + 500),
+                }],
+            ),
+        ];
+        let cut = last_assistant_text(&messages).unwrap();
+        assert!(cut.chars().count() <= MAX_ASSISTANT_CHARS + 32);
+        let input = HandoffInput {
+            from: &AgentKind::ClaudeCode,
+            to: &AgentKind::Codex,
+            to_model: None,
+            messages: &messages,
+            plan: None,
+        };
+        let text = build_handoff(&input).unwrap();
+        assert!(text.contains("En qué se quedó"));
+        assert!(!text.contains(&"x".repeat(MAX_ASSISTANT_CHARS + 1)));
     }
 
     #[test]

@@ -15,6 +15,7 @@ use serde_json::Value;
 fn bin(data_dir: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_selachi-agent"));
     c.env("SELACHI_DATA_DIR", data_dir)
+        .env("SELACHI_TEST", "1")
         .env_remove("SELACHI_PARENT_PERMISSION")
         .env_remove("SELACHI_DELEGATION_DEPTH")
         .env_remove("SELACHI_PARENT_THREAD")

@@ -186,6 +186,8 @@ pub struct PreviewLine {
     /// Text with tabs expanded.
     pub text: String,
     pub spans: Spans,
+    /// A secret scanner rule matched this line (marked in the panel).
+    pub secret: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,6 +331,7 @@ pub fn build_preview(
                 num,
                 text,
                 spans,
+                secret: false,
             }));
         }
     }
@@ -350,6 +353,27 @@ pub fn build_preview(
 pub fn preview_of(file: &FileDiff, worktree_file: Option<&Path>) -> DiffPreview {
     let highlights = worktree_file.and_then(|p| highlight_new_lines(p, &file.hunks));
     build_preview(&file.path, &file.hunks, file.binary, highlights.as_ref())
+}
+
+/// Marks the preview lines whose new-side number is in `lines` (secret scanner findings).
+pub fn mark_secret_lines(preview: &mut DiffPreview, lines: &std::collections::HashSet<usize>) {
+    if lines.is_empty() {
+        return;
+    }
+    let rows: Vec<DiffRow> = preview
+        .rows
+        .iter()
+        .map(|row| match row {
+            DiffRow::Line(l) if l.num.is_some_and(|n| lines.contains(&n)) => {
+                DiffRow::Line(PreviewLine {
+                    secret: true,
+                    ..l.clone()
+                })
+            }
+            other => other.clone(),
+        })
+        .collect();
+    preview.rows = Arc::new(rows);
 }
 
 /// Files listed for an untracked directory.
@@ -391,6 +415,7 @@ fn preview_directory(abs: &Path, rel_text: &str) -> DiffPreview {
             num: None,
             text: f,
             spans: Vec::new(),
+            secret: false,
         })
     }));
     if more > 0 {

@@ -228,6 +228,8 @@ pub struct ThreadRecord {
     /// Session id of the agent CLI (Claude `--resume`, Codex thread id, ACP session id).
     pub agent_session_id: Option<String>,
     pub archived: bool,
+    /// Pinned to the top of the sidebar («Fijadas»).
+    pub pinned: bool,
     pub checkpoint_before_turn: bool,
     /// Delegation lineage (`depth` 0 and nothing else when the thread is not a delegation).
     pub link: ThreadLink,
@@ -283,43 +285,60 @@ pub struct ThreadFilter {
 /// Threads split for the sidebar. Each list is newest-first (`updated_ms` descending).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ThreadGroups {
+    /// Pinned threads (a pinned thread only appears here, whatever its status).
+    pub pinned: Vec<ThreadRecord>,
     pub working: Vec<ThreadRecord>,
     pub waiting: Vec<ThreadRecord>,
     pub settled: Vec<ThreadRecord>,
 }
 
 impl ThreadGroups {
-    /// Split `threads` (any order) into the three groups, newest first.
+    /// Split `threads` (any order) into the «Fijadas» group and the three status groups, newest
+    /// first.
     pub fn from_threads(threads: &[ThreadRecord]) -> Self {
         let mut g = ThreadGroups::default();
         for t in threads {
+            if t.pinned {
+                g.pinned.push(t.clone());
+                continue;
+            }
             match t.group() {
                 ThreadGroup::Working => g.working.push(t.clone()),
                 ThreadGroup::Waiting => g.waiting.push(t.clone()),
                 ThreadGroup::Settled => g.settled.push(t.clone()),
             }
         }
-        for v in [&mut g.working, &mut g.waiting, &mut g.settled] {
+        for v in [
+            &mut g.pinned,
+            &mut g.working,
+            &mut g.waiting,
+            &mut g.settled,
+        ] {
             v.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
         }
         g
     }
 
     pub fn is_empty(&self) -> bool {
-        self.working.is_empty() && self.waiting.is_empty() && self.settled.is_empty()
+        self.pinned.is_empty()
+            && self.working.is_empty()
+            && self.waiting.is_empty()
+            && self.settled.is_empty()
     }
 
     /// Threads needing attention right now (Working + Waiting), for badges.
     pub fn busy_count(&self) -> usize {
-        self.working.len() + self.waiting.len()
+        self.pinned.iter().filter(|t| t.status.is_busy()).count()
+            + self.working.len()
+            + self.waiting.len()
     }
 }
 
-/// Group threads by project (most recently updated project first, threads newest first).
-/// Comparison of project roots ignores case and slash style.
+/// Group threads by project (most recently updated project first, pinned threads first, then
+/// newest first). Comparison of project roots ignores case and slash style.
 pub fn group_by_project(threads: &[ThreadRecord]) -> Vec<(PathBuf, Vec<ThreadRecord>)> {
     let mut sorted: Vec<&ThreadRecord> = threads.iter().collect();
-    sorted.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
+    sorted.sort_by_key(|t| std::cmp::Reverse((t.pinned, t.updated_ms)));
     let mut out: Vec<(String, PathBuf, Vec<ThreadRecord>)> = Vec::new();
     for t in sorted {
         let key = path_key(&t.project_root);
@@ -486,6 +505,39 @@ mod tests {
         ] {
             assert_eq!(ThreadStatus::parse(s.as_str()), s);
         }
+    }
+
+    #[test]
+    fn pinned_threads_get_their_own_group_and_sort_first() {
+        let rec = |id: i64, updated: i64, pinned: bool| ThreadRecord {
+            id: ThreadId(id),
+            title: format!("hilo {id}"),
+            project_root: PathBuf::from("C:/p"),
+            worktree_path: None,
+            agent: AgentKind::ClaudeCode,
+            model: None,
+            effort: None,
+            permission: PermissionMode::Ask,
+            status: ThreadStatus::Done,
+            created_ms: 0,
+            updated_ms: updated,
+            agent_session_id: None,
+            archived: false,
+            pinned,
+            checkpoint_before_turn: false,
+            link: ThreadLink::default(),
+        };
+        let threads = vec![rec(1, 200, false), rec(2, 100, true), rec(3, 300, false)];
+        let mut sorted = threads.clone();
+        sorted.sort_by_key(|t| std::cmp::Reverse((t.pinned, t.updated_ms)));
+        assert_eq!(
+            sorted.iter().map(|t| t.id.0).collect::<Vec<_>>(),
+            [2, 3, 1],
+            "the pinned thread goes first even when it is older"
+        );
+        let g = ThreadGroups::from_threads(&threads);
+        assert_eq!(g.pinned.iter().map(|t| t.id.0).collect::<Vec<_>>(), [2]);
+        assert_eq!(g.settled.iter().map(|t| t.id.0).collect::<Vec<_>>(), [3, 1]);
     }
 
     #[test]

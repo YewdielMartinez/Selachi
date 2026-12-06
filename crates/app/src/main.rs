@@ -23,10 +23,12 @@ mod git_monitor;
 mod git_panel;
 mod grouping;
 mod hint;
+mod history_browser;
 mod keybindings;
 mod layout_host;
 mod links;
 mod mem;
+mod menus;
 mod notify;
 mod palette;
 mod paths;
@@ -62,6 +64,7 @@ use gpui::{
     size,
 };
 use panel_api::PanelRegistry;
+use store::config::panel_ids;
 use store::{Config, ConfigWatcher, StateDb};
 
 use crate::app_shell::{AppShell, ConfigBoot, SessionBoot};
@@ -122,31 +125,50 @@ fn boot_session(restore_enabled: bool) -> SessionBoot {
 }
 
 /// The panels that ship with the app. Panel crates (`ui_git`, `ui_viewer`...) register theirs
-/// here too; an id that is registered twice is replaced by the last registration.
-fn register_panels(cx: &mut App) {
+/// here too; an id that is registered twice is replaced by the last registration. A panel
+/// switched off in `[panels] disabled` is not registered at all: no rail button, palette command,
+/// shortcut or service.
+fn register_panels(panels: &store::config::Panels, cx: &mut App) {
     let mut registry = PanelRegistry::default();
-    let services = Services::new(cx);
-    // Rail order: files, git, context, processes, doctor.
+    let services = Services::with_panels(panels, cx);
+    let on = |id: &str| panels.enabled(id);
+    // Rail order: files, git, context, processes, doctor. Core panels are always registered.
     registry.register(services.files.clone());
-    registry.register(ui_git::GitPanelProvider::new(services.git.clone()));
-    registry.register(ContextPanelProvider);
-    registry.register(ui_usage::UsagePanelProvider::new(services.usage.clone()));
-    registry.register(ui_notes::NotesPanelProvider::new(services.notes.clone()));
-    registry.register(ui_review::AttentionPanelProvider::new(
-        services.attention.clone(),
-    ));
-    registry.register(ui_procs::ProcsPanelProvider::new(services.procs.clone()));
-    registry.register(ui_env::EnvPanelProvider::new(std::rc::Rc::new(
-        env_host::open_env_terminal,
-    )));
+    if let Some(git) = services.git().filter(|_| on(panel_ids::GIT)) {
+        registry.register(ui_git::GitPanelProvider::new(git));
+    }
+    if on(panel_ids::CONTEXT) {
+        registry.register(ContextPanelProvider);
+    }
+    if let Some(usage) = services.usage().filter(|_| on(panel_ids::USAGE)) {
+        registry.register(ui_usage::UsagePanelProvider::new(usage));
+    }
+    if let Some(notes) = services.notes().filter(|_| on(panel_ids::NOTES)) {
+        registry.register(ui_notes::NotesPanelProvider::new(notes));
+    }
+    if let Some(attention) = services.attention().filter(|_| on(panel_ids::ATTENTION)) {
+        registry.register(ui_review::AttentionPanelProvider::new(attention));
+    }
+    if let Some(procs) = services.procs().filter(|_| on(panel_ids::PROCS)) {
+        registry.register(ui_procs::ProcsPanelProvider::new(procs));
+    }
+    if on(panel_ids::ENV) {
+        registry.register(ui_env::EnvPanelProvider::new(std::rc::Rc::new(
+            env_host::open_env_terminal,
+        )));
+    }
+    // API Runner (ecosistema 5.5): available in the registry and the palette, not in the default rail.
+    registry.register(ui_http::HttpPanelProvider);
     registry.register(chat_host::ThreadsProvider);
-    registry.register(ui_agentmap::AgentMapPanelProvider::new(
-        services.agentmap.clone(),
-    ));
-    registry.register(ui_doctor::DoctorPanelProvider::new(
-        services.doctor.clone(),
-        env!("CARGO_PKG_VERSION"),
-    ));
+    if let Some(agentmap) = services.agentmap().filter(|_| on(panel_ids::AGENTMAP)) {
+        registry.register(ui_agentmap::AgentMapPanelProvider::new(agentmap));
+    }
+    if let Some(doctor) = services.doctor().filter(|_| on(panel_ids::DOCTOR)) {
+        registry.register(ui_doctor::DoctorPanelProvider::new(
+            doctor,
+            env!("CARGO_PKG_VERSION"),
+        ));
+    }
     cx.set_global(services);
     cx.set_global(registry);
     // Scheduled messages: the app is the single writer; chat views read it for their chip.
@@ -207,11 +229,15 @@ fn main() {
             ui_review::init(cx);
             ui_chat::init(cx);
             ui_settings::init(cx);
-            register_panels(cx);
+            // The optional panels ([panels] disabled) are decided before anything registers:
+            // a disabled panel gets no provider and its service is never created.
+            let boot = boot_config(start_dir);
+            register_panels(&boot.config.panels, cx);
             start_approvals(cx);
             // The layout popover's content: the real `ui_layout` panel.
             ui_layout::init(cx);
             ui_palette::init(cx);
+            history_browser::init(cx);
             layout_host::register_layout_panel_host(cx, layout_host::ui_layout_host);
 
             cx.on_window_closed(|cx| {
@@ -221,7 +247,6 @@ fn main() {
             })
             .detach();
 
-            let boot = boot_config(start_dir);
             // The icon set (`[appearance] icon_style`) before the first window paints.
             ui_settings::apply_icon_style(boot.config.appearance.icon_style, cx);
             // Ctrl+K included: the palette's key goes through the same keymap as the rest.
@@ -279,4 +304,48 @@ fn forward_requests(
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+
+    /// `[panels] disabled`: no provider, no service, while the core keeps both. The rest of the
+    /// shell sees an empty registry for that id (pill, palette and rail read the registry).
+    #[gpui::test]
+    fn a_disabled_panel_is_not_registered_and_has_no_service(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut panels = store::config::Panels::all_enabled();
+            panels.set_enabled(panel_ids::GIT, false);
+            panels.set_enabled(panel_ids::AGENTMAP, false);
+            register_panels(&panels, cx);
+
+            let registry = cx.global::<PanelRegistry>();
+            assert!(
+                registry
+                    .get(&panel_api::PanelId::new(panel_ids::GIT))
+                    .is_none()
+            );
+            assert!(
+                registry
+                    .get(&panel_api::PanelId::new(panel_ids::AGENTMAP))
+                    .is_none()
+            );
+            assert!(
+                registry
+                    .get(&panel_api::PanelId::new(panel_ids::FILES))
+                    .is_some(),
+                "files is core"
+            );
+            assert!(
+                registry.get(&panel_api::PanelId::new("threads")).is_some(),
+                "chat is core"
+            );
+
+            let services = cx.global::<Services>();
+            assert!(!services.has_service(panel_ids::GIT));
+            assert!(!services.has_service(panel_ids::AGENTMAP));
+            assert!(services.has_service(panel_ids::FILES));
+        });
+    }
 }

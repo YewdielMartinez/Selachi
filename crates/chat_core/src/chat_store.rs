@@ -296,7 +296,7 @@ impl ChatStore {
                 && filter.status.is_none_or(|s| s == t.status)
                 && filter.group.is_none_or(|g| g == t.group())
         });
-        all.sort_by_key(|t| std::cmp::Reverse((t.updated_ms, t.id)));
+        all.sort_by_key(|t| std::cmp::Reverse((t.pinned, t.updated_ms, t.id)));
         Ok(all)
     }
 
@@ -351,14 +351,63 @@ impl ChatStore {
         Ok(())
     }
 
-    /// Archive (hide from the sidebar, stop the agent) or restore a thread.
+    /// Archive (hide from the sidebar, stop the agent) or restore a thread. Archiving a pinned
+    /// thread also unpins it.
     pub fn archive_thread(&self, id: ThreadId, archived: bool) -> Result<()> {
         if archived {
             self.close_thread(id);
         }
         self.inner.shared.db.set_archived(id, archived)?;
         self.inner.shared.db.flush()?;
+        if let Some(rt) = self.inner.runtimes.lock().get(&id) {
+            rt.set_pinned(false);
+        }
         self.announce(id, ThreadStatus::Idle);
+        Ok(())
+    }
+
+    /// Create a new, unarchived thread from a `selachi-chat/1` document produced by
+    /// [`crate::export_json`]. Its title gets the `(importado) ` prefix.
+    pub fn import_json(&self, json: &str) -> Result<ThreadRecord> {
+        let conv = crate::export::import_json(json)?;
+        let root = if conv.project_root.is_dir() {
+            conv.project_root
+        } else {
+            std::env::current_dir()?
+        };
+        let mut spec = ThreadSpec::new(root, conv.agent);
+        spec.title = Some(crate::export::imported_title(&conv.title));
+        spec.model = conv.model;
+        spec.effort = conv.effort;
+        spec.permission = conv.permission;
+        let rec = self.create_thread(spec)?;
+        for m in &conv.messages {
+            self.inner
+                .shared
+                .db
+                .upsert_message(rec.id, crate::state::message_write(m))?;
+        }
+        if let Some(plan) = conv.plan {
+            if let Ok(json) = serde_json::to_string(&plan) {
+                self.inner.shared.db.save_plan(rec.id, json)?;
+            }
+        }
+        self.inner.shared.db.flush()?;
+        self.get_thread(rec.id)?
+            .ok_or_else(|| ChatError::NotFound(format!("thread {}", rec.id)))
+    }
+
+    /// Pin a thread to the top of the sidebar («Fijadas») or unpin it.
+    pub fn pin_thread(&self, id: ThreadId, pinned: bool) -> Result<()> {
+        self.inner.shared.db.set_pinned(id, pinned)?;
+        self.inner.shared.db.flush()?;
+        if let Some(rt) = self.inner.runtimes.lock().get(&id) {
+            rt.set_pinned(pinned);
+        }
+        let status = self
+            .get_thread(id)?
+            .map_or(ThreadStatus::Idle, |t| t.status);
+        self.announce(id, status);
         Ok(())
     }
 

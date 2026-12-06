@@ -94,7 +94,9 @@ pub fn tools() -> Vec<Value> {
              The prompt must be self-contained and must NOT contain secrets. Returns run_id, status, summary, files_changed, \
              diff_stat, usage, cost, worktree_path, permission (the one that applied) and permission_reason (why; read it before retrying).              A read_only agent only runs inspection commands (list, read, search, git log/diff/status); the others are refused and reported; an agent that ends without any answer is status error, never done. With permission accept_edits use worktree=true and review with \
              get_diff before apply_changes. Prefer a `profile` (see list_profiles) when one fits: it brings its own agent, model, \
-             instructions and limits, and can only narrow yours. ES: delega una tarea autocontenida en otro agente; nunca incluyas secretos en el prompt.",
+             instructions and limits, and can only narrow yours. To switch agent or model keeping the context of a finished run, \
+             pass continue_from=<run_id> (and `prompt` as the extra instruction): Selachi sends a deterministic handoff and \
+             continues from where it stopped. ES: delega una tarea autocontenida en otro agente; nunca incluyas secretos en el prompt.",
             json!({
                 "type": "object",
                 "properties": {
@@ -159,6 +161,15 @@ pub fn tools() -> Vec<Value> {
                     "async": {
                         "type": "boolean",
                         "description": "Return immediately with the run_id and poll with agent_status / agent_result. Default false (blocks). ES: devolver al instante y consultar después."
+                    },
+                    "continue_from": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Run id of a finished run (returned by run_agent / agent_status) to continue with another agent or model without losing its context: the harness sends a deterministic handoff (original task, state, last message, files touched, commands and failures, denied approvals, where it stopped) and continues in the same directory with the same limits, permission and profile unless you override them. `prompt` is then the extra instruction appended to the handoff. The previous run must be finished. ES: id de una ejecución terminada para continuarla con otro agente o modelo conservando su contexto; `prompt` es la instrucción adicional."
+                    },
+                    "cancel_previous": {
+                        "type": "boolean",
+                        "description": "Only with continue_from: if the previous run is still in flight, stop it (and wait for it) before continuing. Default false, which makes the call fail with a clear error. ES: detener la ejecución anterior si sigue en curso antes de continuarla."
                     }
                 },
                 "required": ["prompt", "cwd"],
@@ -169,7 +180,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "agent_status",
             "Status of a delegated run",
-            "Status of a run: running | done | error | cancelled | timed_out | budget_exceeded, elapsed time, agent, worktree and whether it was applied. ES: estado de una ejecución delegada.",
+            "Status of a run: running | done | error | cancelled | timed_out | budget_exceeded | interrupted (said running but its process was gone or its deadline long passed), elapsed time, agent, worktree and whether it was applied. ES: estado de una ejecución delegada.",
             json!({"type": "object", "properties": {"run_id": run_id_prop()}, "required": ["run_id"], "additionalProperties": false}),
             json!({"title": "Status of a delegated run", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
         ),

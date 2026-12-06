@@ -276,6 +276,18 @@ impl SettingsView {
             },
         );
 
+        // `[agents.live_limits]`: the panel asks each provider's usage endpoint only while it is open.
+        let live = self.cfg.agents.live_limits;
+        let live_opencode = self.toggle(cx, "live-limits-opencode", live.opencode, |s, on, cx| {
+            s.edit_cfg(cx, |c| c.agents.live_limits.opencode = on);
+        });
+        let live_claude = self.toggle(cx, "live-limits-claude", live.claude, |s, on, cx| {
+            s.edit_cfg(cx, |c| c.agents.live_limits.claude = on);
+        });
+        let live_codex = self.toggle(cx, "live-limits-codex", live.codex, |s, on, cx| {
+            s.edit_cfg(cx, |c| c.agents.live_limits.codex = on);
+        });
+
         let delegation = self.delegation_groups(narrow, cx);
         let mut out = vec![
             tabs,
@@ -308,6 +320,33 @@ impl SettingsView {
                         "Mostrar estimados",
                         Some("Cuando no hay datos oficiales, muestra una estimación marcada como tal (costes, pronóstico y el total semanal local). Desactivado, solo se ven cifras oficiales o declaradas por el agente. Nunca se inventa un porcentaje.".into()),
                         estimates,
+                        None,
+                    )
+                    .into_any_element(),
+                    row(
+                        &t,
+                        narrow,
+                        "Límites en línea de OpenCode Go",
+                        Some("Consulta los límites de uso de tu suscripción Go (API documentada). Solo mientras el panel de Uso está abierto, cada 5 min. Sin clave de OpenCode, no aparece.".into()),
+                        live_opencode,
+                        None,
+                    )
+                    .into_any_element(),
+                    row(
+                        &t,
+                        narrow,
+                        "Límites en línea de Claude",
+                        Some("Consulta los límites de 5 h y semanal de Claude Code. API no oficial, puede cambiar. Solo mientras el panel de Uso está abierto. Nunca renueva tokens: si caducan, lo indica.".into()),
+                        live_claude,
+                        None,
+                    )
+                    .into_any_element(),
+                    row(
+                        &t,
+                        narrow,
+                        "Límites en línea de Codex",
+                        Some("Consulta los límites de uso de Codex. API no oficial, puede cambiar. Solo mientras el panel de Uso está abierto. Usa tu sesión de Codex sin renovarla.".into()),
+                        live_codex,
                         None,
                     )
                     .into_any_element(),

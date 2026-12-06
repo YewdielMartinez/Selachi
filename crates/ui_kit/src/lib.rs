@@ -20,6 +20,7 @@
 mod agent_mark;
 mod assets;
 mod logo;
+mod row_menu;
 mod wireframe;
 
 pub use mk_icons::{FileIcon, file_icon};
@@ -28,4 +29,5 @@ pub use mk_ui::*;
 pub use agent_mark::{AgentMark, agent_icon};
 pub use assets::Assets;
 pub use logo::Logo;
+pub use row_menu::{RowMenu, RowMenus};
 pub use wireframe::{WireFill, WirePreset, WireRect, Wireframe};

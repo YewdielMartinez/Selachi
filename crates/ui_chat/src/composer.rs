@@ -3,25 +3,28 @@
 //! branch and path line below. It never talks to chat_core: it shows a [`ComposerState`] pushed
 //! by the view and reports what the user did as [`ComposerEvent`]s.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agents_driver::TaskState;
-use agents_driver::{AgentKind, PermissionMode};
+use agents_driver::{AgentKind, CommandOrigin, CommandSource, PermissionMode, SlashCommand};
 use chat_core::budget::{self, Advice};
 use chat_core::{ContextUsage, Plan};
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardEntry, Context, Entity, EventEmitter, FontWeight,
-    ImageFormat, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
-    RenderImage, ScrollHandle, SharedString, Styled as _, Subscription, Window, div, img,
-    prelude::*, px, relative,
+    AnyElement, App, ClickEvent, ClipboardEntry, Context, Entity, EventEmitter, Focusable,
+    FontWeight, ImageFormat, IntoElement, KeystrokeEvent, ObjectFit, ParentElement as _,
+    PathPromptOptions, Render, RenderImage, ScrollHandle, SharedString, Styled as _, Subscription,
+    Window, div, img, prelude::*, px, relative,
 };
 use theme::{Radius, Theme};
 use ui_kit::{
-    Button, DitherMeter, GhostButton, Icon, IconButton, Nav, Pill, Placement, Popover, Spinner,
-    TextArea, TextField, TextFieldEvent, Tooltip, icon, text_field::act as text_act,
+    Button, Dialog, DitherMeter, GhostButton, Icon, IconButton, Nav, Pill, Placement, Popover,
+    ScrollArea, Spinner, TextArea, TextField, TextFieldEvent, Toggle, Tooltip, icon,
+    text_field::act as text_act,
 };
 
 use crate::hub::{ChatEvent, ChatHub, FilesReady};
@@ -31,10 +34,19 @@ use crate::options::{
     model_name, permission_hint, permission_label, picker_groups,
 };
 use crate::util::{file_name, format_tokens, format_window, tail_path};
-use crate::widgets::{file_chip, menu_row};
+use crate::widgets::{file_chip, menu_row, menu_row_with_trail};
 
-/// How many files the `@` picker lists.
-const MENTION_ROWS: usize = 8;
+/// How many files the `@` picker lists (the list scrolls, so it can be long).
+const MENTION_ROWS: usize = 50;
+
+/// Tallest the `@` picker grows before it scrolls.
+const MENTION_MAX_H: f32 = 320.0;
+
+/// Tallest the `/` palette grows before it scrolls.
+const SLASH_MAX_H: f32 = 360.0;
+
+/// How many entries one page key moves in the `/` and `@` lists.
+const LIST_PAGE: usize = 8;
 
 /// The thumbnail of an attached image (see [`crate::thumb`]).
 enum Thumb {
@@ -135,8 +147,10 @@ impl Default for ComposerState {
 /// What the round button does right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonMode {
-    /// A turn is running: interrupt it.
+    /// A turn is running and there is nothing to send: interrupt it.
     Stop,
+    /// A turn is running and there is a message: add it to the queue.
+    Queue,
     /// Send the message.
     Send,
     /// Nothing to send.
@@ -146,7 +160,11 @@ pub enum ButtonMode {
 /// The round button's mode for a composer that is `working` and has (or not) something to send.
 pub fn button_mode(working: bool, has_content: bool) -> ButtonMode {
     if working {
-        ButtonMode::Stop
+        if has_content {
+            ButtonMode::Queue
+        } else {
+            ButtonMode::Stop
+        }
     } else if has_content {
         ButtonMode::Send
     } else {
@@ -161,11 +179,18 @@ pub enum ComposerEvent {
         text: String,
         attachments: Vec<PathBuf>,
     },
+    /// `Ctrl+Enter`: send this message right away, interrupting the running turn.
+    SendNow {
+        text: String,
+        attachments: Vec<PathBuf>,
+    },
     /// The user scheduled the current text to be sent later (the owner decides the destination).
     Schedule {
         text: String,
         at_ms: i64,
     },
+    /// An image thumbnail of the composer was clicked: open it in the chat's image viewer.
+    OpenImage(PathBuf),
     Stop,
     SetPermission(PermissionMode),
     SetModel(Option<String>),
@@ -183,6 +208,11 @@ pub enum ComposerEvent {
         agent: AgentKind,
         model: Option<String>,
     },
+    /// "Usar como predeterminada": pin this composer's agent, model, effort and permission for
+    /// every new chat (`[chat] default`).
+    UseAsDefault(crate::options::ChatStart),
+    /// "Nuevo chat igual que este".
+    NewLike,
 }
 
 /// The handoff text of a pending agent switch.
@@ -209,6 +239,17 @@ pub enum Popup {
     Info,
     /// The "Programar envío" popover (date/time shortcuts + a free-form time field).
     Schedule,
+}
+
+/// The "create a skill" dialog (`+ Agregar skill…` in the `/` palette): a name, a description and
+/// the instructions, saved as `.claude/skills/<slug>/SKILL.md` in the project or the user folder.
+struct SkillForm {
+    /// Save under `~/.claude/skills` instead of the project.
+    user_scope: bool,
+    /// Why the last attempt failed to create the skill.
+    error: Option<SharedString>,
+    /// Focus the name field on the next paint.
+    focus_pending: bool,
 }
 
 /// The slash palette being shown.
@@ -238,13 +279,15 @@ struct RowView {
     pin: Option<bool>,
 }
 
-/// Rows of the slash palette (grouped: a header row per source is added on top of these).
-const SLASH_ROWS: usize = 12;
+/// Rows of the slash palette (grouped: a header row per source is added on top of these). The
+/// palette scrolls, so it can list every match instead of hiding the tail.
+const SLASH_ROWS: usize = 200;
 
 /// The composer's own width below which its pills collapse to icons.
 const COMPACT_BELOW: f32 = 480.0;
 
 mod info;
+mod skill;
 
 pub struct Composer {
     hub: Entity<ChatHub>,
@@ -267,20 +310,46 @@ pub struct Composer {
     /// The message was just scheduled: give the focus back to the text area on the next render.
     refocus_field: bool,
     attachments: Vec<PathBuf>,
+    /// Line count of a pasted-text attachment (a temporary file), so its chip can say "N líneas"
+    /// without reading the file on every frame.
+    pasted: HashMap<PathBuf, usize>,
     /// Downscaled previews of the attached images, by path (dropped with the attachment).
     thumbs: HashMap<PathBuf, Thumb>,
     popup: Option<Popup>,
     mention: Option<Mention>,
+    /// The `@` list: wheel/scroll state and whether the selected row must be revealed next frame.
+    mention_scroll: ScrollHandle,
+    mention_reveal: bool,
     slash: Option<Slash>,
+    /// The `/` list: wheel/scroll state and whether the selected row must be revealed next frame.
+    slash_scroll: ScrollHandle,
+    slash_reveal: bool,
     plan_open: bool,
     /// The good-practice hint above the field, if one applies now (`budget::Advice`).
     advice: Option<Advice>,
     /// Hints the user closed in this composer (bit per kind, see [`advice_bit`]).
     advice_closed: u8,
     advice_why_open: bool,
+    /// Force the internal drop-zone highlight (screenshots; a real drag turns it on by itself).
+    drop_hint: bool,
+    /// A message held back because it looks like it carries a secret (`docs/ECOSISTEMA.md` 5.13).
+    secret_prompt: Option<SecretPrompt>,
+    /// The "create a skill" dialog, when it is open.
+    skill_form: Option<SkillForm>,
+    skill_name: Entity<TextField>,
+    skill_desc: Entity<TextField>,
+    skill_body: Entity<TextArea>,
     /// Own width (the chat column), not the window's: compact pills below it.
     measured: ui_kit::MeasuredWidth,
+    /// The composer width the field was laid out with (see `redraw_if_resized`).
+    laid_out_w: Rc<Cell<f32>>,
     _subs: Vec<Subscription>,
+}
+
+/// A message that matched the secret scanner, held until the user confirms it.
+struct SecretPrompt {
+    text: String,
+    findings: Vec<secrets_core::Finding>,
 }
 
 /// Bit of an advice kind in `Composer::advice_closed`.
@@ -316,6 +385,22 @@ impl Composer {
             TextField::new(theme, cx)
                 .bare()
                 .placeholder("14:30 · en 30 min · mañana 9:00")
+        });
+        let skill_name = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("nombre-de-la-skill")
+        });
+        let skill_desc = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("Qué hace y cuándo usarla")
+        });
+        let skill_body = cx.new(|cx| {
+            TextArea::area(theme, cx)
+                .bare()
+                .lines(3, 8)
+                .placeholder("Instrucciones que seguirá el agente…")
         });
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&field, |this, _f, ev: &TextFieldEvent, cx| {
@@ -356,6 +441,20 @@ impl Composer {
                 this.on_model_search(*ev, cx)
             }),
         );
+        for field in [&skill_name, &skill_desc] {
+            subs.push(cx.subscribe(field, |this, _f, ev: &TextFieldEvent, cx| {
+                if matches!(ev, TextFieldEvent::Changed) {
+                    this.clear_skill_error(cx);
+                }
+            }));
+        }
+        subs.push(
+            cx.subscribe(&skill_body, |this, _f, ev: &TextFieldEvent, cx| {
+                if matches!(ev, TextFieldEvent::Changed) {
+                    this.clear_skill_error(cx);
+                }
+            }),
+        );
         subs.push(cx.subscribe(&hub, |_, _hub, _: &crate::hub::ModelsReady, cx| cx.notify()));
         subs.push(cx.subscribe(&hub, |this, _hub, ev: &FilesReady, cx| {
             if this.mention.is_some()
@@ -364,6 +463,32 @@ impl Composer {
                 this.refresh_mention(cx);
             }
         }));
+        // Keys the text area would otherwise keep for itself while a composer list is open:
+        // `Ctrl+Enter` sends now (interrupting the turn), and the page/home/end keys walk the `/`
+        // and `@` lists instead of moving the caret.
+        let focus = field.read(cx).focus_handle(cx);
+        let weak = cx.weak_entity();
+        subs.push(
+            cx.intercept_keystrokes(move |ev: &KeystrokeEvent, window, cx| {
+                if window.focused(cx) != Some(focus.clone()) {
+                    return;
+                }
+                let m = ev.keystroke.modifiers;
+                if m.control && ev.keystroke.key == "enter" {
+                    let _ = weak.update(cx, |c: &mut Composer, cx| c.submit_now(cx));
+                    cx.stop_propagation();
+                } else if !m.control && !m.alt && !m.shift {
+                    let key = ev.keystroke.key.as_str();
+                    if matches!(key, "pageup" | "pagedown" | "home" | "end")
+                        && weak
+                            .update(cx, |c: &mut Composer, cx| c.move_list(key, cx))
+                            .unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                }
+            }),
+        );
         Self {
             hub,
             theme,
@@ -379,15 +504,27 @@ impl Composer {
             schedule_error: false,
             refocus_field: false,
             attachments: Vec::new(),
+            pasted: HashMap::new(),
             thumbs: HashMap::new(),
             popup: None,
             mention: None,
+            mention_scroll: ScrollHandle::new(),
+            mention_reveal: false,
             slash: None,
+            slash_scroll: ScrollHandle::new(),
+            slash_reveal: false,
             plan_open: false,
             advice: None,
             advice_closed: 0,
             advice_why_open: false,
+            drop_hint: false,
+            secret_prompt: None,
+            skill_form: None,
+            skill_name,
+            skill_desc,
+            skill_body,
             measured: ui_kit::MeasuredWidth::new(COMPACT_BELOW),
+            laid_out_w: Rc::new(Cell::new(0.0)),
             _subs: subs,
         }
     }
@@ -424,6 +561,9 @@ impl Composer {
         self.model_field.update(cx, |f, cx| f.set_theme(theme, cx));
         self.schedule_field
             .update(cx, |f, cx| f.set_theme(theme, cx));
+        self.skill_name.update(cx, |f, cx| f.set_theme(theme, cx));
+        self.skill_desc.update(cx, |f, cx| f.set_theme(theme, cx));
+        self.skill_body.update(cx, |f, cx| f.set_theme(theme, cx));
         cx.notify();
     }
 
@@ -442,6 +582,95 @@ impl Composer {
             self.refresh_mention(cx);
         }
         self.refresh_advice(cx);
+        cx.notify();
+    }
+
+    /// Demos and screenshots: opens the `/` palette with `n` synthetic skills spread over the
+    /// project, the user and a plugin, highlights the last one and scrolls it into view. The app
+    /// never calls this (the palette is filled from what the agent reports).
+    pub fn debug_slash_many(&mut self, n: usize, cx: &mut Context<Self>) {
+        let commands = (0..n)
+            .map(|i| {
+                let source = match i % 3 {
+                    0 => CommandSource::Project,
+                    1 => CommandSource::User,
+                    _ => CommandSource::Plugin("superpowers".into()),
+                };
+                SlashCommand {
+                    source,
+                    ..SlashCommand::new(
+                        format!("skill-{i:02}"),
+                        "Skill de ejemplo con una descripción larga, del tipo que trae una skill real: explica cuándo usarla, qué hace y qué revisar antes de darla por buena",
+                        CommandOrigin::Skill,
+                    )
+                }
+            })
+            .collect();
+        self.state.commands = commands;
+        self.set_text("/", cx);
+        if let Some(sl) = &mut self.slash {
+            sl.selected = sl.items.len().saturating_sub(1);
+        }
+        self.slash_reveal = true;
+        cx.notify();
+    }
+
+    /// Demos and screenshots: opens the `/` palette with the three sections populated — a few
+    /// agent commands, `skills` synthetic skills across the project/user/plugin origins, and two
+    /// MCP prompts — so the headers and the skill-origin tags are visible at once.
+    pub fn debug_slash_sections(&mut self, skills: usize, cx: &mut Context<Self>) {
+        let mut commands = ["compact", "context", "init"]
+            .into_iter()
+            .map(|n| SlashCommand {
+                source: CommandSource::Agent,
+                ..SlashCommand::new(
+                    n,
+                    "Comando integrado del agente que explica qué hace",
+                    CommandOrigin::Builtin,
+                )
+            })
+            .collect::<Vec<_>>();
+        commands.extend((0..skills).map(|i| {
+            let source = match i % 3 {
+                0 => CommandSource::Project,
+                1 => CommandSource::User,
+                _ => CommandSource::Plugin("superpowers".into()),
+            };
+            SlashCommand {
+                source,
+                ..SlashCommand::new(
+                    format!("skill-{i:02}"),
+                    "Skill de ejemplo con una descripción larga, del tipo que trae una skill real: explica cuándo usarla, qué hace y qué revisar antes de darla por buena",
+                    CommandOrigin::Skill,
+                )
+            }
+        }));
+        commands.extend(
+            ["create_issue", "review_pr"]
+                .into_iter()
+                .map(|n| SlashCommand {
+                    source: CommandSource::Agent,
+                    ..SlashCommand::new(
+                        format!("mcp__github__{n}"),
+                        "Prompt expuesto por el servidor MCP de GitHub",
+                        CommandOrigin::Plugin,
+                    )
+                }),
+        );
+        self.state.commands = commands;
+        self.set_text("/", cx);
+        if let Some(sl) = &mut self.slash {
+            sl.selected = 0;
+        }
+        self.slash_reveal = true;
+        cx.notify();
+    }
+
+    /// Demos: brings the highlighted `/` row into view on the next frame. A list that is created
+    /// and revealed in the same frame has no laid-out rows yet, so the demo asks once more after
+    /// the first paint (a real user moves the highlight with the list already on screen).
+    pub fn debug_reveal_slash(&mut self, cx: &mut Context<Self>) {
+        self.slash_reveal = true;
         cx.notify();
     }
 
@@ -550,6 +779,50 @@ impl Composer {
         cx.notify();
     }
 
+    /// A file (or folder) dragged from the viewer's tree: inserts its `@mention`, relative to the
+    /// thread's root when it lies inside it and absolute otherwise.
+    pub fn add_dragged_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let mention = match self
+            .state
+            .project_root
+            .as_deref()
+            .and_then(|root| crate::mentions::mention_for(root, path))
+        {
+            Some(m) => m,
+            None => crate::mentions::format_mention(&path.to_string_lossy().replace('\\', "/")),
+        };
+        let mention = if path.is_dir() {
+            match mention.strip_suffix('"') {
+                Some(q) => format!("{q}/\""),
+                None => format!("{mention}/"),
+            }
+        } else {
+            mention
+        };
+        let typed = self.field.read(cx).text().to_string();
+        if typed.contains(&mention) {
+            return;
+        }
+        let lead = typed
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
+        let text = if lead {
+            format!(" {mention} ")
+        } else {
+            format!("{mention} ")
+        };
+        self.field.update(cx, |f, cx| f.insert(&text, cx));
+        cx.notify();
+    }
+
+    /// Screenshots: show the internal drop-zone highlight without a real drag (the app never calls
+    /// this; `MK_DEBUG_DROP` would force the Explorer one instead).
+    pub fn debug_show_drop_hint(&mut self, cx: &mut Context<Self>) {
+        self.drop_hint = true;
+        cx.notify();
+    }
+
     /// Types a quote (`> ...` lines, see [`crate::copy::quote_markdown`]) at the caret, on its own
     /// paragraph: a blank line before it when the text before the caret is not empty, and one
     /// after it so the next thing typed starts a new paragraph.
@@ -648,13 +921,29 @@ impl Composer {
 
     // ----- actions -------------------------------------------------------------------------
 
-    /// Sends what is typed (`Enter`, or the round button).
+    /// Sends what is typed (`Enter`, or the round button). If the message or an attached text
+    /// file looks like a secret, it asks first (`docs/ECOSISTEMA.md` 5.13).
     pub fn submit(&mut self, cx: &mut Context<Self>) {
         let text = self.field.read(cx).text().trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
+        let findings = scan_message(&text, &self.attachments);
+        if !findings.is_empty() {
+            self.secret_prompt = Some(SecretPrompt { text, findings });
+            self.popup = None;
+            self.mention = None;
+            self.slash = None;
+            cx.notify();
+            return;
+        }
+        self.force_send(text, cx);
+    }
+
+    /// The confirmed send: clears the field and emits [`ComposerEvent::Send`].
+    fn force_send(&mut self, text: String, cx: &mut Context<Self>) {
         let attachments = std::mem::take(&mut self.attachments);
+        self.pasted.clear();
         self.field.update(cx, |f, cx| {
             f.take_text(cx);
             f.set_capture_nav(false);
@@ -662,17 +951,74 @@ impl Composer {
         self.mention = None;
         self.slash = None;
         self.popup = None;
+        self.secret_prompt = None;
         cx.emit(ComposerEvent::Send { text, attachments });
         cx.notify();
+    }
+
+    /// "Enviar igualmente": sends the held message despite the secret warning.
+    pub fn send_anyway(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.secret_prompt.take() {
+            self.force_send(p.text, cx);
+        }
+    }
+
+    /// "Ocultar": dismisses the warning and keeps the message in the field.
+    pub fn dismiss_secret(&mut self, cx: &mut Context<Self>) {
+        if self.secret_prompt.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The first matched rule while a message waits for confirmation (tests).
+    #[cfg(test)]
+    pub(crate) fn secret_rule(&self) -> Option<&'static str> {
+        self.secret_prompt
+            .as_ref()
+            .and_then(|p| p.findings.first())
+            .map(|f| f.rule)
     }
 
     /// The round button.
     pub fn press_round_button(&mut self, cx: &mut Context<Self>) {
         match self.button_mode(cx) {
             ButtonMode::Stop => cx.emit(ComposerEvent::Stop),
-            ButtonMode::Send => self.submit(cx),
+            ButtonMode::Queue | ButtonMode::Send => self.submit(cx),
             ButtonMode::Disabled => {}
         }
+    }
+
+    /// `Ctrl+Enter`: sends the message now, interrupting the running turn (the owner decides how).
+    pub fn submit_now(&mut self, cx: &mut Context<Self>) {
+        let text = self.field.read(cx).text().trim().to_string();
+        if text.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        let findings = scan_message(&text, &self.attachments);
+        if !findings.is_empty() {
+            self.secret_prompt = Some(SecretPrompt { text, findings });
+            self.popup = None;
+            self.mention = None;
+            self.slash = None;
+            cx.notify();
+            return;
+        }
+        self.force_send_now(text, cx);
+    }
+
+    fn force_send_now(&mut self, text: String, cx: &mut Context<Self>) {
+        let attachments = std::mem::take(&mut self.attachments);
+        self.pasted.clear();
+        self.field.update(cx, |f, cx| {
+            f.take_text(cx);
+            f.set_capture_nav(false);
+        });
+        self.mention = None;
+        self.slash = None;
+        self.popup = None;
+        self.secret_prompt = None;
+        cx.emit(ComposerEvent::SendNow { text, attachments });
+        cx.notify();
     }
 
     /// Schedules the current text for `at_ms` (a quick shortcut or a parsed expression).
@@ -737,36 +1083,86 @@ impl Composer {
                 }
             }
             TextFieldEvent::Nav(nav) => {
-                if let Some(sl) = &mut self.slash {
-                    let n = sl.items.len();
-                    if n > 0 {
-                        match nav {
-                            Nav::Up => sl.selected = (sl.selected + n - 1) % n,
-                            Nav::Down => sl.selected = (sl.selected + 1) % n,
-                            Nav::Tab => {
-                                self.accept_slash(None, cx);
-                                return;
+                if let Some(sl) = &self.slash {
+                    let n = crate::slash::palette_entries(&sl.items).len();
+                    match nav {
+                        Nav::Up | Nav::Down => {
+                            if let Some(sl) = &mut self.slash {
+                                sl.selected = if nav == Nav::Up {
+                                    (sl.selected + n - 1) % n
+                                } else {
+                                    (sl.selected + 1) % n
+                                };
                             }
+                            self.slash_reveal = true;
+                            cx.notify();
                         }
-                        cx.notify();
+                        Nav::Tab => self.accept_slash(None, cx),
                     }
-                } else if let Some(m) = &mut self.mention {
-                    let n = m.items.len();
-                    if n > 0 {
-                        match nav {
-                            Nav::Up => m.selected = (m.selected + n - 1) % n,
-                            Nav::Down => m.selected = (m.selected + 1) % n,
-                            Nav::Tab => {
-                                self.accept_mention(None, cx);
-                                return;
+                } else if self.mention.as_ref().is_some_and(|m| !m.items.is_empty()) {
+                    let n = self.mention.as_ref().map_or(0, |m| m.items.len());
+                    match nav {
+                        Nav::Up | Nav::Down => {
+                            if let Some(m) = &mut self.mention {
+                                m.selected = if nav == Nav::Up {
+                                    (m.selected + n - 1) % n
+                                } else {
+                                    (m.selected + 1) % n
+                                };
                             }
+                            self.mention_reveal = true;
+                            cx.notify();
                         }
-                        cx.notify();
+                        Nav::Tab => self.accept_mention(None, cx),
                     }
                 }
             }
             TextFieldEvent::SubmitReverse | TextFieldEvent::Blur => {}
         }
+    }
+
+    /// Where a page/home/end key moves the highlight of a list of `len` rows (`None`: the key is
+    /// not one of those, or the list is empty).
+    fn list_target(key: &str, len: usize, current: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        Some(match key {
+            "pageup" => current.saturating_sub(LIST_PAGE),
+            "pagedown" => (current + LIST_PAGE).min(len - 1),
+            "home" => 0,
+            "end" => len - 1,
+            _ => return None,
+        })
+    }
+
+    /// Handles a page/home/end key for whichever composer list is open (`/` first, then `@`).
+    /// Returns whether it moved the highlight.
+    fn move_list(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if let Some(target) = self.slash.as_ref().and_then(|s| {
+            let len = crate::slash::palette_entries(&s.items).len();
+            Self::list_target(key, len, s.selected.min(len.saturating_sub(1)))
+        }) {
+            if let Some(sl) = &mut self.slash {
+                sl.selected = target;
+            }
+            self.slash_reveal = true;
+            cx.notify();
+            return true;
+        }
+        if let Some(target) = self
+            .mention
+            .as_ref()
+            .and_then(|m| Self::list_target(key, m.items.len(), m.selected))
+        {
+            if let Some(m) = &mut self.mention {
+                m.selected = target;
+            }
+            self.mention_reveal = true;
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     /// Recomputes the slash palette: the message starts with `/` and the caret is in that word.
@@ -784,13 +1180,19 @@ impl Composer {
         };
         self.close_mention(cx);
         let items = crate::slash::filter_commands(&self.state.commands, &q.query, SLASH_ROWS);
-        let selected = match &self.slash {
+        // A new token or a new filter starts at the top (and scrolled to the top); only a redraw
+        // with the same query keeps the highlight where it was.
+        let (selected, reset) = match &self.slash {
             Some(s) if s.query.range.start == q.range.start && s.query.query == q.query => {
-                s.selected.min(items.len().saturating_sub(1))
+                (s.selected.min(items.len().saturating_sub(1)), false)
             }
-            _ => 0,
+            _ => (0, true),
         };
-        let capture = !items.is_empty();
+        if reset {
+            self.slash_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+            self.slash_reveal = false;
+        }
+        let capture = true;
         self.slash = Some(Slash {
             query: q,
             items,
@@ -801,21 +1203,40 @@ impl Composer {
     }
 
     /// `Enter` picks the highlighted command instead of sending, unless what is typed already is
-    /// exactly that command (then it runs).
+    /// exactly that command (then it runs). The fixed "add skill" row is always a choice.
     fn slash_pending_choice(&self, cx: &App) -> bool {
         let Some(sl) = &self.slash else { return false };
-        let Some(cmd) = sl.items.get(sl.selected) else {
-            return false;
-        };
-        let text = self.field.read(cx).text().trim().to_string();
-        text != format!("/{}", cmd.name)
+        let entries = crate::slash::palette_entries(&sl.items);
+        match entries.get(sl.selected) {
+            Some(crate::slash::PaletteEntry::AddSkill) => true,
+            Some(crate::slash::PaletteEntry::Command(i)) => {
+                let Some(cmd) = sl.items.get(*i) else {
+                    return false;
+                };
+                let text = self.field.read(cx).text().trim().to_string();
+                text != format!("/{}", cmd.name)
+            }
+            None => false,
+        }
     }
 
-    /// Puts the chosen command (`index`, or the highlighted one) in place of the `/query`.
+    /// Puts the chosen command (`index` is an entry of [`crate::slash::palette_entries`], or the
+    /// highlighted one) in place of the `/query`. The fixed "add skill" entry opens the dialog.
     pub fn accept_slash(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         let Some(sl) = self.slash.take() else { return };
-        let Some(cmd) = sl.items.get(index.unwrap_or(sl.selected)) else {
+        let entries = crate::slash::palette_entries(&sl.items);
+        let Some(entry) = entries.get(index.unwrap_or(sl.selected)).copied() else {
             return;
+        };
+        let cmd = match entry {
+            crate::slash::PaletteEntry::AddSkill => {
+                self.open_skill_dialog(cx);
+                return;
+            }
+            crate::slash::PaletteEntry::Command(i) => match sl.items.get(i) {
+                Some(cmd) => cmd,
+                None => return,
+            },
         };
         let insert = format!("/{} ", cmd.name);
         self.field.update(cx, |f, cx| {
@@ -824,6 +1245,165 @@ impl Composer {
         });
         self.slash = None;
         cx.notify();
+    }
+
+    /// Opens the "create a skill" dialog (from `+ Agregar skill…`), clearing the form and asking
+    /// for the name to take the focus on the next paint.
+    pub fn open_skill_dialog(&mut self, cx: &mut Context<Self>) {
+        self.popup = None;
+        self.slash = None;
+        self.field.update(cx, |f, _| f.set_capture_nav(false));
+        self.skill_name.update(cx, |f, cx| f.set_text("", cx));
+        self.skill_desc.update(cx, |f, cx| f.set_text("", cx));
+        self.skill_body.update(cx, |f, cx| f.set_text("", cx));
+        self.skill_form = Some(SkillForm {
+            user_scope: false,
+            error: None,
+            focus_pending: true,
+        });
+        cx.notify();
+    }
+
+    fn close_skill_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.skill_form.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn clear_skill_error(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.skill_form
+            && form.error.is_some()
+        {
+            form.error = None;
+            cx.notify();
+        }
+    }
+
+    fn set_skill_error(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.skill_form {
+            form.error = Some(message.into());
+        }
+        cx.notify();
+    }
+
+    /// Reads a `SKILL.md` the user picks and fills the form with it (the user still confirms the
+    /// scope and the save). No synthetic input: the picker is a normal file dialog.
+    fn import_skill(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                let front = agents_driver::commands::parse_front(&text);
+                let folder = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let name = front.name.unwrap_or(folder);
+                let body = text
+                    .split_once("\n---\n")
+                    .map(|(_, rest)| rest.trim_start_matches(['\r', '\n']).to_string())
+                    .unwrap_or_else(|| text.clone());
+                let _ = this.update(cx, |c, cx| {
+                    c.skill_name.update(cx, |f, cx| f.set_text(&name, cx));
+                    c.skill_desc
+                        .update(cx, |f, cx| f.set_text(&front.description, cx));
+                    c.skill_body.update(cx, |f, cx| f.set_text(&body, cx));
+                    c.clear_skill_error(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Saves the form as `<scope>/.claude/skills/<slug>/SKILL.md`. On success the skill is added
+    /// to the palette immediately (its parameters come from the same front-matter parser the
+    /// discovery uses) and the discovery cache is dropped so the next scan sees it too.
+    fn create_skill(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.skill_form else { return };
+        let user_scope = form.user_scope;
+        let name = self.skill_name.read(cx).text().trim().to_string();
+        let description = self.skill_desc.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            self.set_skill_error("Ponle un nombre a la skill.", cx);
+            return;
+        }
+        if description.is_empty() {
+            self.set_skill_error("Escribe una descripción: así sabrás cuándo usarla.", cx);
+            return;
+        }
+        let instructions = self.skill_body.read(cx).text().to_string();
+        let scope = if user_scope {
+            crate::slash::SkillScope::User
+        } else {
+            crate::slash::SkillScope::Project
+        };
+        let dir = crate::slash::skill_dir(
+            scope,
+            self.state.project_root.as_deref(),
+            crate::slash::home_dir().as_deref(),
+        );
+        let Some(dir) = dir else {
+            self.set_skill_error(
+                if user_scope {
+                    "No se encontró tu carpeta de usuario."
+                } else {
+                    "Este chat no tiene carpeta de proyecto."
+                },
+                cx,
+            );
+            return;
+        };
+        let file = match crate::slash::write_skill(&dir, &name, &description, &instructions) {
+            Ok(file) => file,
+            Err(e) => {
+                self.set_skill_error(format!("No se pudo crear la skill: {e}"), cx);
+                return;
+            }
+        };
+        let slug = crate::slash::skill_slug(&name);
+        let front = std::fs::read_to_string(&file)
+            .map(|t| agents_driver::commands::parse_front(&t))
+            .unwrap_or_else(|_| {
+                agents_driver::commands::parse_front(&crate::slash::skill_markdown(
+                    &slug,
+                    &description,
+                    &instructions,
+                ))
+            });
+        let command = SlashCommand {
+            name: front.name.unwrap_or_else(|| slug.clone()),
+            description: front.description,
+            hint: front.hint,
+            origin: CommandOrigin::Skill,
+            source: if user_scope {
+                CommandSource::User
+            } else {
+                CommandSource::Project
+            },
+            model_invocable: front.model_invocable,
+        };
+        if !self.state.commands.iter().any(|c| c.name == command.name) {
+            self.state.commands.push(command);
+        }
+        // The ChatView's own discovery cache is keyed by folder mtimes, but it may not rescan on
+        // its own: drop it so the next refresh lists the new skill too.
+        agents_driver::commands::invalidate();
+        self.skill_form = None;
+        self.set_text("/", cx);
+        cx.notify();
+    }
+
+    /// Demos and screenshots: opens the "create a skill" dialog with the form empty.
+    pub fn debug_open_skill_dialog(&mut self, cx: &mut Context<Self>) {
+        self.open_skill_dialog(cx);
     }
 
     /// The palette's entries and the highlighted one.
@@ -873,12 +1453,17 @@ impl Composer {
                 Vec::new()
             }
         };
-        let selected = match &self.mention {
-            Some(m) if m.query.range.start == q.range.start => {
-                m.selected.min(items.len().saturating_sub(1))
+        let (selected, reset) = match &self.mention {
+            Some(m) if m.query.range.start == q.range.start && m.query.query == q.query => {
+                (m.selected.min(items.len().saturating_sub(1)), false)
             }
-            _ => 0,
+            _ => (0, true),
         };
+        if reset {
+            self.mention_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+            self.mention_reveal = false;
+        }
         let capture = !items.is_empty();
         self.mention = Some(Mention {
             query: q,
@@ -981,6 +1566,47 @@ impl Composer {
         cx.notify();
     }
 
+    /// A very long text paste becomes a temporary attachment (a chip) instead of filling the
+    /// field. Returns `true` when it did (the caller stops the normal paste). `None` / short
+    /// texts are left to the field.
+    fn paste_text_as_attachment(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else {
+            return false;
+        };
+        if !is_large_paste(&text) {
+            return false;
+        }
+        match save_pasted_text(&text) {
+            Ok(path) => {
+                self.pasted.insert(path.clone(), text.lines().count());
+                self.add_attachments(vec![path], cx);
+                true
+            }
+            Err(e) => {
+                log::warn!("composer: failed to save pasted text: {e}");
+                false
+            }
+        }
+    }
+
+    /// The chip of a pasted text was clicked ("expandir"): its content goes back into the field
+    /// and the attachment is dropped, so it can be edited or sent as a normal message.
+    fn expand_pasted(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let current = self.text(cx);
+        let merged = if current.trim().is_empty() {
+            text
+        } else {
+            format!("{current}\n{text}")
+        };
+        self.set_text(&merged, cx);
+        self.attachments.retain(|a| a != path);
+        self.pasted.remove(path);
+        cx.notify();
+    }
+
     /// Checks the clipboard for pasted images (raw image data or copied image files).
     /// Returns `true` when at least one image was attached so the caller stops paste propagation
     /// before `TextField::on_paste` runs; returns `false` for plain text so normal paste works.
@@ -1012,6 +1638,39 @@ impl Composer {
         }
         false
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Secret scanner (docs/ECOSISTEMA.md 5.13)
+// ---------------------------------------------------------------------------------------------
+
+/// Text attachments larger than this are not read for the secret check.
+const SECRET_SCAN_MAX: u64 = 1_000_000;
+
+/// Scans the message and any attached text file with `secrets_core::scan_text`.
+fn scan_message(text: &str, attachments: &[PathBuf]) -> Vec<secrets_core::Finding> {
+    let mut found = secrets_core::scan_text(text, "mensaje");
+    for path in attachments {
+        if is_image_path(path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > SECRET_SCAN_MAX {
+            continue;
+        }
+        let Ok(body) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let label = path.to_string_lossy().replace('\\', "/");
+        found.extend(secrets_core::scan_text(&body, &label));
+    }
+    found.sort_by(|a, b| {
+        (&a.file, a.line, a.column, a.rule).cmp(&(&b.file, b.line, b.column, b.rule))
+    });
+    found.dedup();
+    found
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1060,6 +1719,38 @@ pub(crate) fn image_paths_from_drop(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .into_iter()
         .filter(|p| p.is_file() && is_image_path(p))
         .collect()
+}
+
+/// Pasted text longer than this many lines (or [`LARGE_PASTE_CHARS`] characters) becomes a
+/// temporary text attachment instead of filling the field.
+pub const LARGE_PASTE_LINES: usize = 40;
+pub const LARGE_PASTE_CHARS: usize = 4000;
+
+/// Whether a paste should be kept as an attachment (`> ~40 lines` or `> ~4000` characters).
+pub fn is_large_paste(text: &str) -> bool {
+    text.lines().count() > LARGE_PASTE_LINES || text.chars().count() > LARGE_PASTE_CHARS
+}
+
+/// Chip text of a pasted-text attachment.
+pub fn pasted_text_label(lines: usize) -> String {
+    if lines == 1 {
+        "Texto pegado · 1 línea".to_string()
+    } else {
+        format!("Texto pegado · {lines} líneas")
+    }
+}
+
+/// Saves `text` next to the pasted images (a temporary `.txt`).
+pub(crate) fn save_pasted_text(text: &str) -> std::io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join("selachi-paste");
+    std::fs::create_dir_all(&dir)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("pasted-text-{ts}-{seq}.txt"));
+    std::fs::write(&path, text)?;
+    Ok(path)
 }
 
 /// Converts a Windows `CF_DIB` / `CF_DIBV5` memory block (a BMP without its 14-byte file header)
@@ -1443,6 +2134,64 @@ impl Composer {
         Some(col.into_any_element())
     }
 
+    /// The warning above the field when the message matched the secret scanner: one line, the
+    /// rule, "Enviar igualmente" and "Ocultar" (`docs/ECOSISTEMA.md` 5.13).
+    fn secret_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.secret_prompt.as_ref()?;
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let mut names: Vec<&str> = p.findings.iter().map(|f| f.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        let text = if names.len() == 1 {
+            format!("Parece un secreto ({}). ¿Enviar igualmente?", names[0])
+        } else {
+            format!(
+                "Parecen {} secretos ({}…). ¿Enviar igualmente?",
+                p.findings.len(),
+                names.first().copied().unwrap_or("varios")
+            )
+        };
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .font_family(ty.ui_family)
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.error)
+                .child(icon(Icon::Alert, 14.0, c.error))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(SharedString::from(text)),
+                )
+                .child(
+                    Pill::compact("secret-anyway", &t)
+                        .label("Enviar igualmente")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.send_anyway(cx);
+                        })),
+                )
+                .child(
+                    Pill::compact("secret-hide", &t)
+                        .label("Ocultar")
+                        .tooltip("Cierra el aviso; el mensaje sigue en el campo")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.dismiss_secret(cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The compaction action next to the context meter: "Compactar ahora" when the user must do
     /// it, or a small "· compactado" after one. Nothing else: the meter already shows the percent,
     /// and its tooltip explains the threshold ([`Self::compact_note`]).
@@ -1608,54 +2357,80 @@ impl Composer {
             .into_any_element()
     }
 
-    fn mention_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn mention_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.mention.as_ref()?;
         let t = self.theme;
         let c = t.colors;
-        let body: AnyElement = if m.items.is_empty() {
+        if m.items.is_empty() {
             let loading = self
                 .state
                 .project_root
                 .as_ref()
                 .is_some_and(|r| self.hub.read(cx).files_for(r).is_none());
-            div()
-                .px(px(10.0))
-                .py(px(8.0))
-                .text_color(c.muted)
-                .child(if loading {
-                    "Buscando archivos…"
-                } else {
-                    "Sin coincidencias"
-                })
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .children(m.items.iter().enumerate().map(|(i, path)| {
-                    let name = file_name(path).to_string();
-                    let dir = path
-                        .strip_suffix(name.as_str())
-                        .unwrap_or("")
-                        .trim_end_matches('/')
-                        .to_string();
-                    let lead = crate::widgets::file_glyph(&name, c.muted);
-                    let hint = (!dir.is_empty()).then(|| SharedString::from(dir));
-                    menu_row(
-                        SharedString::from(format!("mention-{path}")),
-                        &t,
-                        Some(lead),
-                        name,
-                        hint,
-                        i == m.selected,
-                        true,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.accept_mention(Some(i), cx);
-                        }),
+            return Some(
+                div()
+                    .absolute()
+                    .bottom(relative(1.0))
+                    .left(px(0.0))
+                    .mb(px(8.0))
+                    .w(px(420.0))
+                    .max_w_full()
+                    .p(px(6.0))
+                    .rounded(px(Radius::SM))
+                    .bg(c.surface_2)
+                    .border_1()
+                    .border_color(c.outline_soft)
+                    .occlude()
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .text_color(c.muted)
+                            .child(if loading {
+                                "Buscando archivos…"
+                            } else {
+                                "Sin coincidencias"
+                            }),
                     )
-                }))
-                .into_any_element()
-        };
+                    .into_any_element(),
+            );
+        }
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(m.items.len());
+        let mut selected_child = None;
+        for (i, path) in m.items.iter().enumerate() {
+            let name = file_name(path).to_string();
+            let dir = path
+                .strip_suffix(name.as_str())
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_string();
+            let lead = crate::widgets::file_glyph(&name, c.muted);
+            let hint = (!dir.is_empty()).then(|| SharedString::from(dir));
+            if i == m.selected {
+                selected_child = Some(rows.len());
+            }
+            rows.push(
+                menu_row(
+                    SharedString::from(format!("mention-{path}")),
+                    &t,
+                    Some(lead),
+                    name,
+                    hint,
+                    i == m.selected,
+                    true,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.accept_mention(Some(i), cx);
+                    }),
+                )
+                .block_mouse_except_scroll()
+                .into_any_element(),
+            );
+        }
+        if std::mem::take(&mut self.mention_reveal)
+            && let Some(ix) = selected_child
+        {
+            self.mention_scroll.scroll_to_item(ix);
+        }
         Some(
             div()
                 .absolute()
@@ -1670,7 +2445,13 @@ impl Composer {
                 .border_1()
                 .border_color(c.outline_soft)
                 .occlude()
-                .child(body)
+                .child(
+                    ScrollArea::new("cmp-mention-scroll", &t)
+                        .w_full()
+                        .max_h(px(MENTION_MAX_H))
+                        .track_scroll(self.mention_scroll.clone())
+                        .children(rows),
+                )
                 .into_any_element(),
         )
     }
@@ -2054,14 +2835,10 @@ impl Composer {
             .rounded(px(Radius::PILL))
             .bg(c.surface_3)
             .child(self.model_search.clone());
-        let list = div()
-            .id("mdl-scroll")
+        let list = ScrollArea::new("mdl-scroll", &t)
             .w_full()
             .max_h(px(340.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.model_scroll)
-            .flex()
-            .flex_col()
+            .track_scroll(self.model_scroll.clone())
             .children(items);
         let other = div()
             .mx(px(4.0))
@@ -2379,10 +3156,8 @@ impl Composer {
                         .text_color(c.muted)
                         .child("Todavía no hay conversación que traspasar.")
                         .into_any_element(),
-                    Preview::Text(s) => div()
-                        .id("handoff-text")
+                    Preview::Text(s) => ScrollArea::new("handoff-text", &t)
                         .max_h(px(220.0))
-                        .overflow_y_scroll()
                         .p(px(10.0))
                         .rounded(px(Radius::PILL))
                         .bg(c.surface_3)
@@ -2437,33 +3212,43 @@ impl Composer {
                         .into_any_element(),
                 ]
             }
-            _ => self
-                .state
-                .agents
-                .iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    let kind = a.kind.clone();
-                    let hint: Option<SharedString> = if !a.available {
-                        Some("No instalado".into())
-                    } else {
-                        a.version.clone().map(Into::into)
-                    };
-                    menu_row(
-                        ("agent", i),
-                        &t,
-                        Some(ui_kit::agent_icon(a.mark(), 16.0, c.muted).into_any_element()),
-                        a.label.clone(),
-                        hint,
-                        a.kind == self.state.agent,
-                        a.available,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.pick_agent(kind.clone(), cx)
-                        }),
-                    )
-                    .into_any_element()
-                })
-                .collect(),
+            _ => {
+                let rows = self
+                    .state
+                    .agents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let kind = a.kind.clone();
+                        let hint: Option<SharedString> = if !a.available {
+                            Some("No instalado".into())
+                        } else {
+                            a.version.clone().map(Into::into)
+                        };
+                        menu_row(
+                            ("agent", i),
+                            &t,
+                            Some(ui_kit::agent_icon(a.mark(), 16.0, c.muted).into_any_element()),
+                            a.label.clone(),
+                            hint,
+                            a.kind == self.state.agent,
+                            a.available,
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.pick_agent(kind.clone(), cx)
+                            }),
+                        )
+                        .block_mouse_except_scroll()
+                        .into_any_element()
+                    })
+                    .collect::<Vec<_>>();
+                vec![
+                    ScrollArea::new("cmp-agent-scroll", &t)
+                        .w_full()
+                        .max_h(px(320.0))
+                        .children(rows)
+                        .into_any_element(),
+                ]
+            }
         };
         Popover::new("cmp-agent-pop", &t)
             .open(open)
@@ -2478,6 +3263,16 @@ impl Composer {
             .trigger(pill)
             .children(body)
             .into_any_element()
+    }
+
+    /// The agent, model, effort and permission this composer is using.
+    fn start_config(&self) -> crate::options::ChatStart {
+        crate::options::ChatStart {
+            agent: self.state.agent.clone(),
+            model: self.state.model.clone(),
+            effort: self.state.effort.clone(),
+            permission: self.state.permission,
+        }
     }
 
     fn plus_popover(&self, open: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -2517,6 +3312,37 @@ impl Composer {
                 false,
                 self.state.project_root.is_some(),
                 cx.listener(|this, _: &ClickEvent, _, cx| this.insert_at_sign(cx)),
+            ))
+            .child(menu_row(
+                "plus-default",
+                &t,
+                Some(icon(Icon::Pin, 16.0, c.muted).into_any_element()),
+                "Usar como predeterminada",
+                Some(
+                    "Los chats nuevos empezarán con este agente, modelo, esfuerzo y permiso".into(),
+                ),
+                false,
+                true,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    let start = this.start_config();
+                    this.popup = None;
+                    cx.emit(ComposerEvent::UseAsDefault(start));
+                    cx.notify();
+                }),
+            ))
+            .child(menu_row(
+                "plus-new-like",
+                &t,
+                Some(icon(Icon::Chat, 16.0, c.muted).into_any_element()),
+                "Nuevo chat igual que este",
+                Some("Mismo agente, modelo, esfuerzo y permiso".into()),
+                false,
+                self.state.hygiene.thread.is_some(),
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.popup = None;
+                    cx.emit(ComposerEvent::NewLike);
+                    cx.notify();
+                }),
             ))
             .into_any_element()
     }
@@ -2622,6 +3448,7 @@ impl Composer {
         };
         let tip = match mode {
             ButtonMode::Stop => "Detener",
+            ButtonMode::Queue => "Poner en cola · Ctrl+Enter envía ahora",
             ButtonMode::Send => "Enviar (Enter)",
             ButtonMode::Disabled => "Escribe un mensaje",
         };
@@ -2643,6 +3470,97 @@ impl Composer {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.press_round_button(cx)))
             .into_any_element()
     }
+
+    /// The width minus the card's horizontal padding: the exact width the text area must wrap at.
+    fn field_width(&self) -> Option<f32> {
+        self.measured.width().map(|w| (w - 2.0 * 16.0).max(0.0))
+    }
+
+    /// Invisible child of the (relative) root: draws once more when the composer's own width is not
+    /// the one this frame was laid out with. The wrap width of the text area comes from the width
+    /// measured on the previous frame (`MeasuredWidth`), and the window only draws on demand: in a
+    /// chat that does not fill the window (a right panel opens, the chat is docked, a split
+    /// resizes) the last frame of the resize would keep wrapping at the old width. One request per
+    /// new width, so it can never keep the window drawing at rest.
+    fn redraw_if_resized(&self) -> impl IntoElement + use<> {
+        let laid_out = self.laid_out_w.clone();
+        let asked = Rc::new(Cell::new(-1.0_f32));
+        gpui::canvas(
+            move |bounds, window, cx| {
+                let w = f32::from(bounds.size.width);
+                if (w - laid_out.get()).abs() > 0.5 && (w - asked.get()).abs() > 0.5 {
+                    asked.set(w);
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+    }
+
+    /// Highlight shown while a file from the viewer's tree (`ui_viewer::DraggedPath`) is dragged
+    /// over the composer. `drop_hint` forces it for screenshots; a real drag turns it on itself.
+    fn internal_drop_overlay(&self) -> impl IntoElement {
+        let t = self.theme;
+        let c = t.colors;
+        let accent: gpui::Hsla = c.accent.into();
+        let wash = gpui::Hsla { a: 0.10, ..accent };
+        let clear = gpui::Hsla { a: 0.0, ..accent };
+        let outline = move |mut s: gpui::StyleRefinement, color: gpui::Hsla, fill: gpui::Hsla| {
+            let w: gpui::AbsoluteLength = px(1.5).into();
+            s.border_widths.top = Some(w);
+            s.border_widths.right = Some(w);
+            s.border_widths.bottom = Some(w);
+            s.border_widths.left = Some(w);
+            s.border_color = Some(color);
+            s.background = Some(fill.into());
+            s
+        };
+        let label = div()
+            .px(px(12.0))
+            .py(px(5.0))
+            .rounded(px(10.0))
+            .bg(c.surface_3)
+            .text_color(c.text)
+            .font_family(t.typography.ui_family)
+            .text_size(px(t.typography.ui_size_sm))
+            .font_weight(FontWeight::MEDIUM)
+            .whitespace_nowrap()
+            .child("Soltar para mencionar");
+        // Top-right corner: it never covers the text being typed nor the send button.
+        let slot = div()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_end()
+            .p(px(10.0))
+            .child(label);
+        let slot = if self.drop_hint {
+            slot
+        } else {
+            slot.opacity(0.0)
+                .drag_over::<ui_viewer::DraggedPath>(|s, _, _, _| s.opacity(1.0))
+        };
+        let mut zone = div()
+            .id("cmp-drop-internal")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .rounded(px(Radius::LG))
+            .child(slot);
+        if self.drop_hint {
+            let st = zone.style();
+            *st = outline(st.clone(), accent, wash);
+            zone
+        } else {
+            zone.drag_over::<ui_viewer::DraggedPath>(move |s, _, _, _| outline(s, accent, wash))
+                .border_color(clear)
+        }
+    }
 }
 
 impl Render for Composer {
@@ -2657,13 +3575,27 @@ impl Render for Composer {
         if std::mem::take(&mut self.model_focus_pending) {
             self.model_search.read(cx).focus(window);
         }
+        let focus_skill = self
+            .skill_form
+            .as_mut()
+            .is_some_and(|f| std::mem::take(&mut f.focus_pending));
+        if focus_skill {
+            self.skill_name.read(cx).focus(window);
+        }
         let mode = self.button_mode(cx);
         let popup = self.popup.clone();
         self.sync_thumbs(window, cx);
+        // The text area wraps at the width it is given; the measured width is the previous
+        // frame's. Lay it out at this frame's measured width (the redraw probe fixes the first
+        // frame after a resize) so the wrap always follows the real box, not the window nor a
+        // stale layout pass (see motion-kit's AreaElement: it paints the last measure pass).
+        let field_w = self.field_width();
+        self.laid_out_w.set(self.measured.width().unwrap_or(0.0));
 
         let chips = (!self.attachments.is_empty()).then(|| {
-            div()
+            ScrollArea::new("cmp-attach-scroll", &t)
                 .w_full()
+                .max_h(px(120.0))
                 .flex()
                 .flex_row()
                 .flex_wrap()
@@ -2684,12 +3616,44 @@ impl Render for Composer {
                                 let path = p.clone();
                                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.attachments.retain(|a| a != &path);
+                                    this.pasted.remove(&path);
                                     cx.notify();
                                 })
                             });
-                    if is_image_path(p) {
+                    if let Some(&lines) = self.pasted.get(p) {
+                        let path = p.clone();
+                        div()
+                            .id(SharedString::from(format!("attach-paste-{}", p.display())))
+                            .debug_selector(|| "pasted-text-chip".to_string())
+                            .flex_none()
+                            .h(px(36.0))
+                            .px(px(8.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(Radius::CONTROL))
+                            .bg(c.surface_3)
+                            .text_size(px(ty.ui_size_sm))
+                            .text_color(c.text)
+                            .cursor_pointer()
+                            .tooltip(Tooltip::text(
+                                &t,
+                                "Texto pegado como adjunto · clic para editar en el campo",
+                            ))
+                            .child(icon(Icon::Note, 14.0, c.muted))
+                            .child(SharedString::from(pasted_text_label(lines)))
+                            .child(close)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.expand_pasted(&path, cx)
+                            }))
+                            .block_mouse_except_scroll()
+                            .into_any_element()
+                    } else if is_image_path(p) {
+                        let open = p.clone();
                         div()
                             .id(SharedString::from(format!("attach-{}", p.display())))
+                            .flex_none()
                             .h(px(36.0))
                             .pl(px(4.0))
                             .pr(px(6.0))
@@ -2699,21 +3663,34 @@ impl Render for Composer {
                             .gap(px(8.0))
                             .rounded(px(Radius::CONTROL))
                             .bg(c.surface_3)
+                            .overflow_hidden()
                             .text_size(px(ty.ui_size_sm))
                             .text_color(c.text)
-                            .tooltip(Tooltip::text(&t, p.display().to_string()))
-                            .child(match self.thumbs.get(p) {
-                                Some(Thumb::Ready(i)) => img(i.clone())
+                            .tooltip(Tooltip::text(
+                                &t,
+                                format!("{} · clic para verla", p.display()),
+                            ))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let _ = this;
+                                cx.emit(ComposerEvent::OpenImage(open.clone()));
+                            }))
+                            .child(
+                                div()
+                                    .flex_none()
                                     .size(px(28.0))
                                     .rounded(px(Radius::CHIP))
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element(),
-                                _ => div()
-                                    .size(px(28.0))
-                                    .rounded(px(Radius::CHIP))
+                                    .overflow_hidden()
                                     .bg(c.surface_2)
-                                    .into_any_element(),
-                            })
+                                    .child(match self.thumbs.get(p) {
+                                        Some(Thumb::Ready(i)) => img(i.clone())
+                                            .size(px(28.0))
+                                            .flex_none()
+                                            .object_fit(ObjectFit::Cover)
+                                            .into_any_element(),
+                                        _ => div().size(px(28.0)).into_any_element(),
+                                    }),
+                            )
                             .child(
                                 div()
                                     .max_w(px(180.0))
@@ -2723,17 +3700,29 @@ impl Render for Composer {
                                     .child(SharedString::from(name)),
                             )
                             .child(close)
+                            .block_mouse_except_scroll()
                             .into_any_element()
                     } else {
                         file_chip(&t, &name, c.text)
+                            .flex_none()
                             .id(SharedString::from(format!("attach-{}", p.display())))
                             .tooltip(Tooltip::text(&t, p.display().to_string()))
                             .child(close)
+                            .block_mouse_except_scroll()
                             .into_any_element()
                     }
                 }))
         });
 
+        // Narrow composers (a chat docked in the sidebar) wrap the controls. A wrap needs a real
+        // width: left to flex sizing it is measured at min-content and every control takes its own
+        // line, leaving a tall empty composer. The width is the text field's, minus the plus button
+        // (32 px) and the gap (8 px).
+        let controls_w = compact.then(|| self.field_width()).flatten();
+        let mut plus = Some(self.plus_popover(matches!(popup, Some(Popup::Plus)), cx));
+        // Narrow: the plus button wraps with the other controls, which then get the whole width.
+        let outer_plus = if controls_w.is_none() { plus.take() } else { None };
+        let group_plus = plus.take();
         let controls = div()
             .w_full()
             .flex()
@@ -2741,17 +3730,18 @@ impl Render for Composer {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(self.plus_popover(matches!(popup, Some(Popup::Plus)), cx))
+            .children(outer_plus)
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_row()
-                    .flex_wrap()
+                    .when_some(controls_w, |d, w| d.flex_none().w(px(w)).flex_wrap())
+                    .when(controls_w.is_none(), |d| d.flex_1())
                     .items_center()
                     .justify_end()
                     .gap(px(2.0))
+                    .children(group_plus)
                     .children(context_meter(
                         &t,
                         self.state.context,
@@ -2773,7 +3763,9 @@ impl Render for Composer {
 
         let card = div()
             .relative()
+            .debug_selector(|| "composer-card".to_string())
             .w_full()
+            .min_w(px(0.0))
             .rounded(px(Radius::LG))
             .bg(c.surface_1)
             .px(px(16.0))
@@ -2784,11 +3776,19 @@ impl Render for Composer {
             .gap(px(8.0))
             .children(chips)
             .children(self.advice_bar(cx))
+            .children(self.secret_bar(cx))
             .child(
                 div()
                     .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .when_some(field_w, |d, w| d.w(px(w)))
                     .capture_action(cx.listener(|this, _: &text_act::Paste, _, cx| {
-                        if this.paste_images_from_clipboard(cx) {
+                        // A pasted image (or a very long text) becomes an attachment; anything
+                        // else falls through to the field.
+                        if this.paste_images_from_clipboard(cx) || this.paste_text_as_attachment(cx)
+                        {
                             cx.stop_propagation();
                         }
                     }))
@@ -2797,12 +3797,16 @@ impl Render for Composer {
             .child(controls)
             .children(self.mention_overlay(cx))
             .children(self.slash_overlay(cx))
+            .on_drop::<ui_viewer::DraggedPath>(cx.listener(
+                |this, drag: &ui_viewer::DraggedPath, _, cx| this.add_dragged_path(&drag.path, cx),
+            ))
             .child({
                 let this = cx.entity();
                 ui_kit::DropZone::new("composer-drop", &t, "Soltar para adjuntar")
                     .radius(Radius::LG)
                     .on_drop(move |paths, _, cx| this.update(cx, |c, cx| c.add_dropped(paths, cx)))
-            });
+            })
+            .child(self.internal_drop_overlay());
 
         let path_line = (self.state.branch.is_some() || self.state.path.is_some()).then(|| {
             div()
@@ -2837,18 +3841,23 @@ impl Render for Composer {
             .clone()
             .filter(|p| !p.items.is_empty())
             .map(|p| self.plan_bar(&p, cx));
+        let skill_dialog = self.skill_dialog(cx);
 
         div()
             .relative()
+            .debug_selector(|| "composer-root".to_string())
             .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(6.0))
             .font_family(ty.ui_family)
             .child(self.measured.probe())
+            .child(self.redraw_if_resized())
             .children(plan)
             .child(card)
             .children(path_line)
+            .children(skill_dialog)
     }
 }
 
@@ -2973,6 +3982,412 @@ mod tests {
         std::mem::forget(sub);
         vcx.update(|window, cx| c.read(cx).focus(window, cx));
         (dir, c, vcx, events)
+    }
+
+    /// A window with the composer docked at the bottom, the way the chat lays it out: the `/` and
+    /// `@` popovers grow upwards and must stay on screen for the wheel to reach them.
+    struct BottomHost {
+        composer: Entity<Composer>,
+    }
+
+    impl Render for BottomHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .child(self.composer.clone())
+        }
+    }
+
+    fn setup_composer_at_bottom(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<Composer>,
+        &mut gpui::VisualTestContext,
+    ) {
+        cx.update(crate::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::builder()
+            .path(dir.path().join("chat.db"))
+            .factory(Arc::new(FactoryHandle(FakeFactory::silent())))
+            .open()
+            .unwrap();
+        let hub = cx.update(|cx| ChatHub::create(store, Theme::dark(), cx));
+        let composer = cx.new(|cx| Composer::new(hub, Theme::dark(), cx));
+        let inside = composer.clone();
+        let (_host, vcx) = cx.add_window_view(move |_, _| BottomHost { composer: inside });
+        vcx.update(|window, cx| composer.read(cx).focus(window, cx));
+        (dir, composer, vcx)
+    }
+
+    fn many_commands(n: usize) -> Vec<SlashCommand> {
+        (0..n)
+            .map(|i| {
+                SlashCommand::new(
+                    format!("skill-{i:02}"),
+                    "descripción de una skill de ejemplo",
+                    CommandOrigin::Skill,
+                )
+            })
+            .collect()
+    }
+
+    fn wheel_down(vcx: &mut gpui::VisualTestContext, handle: &ScrollHandle) {
+        let bounds = handle.bounds();
+        vcx.simulate_mouse_move(bounds.center(), None, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.simulate_event(gpui::ScrollWheelEvent {
+            position: bounds.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-240.0))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn slash_palette_scrolls_with_the_wheel_when_it_has_many_rows(cx: &mut TestAppContext) {
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    commands: many_commands(60),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.set_text("/", cx);
+        });
+        vcx.run_until_parked();
+        let handle = c.read_with(vcx, |c, _| c.slash_scroll.clone());
+        assert!(
+            handle.max_offset().height > px(0.0),
+            "sixty rows must overflow the palette's max height: {:?}",
+            handle.max_offset()
+        );
+        let before = handle.offset().y;
+        wheel_down(vcx, &handle);
+        assert!(
+            handle.offset().y != before,
+            "the wheel must move the palette"
+        );
+    }
+
+    #[gpui::test]
+    fn mention_picker_scrolls_when_it_has_many_files(cx: &mut TestAppContext) {
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        c.update(vcx, |c, cx| {
+            c.mention = Some(Mention {
+                query: MentionQuery {
+                    range: 0..1,
+                    query: String::new(),
+                },
+                items: (0..40).map(|i| format!("src/file-{i:02}.rs")).collect(),
+                selected: 0,
+            });
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let handle = c.read_with(vcx, |c, _| c.mention_scroll.clone());
+        assert!(
+            handle.max_offset().height > px(0.0),
+            "forty rows must overflow the mention picker"
+        );
+        let before = handle.offset().y;
+        wheel_down(vcx, &handle);
+        assert!(handle.offset().y != before, "the wheel must move the list");
+    }
+
+    #[gpui::test]
+    fn walking_the_slash_palette_down_reveals_the_last_row(cx: &mut TestAppContext) {
+        use ui_kit::testing::press;
+
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    commands: many_commands(60),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.set_text("/", cx);
+        });
+        vcx.run_until_parked();
+        let count = c
+            .read_with(vcx, |c, _| c.slash_state())
+            .expect("palette open")
+            .0
+            .len();
+        assert_eq!(count, 60);
+        for _ in 0..count - 1 {
+            press(vcx, "down");
+            vcx.run_until_parked();
+        }
+        let (_, selected) = c.read_with(vcx, |c, _| c.slash_state()).unwrap();
+        assert_eq!(selected, count - 1, "the highlight reaches the last row");
+
+        let handle = c.read_with(vcx, |c, _| c.slash_scroll.clone());
+        assert!(handle.offset().y < px(0.0), "the list scrolled down");
+        // `bounds_for_item` holds the unscrolled layout bounds: apply the scroll offset before
+        // checking that the last row (one header row, then the 60 command rows) sits in view.
+        let row = handle
+            .bounds_for_item(count)
+            .expect("the last row was laid out");
+        let view = handle.bounds();
+        let top = row.top() + handle.offset().y;
+        let bottom = row.bottom() + handle.offset().y;
+        assert!(
+            top >= view.top() - px(1.0) && bottom <= view.bottom() + px(1.0),
+            "the selected row is fully visible: row {top:?}..{bottom:?} in view {view:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_add_skill_row_is_always_in_the_slash_menu(cx: &mut TestAppContext) {
+        use ui_kit::testing::{bounds_of, click_id};
+
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        // No commands at all: the Skills section is still painted, with the fixed row.
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    commands: Vec::new(),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.set_text("/", cx);
+        });
+        vcx.run_until_parked();
+        let row = bounds_of(vcx, "slash-add-skill").expect("the add-skill row is painted");
+        assert!(row.size.height > px(0.0), "the row has height: {row:?}");
+
+        // A filter with no matches leaves the same fixed row (and nothing else).
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    commands: many_commands(3),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.set_text("/zzzzz", cx);
+        });
+        vcx.run_until_parked();
+        let (names, selected) = c.read_with(vcx, |c, _| c.slash_state()).expect("open");
+        assert!(names.is_empty(), "nothing matches /zzzzz");
+        assert_eq!(selected, 0, "the only entry is the add-skill row");
+        assert!(
+            bounds_of(vcx, "slash-add-skill").is_some_and(|b| b.size.height > px(0.0)),
+            "the row survives a filter with no matches"
+        );
+
+        // Choosing it opens the create-skill dialog.
+        click_id(vcx, "slash-add-skill");
+        assert!(c.read_with(vcx, |c, _| c.skill_form.is_some()));
+    }
+
+    #[gpui::test]
+    fn the_slash_menu_scrolls_with_fifty_rows(cx: &mut TestAppContext) {
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    commands: many_commands(50),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.set_text("/", cx);
+        });
+        vcx.run_until_parked();
+        let handle = c.read_with(vcx, |c, _| c.slash_scroll.clone());
+        assert!(
+            handle.max_offset().height > px(0.0),
+            "fifty rows must overflow the menu: {:?}",
+            handle.max_offset()
+        );
+        let before = handle.offset().y;
+        wheel_down(vcx, &handle);
+        assert!(handle.offset().y != before, "the wheel moves the menu");
+    }
+
+    #[gpui::test]
+    fn creating_a_skill_writes_its_skill_md_and_lists_it_in_the_menu(cx: &mut TestAppContext) {
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        let root = tempfile::tempdir().unwrap();
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    project_root: Some(root.path().to_path_buf()),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.open_skill_dialog(cx);
+            c.skill_name.update(cx, |f, cx| f.set_text("Mi Skill", cx));
+            c.skill_desc
+                .update(cx, |f, cx| f.set_text("Hace algo útil", cx));
+            c.skill_body.update(cx, |f, cx| f.set_text("Paso uno", cx));
+            c.create_skill(cx);
+        });
+        let file = root
+            .path()
+            .join(".claude")
+            .join("skills")
+            .join("mi-skill")
+            .join("SKILL.md");
+        assert!(file.exists(), "the SKILL.md was written to {file:?}");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("name: mi-skill"));
+        assert!(text.contains("description: \"Hace algo útil\""));
+        assert!(text.contains("Paso uno"));
+        assert!(c.read_with(vcx, |c, _| c.skill_form.is_none()));
+        // The palette is refreshed with the new skill: it is there to pick right away.
+        let (names, _) = c
+            .read_with(vcx, |c, _| c.slash_state())
+            .expect("palette reopened");
+        assert!(
+            names.iter().any(|n| n == "mi-skill"),
+            "the new skill is listed: {names:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_demo_palette_scrolls_to_its_last_skill(cx: &mut TestAppContext) {
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        c.update(vcx, |c, cx| c.debug_slash_many(60, cx));
+        vcx.run_until_parked();
+        // The demo asks again after the first paint (see `debug_reveal_slash`).
+        c.update(vcx, |c, cx| c.debug_reveal_slash(cx));
+        vcx.run_until_parked();
+        let (items, selected) = c.read_with(vcx, |c, _| c.slash_state()).expect("open");
+        assert_eq!(items.len(), 60);
+        assert_eq!(selected, 59);
+        let handle = c.read_with(vcx, |c, _| c.slash_scroll.clone());
+        // One "Skills · 60" header and 60 rows: children 0..60, the selected skill is the last one.
+        let last = 60;
+        let row = handle.bounds_for_item(last).expect("last row laid out");
+        let view = handle.bounds();
+        let top = row.top() + handle.offset().y;
+        let bottom = row.bottom() + handle.offset().y;
+        assert!(
+            top >= view.top() - px(1.0) && bottom <= view.bottom() + px(1.0),
+            "the highlighted last skill is in view: {top:?}..{bottom:?} in {view:?}"
+        );
+        // The rows after the header keep their minimum height and never paint over each other.
+        let mut prev_bottom = None;
+        for ix in 1..=last {
+            let b = handle.bounds_for_item(ix).expect("row laid out");
+            assert!(
+                b.size.height >= px(31.0),
+                "row {ix} keeps its 32 px minimum: {:?}",
+                b.size.height
+            );
+            if let Some(pb) = prev_bottom {
+                assert!(
+                    b.top() >= pb - px(0.5),
+                    "row {ix} starts below the previous one: {b:?} vs bottom {pb:?}"
+                );
+            }
+            prev_bottom = Some(b.bottom());
+        }
+    }
+
+    #[gpui::test]
+    fn dropping_a_tree_row_mentions_it_relative_to_the_thread_root(cx: &mut TestAppContext) {
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        let file = root.path().join("src").join("main.rs");
+        std::fs::write(&file, "fn main() {}").unwrap();
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    project_root: Some(root.path().to_path_buf()),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.set_text("hola ", cx);
+            c.add_dragged_path(&file, cx);
+        });
+        assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "hola @src/main.rs ");
+    }
+
+    #[gpui::test]
+    fn dropping_a_tree_row_outside_the_root_uses_its_absolute_path(cx: &mut TestAppContext) {
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let file = other.path().join("notes.md");
+        std::fs::write(&file, "x").unwrap();
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    project_root: Some(root.path().to_path_buf()),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.add_dragged_path(&file, cx);
+        });
+        let text = c.read_with(vcx, |c, cx| c.text(cx));
+        let abs = file.to_string_lossy().replace('\\', "/");
+        assert!(
+            text.contains(&abs) && text.starts_with('@'),
+            "the mention falls back to an absolute path: {text:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn filtering_the_slash_palette_scrolls_it_back_to_the_top(cx: &mut TestAppContext) {
+        use ui_kit::testing::type_text;
+
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    commands: many_commands(60),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.set_text("/", cx);
+        });
+        vcx.run_until_parked();
+        let handle = c.read_with(vcx, |c, _| c.slash_scroll.clone());
+        wheel_down(vcx, &handle);
+        assert!(handle.offset().y != px(0.0), "scrolled before filtering");
+
+        type_text(vcx, "c");
+        vcx.run_until_parked();
+        let count = c
+            .read_with(vcx, |c, _| c.slash_state())
+            .expect("still open")
+            .0
+            .len();
+        assert!(count > 0);
+        assert_eq!(
+            handle.offset().y,
+            px(0.0),
+            "a new filter starts the list at the top"
+        );
+    }
+
+    #[test]
+    fn page_keys_move_by_a_page_and_clamp_to_the_list() {
+        assert_eq!(Composer::list_target("pagedown", 20, 0), Some(LIST_PAGE));
+        assert_eq!(Composer::list_target("pagedown", 20, 18), Some(19));
+        assert_eq!(Composer::list_target("pageup", 20, 3), Some(0));
+        assert_eq!(Composer::list_target("home", 20, 9), Some(0));
+        assert_eq!(Composer::list_target("end", 20, 0), Some(19));
+        assert_eq!(Composer::list_target("end", 0, 0), None);
+        assert_eq!(Composer::list_target("down", 20, 0), None);
     }
 
     #[gpui::test]
@@ -3143,6 +4558,72 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_secret_in_the_message_asks_before_sending(cx: &mut TestAppContext) {
+        use ui_kit::testing::{click_id, press};
+        let (_dir, c, vcx, events) = setup_composer(cx);
+        // AWS's published example key: a fake value that only matches the rule's shape.
+        c.update(vcx, |c, cx| {
+            c.set_text("configura aws_access_key_id = AKIAIOSFODNN7EXAMPLE", cx);
+        });
+        press(vcx, "enter");
+        assert!(
+            events.borrow().is_empty(),
+            "a secret is not sent without confirmation: {:?}",
+            events.borrow()
+        );
+        assert_eq!(
+            c.read_with(vcx, |c, _| c.secret_rule()),
+            Some("aws-access-key")
+        );
+        vcx.run_until_parked();
+        click_id(vcx, "secret-anyway");
+        let got = events.borrow().clone();
+        assert!(
+            matches!(got.as_slice(), [ComposerEvent::Send { text, .. }] if text.contains("AKIAIOSFODNN7EXAMPLE")),
+            "{got:?}"
+        );
+        assert!(c.read_with(vcx, |c, cx| c.text(cx)).is_empty());
+    }
+
+    #[gpui::test]
+    fn hiding_the_secret_warning_keeps_the_text(cx: &mut TestAppContext) {
+        use ui_kit::testing::{click_id, press};
+        let (_dir, c, vcx, events) = setup_composer(cx);
+        c.update(vcx, |c, cx| {
+            c.set_text("sk_live_0123456789abcdefABCDEFGH", cx)
+        });
+        press(vcx, "enter");
+        assert!(events.borrow().is_empty());
+        assert!(c.read_with(vcx, |c, _| c.secret_rule()).is_some());
+        vcx.run_until_parked();
+        click_id(vcx, "secret-hide");
+        assert!(events.borrow().is_empty(), "Ocultar does not send");
+        assert_eq!(c.read_with(vcx, |c, _| c.secret_rule()), None);
+        assert_eq!(
+            c.read_with(vcx, |c, cx| c.text(cx)),
+            "sk_live_0123456789abcdefABCDEFGH"
+        );
+    }
+
+    #[gpui::test]
+    fn a_secret_in_an_attached_text_file_also_asks(cx: &mut TestAppContext) {
+        use ui_kit::testing::press;
+        let (dir, c, vcx, events) = setup_composer(cx);
+        let file = dir.path().join("notas.txt");
+        std::fs::write(&file, "entorno\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\n").unwrap();
+        c.update(vcx, |c, cx| {
+            c.add_dropped(&[file], cx);
+            c.set_text("mira estas notas", cx);
+        });
+        press(vcx, "enter");
+        assert!(events.borrow().is_empty());
+        assert_eq!(
+            c.read_with(vcx, |c, _| c.secret_rule()),
+            Some("aws-access-key")
+        );
+    }
+
+    #[gpui::test]
     fn dropping_files_mentions_inside_the_project_and_attaches_the_rest(cx: &mut TestAppContext) {
         let (dir, c, vcx, _events) = setup_composer(cx);
         let root = dir.path().join("proj");
@@ -3249,5 +4730,34 @@ mod tests {
         let (_dir, c, vcx, events) = setup_composer(cx);
         c.update(vcx, |c, cx| c.schedule_from("en 1 h", cx));
         assert!(scheduled_events(&events).is_empty());
+    }
+
+    #[test]
+    fn only_long_pastes_become_attachments() {
+        assert!(!is_large_paste("una línea"));
+        assert!(!is_large_paste(&"x".repeat(LARGE_PASTE_CHARS)));
+        assert!(is_large_paste(&"x".repeat(LARGE_PASTE_CHARS + 1)));
+        let lines = (0..=LARGE_PASTE_LINES)
+            .map(|i| format!("línea {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(is_large_paste(&lines));
+        assert_eq!(pasted_text_label(1), "Texto pegado · 1 línea");
+        assert_eq!(pasted_text_label(42), "Texto pegado · 42 líneas");
+    }
+
+    #[test]
+    fn a_pasted_text_is_saved_where_the_chip_expects_it() {
+        let text = "uno\ndos\ntres";
+        let path = save_pasted_text(text).unwrap();
+        assert!(path.starts_with(std::env::temp_dir().join("selachi-paste")));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("pasted-text-")
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

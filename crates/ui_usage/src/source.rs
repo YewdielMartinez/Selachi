@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use agents_svc::live_limits::{LimitError, LimitProvider, ProviderLimits};
 use agents_svc::{Range, Store};
 use chrono::Weekday;
 
@@ -31,6 +32,39 @@ pub trait UsageSource: Send + Sync + 'static {
 
 /// How far back the forecast looks to measure the current pace.
 pub const FORECAST_RECENT: Duration = Duration::from_secs(3600);
+
+/// A blocking reader of one provider's live limits. The model calls it on the background executor,
+/// and only while the panel is visible. Tests and demos implement their own.
+pub trait LiveLimitSource: Send + Sync + 'static {
+    fn fetch(&self, provider: LimitProvider) -> Result<ProviderLimits, LimitError>;
+}
+
+/// The real source: `agents_svc::live_limits` over the providers' endpoints. A good read is also
+/// recorded in the usage database (`rate_limit_snapshots`), so the history and the forecast see it.
+pub struct OnlineLimits {
+    db: Option<PathBuf>,
+}
+
+impl OnlineLimits {
+    /// `db`: the usage database to record good reads in (`None` = do not record).
+    pub fn new(db: Option<PathBuf>) -> Self {
+        Self { db }
+    }
+}
+
+impl LiveLimitSource for OnlineLimits {
+    fn fetch(&self, provider: LimitProvider) -> Result<ProviderLimits, LimitError> {
+        let limits = agents_svc::live_limits::fetch(provider)?;
+        if let Some(path) = &self.db {
+            let recorded = Store::open(path)
+                .and_then(|store| agents_svc::live_limits::record(&store, &limits));
+            if let Err(e) = recorded {
+                log::warn!("live limits: could not record the read: {e:#}");
+            }
+        }
+        Ok(limits)
+    }
+}
 
 enum Inner {
     Shared(Arc<Mutex<Store>>),

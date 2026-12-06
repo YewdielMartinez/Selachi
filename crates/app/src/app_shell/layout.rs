@@ -2,8 +2,406 @@
 //! width, hot-reloaded config, theme changes, the layout popover, drawers / overlays, the right
 //! panel's identity and dragging.
 
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
+use gpui::{Bounds, EventEmitter, Global, MouseButton, Pixels, Styled, point, size};
+use ui_kit::{
+    Align, Button, Card, CommandGroup, CommandItem, CommandPalette, Icon, ListRow, Positioned,
+    ScrollArea, Side, TextField, TextFieldEvent, text_field::act as tf_act,
+};
+
 use super::*;
 use crate::layout_host::{LayoutPanelArgs, build_layout_panel};
+
+/// Where each panel was opened last in the session (the palette and the picker reuse it). It is
+/// memory only; [`AppShell::session_panel_zones`] exports it to [`SessionState`] and
+/// [`AppShell::apply_panel_zones`] restores it (the session's capture/restore wires the two).
+#[derive(Default)]
+pub(crate) struct PanelPlacement {
+    last: RefCell<HashMap<PanelId, PanelZone>>,
+}
+
+impl Global for PanelPlacement {}
+
+impl PanelPlacement {
+    pub(crate) fn zone_of(&self, id: &PanelId) -> Option<PanelZone> {
+        self.last.borrow().get(id).copied()
+    }
+
+    pub(crate) fn remember(&self, id: PanelId, zone: PanelZone) {
+        self.last.borrow_mut().insert(id, zone);
+    }
+
+    /// The panel was closed: forget its zone so a restored session does not reopen it.
+    pub(crate) fn forget(&self, id: &PanelId) {
+        self.last.borrow_mut().remove(id);
+    }
+
+    /// The remembered zones as the session stores them (`PanelId` -> zone key).
+    pub(crate) fn to_session(&self) -> BTreeMap<String, String> {
+        self.last
+            .borrow()
+            .iter()
+            .map(|(id, zone)| (id.as_str().to_string(), zone_key(*zone).to_string()))
+            .collect()
+    }
+
+    /// Adds the zones of a restored session. A zone the provider no longer allows is filtered by
+    /// [`AppShell::show_panel`]/the picker, so here only the strings are translated.
+    pub(crate) fn restore(&self, zones: &BTreeMap<String, String>) {
+        let mut map = self.last.borrow_mut();
+        for (id, zone) in zones {
+            if let Some(zone) = zone_from_key(zone) {
+                map.insert(PanelId::new(id.as_str()), zone);
+            }
+        }
+    }
+}
+
+/// The session key of a zone.
+pub(crate) fn zone_key(zone: PanelZone) -> &'static str {
+    match zone {
+        PanelZone::Sidebar => "sidebar",
+        PanelZone::Main => "main",
+        PanelZone::Right => "right",
+        PanelZone::Bottom => "bottom",
+    }
+}
+
+/// Parses a session zone key.
+pub(crate) fn zone_from_key(key: &str) -> Option<PanelZone> {
+    match key {
+        "sidebar" => Some(PanelZone::Sidebar),
+        "main" => Some(PanelZone::Main),
+        "right" => Some(PanelZone::Right),
+        "bottom" => Some(PanelZone::Bottom),
+        _ => None,
+    }
+}
+
+/// Default share of the centre taken by the Sidebar host, and the share of its height taken by the
+/// Bottom host. Kept small: both hosts are a companion to the terminal, not the whole window.
+pub(crate) const SIDEBAR_HOST_RATIO: f32 = 0.24;
+pub(crate) const BOTTOM_HOST_RATIO: f32 = 0.32;
+/// Bounds of the `Resizable` splits that hold the Sidebar / Bottom hosts.
+pub(crate) const SIDEBAR_HOST_MIN: f32 = 0.12;
+pub(crate) const SIDEBAR_HOST_MAX: f32 = 0.48;
+pub(crate) const BOTTOM_HOST_MIN: f32 = 0.12;
+pub(crate) const BOTTOM_HOST_MAX: f32 = 0.62;
+
+/// One item of the sync pass: zone, panel, the context it should have, the one it has and its view.
+type ZoneSyncWork = (
+    PanelZone,
+    PanelId,
+    PanelCtx,
+    Option<PanelCtx>,
+    Option<AnyView>,
+);
+
+/// One panel mounted in a zone host.
+struct HostedPanel {
+    id: PanelId,
+    ctx: PanelCtx,
+    /// `None` = the provider is gone (the host shows its stand-in).
+    view: Option<AnyView>,
+}
+
+/// The panels of one zone host plus which one is in front. `show_terminal` is only used by the
+/// Main host: `false` shows the panel, `true` brings the terminal panes back while keeping the
+/// tabs in the strip.
+#[derive(Default)]
+struct ZoneHostState {
+    panels: Vec<HostedPanel>,
+    active: usize,
+    show_terminal: bool,
+    /// Keyboard focus of the host (created on the first open).
+    focus: Option<FocusHandle>,
+}
+
+impl ZoneHostState {
+    fn active_panel(&self) -> Option<&HostedPanel> {
+        self.panels.get(self.active).or_else(|| self.panels.first())
+    }
+}
+
+/// The panels mounted in the Sidebar / Main / Bottom / Right hosts. It is shell state (one per
+/// window), not a gpui global. One entry per zone, plus the split ratios the session stores.
+pub(crate) struct PanelHosts {
+    sidebar: RefCell<ZoneHostState>,
+    main: RefCell<ZoneHostState>,
+    bottom: RefCell<ZoneHostState>,
+    right: RefCell<ZoneHostState>,
+    sidebar_ratio: RefCell<f32>,
+    bottom_ratio: RefCell<f32>,
+    /// The "move to…" menu opened from a host header; at most one.
+    pub(crate) move_menu: RefCell<Option<PanelMoveMenu>>,
+    /// Measured axis of the chat dock's split container (`None` until the first paint): width for
+    /// a side dock, height for a bottom one. Lets the dock convert its persisted px to ratios.
+    pub(super) dock_w: Rc<Cell<f32>>,
+    pub(super) dock_h: Rc<Cell<f32>>,
+}
+
+impl Default for PanelHosts {
+    fn default() -> Self {
+        Self {
+            sidebar: RefCell::new(ZoneHostState::default()),
+            main: RefCell::new(ZoneHostState {
+                // The terminal panes show first; the tab strip appears with the first panel.
+                show_terminal: true,
+                ..ZoneHostState::default()
+            }),
+            bottom: RefCell::new(ZoneHostState::default()),
+            right: RefCell::new(ZoneHostState::default()),
+            sidebar_ratio: RefCell::new(SIDEBAR_HOST_RATIO),
+            bottom_ratio: RefCell::new(BOTTOM_HOST_RATIO),
+            move_menu: RefCell::new(None),
+            dock_w: Rc::new(Cell::new(0.0)),
+            dock_h: Rc::new(Cell::new(0.0)),
+        }
+    }
+}
+
+/// The "move to…" menu of a hosted panel: which panel, where it is now and where to anchor the
+/// card (the click of its header button).
+pub(crate) struct PanelMoveMenu {
+    pub(crate) id: PanelId,
+    pub(crate) zone: PanelZone,
+    pub(crate) anchor: Bounds<Pixels>,
+    pub(crate) focus: FocusHandle,
+}
+
+impl PanelHosts {
+    fn host(&self, zone: PanelZone) -> Option<&RefCell<ZoneHostState>> {
+        match zone {
+            PanelZone::Sidebar => Some(&self.sidebar),
+            PanelZone::Main => Some(&self.main),
+            PanelZone::Bottom => Some(&self.bottom),
+            PanelZone::Right => Some(&self.right),
+        }
+    }
+
+    /// Every hosted panel with its zone, context and view, for the sync pass.
+    pub(crate) fn panels(&self) -> Vec<(PanelZone, PanelId, PanelCtx, Option<AnyView>)> {
+        let mut out = Vec::new();
+        for zone in [
+            PanelZone::Sidebar,
+            PanelZone::Main,
+            PanelZone::Bottom,
+            PanelZone::Right,
+        ] {
+            if let Some(host) = self.host(zone) {
+                let host = host.borrow();
+                for panel in &host.panels {
+                    out.push((
+                        zone,
+                        panel.id.clone(),
+                        panel.ctx.clone(),
+                        panel.view.clone(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn ids(&self, zone: PanelZone) -> Vec<PanelId> {
+        let Some(host) = self.host(zone) else {
+            return Vec::new();
+        };
+        let host = host.borrow();
+        host.panels.iter().map(|p| p.id.clone()).collect()
+    }
+
+    pub(crate) fn has_any(&self, zone: PanelZone) -> bool {
+        self.host(zone)
+            .is_some_and(|h| !h.borrow().panels.is_empty())
+    }
+
+    pub(crate) fn active_id(&self, zone: PanelZone) -> Option<PanelId> {
+        let host = self.host(zone)?.borrow();
+        host.active_panel().map(|p| p.id.clone())
+    }
+
+    pub(crate) fn active_view(&self, zone: PanelZone) -> Option<AnyView> {
+        let host = self.host(zone)?.borrow();
+        host.active_panel().and_then(|p| p.view.clone())
+    }
+
+    /// The zone of a panel opened in one of the hosts.
+    pub(crate) fn contains(&self, id: &PanelId) -> Option<PanelZone> {
+        [
+            PanelZone::Sidebar,
+            PanelZone::Main,
+            PanelZone::Bottom,
+            PanelZone::Right,
+        ]
+        .into_iter()
+        .find(|&zone| self.ids(zone).iter().any(|i| i == id))
+    }
+
+    pub(crate) fn focus(&self, zone: PanelZone) -> Option<FocusHandle> {
+        let host = self.host(zone)?.borrow();
+        host.focus.clone()
+    }
+
+    pub(crate) fn show_terminal(&self, zone: PanelZone) -> bool {
+        self.host(zone)
+            .map(|h| h.borrow().show_terminal)
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn set_show_terminal(&self, zone: PanelZone, on: bool) {
+        if let Some(host) = self.host(zone) {
+            host.borrow_mut().show_terminal = on;
+        }
+    }
+
+    /// Makes `id` the panel in front of its host (no-op when it is not there).
+    pub(crate) fn activate(&self, zone: PanelZone, id: &PanelId) {
+        let Some(host) = self.host(zone) else {
+            return;
+        };
+        let mut host = host.borrow_mut();
+        if let Some(ix) = host.panels.iter().position(|p| &p.id == id) {
+            host.active = ix;
+            host.show_terminal = false;
+        }
+    }
+
+    fn open(
+        &self,
+        zone: PanelZone,
+        id: PanelId,
+        ctx: PanelCtx,
+        view: Option<AnyView>,
+        focus: FocusHandle,
+    ) {
+        let Some(host) = self.host(zone) else {
+            return;
+        };
+        let mut host = host.borrow_mut();
+        host.focus.get_or_insert(focus);
+        match host.panels.iter().position(|p| p.id == id) {
+            Some(ix) => {
+                host.panels[ix].ctx = ctx;
+                host.panels[ix].view = view;
+                host.active = ix;
+            }
+            None => {
+                host.panels.push(HostedPanel { id, ctx, view });
+                host.active = host.panels.len() - 1;
+            }
+        }
+        host.show_terminal = false;
+    }
+
+    fn set_synced(&self, zone: PanelZone, id: &PanelId, ctx: PanelCtx, view: Option<AnyView>) {
+        let Some(host) = self.host(zone) else {
+            return;
+        };
+        let mut host = host.borrow_mut();
+        if let Some(panel) = host.panels.iter_mut().find(|p| &p.id == id) {
+            panel.ctx = ctx;
+            panel.view = view;
+        }
+    }
+
+    /// The view of `id` in `zone` (`None` when it is not there or its provider is gone).
+    pub(crate) fn take_view(&self, zone: PanelZone, id: &PanelId) -> Option<AnyView> {
+        let host = self.host(zone)?.borrow();
+        host.panels.iter().find(|p| &p.id == id)?.view.clone()
+    }
+
+    /// Removes a panel; `true` when it was there. The active index follows the list.
+    pub(crate) fn remove(&self, zone: PanelZone, id: &PanelId) -> bool {
+        let Some(host) = self.host(zone) else {
+            return false;
+        };
+        let mut host = host.borrow_mut();
+        let Some(ix) = host.panels.iter().position(|p| &p.id == id) else {
+            return false;
+        };
+        host.panels.remove(ix);
+        host.active = host.active.min(host.panels.len().saturating_sub(1));
+        if host.panels.is_empty() {
+            host.show_terminal = true;
+        }
+        true
+    }
+
+    pub(crate) fn sidebar_ratio(&self) -> f32 {
+        *self.sidebar_ratio.borrow()
+    }
+
+    pub(crate) fn bottom_ratio(&self) -> f32 {
+        *self.bottom_ratio.borrow()
+    }
+
+    pub(crate) fn set_sidebar_ratio(&self, ratio: f32) {
+        if ratio.is_finite() {
+            *self.sidebar_ratio.borrow_mut() = ratio.clamp(SIDEBAR_HOST_MIN, SIDEBAR_HOST_MAX);
+        }
+    }
+
+    pub(crate) fn set_bottom_ratio(&self, ratio: f32) {
+        if ratio.is_finite() {
+            *self.bottom_ratio.borrow_mut() = ratio.clamp(BOTTOM_HOST_MIN, BOTTOM_HOST_MAX);
+        }
+    }
+
+    /// The "move to…" menu show/close; the render code reads it from the global.
+    pub(crate) fn move_menu_open(&self) -> bool {
+        self.move_menu.borrow().is_some()
+    }
+
+    /// The last measured axis of the chat dock's split container.
+    pub(crate) fn dock_axis(&self, right: bool) -> f32 {
+        if right {
+            self.dock_w.get()
+        } else {
+            self.dock_h.get()
+        }
+    }
+}
+
+/// The panel selector (rail button / `Ctrl+Shift+P`): a floating «Paneles» card over the window.
+pub(crate) struct PanelsUi {
+    pub(crate) panel: Entity<PanelsPanel>,
+}
+
+impl Global for PanelsUi {}
+
+/// What the picker asks of the shell.
+pub(crate) enum PanelsPanelEvent {
+    /// The user picked a panel: show it (never toggle it closed).
+    Open(PanelId),
+    /// The user picked a zone of the «Abrir en…» row: mount it there.
+    OpenIn(PanelId, PanelZone),
+}
+
+/// The first zone in the preference order that `zones` allows: Right, Sidebar, Main, Bottom.
+pub(crate) fn panel_target_zone(zones: &[PanelZone]) -> Option<PanelZone> {
+    [
+        PanelZone::Right,
+        PanelZone::Sidebar,
+        PanelZone::Main,
+        PanelZone::Bottom,
+    ]
+    .into_iter()
+    .find(|z| zones.contains(z))
+}
+
+/// Stable order of the zones in the picker groups.
+fn zone_order(zone: PanelZone) -> usize {
+    match zone {
+        PanelZone::Sidebar => 0,
+        PanelZone::Main => 1,
+        PanelZone::Right => 2,
+        PanelZone::Bottom => 3,
+    }
+}
 
 impl AppShell {
     // ------------------------------------------------------------------------------------
@@ -39,24 +437,35 @@ impl AppShell {
         }
         ui_kit::set_reduced_motion(self.layout.reduced_motion);
         if animate && !self.layout.reduced_motion {
-            self.anim.epoch += 1;
             self.anim.transition = Some(Transition {
                 from: old.layout,
-                epoch: self.anim.epoch,
+                elapsed: Duration::ZERO,
             });
-            // Nothing else repaints when the animation ends: one wake-up drops the transition
-            // state (and the oversized, clipped zone contents) right after it.
+            // Redraws the shell once per frame while the zones animate, then drops the transition
+            // state (and the oversized, clipped zone contents) at its end, with one last redraw.
             self.anim.task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(TRANSITION_KEEP + Duration::from_millis(40))
-                    .await;
-                this.update(cx, |shell, cx| {
-                    shell.anim.transition = None;
-                    shell.refresh(cx);
-                })
-                .ok();
+                loop {
+                    cx.background_executor().timer(ANIM_FRAME).await;
+                    let running = this
+                        .update(cx, |shell, cx| {
+                            let Some(t) = shell.anim.transition.as_mut() else {
+                                return false;
+                            };
+                            t.elapsed += ANIM_FRAME;
+                            if t.elapsed >= TRANSITION_KEEP {
+                                shell.anim.transition = None;
+                            }
+                            shell.refresh(cx);
+                            shell.anim.transition.is_some()
+                        })
+                        .unwrap_or(false);
+                    if !running {
+                        break;
+                    }
+                }
             }));
         } else {
+            self.anim.task = None;
             self.anim.transition = None;
         }
         let all = self.tab_ids();
@@ -254,6 +663,11 @@ impl AppShell {
         }
         self.sync_layout_panel(cx, |p, _, theme, cx| p.set_theme(theme, cx));
         self.palette.update(cx, |p, cx| p.set_theme(theme, cx));
+        if let Some(picker) = cx.try_global::<PanelsUi>().map(|ui| ui.panel.clone()) {
+            picker.update(cx, |p, cx| p.set_theme(theme, cx));
+        }
+        self.history_browser
+            .update(cx, |b, cx| b.set_theme(theme, cx));
         if let Some(settings) = self.settings_view() {
             settings.update(cx, |s, cx| s.set_theme(theme, cx));
         }
@@ -368,8 +782,11 @@ impl AppShell {
     // Panels, drawers and menus
     // ------------------------------------------------------------------------------------
 
-    /// Is the right panel `id` showing (docked, or open as an overlay / drawer)?
+    /// Is the right panel `id` showing (host tab, docked, or open as an overlay / drawer)?
     pub(super) fn right_panel_active(&self, id: &PanelId) -> bool {
+        if self.panel_hosts.contains(id) == Some(PanelZone::Right) {
+            return true;
+        }
         if self.eff.breakpoint <= Breakpoint::S {
             self.drawer.open == Some(Overlay::Right) && &self.drawer.right == id
         } else {
@@ -397,6 +814,25 @@ impl AppShell {
                 .update(cx, |t, cx| t.close_main_menu(cx));
             self.refresh(cx);
             return;
+        }
+        // The Right host owns the zone: toggle its tab, or replace the tab set with this panel
+        // (a rail click keeps the old single-panel behaviour; the picker adds tabs).
+        if self.panel_hosts.contains(&id) == Some(PanelZone::Right) {
+            self.close_panel_in(PanelZone::Right, &id, cx);
+            return;
+        }
+        if self.panel_hosts.has_any(PanelZone::Right) {
+            let existing = self.panel_hosts.ids(PanelZone::Right);
+            for id in &existing {
+                self.panel_hosts.remove(PanelZone::Right, id);
+            }
+            if let Some(m) = cx.try_global::<PanelPlacement>() {
+                for id in &existing {
+                    m.forget(id);
+                }
+            }
+            self.mark_session_dirty(cx);
+            self.tweak_global(true, cx, |l| l.right_panel = None);
         }
         self.tweak_global(true, cx, |l| {
             l.right_panel = if l.right_panel.as_ref().map(|p| p.as_str()) == Some(id.as_str()) {
@@ -464,8 +900,654 @@ impl AppShell {
     }
 
     // ------------------------------------------------------------------------------------
+    // Panel selector (rail button, Ctrl+Shift+P, the palette)
+    // ------------------------------------------------------------------------------------
+
+    /// Creates the picker entity and the placement memory. Called once when the shell mounts its
+    /// panels; the `Ctrl+Shift+P` chord itself is bound by `keybindings` (`panels.toggle`).
+    pub(super) fn init_panels_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.try_global::<PanelsUi>().is_some() {
+            return;
+        }
+        let picker = cx.new(|cx| PanelsPanel::new(self.theme, cx));
+        cx.set_global(PanelsUi {
+            panel: picker.clone(),
+        });
+        if cx.try_global::<PanelPlacement>().is_none() {
+            cx.set_global(PanelPlacement::default());
+        }
+        self._subs.push(cx.subscribe_in(
+            &picker,
+            window,
+            |this, _, event: &PanelsPanelEvent, window, cx| match event {
+                PanelsPanelEvent::Open(id) => this.show_panel(id.clone(), window, cx),
+                PanelsPanelEvent::OpenIn(id, zone) => {
+                    this.show_panel_in(id.clone(), *zone, window, cx)
+                }
+            },
+        ));
+    }
+
+    /// `Ctrl+Shift+P`: open the picker centered (a modal [`Dialog`]), or close it.
+    pub(crate) fn toggle_panels_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_panels_picker_at(None, Side::Bottom, window, cx);
+    }
+
+    /// A rail / titlebar button: open the picker anchored to `anchor` (below a top-bar button, to
+    /// the right of a rail one), or close it. `None` falls back to the centered modal.
+    pub(crate) fn toggle_panels_picker_at(
+        &mut self,
+        anchor: Option<Bounds<Pixels>>,
+        side: Side,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = cx.try_global::<PanelsUi>().map(|ui| ui.panel.clone()) else {
+            return;
+        };
+        if picker.read(cx).is_open() {
+            picker.update(cx, |p, cx| p.close(cx));
+        } else {
+            self.close_layout_panel(cx);
+            self.chrome.titlebar.update(cx, |t, cx| t.close_menus(cx));
+            match anchor {
+                Some(anchor) => picker.update(cx, |p, cx| p.open_at(anchor, side, window, cx)),
+                None => picker.update(cx, |p, cx| p.open_centered(window, cx)),
+            }
+        }
+        self.refresh(cx);
+    }
+
+    /// Opens the picker without toggling (the `SELACHI_DEMO=panels` screenshot). Plain `panels`
+    /// is the centered modal (`Ctrl+Shift+P`); `SELACHI_DEMO_PANELS=anchored` opens it against the
+    /// titlebar button so the anchored look can be captured too.
+    pub(crate) fn open_panels_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.try_global::<PanelsUi>().is_none() {
+            return;
+        }
+        // Screenshot demo of the zone hosts: `SELACHI_DEMO=panels` plus
+        // `SELACHI_DEMO_PANELS=sidebar|bottom|main|all` (no synthetic input).
+        if let Ok(name) = std::env::var("SELACHI_DEMO_PANELS") {
+            let specs: &[(&str, PanelZone)] = match name.as_str() {
+                "sidebar" => &[(ui_notes::PANEL_ID, PanelZone::Sidebar)],
+                "bottom" => &[(ui_http::PANEL_ID, PanelZone::Bottom)],
+                "main" => &[(ui_git::PANEL_ID, PanelZone::Main)],
+                "right" => &[
+                    (ui_notes::PANEL_ID, PanelZone::Right),
+                    (ui_http::PANEL_ID, PanelZone::Right),
+                ],
+                "all" => &[
+                    (ui_notes::PANEL_ID, PanelZone::Sidebar),
+                    (ui_http::PANEL_ID, PanelZone::Bottom),
+                    (ui_git::PANEL_ID, PanelZone::Main),
+                ],
+                _ => &[],
+            };
+            if !specs.is_empty() {
+                if let Some((w, h)) = std::env::var("SELACHI_DEMO_SIZE")
+                    .ok()
+                    .as_deref()
+                    .and_then(|v| v.split_once('x'))
+                    .and_then(|(w, h)| {
+                        Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
+                    })
+                {
+                    window.resize(gpui::size(gpui::px(w), gpui::px(h)));
+                }
+                self.close_layout_panel(cx);
+                for (id, zone) in specs {
+                    self.show_panel_in(PanelId::new(*id), *zone, window, cx);
+                }
+                self.refresh(cx);
+                return;
+            }
+        }
+        self.close_layout_panel(cx);
+        self.chrome.titlebar.update(cx, |t, cx| t.close_menus(cx));
+        let anchored = matches!(
+            std::env::var("SELACHI_DEMO_PANELS").as_deref(),
+            Ok("anchored")
+        );
+        if !anchored {
+            if let Some(picker) = cx.try_global::<PanelsUi>().map(|ui| ui.panel.clone()) {
+                picker.update(cx, |p, cx| p.open_centered(window, cx));
+                if let Ok(query) = std::env::var("SELACHI_DEMO_QUERY") {
+                    picker.update(cx, |p, cx| p.set_query(&query, cx));
+                }
+            }
+            self.refresh(cx);
+            return;
+        }
+        // The demo runs before the first paint: wait two frames so the titlebar button has its
+        // real bounds, then anchor to it (falling back to the rail's «Paneles» button).
+        let shell = cx.entity().downgrade();
+        let titlebar = self.chrome.titlebar.clone();
+        window.on_next_frame(move |window, _cx| {
+            window.on_next_frame(move |window, cx| {
+                let anchor = titlebar
+                    .read(cx)
+                    .panels_button_bounds()
+                    .unwrap_or_else(|| demo_panels_anchor(window));
+                shell
+                    .update(cx, |shell, cx| {
+                        let Some(picker) = cx.try_global::<PanelsUi>().map(|ui| ui.panel.clone())
+                        else {
+                            return;
+                        };
+                        picker.update(cx, |p, cx| p.open_at(anchor, Side::Bottom, window, cx));
+                        if let Ok(query) = std::env::var("SELACHI_DEMO_QUERY") {
+                            picker.update(cx, |p, cx| p.set_query(&query, cx));
+                        }
+                        shell.refresh(cx);
+                    })
+                    .ok();
+            });
+        });
+        self.refresh(cx);
+    }
+
+    /// The remembered panel zones, for the session writer.
+    pub(crate) fn session_panel_zones(&self, cx: &App) -> BTreeMap<String, String> {
+        cx.try_global::<PanelPlacement>()
+            .map(|m| m.to_session())
+            .unwrap_or_default()
+    }
+
+    /// Restores the panel zones of a saved session (before the picker is created is fine: the
+    /// global is created here if missing).
+    pub(crate) fn apply_panel_zones(
+        &mut self,
+        zones: &BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if zones.is_empty() {
+            return;
+        }
+        if cx.try_global::<PanelPlacement>().is_none() {
+            cx.set_global(PanelPlacement::default());
+        }
+        cx.update_global::<PanelPlacement, _>(|m, _| m.restore(zones));
+    }
+
+    /// Restores the persisted split ratios of the Sidebar / Bottom hosts.
+    pub(crate) fn apply_panel_ratios(
+        &mut self,
+        sidebar: Option<f32>,
+        bottom: Option<f32>,
+        _cx: &mut Context<Self>,
+    ) {
+        if sidebar.is_none() && bottom.is_none() {
+            return;
+        }
+        if let Some(r) = sidebar {
+            self.panel_hosts.set_sidebar_ratio(r);
+        }
+        if let Some(r) = bottom {
+            self.panel_hosts.set_bottom_ratio(r);
+        }
+    }
+
+    /// The panel host ratios the session writer stores.
+    pub(crate) fn session_panel_ratios(&self, _cx: &App) -> (Option<f32>, Option<f32>) {
+        (
+            Some(self.panel_hosts.sidebar_ratio()),
+            Some(self.panel_hosts.bottom_ratio()),
+        )
+    }
+
+    /// Reopens, on the Sidebar / Main / Bottom hosts, the panels the session remembers there.
+    pub(crate) fn restore_panel_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let zones: Vec<(PanelId, PanelZone)> = cx
+            .try_global::<PanelPlacement>()
+            .map(|m| {
+                m.to_session()
+                    .into_iter()
+                    .filter_map(|(id, key)| Some((PanelId::new(id), zone_from_key(&key)?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (id, zone) in zones {
+            let allowed = cx
+                .try_global::<PanelRegistry>()
+                .and_then(|r| r.get(&id))
+                .is_some_and(|p| p.allowed_zones().contains(&zone));
+            if allowed {
+                self.open_panel_in(id, zone, window, cx);
+            }
+        }
+    }
+
+    /// The context a panel mounted in `zone` gets now (its real width class, the active tab's
+    /// directory and the theme).
+    pub(super) fn panel_ctx_for(&self, zone: PanelZone, cx: &App) -> PanelCtx {
+        let class = match zone {
+            PanelZone::Right => WidthClass::from_width(self.right_mounted_width()),
+            PanelZone::Main | PanelZone::Bottom => self.main_class(),
+            PanelZone::Sidebar => WidthClass::from_width(self.sidebar_host_width(cx)),
+        };
+        let mut ctx = PanelCtx::new(zone, class, self.theme);
+        if let Some(i) = self.active_info(cx) {
+            if let Some(cwd) = i.cwd {
+                ctx = ctx.with_cwd(cwd);
+            }
+            if let Some(root) = i.project_root {
+                ctx = ctx.with_project_root(root);
+            }
+        }
+        ctx
+    }
+
+    /// Approximate width of the Sidebar host column (it is a ratio of the centre).
+    pub(super) fn sidebar_host_width(&self, _cx: &App) -> f32 {
+        let l = &self.eff.layout;
+        let m = Metrics::of(l.density).margin;
+        let free = (self.host.width
+            - Self::rail_w(l)
+            - Self::sidebar_zone_w(l, SidebarSide::Left)
+            - Self::sidebar_zone_w(l, SidebarSide::Right)
+            - self.right_zone_w(l)
+            - 2.0 * m)
+            .max(0.0);
+        let ratio = self.panel_hosts.sidebar_ratio();
+        free * ratio
+    }
+
+    /// Does any host panel have an out-of-date context (or no view yet)?
+    pub(super) fn zone_hosts_need_sync(&self, cx: &App) -> bool {
+        self.panel_hosts
+            .panels()
+            .into_iter()
+            .any(|(zone, _, ctx, view)| view.is_none() || ctx != self.panel_ctx_for(zone, cx))
+    }
+
+    /// Builds (or re-targets) every panel of the new zone hosts. Needs `&mut Window`, so it runs
+    /// from `sync_window`, never from render. `true` when something changed.
+    pub(super) fn ensure_zone_hosts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let work: Vec<ZoneSyncWork> = self
+            .panel_hosts
+            .panels()
+            .into_iter()
+            .map(|(zone, id, stored, view)| {
+                let want = self.panel_ctx_for(zone, cx);
+                (zone, id, want, Some(stored), view)
+            })
+            .collect();
+        let mut changed = false;
+        for (zone, id, want, stored, view) in work {
+            if view.is_some() && stored.as_ref() == Some(&want) {
+                continue;
+            }
+            let provider = cx.try_global::<PanelRegistry>().and_then(|r| r.get(&id));
+            let updated = match (&view, &provider) {
+                (Some(v), Some(p)) => p.context_changed(v, &want, window, cx),
+                _ => false,
+            };
+            let new_view = if updated {
+                view
+            } else {
+                provider.map(|p| p.build(want.clone(), window, cx))
+            };
+            self.panel_hosts.set_synced(zone, &id, want, new_view);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Opens `id` in one of the Sidebar / Main / Bottom hosts (an open panel is focused, never
+    /// duplicated or closed).
+    pub(crate) fn open_panel_in(
+        &mut self,
+        id: PanelId,
+        zone: PanelZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(provider) = cx.try_global::<PanelRegistry>().and_then(|r| r.get(&id)) else {
+            self.show_hint(
+                Hint::text(format!("No hay ningún panel «{}»", id.as_str())),
+                cx,
+            );
+            return;
+        };
+        if !provider.allowed_zones().contains(&zone) {
+            self.show_hint(
+                Hint::text(format!(
+                    "«{}» no se puede abrir en {}",
+                    provider.title(),
+                    panel_api::zone_label(zone)
+                )),
+                cx,
+            );
+            return;
+        }
+        // A panel that moves keeps its view: unmounting it and building another would lose its
+        // state and flash an empty first frame in the new host.
+        let mut carried: Option<AnyView> = None;
+        if let Some(open_zone) = self.panel_hosts.contains(&id)
+            && open_zone != zone
+        {
+            carried = self.panel_hosts.take_view(open_zone, &id);
+            self.panel_hosts.remove(open_zone, &id);
+        }
+        let focus = self
+            .panel_hosts
+            .focus(zone)
+            .unwrap_or_else(|| cx.focus_handle());
+        let ctx = self.panel_ctx_for(zone, cx);
+        let view = match carried {
+            Some(v) if provider.context_changed(&v, &ctx, window, cx) => v,
+            _ => provider.build(ctx.clone(), window, cx),
+        };
+        self.panel_hosts
+            .open(zone, id.clone(), ctx, Some(view), focus);
+        if cx.try_global::<PanelPlacement>().is_none() {
+            cx.set_global(PanelPlacement::default());
+        }
+        let mut moved = false;
+        cx.update_global::<PanelPlacement, _>(|m, _| {
+            if m.zone_of(&id) != Some(zone) {
+                m.remember(id.clone(), zone);
+                moved = true;
+            }
+        });
+        if moved {
+            self.mark_session_dirty(cx);
+        }
+        if zone == PanelZone::Right {
+            self.sync_right_layout(cx);
+        }
+        self.refresh(cx);
+        self.focus_host(zone, window, cx);
+    }
+
+    /// Opens `id` in an exact zone (the picker's "Abrir en…" and the header's "Mover a…").
+    pub(crate) fn show_panel_in(
+        &mut self,
+        id: PanelId,
+        zone: PanelZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if zone != PanelZone::Right || self.eff.breakpoint > Breakpoint::S {
+            self.open_panel_in(id, zone, window, cx);
+            return;
+        }
+        let Some(provider) = cx.try_global::<PanelRegistry>().and_then(|r| r.get(&id)) else {
+            self.show_hint(
+                Hint::text(format!("No hay ningún panel «{}»", id.as_str())),
+                cx,
+            );
+            return;
+        };
+        if !provider.allowed_zones().contains(&PanelZone::Right) {
+            self.show_hint(
+                Hint::text(format!(
+                    "«{}» no se puede abrir a la derecha",
+                    provider.title()
+                )),
+                cx,
+            );
+            return;
+        }
+        // Coming from a host: unmount it there before docking it on the right.
+        if let Some(from) = self
+            .panel_hosts
+            .contains(&id)
+            .filter(|z| *z != PanelZone::Right)
+        {
+            self.panel_hosts.remove(from, &id);
+        }
+        if !self.right_panel_active(&id) {
+            self.toggle_right_panel(id.clone(), cx);
+        }
+        if cx.try_global::<PanelPlacement>().is_none() {
+            cx.set_global(PanelPlacement::default());
+        }
+        let mut moved = false;
+        cx.update_global::<PanelPlacement, _>(|m, _| {
+            if m.zone_of(&id) != Some(PanelZone::Right) {
+                m.remember(id.clone(), PanelZone::Right);
+                moved = true;
+            }
+        });
+        if moved {
+            self.mark_session_dirty(cx);
+        }
+        self.refresh(cx);
+        self.focus_zone(Zone::Right, window, cx);
+    }
+
+    /// Keeps the layout's `right_panel` in sync with the Right host's active panel, so the zone
+    /// width, the glass tint and a restored session follow the tabs.
+    fn sync_right_layout(&mut self, cx: &mut Context<Self>) {
+        let want = self
+            .panel_hosts
+            .active_id(PanelZone::Right)
+            .map(|id| store::PanelId::new(id.as_str()));
+        if self.eff.layout.right_panel != want {
+            self.tweak_global(true, cx, |l| l.right_panel = want);
+        }
+    }
+
+    /// The header's close button: unmounts `id` from its host (or closes the right panel).
+    pub(crate) fn close_panel_in(&mut self, zone: PanelZone, id: &PanelId, cx: &mut Context<Self>) {
+        if zone == PanelZone::Right {
+            let in_host = self.panel_hosts.remove(PanelZone::Right, id);
+            if in_host {
+                if self.panel_hosts.has_any(PanelZone::Right) {
+                    self.sync_right_layout(cx);
+                } else {
+                    self.tweak_global(true, cx, |l| l.right_panel = None);
+                }
+                if let Some(m) = cx.try_global::<PanelPlacement>() {
+                    m.forget(id);
+                }
+                self.mark_session_dirty(cx);
+                self.refresh(cx);
+            } else if self.right_panel_active(id) {
+                self.toggle_right_panel(id.clone(), cx);
+            }
+            return;
+        }
+        let removed = self.panel_hosts.remove(zone, id);
+        if !removed {
+            return;
+        }
+        if let Some(m) = cx.try_global::<PanelPlacement>() {
+            m.forget(id);
+        }
+        self.mark_session_dirty(cx);
+        self.refresh(cx);
+    }
+
+    /// Moves an open panel to another zone (the header's "Mover a…"). It is rebuilt for the new
+    /// zone, so a panel that adapts its layout by width class does not keep the old one.
+    pub(crate) fn move_panel(
+        &mut self,
+        id: PanelId,
+        to: PanelZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from = self
+            .panel_hosts
+            .contains(&id)
+            .or_else(|| self.right_panel_active(&id).then_some(PanelZone::Right));
+        let Some(from) = from else {
+            self.show_panel_in(id, to, window, cx);
+            return;
+        };
+        if from == to {
+            self.focus_host(to, window, cx);
+            return;
+        }
+        if from == PanelZone::Right {
+            if self.panel_hosts.remove(PanelZone::Right, &id) {
+                if self.panel_hosts.has_any(PanelZone::Right) {
+                    self.sync_right_layout(cx);
+                } else {
+                    self.tweak_global(true, cx, |l| l.right_panel = None);
+                }
+            } else if self.right_panel_active(&id) {
+                self.toggle_right_panel(id.clone(), cx);
+            }
+        } else {
+            self.panel_hosts.remove(from, &id);
+        }
+        self.show_panel_in(id, to, window, cx);
+    }
+
+    fn focus_host(&mut self, zone: PanelZone, window: &mut Window, cx: &mut Context<Self>) {
+        if zone == PanelZone::Right {
+            self.focus_zone(Zone::Right, window, cx);
+            return;
+        }
+        let focus = self.panel_hosts.focus(zone);
+        if let Some(focus) = focus {
+            window.focus(&focus);
+            window.focus_next();
+        }
+    }
+
+    /// Makes `id` the panel in front of its host, focusing it (host tab click).
+    pub(crate) fn activate_hosted_panel(
+        &mut self,
+        zone: PanelZone,
+        id: &PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panel_hosts.activate(zone, id);
+        self.refresh(cx);
+        self.focus_host(zone, window, cx);
+    }
+
+    /// Opens the "move to…" menu of a hosted panel, anchored at `anchor` (the click position).
+    pub(crate) fn open_panel_move_menu(
+        &mut self,
+        id: PanelId,
+        zone: PanelZone,
+        anchor: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        *self.panel_hosts.move_menu.borrow_mut() = Some(PanelMoveMenu {
+            id,
+            zone,
+            anchor,
+            focus: focus.clone(),
+        });
+        self.refresh(cx);
+    }
+
+    pub(crate) fn close_panel_move_menu(&mut self, cx: &mut Context<Self>) {
+        if self.panel_hosts.move_menu_open() {
+            *self.panel_hosts.move_menu.borrow_mut() = None;
+            self.refresh(cx);
+        }
+    }
+
+    /// The "Paneles" button (rail, or the floating one of the layouts without a rail).
+    /// Shows the right panel `id` (focusing its zone), or the panel's fallback zone when it cannot
+    /// live on the right. Used by the palette and the picker: an open panel is focused, never
+    /// closed.
+    pub(crate) fn show_panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provider) = cx.try_global::<PanelRegistry>().and_then(|r| r.get(&id)) else {
+            self.show_hint(
+                Hint::text(format!("No hay ningún panel «{}»", id.as_str())),
+                cx,
+            );
+            return;
+        };
+        let zones = provider.allowed_zones();
+        let remembered = cx
+            .try_global::<PanelPlacement>()
+            .and_then(|m| m.zone_of(&id));
+        let zone = remembered
+            .filter(|z| zones.contains(z))
+            .or_else(|| panel_target_zone(zones));
+        let Some(zone) = zone else {
+            self.show_hint(
+                Hint::text(format!("«{}» no declara ninguna zona", provider.title())),
+                cx,
+            );
+            return;
+        };
+        if cx.try_global::<PanelPlacement>().is_none() {
+            cx.set_global(PanelPlacement::default());
+        }
+        // Already open in one of the hosts: bring it to the front instead of duplicating it.
+        if let Some(open_zone) = self.panel_hosts.contains(&id) {
+            self.activate_hosted_panel(open_zone, &id, window, cx);
+            return;
+        }
+        if remembered != Some(zone) {
+            cx.update_global::<PanelPlacement, _>(|m, _| m.remember(id.clone(), zone));
+            // The zone is part of the session (wired through `session_panel_zones`).
+            self.mark_session_dirty(cx);
+        }
+        match zone {
+            PanelZone::Right => self.show_panel_in(id.clone(), PanelZone::Right, window, cx),
+            // The new zone hosts (Sidebar / Main / Bottom).
+            other => self.open_panel_in(id, other, window, cx),
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
     // Dragging
     // ------------------------------------------------------------------------------------
+
+    /// Applies the ratios of the body [`ui_kit::Resizable`] split (Sidebar / centre / Right /
+    /// right sidebar) back to the persisted px widths. `roles`: `0` sidebar, `1` centre, `2` right
+    /// panel, `3` right sidebar.
+    pub(super) fn apply_body_split(
+        &mut self,
+        ratios: &[f32],
+        roles: &[u8],
+        sidebar_left: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let m = Metrics::of(self.eff.layout.density).margin;
+        let body_w = (self.host.width - Self::rail_w(&self.eff.layout)).max(1.0);
+        let handles = GUTTER * roles.len().saturating_sub(1) as f32;
+        let available = (body_w - handles).max(1.0);
+        let collapsed = self.eff.layout.sidebar.width_px == COLLAPSED_SIDEBAR_W;
+        let sb_min = f32::from(store::config::SIDEBAR_MIN_WIDTH);
+        let sb_max = f32::from(store::config::SIDEBAR_MAX_WIDTH);
+        for (ix, role) in roles.iter().enumerate() {
+            let Some(&ratio) = ratios.get(ix) else {
+                continue;
+            };
+            let px = ratio * available;
+            match role {
+                0 | 3 => {
+                    // A collapsed sidebar keeps its icon-column width: no drag.
+                    if collapsed || (*role == 0) != sidebar_left {
+                        continue;
+                    }
+                    let w = (px - m).round().clamp(sb_min, sb_max) as u16;
+                    if self.layout.sidebar.width_px != w {
+                        self.tweak_global(false, cx, |l| l.sidebar.width_px = w);
+                    }
+                }
+                2 => {
+                    let w = (px - m).round().clamp(RIGHT_MIN_W, RIGHT_MAX_W);
+                    if self.splits.right_w.is_none_or(|old| (old - w).abs() > 0.5) {
+                        self.splits.right_w = Some(w);
+                        self.mark_session_dirty(cx);
+                        self.refresh(cx);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     pub(super) fn start_drag(&mut self, drag: Drag) {
         self.splits.drag = Some(drag);
@@ -597,7 +1679,9 @@ impl AppShell {
         {
             return;
         }
-        let procs = services.procs;
+        let Some(procs) = services.procs() else {
+            return;
+        };
         self.tasks.tree_poll = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -633,3 +1717,538 @@ fn apply_from_panel(shell: &WeakEntity<AppShell>, layout: LayoutConfig, cx: &mut
 }
 
 use gpui::WeakEntity;
+
+// ---------------------------------------------------------------------------------------------
+// The «Paneles» picker
+// ---------------------------------------------------------------------------------------------
+
+/// Number of panels from which the picker shows its search box.
+const PICKER_SEARCH_FROM: usize = 9;
+
+/// Width of the anchored picker card.
+const PICKER_W: f32 = 300.0;
+/// Gap between the trigger and the anchored card.
+const PICKER_GAP: f32 = 6.0;
+
+/// One registered panel as the picker lists it.
+#[derive(Clone)]
+struct PanelRow {
+    id: PanelId,
+    title: SharedString,
+    icon: Icon,
+    zones: &'static [PanelZone],
+}
+
+/// How the picker is presented: the centered modal ([`Dialog`]) the shortcut opens, or the
+/// popover anchored to the button that opened it.
+#[derive(Clone, Copy)]
+enum PanelsMode {
+    Centered,
+    Anchored { bounds: Bounds<Pixels>, side: Side },
+}
+
+pub(crate) struct PanelsPanel {
+    theme: Theme,
+    open: bool,
+    mode: PanelsMode,
+    query: String,
+    /// The row the keyboard is on (`Up`/`Down` move it, `Enter` opens it).
+    highlight: usize,
+    /// Where the focus was before an anchored open: closing returns it there.
+    prev_focus: Option<FocusHandle>,
+    focus: FocusHandle,
+    search: Entity<TextField>,
+    _search_sub: Option<Subscription>,
+}
+
+impl PanelsPanel {
+    fn new(theme: Theme, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| TextField::new(theme, cx).placeholder("Buscar paneles…"));
+        let mut this = Self {
+            theme,
+            open: false,
+            mode: PanelsMode::Centered,
+            query: String::new(),
+            highlight: 0,
+            prev_focus: None,
+            focus: cx.focus_handle(),
+            search,
+            _search_sub: None,
+        };
+        this._search_sub = Some(cx.subscribe(
+            &this.search,
+            |this, field, event: &TextFieldEvent, cx| match event {
+                TextFieldEvent::Changed => {
+                    this.query = field.read(cx).text().to_string();
+                    this.highlight = 0;
+                    cx.notify();
+                }
+                // Enter/Esc are captured by the card (they need the window); this is the fallback
+                // for a bare `TextFieldEvent::Submit` coming from somewhere else.
+                TextFieldEvent::Submit => this.submit(cx),
+                _ => {}
+            },
+        ));
+        this
+    }
+}
+
+impl PanelsPanel {
+    fn registry_rows(cx: &App) -> Vec<PanelRow> {
+        let mut rows: Vec<PanelRow> = cx
+            .try_global::<PanelRegistry>()
+            .map(|reg| {
+                reg.all()
+                    .map(|p| PanelRow {
+                        id: p.id(),
+                        title: p.title(),
+                        icon: p.icon(),
+                        zones: p.allowed_zones(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        rows.sort_by_key(|r| {
+            let zone_ix = panel_target_zone(r.zones).map_or(4, zone_order);
+            (zone_ix, r.title.to_lowercase())
+        });
+        rows
+    }
+
+    fn visible(&self, cx: &App) -> Vec<PanelRow> {
+        let words: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        Self::registry_rows(cx)
+            .into_iter()
+            .filter(|r| {
+                let hay = format!("{} {}", r.title.to_lowercase(), r.id.as_str()).to_lowercase();
+                words.iter().all(|w| hay.contains(w.as_str()))
+            })
+            .collect()
+    }
+
+    fn wants_search(&self, cx: &App) -> bool {
+        Self::registry_rows(cx).len() >= PICKER_SEARCH_FROM
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Clears the query and the keyboard row, and empties the search box.
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        self.query.clear();
+        self.highlight = 0;
+        self.search.update(cx, |f, cx| f.set_text("", cx));
+    }
+
+    /// Shared bookkeeping of both presentations: remembers the previous focus, resets the query
+    /// and gives the search box (or the card) the focus.
+    fn begin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open = true;
+        self.prev_focus = window.focused(cx);
+        self.reset(cx);
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wants_search(cx) {
+            self.search.read(cx).focus(window);
+        } else {
+            window.focus(&self.focus);
+        }
+    }
+
+    /// `Ctrl+Shift+P` / the palette: a centered modal with a dimmed backdrop.
+    pub(crate) fn open_centered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = PanelsMode::Centered;
+        self.begin(window, cx);
+        // The `Dialog` focuses its own surface when it first renders; bring the search box back
+        // on the next frame so the user can type straight away.
+        if self.wants_search(cx) {
+            let search = self.search.clone();
+            window.on_next_frame(move |window, cx| search.read(cx).focus(window));
+        }
+    }
+
+    /// The titlebar / rail button: a popover anchored to `bounds` (flips and clamps so it never
+    /// leaves the window).
+    pub(crate) fn open_at(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        side: Side,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mode = PanelsMode::Anchored { bounds, side };
+        self.begin(window, cx);
+    }
+
+    /// Closes without touching the focus (the toggle path; the centered `Dialog` restores it).
+    pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        self.prev_focus = None;
+        self.reset(cx);
+        cx.notify();
+    }
+
+    /// Closes an anchored popover and returns the focus to where it was.
+    pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        self.reset(cx);
+        if let PanelsMode::Anchored { .. } = self.mode
+            && let Some(prev) = self.prev_focus.take()
+        {
+            window.focus(&prev);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.query = query.to_string();
+        self.highlight = 0;
+        self.search.update(cx, |f, cx| f.set_text(query, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.search.update(cx, |f, cx| f.set_theme(theme, cx));
+        cx.notify();
+    }
+
+    fn choose(&mut self, id: PanelId, cx: &mut Context<Self>) {
+        self.open = false;
+        self.prev_focus = None;
+        self.reset(cx);
+        cx.emit(PanelsPanelEvent::Open(id));
+        cx.notify();
+    }
+
+    /// The «Abrir en…» row: the panel goes to the exact zone the user clicked.
+    fn choose_zone(&mut self, id: PanelId, zone: PanelZone, cx: &mut Context<Self>) {
+        self.open = false;
+        self.prev_focus = None;
+        self.reset(cx);
+        cx.emit(PanelsPanelEvent::OpenIn(id, zone));
+        cx.notify();
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let rows = self.visible(cx);
+        let row = rows
+            .get(self.highlight)
+            .or_else(|| rows.first())
+            .map(|r| r.id.clone());
+        if let Some(id) = row {
+            self.choose(id, cx);
+        }
+    }
+
+    /// Moves the keyboard row `delta` steps, wrapping.
+    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.visible(cx).len();
+        if len == 0 {
+            return;
+        }
+        self.highlight = (self.highlight as isize + delta).rem_euclid(len as isize) as usize;
+        cx.notify();
+    }
+
+    /// The rows plus (when it fits) the search box. `with_header` adds the «Paneles» label used by
+    /// the anchored card; the [`Dialog`] already has its own title.
+    fn body(&self, me: &Entity<Self>, cx: &App, with_header: bool) -> Div {
+        let theme = self.theme;
+        let c = theme.colors;
+        let ty = theme.typography;
+        let rows = self.visible(cx);
+        let highlighted = rows
+            .get(self.highlight)
+            .or_else(|| rows.first())
+            .map(|r| (r.id.clone(), r.zones));
+        let mut list = ScrollArea::new("panels-picker-list", &theme).max_h(px(360.0));
+        if rows.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(12.0))
+                    .text_size(px(ty.ui_size_md))
+                    .text_color(c.muted)
+                    .child("Sin paneles"),
+            );
+        }
+        let mut group: Option<PanelZone> = None;
+        for (ix, row) in rows.into_iter().enumerate() {
+            let zone = panel_target_zone(row.zones);
+            if zone != group {
+                group = zone;
+                if let Some(z) = zone {
+                    list = list.child(
+                        div()
+                            .px(px(8.0))
+                            .pt(px(6.0))
+                            .pb(px(2.0))
+                            .text_size(px(ty.ui_size_sm))
+                            .text_color(c.muted)
+                            .child(panel_api::zone_label(z)),
+                    );
+                }
+            }
+            let pick = me.clone();
+            let id = row.id.clone();
+            let meta = zone.map(panel_api::zone_label).unwrap_or("");
+            list = list.child(
+                ListRow::new(
+                    ElementId::Name(format!("picker-{}", row.id.as_str()).into()),
+                    &theme,
+                )
+                .icon(row.icon)
+                .title(row.title)
+                .meta(meta)
+                .selected(ix == self.highlight)
+                .on_click(move |_, _, cx| {
+                    pick.update(cx, |p, cx| p.choose(id.clone(), cx));
+                }),
+            );
+        }
+        let mut content = div().w_full().flex().flex_col().gap(px(4.0));
+        if with_header {
+            content = content.child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(4.0))
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child("Paneles"),
+            );
+        }
+        content = content.children(
+            self.wants_search(cx)
+                .then(|| div().px(px(2.0)).child(self.search.clone())),
+        );
+        content = content.child(list);
+        if let Some((id, zones)) = highlighted {
+            let mut zone_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(8.0))
+                .pt(px(2.0))
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(c.muted)
+                        .child("Abrir en"),
+                );
+            for zone in zones {
+                let pick = me.clone();
+                let id = id.clone();
+                let pill = Button::ghost(
+                    format!("pick-zone-{}", zone_key(*zone)),
+                    &theme,
+                    panel_api::zone_label(*zone),
+                )
+                .on_click(move |_, _, cx| {
+                    pick.update(cx, |p, cx| p.choose_zone(id.clone(), *zone, cx));
+                });
+                zone_row = zone_row.child(pill);
+            }
+            content = content.child(zone_row);
+        }
+        content
+    }
+
+    /// Wraps the content with the keyboard: `Up`/`Down`/`Enter` are captured even while the search
+    /// box has the focus (they would otherwise move the text cursor). `Cancel` (Esc) closes an
+    /// anchored popover with the window needed to restore the focus.
+    fn keyed(&self, me: &Entity<Self>, cx: &mut Context<Self>, content: Div) -> Div {
+        let content = content
+            .capture_action({
+                let m = me.clone();
+                move |_: &tf_act::Down, _, cx| {
+                    m.update(cx, |p, cx| p.step(1, cx));
+                    cx.stop_propagation();
+                }
+            })
+            .capture_action({
+                let m = me.clone();
+                move |_: &tf_act::Up, _, cx| {
+                    m.update(cx, |p, cx| p.step(-1, cx));
+                    cx.stop_propagation();
+                }
+            })
+            .capture_action({
+                let m = me.clone();
+                move |_: &tf_act::Enter, _, cx| {
+                    m.update(cx, |p, cx| p.submit(cx));
+                    cx.stop_propagation();
+                }
+            });
+        let content = content.capture_action({
+            let m = me.clone();
+            move |_: &tf_act::Cancel, window, cx| {
+                m.update(cx, |p, cx| p.dismiss(window, cx));
+                cx.stop_propagation();
+            }
+        });
+        content.track_focus(&self.focus).on_key_down(cx.listener(
+            |this, event: &gpui::KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
+                "escape" => this.dismiss(window, cx),
+                "down" => this.step(1, cx),
+                "up" => this.step(-1, cx),
+                "enter" => this.submit(cx),
+                _ => {}
+            },
+        ))
+    }
+
+    /// The centered modal: the library [`CommandPalette`] (its own fuzzy search, grouped rows,
+    /// keyboard navigation, Esc and focus restoration). «Paneles» opens each panel in its
+    /// preferred zone; the «Abrir en…» groups mount it in an exact zone.
+    fn render_centered(&self, cx: &mut Context<Self>) -> AnyElement {
+        let me = cx.entity();
+        let rows = Self::registry_rows(cx);
+        let mut default_items = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let pick = me.clone();
+            let id = row.id.clone();
+            let zones = row
+                .zones
+                .iter()
+                .map(|z| panel_api::zone_label(*z))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            default_items.push(
+                CommandItem::new(
+                    SharedString::from(format!("open:{}", row.id.as_str())),
+                    row.title.clone(),
+                )
+                .icon(row.icon)
+                .description(zones)
+                .on_select(move |_, cx| {
+                    pick.update(cx, |p, cx| p.choose(id.clone(), cx));
+                }),
+            );
+        }
+        let mut groups = vec![CommandGroup::new("Paneles", default_items)];
+        for zone in [
+            PanelZone::Sidebar,
+            PanelZone::Main,
+            PanelZone::Right,
+            PanelZone::Bottom,
+        ] {
+            let mut items = Vec::new();
+            for row in rows.iter().filter(|r| r.zones.contains(&zone)) {
+                let pick = me.clone();
+                let id = row.id.clone();
+                items.push(
+                    CommandItem::new(
+                        SharedString::from(format!("open:{}:{}", row.id.as_str(), zone_key(zone))),
+                        row.title.clone(),
+                    )
+                    .icon(row.icon)
+                    .shortcut(panel_api::zone_label(zone))
+                    .on_select(move |_, cx| {
+                        pick.update(cx, |p, cx| p.choose_zone(id.clone(), zone, cx));
+                    }),
+                );
+            }
+            if !items.is_empty() {
+                groups.push(CommandGroup::new(
+                    SharedString::from(format!("Abrir en · {}", panel_api::zone_label(zone))),
+                    items,
+                ));
+            }
+        }
+        let close = me;
+        CommandPalette::new("panels-picker-palette", &self.theme)
+            .open(self.open)
+            .input(self.search.clone())
+            .groups(groups)
+            .placeholder("Buscar paneles…")
+            .empty_label("Sin paneles")
+            .on_dismiss(move |_window, cx| close.update(cx, |p, cx| p.close(cx)))
+            .into_any_element()
+    }
+
+    /// The anchored popover: [`Positioned`] places the card next to the trigger and flips/clamps it
+    /// inside the window. A transparent, occluding layer closes it on an outside click.
+    fn render_anchored(
+        &self,
+        bounds: Bounds<Pixels>,
+        side: Side,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !self.open {
+            return div().into_any_element();
+        }
+        let me = cx.entity();
+        let dismiss = me.clone();
+        let content = self.body(&me, cx, true);
+        let content = self.keyed(&me, cx, content);
+        let card = Card::new(&self.theme)
+            .w(px(PICKER_W))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(content);
+        let panel = Positioned::new(bounds)
+            .preferred_side(side)
+            .align(Align::Start)
+            .offset(px(PICKER_GAP))
+            .margin(px(8.0))
+            .flip(true)
+            .clamp(true)
+            .child(
+                div()
+                    .debug_selector(|| "panels-picker-card".to_string())
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(card),
+            );
+        div()
+            .id("panels-picker")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                dismiss.update(cx, |p, cx| p.dismiss(window, cx));
+            })
+            .child(panel)
+            .into_any_element()
+    }
+}
+
+impl EventEmitter<PanelsPanelEvent> for PanelsPanel {}
+
+impl Render for PanelsPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.mode {
+            PanelsMode::Centered => self.render_centered(cx),
+            PanelsMode::Anchored { bounds, side } => self.render_anchored(bounds, side, cx),
+        }
+    }
+}
+
+/// Anchor used by the screenshot demo when the titlebar button has not been measured yet: the
+/// rail's third button (terminal, review, panels), from the rail constants.
+fn demo_panels_anchor(_window: &Window) -> Bounds<Pixels> {
+    let y = TITLEBAR_H + 4.0 + 2.0 * 40.0;
+    Bounds::new(point(px(8.0), px(y)), size(px(36.0), px(36.0)))
+}
+
+#[cfg(test)]
+mod layout_tests;

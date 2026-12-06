@@ -14,8 +14,8 @@ use store::{
 };
 use theme::{Radius, Rgba, Theme};
 use ui_kit::{
-    Button, Card, Icon, InputModality, MeasuredWidth, Pill, SectionLabel, SegmentedControl, Slider,
-    TextField, TextFieldEvent, Toggle, Tooltip, icon, input_modality,
+    Button, Card, Icon, InputModality, MeasuredWidth, Pill, ScrollArea, SectionLabel,
+    SegmentedControl, Slider, TextField, TextFieldEvent, Toggle, Tooltip, icon, input_modality,
 };
 
 use crate::state::{
@@ -755,26 +755,22 @@ impl LayoutPanel {
                 }
             });
         if let Some(n) = custom_name {
-            let del = div()
-                .id(SharedString::from(format!("preset-del-{key}")))
-                .occlude()
-                .absolute()
-                .top(px(8.0))
-                .right(px(8.0))
-                .size(px(20.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(Radius::CHIP))
-                .bg(c.surface_3)
-                .cursor_pointer()
-                .hover(move |s| s.bg(c.surface_4))
-                .tooltip(Tooltip::text(&t, "Eliminar preset"))
-                .child(icon(Icon::Close, 12.0, c.muted))
+            // The kit's icon button: the wheel and the card's hover pass through it.
+            let del = div().absolute().top(px(8.0)).right(px(8.0)).child(
+                ui_kit::IconButton::new(
+                    SharedString::from(format!("preset-del-{key}")),
+                    &t,
+                    Icon::Close,
+                )
+                .size(20.0)
+                .icon_size(12.0)
+                .passthrough(true)
+                .tooltip("Eliminar preset")
                 .on_click(move |_, window, cx| {
                     let n = n.clone();
                     this.update(cx, |p, cx| p.delete_preset(&n, window, cx));
-                });
+                }),
+            );
             card = card.child(del);
         }
         card
@@ -1413,6 +1409,18 @@ impl Render for LayoutPanel {
         let embedded = self.embedded;
         let blocks = &self.blocks;
         let block = |ix: usize, el: Div| div().track_focus(&blocks[ix]).child(el);
+        let stack = div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(block(0, header))
+            .children(notes)
+            .child(block(1, presets))
+            .child(block(2, tabs))
+            .child(block(3, sidebar))
+            .child(block(4, titlebar))
+            .child(block(5, zones))
+            .child(block(6, look));
 
         div()
             .key_context(PANEL_CONTEXT)
@@ -1439,27 +1447,17 @@ impl Render for LayoutPanel {
             .font_family(t.typography.ui_family)
             .text_size(px(t.typography.ui_size_md))
             .child(self.measured.probe())
-            .child(
-                div()
-                    .id("layout-panel-scroll")
-                    .when(!embedded, |d| {
-                        d.max_h(px(max_h))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .p(px(PAD))
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.0))
-                    .child(block(0, header))
-                    .children(notes)
-                    .child(block(1, presets))
-                    .child(block(2, tabs))
-                    .child(block(3, sidebar))
-                    .child(block(4, titlebar))
-                    .child(block(5, zones))
-                    .child(block(6, look)),
-            )
+            .child(if embedded {
+                stack.into_any_element()
+            } else {
+                // The standalone panel scrolls inside its own cap; embedded it grows with its host.
+                ScrollArea::new("layout-panel-scroll", &t)
+                    .max_h(px(max_h))
+                    .track_scroll(self.scroll.clone())
+                    .p(px(PAD))
+                    .child(stack)
+                    .into_any_element()
+            })
     }
 }
 

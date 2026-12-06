@@ -8,12 +8,16 @@
 //! * Default: a temp database with invented events for Claude, Codex, OpenCode and Antigravity across 14 days,
 //!   four branches, and rate-limit snapshots (Claude fresh, Codex 5 h stale, Codex 7 days fresh).
 //!   Nothing private is involved: use this one for screenshots.
+//! * `--live`: the three providers answer with invented live limits (no network). `--live-fail`: the same,
+//!   but Claude fails with a 429, so its card falls back to the database numbers marked "estimado".
 //! * `--real`: copies `%APPDATA%\Selachi\selachi.db` (+ `-wal` / `-shm`) into a temp folder and
 //!   reads the copy, so the real database is never opened for writing. The numbers are the user's
 //!   own: never publish a screenshot taken with it.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use agents_svc::live_limits::{LimitError, LimitProvider, LiveWindow, ProviderLimits};
 use agents_svc::{Agent, RateLimitSnapshot, Store, TokenCounts, UsageEvent, UsageExtras};
 use gpui::{
     AnyView, App, Application, Bounds, Context, Entity, IntoElement, Render, Window, WindowBounds,
@@ -22,7 +26,7 @@ use gpui::{
 use panel_api::{PanelCtx, PanelProvider, PanelZone, WidthClass};
 use theme::{Mode, Theme};
 use ui_kit::{Card, CardTone, Icon, Logo, Pill};
-use ui_usage::{UsageModel, UsagePanelProvider, UsageRange};
+use ui_usage::{LiveLimitSource, UsageModel, UsagePanelProvider, UsageRange};
 
 const H: i64 = 3_600_000;
 const MIN: i64 = 60_000;
@@ -101,6 +105,51 @@ fn arg_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .map(String::as_str)
+}
+
+// ----- live limits (invented) ----------------------------------------------------------------------
+
+/// Answers like the three endpoints would, with numbers that exercise every tone.
+struct DemoLive {
+    claude_fails: bool,
+}
+
+impl LiveLimitSource for DemoLive {
+    fn fetch(&self, provider: LimitProvider) -> Result<ProviderLimits, LimitError> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let w = |key: &str, pct: f64, resets_min: i64, limited: bool| LiveWindow {
+            key: key.into(),
+            used_percent: pct,
+            resets_at_ms: Some(now + resets_min * MIN),
+            rate_limited: limited,
+        };
+        let (plan, windows) = match provider {
+            LimitProvider::Claude if self.claude_fails => return Err(LimitError::RateLimited),
+            LimitProvider::Claude => (
+                "max",
+                vec![
+                    w("five_hour", 25.0, 93, false),
+                    w("seven_day", 91.0, 2 * 24 * 60, false),
+                    w("seven_day_sonnet", 12.0, 2 * 24 * 60, false),
+                ],
+            ),
+            LimitProvider::Codex => ("plus", vec![w("43200m", 12.0, 18 * 24 * 60, false)]),
+            LimitProvider::OpenCodeGo => (
+                "Go",
+                vec![
+                    w("five_hour", 14.0, 93, false),
+                    w("seven_day", 74.0, 3 * 24 * 60, false),
+                    w("monthly", 3.0, 25 * 24 * 60, false),
+                ],
+            ),
+        };
+        Ok(ProviderLimits {
+            provider,
+            plan: Some(plan.into()),
+            windows,
+            fetched_at_ms: now,
+        })
+    }
 }
 
 // ----- synthetic data ----------------------------------------------------------------------------
@@ -447,6 +496,8 @@ fn main() {
         _ => UsageRange::Today,
     };
     let real = args.iter().any(|a| a == "--real");
+    let live = args.iter().any(|a| a == "--live");
+    let live_fail = args.iter().any(|a| a == "--live-fail");
     let project_root: Option<PathBuf> = if args.iter().any(|a| a == "--no-project") {
         None
     } else if real {
@@ -492,6 +543,14 @@ fn main() {
                 m.set_db_path(db, cx);
                 m.set_session_id(Some("demo-session".into()), cx);
                 m.set_range(range, cx);
+                if live || live_fail {
+                    m.set_live_source(
+                        Arc::new(DemoLive {
+                            claude_fails: live_fail,
+                        }),
+                        cx,
+                    );
+                }
             });
             let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
             let _ = cx.open_window(

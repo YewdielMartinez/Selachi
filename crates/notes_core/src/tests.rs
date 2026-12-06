@@ -200,3 +200,185 @@ fn gitignore_detection() {
     assert!(!gitignore_covers_notes("target/\n*.log\n"));
     assert!(!gitignore_covers_notes("!.selachi/notes\n"));
 }
+
+#[test]
+fn append_from_chat_creates_the_inbox_by_default() {
+    let dir = tempdir().unwrap();
+    let path = append_to_note(
+        dir.path(),
+        None,
+        "revisar el traspaso",
+        &NoteSource::chat("2026-12-04 10:32"),
+    )
+    .unwrap();
+    assert_eq!(path.file_name().unwrap(), "inbox.md");
+    assert_eq!(
+        read(&path).unwrap().body,
+        "> desde chat · 2026-12-04 10:32\n\nrevisar el traspaso\n"
+    );
+}
+
+#[test]
+fn append_from_terminal_uses_a_code_block_and_keeps_the_previous_text() {
+    let dir = tempdir().unwrap();
+    let path = create(dir.path(), "Bandeja").unwrap();
+    save(&path, "# Bandeja\n", false).unwrap();
+    let path = append_to_note(
+        dir.path(),
+        Some("Bandeja"),
+        "cargo test -p notes_core",
+        &NoteSource::terminal(r"C:\repo\proyecto"),
+    )
+    .unwrap();
+    assert_eq!(
+        read(&path).unwrap().body,
+        "# Bandeja\n\n> desde terminal · C:\\repo\\proyecto\n\n```\ncargo test -p notes_core\n```\n"
+    );
+}
+
+#[test]
+fn append_from_file_names_the_range_and_grows_the_note_downwards() {
+    let dir = tempdir().unwrap();
+    let path = append_to_note(
+        dir.path(),
+        Some("Revisión"),
+        "el parser pierde los acentos",
+        &NoteSource::file("src/parser.rs", "10-14"),
+    )
+    .unwrap();
+    append_to_note(
+        dir.path(),
+        Some("Revisión"),
+        "y el caret salta al pegar",
+        &NoteSource::file("src/editor.rs", "22"),
+    )
+    .unwrap();
+    assert_eq!(
+        read(&path).unwrap().body,
+        "> desde archivo src/parser.rs:10-14\n\nel parser pierde los acentos\n\n\
+         > desde archivo src/editor.rs:22\n\ny el caret salta al pegar\n"
+    );
+    // An empty text is refused.
+    assert!(matches!(
+        append_to_note(dir.path(), Some("Revisión"), "   ", &NoteSource::chat("x")),
+        Err(NoteError::InvalidName)
+    ));
+}
+
+#[test]
+fn tasks_parse_indent_marks_and_crlf_but_not_fenced_code() {
+    let body = "# Lista\r\n\
+                - [ ] uno\r\n\
+                \x20\x20* [x] dos\r\n\
+                * [ ] tres\r\n\
+                - [X] cuatro\r\n\
+                ```\r\n\
+                - [ ] dentro\r\n\
+                ```\r\n\
+                - [ ] cinco\r\n\
+                - no es tarea\r\n\
+                - [ ] arreglar (agente: Hilo 2)\r\n";
+    let note = Note {
+        path: "x/Lista.md".into(),
+        title: "Lista".into(),
+        body: body.into(),
+        pinned: false,
+    };
+    let got = tasks(&note);
+    let summary: Vec<(usize, usize, bool, &str, Option<&str>)> = got
+        .iter()
+        .map(|t| {
+            (
+                t.line,
+                t.indent,
+                t.done,
+                t.text.as_str(),
+                t.assigned.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (1, 0, false, "uno", None),
+            (2, 2, true, "dos", None),
+            (3, 0, false, "tres", None),
+            (4, 0, true, "cuatro", None),
+            (8, 0, false, "cinco", None),
+            (10, 0, false, "arreglar", Some("Hilo 2")),
+        ]
+    );
+}
+
+#[test]
+fn toggle_task_flips_the_box_only_on_checklist_lines() {
+    let mut note = Note {
+        path: "x/Lista.md".into(),
+        title: "Lista".into(),
+        body: "- [ ] a\r\n* [x] b\r\n```\r\n- [ ] dentro\r\n```\r\n".into(),
+        pinned: false,
+    };
+    assert!(toggle_task(&mut note, 0));
+    assert!(toggle_task(&mut note, 1));
+    assert_eq!(
+        note.body,
+        "- [x] a\r\n* [ ] b\r\n```\r\n- [ ] dentro\r\n```\r\n"
+    );
+    // Not a task: a code block line, a plain line and out of range.
+    assert!(!toggle_task(&mut note, 3));
+    assert!(!toggle_task(&mut note, 4));
+    assert!(!toggle_task(&mut note, 99));
+    assert_eq!(
+        note.body,
+        "- [x] a\r\n* [ ] b\r\n```\r\n- [ ] dentro\r\n```\r\n"
+    );
+}
+
+#[test]
+fn assign_appends_the_agent_and_replaces_an_old_one() {
+    let mut note = Note {
+        path: "x/Lista.md".into(),
+        title: "Lista".into(),
+        body: "- [ ] a\n- [x] b\n".into(),
+        pinned: false,
+    };
+    assert!(assign(&mut note, 0, "Hilo 2"));
+    assert!(assign(&mut note, 1, "Hilo 9"));
+    assert_eq!(
+        note.body,
+        "- [ ] a (agente: Hilo 2)\n- [x] b (agente: Hilo 9)\n"
+    );
+    assert!(assign(&mut note, 0, "Hilo 3"));
+    assert_eq!(
+        note.body,
+        "- [ ] a (agente: Hilo 3)\n- [x] b (agente: Hilo 9)\n"
+    );
+    assert!(!assign(&mut note, 5, "Hilo 1"));
+}
+
+#[test]
+fn assign_with_link_marks_title_and_thread_and_parses_them_back() {
+    let mut note = Note {
+        path: "x/Lista.md".into(),
+        title: "Lista".into(),
+        body: "- [ ] arreglar el parser\n- [x] otra\n".into(),
+        pinned: false,
+    };
+    assert!(assign_with_link(&mut note, 0, "Arreglar el parser", 42));
+    assert_eq!(
+        note.body,
+        "- [ ] arreglar el parser (agente: Arreglar el parser) [#42](selachi://thread/42)\n- [x] otra\n"
+    );
+    let first = tasks(&note);
+    assert_eq!(first[0].text, "arreglar el parser");
+    assert_eq!(first[0].assigned.as_deref(), Some("Arreglar el parser"));
+    assert_eq!(first[0].assigned_thread, Some(42));
+    // Re-assigning replaces both the marker and the old link.
+    assert!(assign_with_link(&mut note, 0, "Otro título", 7));
+    let after = tasks(&note);
+    assert_eq!(after[0].assigned.as_deref(), Some("Otro título"));
+    assert_eq!(after[0].assigned_thread, Some(7));
+    assert_eq!(after[0].text, "arreglar el parser");
+    assert!(note.body.contains("[#7](selachi://thread/7)"));
+    assert!(!note.body.contains("#42"));
+}

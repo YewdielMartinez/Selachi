@@ -69,6 +69,7 @@ fn thread(id: i64, title: &str, agent: AgentKind, parent: Option<i64>) -> Thread
         agent_session_id: None,
         archived: false,
         checkpoint_before_turn: false,
+        pinned: false,
         link: ThreadLink {
             parent_thread_id: parent.map(ThreadId),
             parent_tab: None,

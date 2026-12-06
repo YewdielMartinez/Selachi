@@ -1218,3 +1218,295 @@ fn agent_reports_fold_into_info_and_control_requests_reach_the_driver() {
     factory.wait("second spawn", |r| r.spawns.len() == 2);
     rt.close();
 }
+
+// ---------------------------------------------------------------------------
+// Queue, pinned, archived and export (wave EX2-H)
+// ---------------------------------------------------------------------------
+
+/// A script that starts a turn but never ends it on its own (the test pushes `Status`).
+fn hanging_script() -> Arc<FakeFactory> {
+    FakeFactory::new(|_, text| {
+        vec![
+            AgentEvent::Status(AgentStatus::Working),
+            AgentEvent::Text {
+                text: format!("eco: {text}"),
+                delta: false,
+            },
+        ]
+    })
+}
+
+#[test]
+fn messages_sent_while_busy_wait_in_order_and_the_first_goes_after_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = hanging_script();
+    let store = store_at(dir.path(), &factory, None);
+    let rec = store
+        .create_thread(spec(dir.path(), AgentKind::ClaudeCode))
+        .unwrap();
+    let rt = store.open(rec.id).unwrap();
+
+    rt.send("primero", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Working));
+    rt.send("segundo", vec![]).unwrap();
+    rt.send("tercero", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.queue.len() == 2 && s.messages.len() == 2));
+    rt.with_state(|s| {
+        assert_eq!(
+            s.queue.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(),
+            ["segundo", "tercero"]
+        );
+        // Queued messages do NOT touch the transcript until their turn starts.
+        assert_eq!(s.messages.len(), 2);
+        assert_eq!(s.messages[1].plain_text(), "eco: primero");
+    });
+    assert_eq!(factory.sent(), ["primero"]);
+
+    factory.push(vec![AgentEvent::Status(AgentStatus::Done)]);
+    factory.wait("second delivery", |r| r.sent.len() == 2);
+    assert_eq!(factory.sent(), ["primero", "segundo"]);
+    assert!(rt.wait_for(T, |s| {
+        s.queue.len() == 1
+            && s.messages
+                .iter()
+                .any(|m| m.role == Role::User && m.plain_text() == "segundo")
+    }));
+
+    factory.push(vec![AgentEvent::Status(AgentStatus::Done)]);
+    factory.wait("third delivery", |r| r.sent.len() == 3);
+    assert_eq!(factory.sent(), ["primero", "segundo", "tercero"]);
+    assert!(rt.wait_for(T, |s| s.queue.is_empty()));
+    rt.close();
+}
+
+#[test]
+fn a_failed_turn_pauses_the_queue_until_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = hanging_script();
+    let store = store_at(dir.path(), &factory, None);
+    let rec = store
+        .create_thread(spec(dir.path(), AgentKind::ClaudeCode))
+        .unwrap();
+    let rt = store.open(rec.id).unwrap();
+
+    rt.send("uno", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Working));
+    rt.send("dos", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.queue.len() == 1));
+
+    factory.push(vec![AgentEvent::Status(AgentStatus::Error("boom".into()))]);
+    assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Error));
+    assert!(rt.wait_for(T, |s| s.queue_paused));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        factory.sent(),
+        ["uno"],
+        "a failed turn does not deliver the queue"
+    );
+    assert_eq!(rt.queued().len(), 1);
+
+    rt.resume_queue().unwrap();
+    factory.wait("delivery after resume", |r| r.sent.len() == 2);
+    assert_eq!(factory.sent(), ["uno", "dos"]);
+    rt.close();
+}
+
+#[test]
+fn queued_messages_can_be_edited_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = hanging_script();
+    let store = store_at(dir.path(), &factory, None);
+    let rec = store
+        .create_thread(spec(dir.path(), AgentKind::ClaudeCode))
+        .unwrap();
+    let rt = store.open(rec.id).unwrap();
+
+    rt.send("turno", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Working));
+    rt.send("uno", vec![]).unwrap();
+    rt.send("dos", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.queue.len() == 2));
+    let ids: Vec<i64> = rt.queued().iter().map(|q| q.id).collect();
+    rt.edit_queued(ids[0], "uno editado").unwrap();
+    rt.remove_queued(ids[1]).unwrap();
+    assert_eq!(
+        rt.queued()
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect::<Vec<_>>(),
+        ["uno editado"]
+    );
+    assert!(rt.edit_queued(999, "x").is_err());
+    assert!(rt.remove_queued(999).is_err());
+
+    factory.push(vec![AgentEvent::Status(AgentStatus::Done)]);
+    factory.wait("edited delivery", |r| r.sent.len() == 2);
+    assert_eq!(factory.sent(), ["turno", "uno editado"]);
+    rt.close();
+}
+
+#[test]
+fn the_queue_survives_reopening_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = hanging_script();
+    let id = {
+        let store = store_at(dir.path(), &factory, None);
+        let rec = store
+            .create_thread(spec(dir.path(), AgentKind::ClaudeCode))
+            .unwrap();
+        let rt = store.open(rec.id).unwrap();
+        rt.send("primero", vec![]).unwrap();
+        assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Working));
+        rt.send("pendiente", vec![]).unwrap();
+        assert!(rt.wait_for(T, |s| s.queue.len() == 1));
+        store.flush().unwrap();
+        rec.id
+    };
+    let store = store_at(dir.path(), &factory, None);
+    let rt = store.open(id).unwrap();
+    let q = rt.queued();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].text, "pendiente");
+    assert!(q[0].created_ms > 0);
+    rt.close();
+}
+
+#[test]
+fn send_queued_now_interrupts_and_delivers_that_message_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = hanging_script();
+    let store = store_at(dir.path(), &factory, None);
+    let rec = store
+        .create_thread(spec(dir.path(), AgentKind::ClaudeCode))
+        .unwrap();
+    let rt = store.open(rec.id).unwrap();
+
+    rt.send("turno", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Working));
+    rt.send("dos", vec![]).unwrap();
+    rt.send("tres", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.queue.len() == 2));
+    let three = rt
+        .queued()
+        .into_iter()
+        .find(|q| q.text == "tres")
+        .unwrap()
+        .id;
+    rt.send_queued_now(three).unwrap();
+    factory.wait("interrupt for send-now", |r| r.interrupts == 1);
+
+    // The interrupted turn ends: the forced message goes, the rest keeps its order.
+    factory.push(vec![AgentEvent::Status(AgentStatus::Error(
+        "interrupted".into(),
+    ))]);
+    factory.wait("forced delivery", |r| r.sent.len() == 2);
+    assert_eq!(factory.sent(), ["turno", "tres"]);
+    assert!(rt.wait_for(T, |s| s.queue.len() == 1));
+
+    factory.push(vec![AgentEvent::Status(AgentStatus::Done)]);
+    factory.wait("remaining delivery", |r| r.sent.len() == 3);
+    assert_eq!(factory.sent(), ["turno", "tres", "dos"]);
+    rt.close();
+}
+
+#[test]
+fn pinned_threads_sort_first_archive_unpins_and_archived_can_be_restored_or_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = done_script();
+    let store = store_at(dir.path(), &factory, None);
+    let mut s = spec(dir.path(), AgentKind::ClaudeCode);
+    s.title = Some("viejo".into());
+    let old = store.create_thread(s).unwrap();
+    let mut s = spec(dir.path(), AgentKind::ClaudeCode);
+    s.title = Some("nuevo".into());
+    let new = store.create_thread(s).unwrap();
+
+    store.pin_thread(old.id, true).unwrap();
+    assert!(store.get_thread(old.id).unwrap().unwrap().pinned);
+    let listed = store.list_threads(&ThreadFilter::default()).unwrap();
+    assert_eq!(
+        listed.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [old.id, new.id],
+        "the pinned thread goes first even when it is older"
+    );
+    let groups = store.grouped_threads(&ThreadFilter::default()).unwrap();
+    assert_eq!(
+        groups.pinned.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [old.id]
+    );
+
+    store.archive_thread(old.id, true).unwrap();
+    let rec = store.get_thread(old.id).unwrap().unwrap();
+    assert!(rec.archived && !rec.pinned, "archiving unpins");
+    assert_eq!(
+        store
+            .list_threads(&ThreadFilter {
+                archived: chat_core::Archived::Only,
+                ..Default::default()
+            })
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        [old.id]
+    );
+
+    store.archive_thread(old.id, false).unwrap();
+    let rec = store.get_thread(old.id).unwrap().unwrap();
+    assert!(!rec.archived && !rec.pinned, "restoring does not pin again");
+    assert_eq!(
+        store.list_threads(&ThreadFilter::default()).unwrap().len(),
+        2
+    );
+
+    store
+        .delete_thread(new.id, DeleteOptions::default())
+        .unwrap();
+    assert!(store.get_thread(new.id).unwrap().is_none());
+    assert_eq!(
+        store
+            .list_threads(&ThreadFilter {
+                archived: chat_core::Archived::Include,
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        1,
+        "archived threads are deleted for good, not left behind"
+    );
+}
+
+#[test]
+fn export_markdown_json_and_reimport_create_a_new_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = done_script();
+    let store = store_at(dir.path(), &factory, None);
+    let rec = store
+        .create_thread(spec(dir.path(), AgentKind::ClaudeCode))
+        .unwrap();
+    let rt = store.open(rec.id).unwrap();
+    rt.send("Hola", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Done));
+
+    let md = rt.export_markdown();
+    assert!(md.starts_with("# Hola\n"));
+    assert!(md.contains("### Usuario"));
+    assert!(md.contains("ok"));
+    let pack = rt.export_handoff_pack();
+    assert!(pack.starts_with("# Contexto de una conversación previa"));
+    assert!(pack.contains("## Objetivo"));
+    let json = rt.export_json();
+    assert!(json.contains("\"format\": \"selachi-chat/1\""));
+
+    let imported = store.import_json(&json).unwrap();
+    assert_eq!(imported.display_title(), "(importado) Hola");
+    assert!(!imported.archived);
+    let irt = store.open(imported.id).unwrap();
+    irt.with_state(|s| {
+        assert_eq!(s.messages.len(), 2);
+        assert_eq!(s.messages[0].plain_text(), "Hola");
+        assert_eq!(s.messages[1].plain_text(), "ok");
+    });
+    rt.close();
+    irt.close();
+}

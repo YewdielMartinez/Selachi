@@ -412,9 +412,19 @@ pub fn limit_state(
     window: LimitWindow,
     now_ms: i64,
 ) -> LimitState {
+    window_state(limits, agent, window.key(), now_ms)
+}
+
+/// [`limit_state`] for any window key (the live limits also have monthly and 30-day windows).
+pub fn window_state(
+    limits: &[RateLimitSnapshot],
+    agent: Agent,
+    key: &str,
+    now_ms: i64,
+) -> LimitState {
     let latest = limits
         .iter()
-        .filter(|l| l.agent == agent && l.window == window.key())
+        .filter(|l| l.agent == agent && l.window == key)
         .max_by_key(|l| l.ts_ms);
     let Some(s) = latest else {
         return LimitState::Missing;

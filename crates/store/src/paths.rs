@@ -4,9 +4,58 @@
 
 use crate::error::{Result, StoreError};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Environment variable that overrides [`app_data_dir`].
 pub const DATA_DIR_ENV: &str = "SELACHI_DATA_DIR";
+
+/// Test helpers set this to `1` so a test that forgets `SELACHI_DATA_DIR` never writes into the
+/// real `%APPDATA%\Selachi` (it gets a per-process folder under the system temp dir instead).
+pub const TEST_ENV: &str = "SELACHI_TEST";
+
+/// A test build (this crate's own `cfg(test)`, or any test process whose helper set
+/// [`TEST_ENV`]). Tests must never touch the real data folder: a `selachi-agent` record written
+/// there shows up as a ghost "en marcha" run in the app.
+fn in_test_mode() -> bool {
+    cfg!(test)
+        || std::env::var_os(TEST_ENV).is_some_and(|v| {
+            let v = v.to_string_lossy();
+            v == "1" || v.eq_ignore_ascii_case("true")
+        })
+        || looks_like_test_binary()
+}
+
+/// Cargo puts every test binary in `target/<profile>/deps/<crate>-<hash>.exe`. Detecting that
+/// automatically keeps a test that forgot `SELACHI_DATA_DIR` (and does not call a helper) from
+/// writing ghost runs into the real `%APPDATA%\Selachi`. The shipped app lives elsewhere.
+fn looks_like_test_binary() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    if exe
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "deps")
+    {
+        return true;
+    }
+    exe.file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit_once('-'))
+        .is_some_and(|(_, hash)| hash.len() >= 8 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// One throwaway folder per test process (shared by its parallel tests), under the system temp dir
+/// and never inside the repository or `%APPDATA%\Selachi`.
+fn test_data_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("selachi-test-data-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    })
+    .clone()
+}
 
 /// Resolve (without creating) the app data directory.
 pub fn app_data_dir_path() -> Result<PathBuf> {
@@ -14,6 +63,9 @@ pub fn app_data_dir_path() -> Result<PathBuf> {
         if !dir.is_empty() {
             return Ok(PathBuf::from(dir));
         }
+    }
+    if in_test_mode() {
+        return Ok(test_data_dir());
     }
     // On Windows `config_dir()` is the roaming AppData folder (%APPDATA%).
     dirs::config_dir()
@@ -153,12 +205,23 @@ mod tests {
     }
 
     #[test]
-    fn data_dir_is_selachi() {
-        // Only checks the default shape; the env override is not mutated here
-        // (tests run in parallel).
+    fn test_builds_never_use_the_real_data_dir() {
+        // Test builds have SELACHI_TEST implied (cfg!(test)); the env override is not mutated here
+        // (tests run in parallel). With no override the folder must be the throwaway temp one, not
+        // `%APPDATA%\Selachi`.
         if std::env::var_os(DATA_DIR_ENV).is_none() {
             let p = app_data_dir_path().unwrap();
-            assert!(p.ends_with("Selachi"));
+            let temp = std::env::temp_dir();
+            assert!(
+                p.starts_with(&temp),
+                "{p:?} must be under the temp dir, not the real data dir"
+            );
+            assert!(
+                !p.ends_with("Selachi") || p.starts_with(&temp),
+                "{p:?} looks like the real data dir"
+            );
+            let created = app_data_dir().unwrap();
+            assert!(created.is_dir());
         }
     }
 }

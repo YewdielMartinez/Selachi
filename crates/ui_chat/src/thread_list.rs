@@ -12,26 +12,26 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use chat_core::{
     DeleteOptions, DeletePreview, ThreadGroups, ThreadId, ThreadRecord, ThreadStatus,
     group_by_project, now_ms,
 };
 use gpui::{
-    AnyElement, AnyView, App, ClickEvent, Context, Entity, FontWeight, IntoElement, ListAlignment,
-    ListState, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
-    list, prelude::*, px,
+    AnyElement, AnyView, App, ClickEvent, Context, Entity, FontWeight, IntoElement,
+    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Task,
+    Window, div, prelude::*, px,
 };
 use panel_api::{PanelCtx, PanelProvider, PanelZone, WidthClass, format_elapsed};
 use theme::{Radius, Theme};
 use ui_kit::{
-    Button, GhostButton, Icon, IconButton, Pill, StatusGlyph, TextField, TextFieldEvent, Toggle,
-    agent_icon, icon,
+    Button, ContextMenu, GhostButton, Icon, IconButton, MenuItem, Pill, ReflowList, RowMenus,
+    ScrollArea, StatusGlyph, TextField, TextFieldEvent, Toggle, agent_icon, icon,
 };
 
-use crate::hub::{ChatEvent, ChatHub};
+use crate::hub::{ChatEvent, ChatHub, ExportFormat};
 use crate::options::agent_mark;
-use crate::rows::diff_rows;
 use crate::util::project_name;
 
 /// Id of the panel (`layout.right_panel`, sidebar sections).
@@ -49,6 +49,7 @@ pub enum GroupMode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GroupKey {
+    Pinned,
     Working,
     Waiting,
     Settled,
@@ -58,6 +59,7 @@ pub enum GroupKey {
 /// Stable element id fragment of a group (the project path for project groups).
 fn group_slug(key: &GroupKey) -> String {
     match key {
+        GroupKey::Pinned => "pinned".into(),
         GroupKey::Working => "working".into(),
         GroupKey::Waiting => "waiting".into(),
         GroupKey::Settled => "settled".into(),
@@ -84,6 +86,16 @@ pub enum ListItem {
 pub enum ItemKey {
     Header(GroupKey),
     Thread(ThreadId),
+}
+
+impl ItemKey {
+    /// The stable key the animated list tracks the item by.
+    fn element_key(&self) -> SharedString {
+        match self {
+            ItemKey::Header(g) => format!("hdr-{}", group_slug(g)).into(),
+            ItemKey::Thread(id) => format!("thr-{}", id.0).into(),
+        }
+    }
 }
 
 impl ListItem {
@@ -127,6 +139,7 @@ pub fn build_items(
     match mode {
         GroupMode::Status => {
             let g = ThreadGroups::from_threads(threads);
+            section(GroupKey::Pinned, "Fijadas".into(), g.pinned, &mut out);
             section(GroupKey::Working, "Working".into(), g.working, &mut out);
             section(GroupKey::Waiting, "Esperando".into(), g.waiting, &mut out);
             section(GroupKey::Settled, "Settled".into(), g.settled, &mut out);
@@ -260,6 +273,59 @@ enum DeleteState {
     Ready(Box<DeleteDialog>),
 }
 
+/// The right-click actions of a thread row.
+fn thread_menu_items(
+    this: &Entity<ThreadListView>,
+    rec: &ThreadRecord,
+    pinned: bool,
+) -> Vec<MenuItem> {
+    let id = rec.id;
+    let pin = {
+        let this = this.clone();
+        MenuItem::action("thread-ctx-pin", if pinned { "Desfijar" } else { "Fijar" })
+            .icon(if pinned { Icon::StarFilled } else { Icon::Pin })
+            .on_select(move |_, cx| {
+                this.update(cx, |v, cx| v.toggle_pin(id, !pinned, cx));
+            })
+    };
+    let rename = {
+        let this = this.clone();
+        MenuItem::action("thread-ctx-rename", "Renombrar")
+            .icon(Icon::Edit)
+            .on_select(move |window, cx| {
+                this.update(cx, |v, cx| v.begin_rename(id, window, cx));
+            })
+    };
+    let archive = {
+        let this = this.clone();
+        MenuItem::action("thread-ctx-archive", "Archivar")
+            .icon(Icon::Archive)
+            .on_select(move |_, cx| {
+                this.update(cx, |v, cx| {
+                    v.hub.update(cx, |h, cx| h.archive_thread(id, cx))
+                });
+            })
+    };
+    let export = {
+        let this = this.clone();
+        MenuItem::action("thread-ctx-export", "Exportar…")
+            .icon(Icon::Download)
+            .on_select(move |_, cx| {
+                this.update(cx, |v, cx| v.open_export(id, cx));
+            })
+    };
+    let delete = {
+        let this = this.clone();
+        MenuItem::action("thread-ctx-delete", "Borrar…")
+            .icon(Icon::Trash)
+            .danger(true)
+            .on_select(move |_, cx| {
+                this.update(cx, |v, cx| v.request_delete(id, cx));
+            })
+    };
+    vec![pin, rename, archive, export, MenuItem::separator(), delete]
+}
+
 struct Renaming {
     id: ThreadId,
     field: Entity<TextField>,
@@ -281,11 +347,23 @@ pub struct ThreadListView {
     settled_seeded: bool,
     items: Vec<ListItem>,
     keys: Vec<ItemKey>,
-    list: ListState,
+    /// The `⋯` menu of each thread row (the same actions as its right click).
+    menus: RowMenus,
     renaming: Option<Renaming>,
     /// The thread row under the pointer: drives the row actions (state, not group-hover).
     hovered: Option<ThreadId>,
     delete: Option<DeleteState>,
+    /// How many archived threads there are (the «Archivadas (N)» footer), once known.
+    archived_count: Option<usize>,
+    /// The archived-threads view is open.
+    show_archived: bool,
+    /// The archived threads of that view (`None` while loading).
+    archived: Option<Vec<ThreadRecord>>,
+    /// The thread whose "Exportar ▸" menu is open, with the dialog position.
+    export_for: Option<ThreadId>,
+    /// A short confirmation ("Copiado") at the bottom of the list.
+    notice: Option<String>,
+    notice_task: Option<Task<()>>,
     show_header: bool,
     primary_action: bool,
     _subs: Vec<Subscription>,
@@ -299,6 +377,17 @@ impl ThreadListView {
         cx: &mut Context<Self>,
     ) -> Self {
         let sub = cx.observe(&hub, |this, _h, cx| this.rebuild(cx));
+        let weak = cx.weak_entity();
+        let key = cx.intercept_keystrokes(move |ev, window, cx| {
+            if ev.keystroke.key == "f2" && ev.keystroke.modifiers.number_of_modifiers() == 0 {
+                let _ = weak.update(cx, |v, cx| {
+                    let id = v.hovered.or_else(|| v.hub.read(cx).active_thread());
+                    if let Some(id) = id {
+                        v.begin_rename(id, window, cx);
+                    }
+                });
+            }
+        });
         let mut v = Self {
             hub,
             theme,
@@ -308,15 +397,22 @@ impl ThreadListView {
             settled_seeded: false,
             items: Vec::new(),
             keys: Vec::new(),
-            list: ListState::new(0, ListAlignment::Top, px(400.0)),
+            menus: RowMenus::new(),
             renaming: None,
             hovered: None,
             delete: None,
+            archived_count: None,
+            show_archived: false,
+            archived: None,
+            export_for: None,
+            notice: None,
+            notice_task: None,
             show_header: true,
             primary_action: false,
-            _subs: vec![sub],
+            _subs: vec![sub, key],
         };
         v.rebuild(cx);
+        v.refresh_archived(cx, false);
         v
     }
 
@@ -400,9 +496,6 @@ impl ThreadListView {
         }
         let items = build_items(&threads, self.mode, &self.collapsed);
         let keys: Vec<ItemKey> = items.iter().map(ListItem::key).collect();
-        if let Some(sp) = diff_rows(&self.keys, &keys) {
-            self.list.splice(sp.old, sp.new_len);
-        }
         self.items = items;
         self.keys = keys;
         cx.notify();
@@ -520,8 +613,13 @@ impl ThreadListView {
         }
         let (id, opts) = (d.preview.thread.id, d.options());
         self.delete = None;
-        self.hub
-            .update(cx, |h, cx| h.delete_thread(id, opts, cx).detach());
+        let task = self.hub.update(cx, |h, cx| h.delete_thread(id, opts, cx));
+        let open = self.show_archived;
+        cx.spawn(async move |this, cx| {
+            let _ = task.await;
+            let _ = this.update(cx, |this, cx| this.refresh_archived(cx, open));
+        })
+        .detach();
         cx.notify();
     }
 
@@ -542,6 +640,174 @@ impl ThreadListView {
         }
     }
 
+    // ----- pin / archived / export / import ------------------------------------------------
+
+    fn toggle_pin(&mut self, id: ThreadId, pinned: bool, cx: &mut Context<Self>) {
+        self.hub.update(cx, |h, cx| h.pin_thread(id, pinned, cx));
+    }
+
+    /// Loads the archived list (and its count). With `open`, also shows the archived view.
+    fn refresh_archived(&mut self, cx: &mut Context<Self>, open: bool) {
+        if open {
+            self.show_archived = true;
+            self.archived = None;
+        }
+        let task = self.hub.update(cx, |h, cx| h.archived_threads(cx));
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(list) => {
+                        this.archived_count = Some(list.len());
+                        if this.show_archived {
+                            this.archived = Some(list);
+                        }
+                    }
+                    Err(e) => this.hub.update(cx, |h, cx| {
+                        h.report_error("no se pudieron leer las archivadas", e, cx)
+                    }),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn hide_archived(&mut self, cx: &mut Context<Self>) {
+        self.show_archived = false;
+        self.archived = None;
+        cx.notify();
+    }
+
+    fn restore_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.hub.update(cx, |h, cx| h.restore_thread(id, cx));
+        self.refresh_archived(cx, true);
+    }
+
+    fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.notice = Some(text);
+        self.notice_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn open_export(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.export_for = Some(id);
+        cx.notify();
+    }
+
+    fn copy_export(&mut self, id: ThreadId, format: ExportFormat, cx: &mut Context<Self>) {
+        let task = self.hub.update(cx, |h, cx| h.export_thread(id, format, cx));
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(text) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    this.export_for = None;
+                    this.show_notice("Copiado al portapapeles".into(), cx);
+                }
+                Err(e) => this
+                    .hub
+                    .update(cx, |h, cx| h.report_error("no se pudo exportar", e, cx)),
+            });
+        })
+        .detach();
+    }
+
+    fn save_export(&mut self, id: ThreadId, format: ExportFormat, cx: &mut Context<Self>) {
+        let dir = self
+            .hub
+            .read(cx)
+            .thread(id)
+            .map(|t| t.project_root.clone())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let name = match format {
+            ExportFormat::Markdown => "conversacion.md",
+            ExportFormat::Handoff => "traspaso.md",
+            ExportFormat::Json => "conversacion.json",
+        };
+        let rx = cx.prompt_for_new_path(&dir, Some(name));
+        let hub = self.hub.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let Some(path) = picked else { return };
+            let task = match hub.update(cx, |h, cx| h.export_thread(id, format, cx)) {
+                Ok(t) => t,
+                Err(_) => return,
+            };
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(text) => {
+                    let path = path.clone();
+                    cx.background_executor()
+                        .spawn(async move { std::fs::write(path, text) })
+                        .detach();
+                    this.export_for = None;
+                    this.show_notice("Guardado".into(), cx);
+                }
+                Err(e) => this
+                    .hub
+                    .update(cx, |h, cx| h.report_error("no se pudo exportar", e, cx)),
+            });
+        })
+        .detach();
+    }
+
+    fn import_json_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Importar conversación (JSON)".into()),
+        });
+        let hub = self.hub.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = rx
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+                .and_then(|v| v.into_iter().next());
+            let Some(path) = picked else { return };
+            let read = cx
+                .background_executor()
+                .spawn(async move { std::fs::read_to_string(path) })
+                .await;
+            let _ = this.update(cx, |_this, cx| {
+                let json = match read {
+                    Ok(j) => j,
+                    Err(e) => {
+                        hub.update(cx, |h, cx| {
+                            h.report_error("no se pudo leer el archivo", e, cx)
+                        });
+                        return;
+                    }
+                };
+                let task = hub.update(cx, |h, cx| h.import_json(json, cx));
+                cx.spawn(async move |this, cx| {
+                    let res = task.await;
+                    let _ = this.update(cx, |this, cx| match res {
+                        Ok(_) => this.show_notice("Conversación importada".into(), cx),
+                        Err(e) => hub.update(cx, |h, cx| {
+                            h.report_error("no se pudo importar la conversación", e, cx)
+                        }),
+                    });
+                })
+                .detach();
+            });
+        })
+        .detach();
+    }
+
     // ----- rendering -----------------------------------------------------------------------
 
     fn header_row(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -549,6 +815,19 @@ impl ThreadListView {
         let c = t.colors;
         let ty = t.typography;
         let compact = self.width_class == WidthClass::Compact;
+        let import_btn: AnyElement = if compact {
+            IconButton::new("threads-import", &t, Icon::Download)
+                .size(28.0)
+                .tooltip("Importar conversación (JSON)…")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.import_json_file(cx)))
+                .into_any_element()
+        } else {
+            GhostButton::new("threads-import", &t, "Importar")
+                .icon(Icon::Download)
+                .tooltip("Importar conversación (JSON)…")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.import_json_file(cx)))
+                .into_any_element()
+        };
         let new_btn: AnyElement = if self.primary_action {
             Button::action("threads-new", &t, "Nuevo hilo")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.new_thread(cx)))
@@ -601,6 +880,7 @@ impl ThreadListView {
                             .child("Hilos"),
                     )
                     .child(div().flex_1())
+                    .child(import_btn)
                     .child(new_btn),
             )
             .when(!compact, |d| {
@@ -626,7 +906,7 @@ impl ThreadListView {
             .into_any_element()
     }
 
-    fn group_header(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn group_header(&mut self, item: &ListItem, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
@@ -635,7 +915,7 @@ impl ThreadListView {
             label,
             count,
             collapsed,
-        } = &self.items[ix]
+        } = item
         else {
             return div().into_any_element();
         };
@@ -670,6 +950,30 @@ impl ThreadListView {
             .into_any_element()
     }
 
+    /// The animated list: every header and row in one scroll, keyed so rows that appear, leave or
+    /// change group glide, grow and fade (`ReflowList`; idle when nothing moves).
+    fn thread_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity();
+        let items = std::rc::Rc::new(self.items.clone());
+        let keys: Vec<SharedString> = self.keys.iter().map(ItemKey::element_key).collect();
+        let rows = ReflowList::new("threads-reflow").render(keys, move |ix, _key, window, cx| {
+            let Some(item) = items.get(ix).cloned() else {
+                return div().into_any_element();
+            };
+            this.update(cx, |v, cx| match &item {
+                ListItem::Header { .. } => v.group_header(&item, cx),
+                ListItem::Thread(_) | ListItem::Nested(..) => v.thread_row(&item, window, cx),
+            })
+        });
+        ScrollArea::new("threads-scroll", &self.theme)
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .pb(px(6.0))
+            .child(rows)
+            .into_any_element()
+    }
+
     fn is_renaming(&self, id: ThreadId) -> bool {
         self.renaming.as_ref().is_some_and(|r| r.id == id)
     }
@@ -690,17 +994,23 @@ impl ThreadListView {
         }
     }
 
-    fn thread_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn thread_row(
+        &mut self,
+        item: &ListItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let _ = window;
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
-        let (rec, depth) = match &self.items[ix] {
+        let (rec, depth) = match item {
             ListItem::Thread(rec) => (rec.clone(), 0),
             ListItem::Nested(rec, depth) => (rec.clone(), *depth),
             ListItem::Header { .. } => return div().into_any_element(),
         };
         let id = rec.id;
+        let pinned = rec.pinned;
         let active = self.hub.read(cx).active_thread() == Some(id);
         let hovered = self.hovered == Some(id);
         let with_project =
@@ -744,6 +1054,12 @@ impl ThreadListView {
                 .child(SharedString::from(rec.display_title().to_string()))
                 .into_any_element(),
         };
+        let pin_icon = if rec.pinned {
+            Icon::StarFilled
+        } else {
+            Icon::Pin
+        };
+        let menu = self.menus.get(format!("thr-{}", id.0));
         let actions = div()
             .absolute()
             .right(px(0.0))
@@ -753,6 +1069,16 @@ impl ThreadListView {
             .flex_row()
             .items_center()
             .gap(px(2.0))
+            .child(
+                IconButton::new(format!("thr-pin-{}", id.0), &t, pin_icon)
+                    .passthrough(true)
+                    .size(26.0)
+                    .icon_size(14.0)
+                    .tooltip(if rec.pinned { "Desfijar" } else { "Fijar" })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_pin(id, !pinned, cx)
+                    })),
+            )
             .child(
                 IconButton::new(format!("thr-rename-{}", id.0), &t, Icon::Edit)
                     .passthrough(true)
@@ -773,16 +1099,7 @@ impl ThreadListView {
                         this.hub.update(cx, |h, cx| h.archive_thread(id, cx))
                     })),
             )
-            .child(
-                IconButton::new(format!("thr-delete-{}", id.0), &t, Icon::Trash)
-                    .passthrough(true)
-                    .size(26.0)
-                    .icon_size(14.0)
-                    .tooltip("Eliminar…")
-                    .on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.request_delete(id, cx)),
-                    ),
-            );
+            .child(menu.more_button(format!("thr-{}", id.0), &t));
         let meta = div()
             .flex_none()
             .flex()
@@ -794,7 +1111,9 @@ impl ThreadListView {
             .when(hovered && !self.is_renaming(id), |d| d.invisible())
             .child(elapsed)
             .children(glyph);
-        div()
+        let this = cx.entity();
+        let menu_items = thread_menu_items(&this, &rec, pinned);
+        let row = div()
             .w_full()
             .pl(px(8.0 + 14.0 * depth as f32))
             .pr(px(8.0))
@@ -802,6 +1121,7 @@ impl ThreadListView {
             .child(
                 div()
                     .id(("thr", id.0 as usize))
+                    .debug_selector(move || format!("thr-row-{}", id.0))
                     .relative()
                     .occlude()
                     .w_full()
@@ -819,9 +1139,17 @@ impl ThreadListView {
                     .on_hover(
                         cx.listener(move |this, h: &bool, _, cx| this.set_hovered(id, *h, cx)),
                     )
-                    .on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.open_thread(id, cx)),
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(|_, _: &gpui::MouseDownEvent, _, cx| cx.notify()),
                     )
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        if ev.click_count() >= 2 {
+                            this.begin_rename(id, window, cx);
+                        } else {
+                            this.open_thread(id, cx);
+                        }
+                    }))
                     .child(agent_icon(agent_mark(&rec.agent), 16.0, c.muted))
                     .child(
                         div()
@@ -844,8 +1172,304 @@ impl ThreadListView {
                     )
                     .child(meta)
                     .children((hovered && !self.is_renaming(id)).then_some(actions)),
+            );
+        ContextMenu::new(format!("thread-ctx-{}", id.0), &t)
+            .handle(menu.handle())
+            .fill(true)
+            .items(menu_items)
+            .target(row)
+            .into_any_element()
+    }
+
+    fn archived_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        match &self.archived {
+            None => rows.push(
+                div()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .text_size(px(ty.ui_size_md))
+                    .text_color(c.muted)
+                    .child("Cargando archivadas…")
+                    .into_any_element(),
+            ),
+            Some(list) if list.is_empty() => rows.push(
+                div()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .text_size(px(ty.ui_size_md))
+                    .text_color(c.muted)
+                    .child("No hay hilos archivados.")
+                    .into_any_element(),
+            ),
+            Some(list) => {
+                for rec in list.clone() {
+                    let id = rec.id;
+                    let menu = self.menus.get(format!("archived-{}", id.0));
+                    let items = {
+                        let (restore, delete) = (cx.entity(), cx.entity());
+                        vec![
+                            MenuItem::action("archived-ctx-restore", "Restaurar")
+                                .icon(Icon::Archive)
+                                .on_select(move |_, cx| {
+                                    restore.update(cx, |v, cx| v.restore_thread(id, cx))
+                                }),
+                            MenuItem::separator(),
+                            MenuItem::action("archived-ctx-delete", "Borrar…")
+                                .icon(Icon::Trash)
+                                .danger(true)
+                                .on_select(move |_, cx| {
+                                    delete.update(cx, |v, cx| v.request_delete(id, cx))
+                                }),
+                        ]
+                    };
+                    let row = div()
+                        .id(SharedString::from(format!("archived-{id}", id = id.0)))
+                        .flex_none()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .rounded(px(Radius::PILL))
+                        .hover(|s| s.bg(c.surface_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .text_size(px(ty.ui_size_md))
+                                        .text_color(c.text)
+                                        .child(SharedString::from(rec.display_title().to_string())),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(ty.ui_size_sm))
+                                        .text_color(c.muted)
+                                        .child(SharedString::from(subtitle(&rec, false))),
+                                ),
+                        )
+                        .child(
+                            GhostButton::new(format!("archived-restore-{}", id.0), &t, "Restaurar")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.restore_thread(id, cx)
+                                })),
+                        )
+                        .child(menu.more_button(format!("archived-{}", id.0), &t));
+                    rows.push(
+                        ContextMenu::new(format!("archived-ctx-{}", id.0), &t)
+                            .handle(menu.handle())
+                            .fill(true)
+                            .items(items)
+                            .target(row)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .font_family(ty.ui_family)
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .pt(px(6.0))
+                    .pb(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        IconButton::new("archived-back", &t, Icon::ChevronRight)
+                            .rotate(ui_kit::Rotation::Deg180)
+                            .size(28.0)
+                            .tooltip("Volver a los hilos")
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.hide_archived(cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(ty.ui_size_lg))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text)
+                            .child("Archivadas"),
+                    ),
+            )
+            .child(
+                ScrollArea::new("archived-list", &t)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(rows),
             )
             .into_any_element()
+    }
+
+    fn export_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.export_for?;
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let row = |key: &'static str,
+                   label: &'static str,
+                   hint: &'static str,
+                   format: ExportFormat,
+                   save: bool,
+                   cx: &mut Context<Self>| {
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    Button::ghost(format!("{key}-{id}", id = id.0), &t, label)
+                        .tooltip(hint)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if save {
+                                this.save_export(id, format, cx)
+                            } else {
+                                this.copy_export(id, format, cx)
+                            }
+                        })),
+                )
+                .into_any_element()
+        };
+        Some(
+            div()
+                .id("export-scrim")
+                .absolute()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(16.0))
+                .bg(c.scrim)
+                .occlude()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.export_for = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("export-card")
+                        .occlude()
+                        .w_full()
+                        .max_w(px(360.0))
+                        .p(px(16.0))
+                        .rounded(px(Radius::MD))
+                        .bg(c.surface_2)
+                        .border_1()
+                        .border_color(c.outline_soft)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .font_family(ty.ui_family)
+                        .text_color(c.text)
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_size(px(ty.ui_size_lg))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Exportar"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ty.ui_size_sm))
+                                .text_color(c.muted)
+                                .child("Copia al portapapeles o guarda en un archivo."),
+                        )
+                        .child(row(
+                            "exp-copy-md",
+                            "Copiar como Markdown",
+                            "Transcripción legible, con un encabezado por rol",
+                            ExportFormat::Markdown,
+                            false,
+                            cx,
+                        ))
+                        .child(row(
+                            "exp-copy-handoff",
+                            "Copiar para otro agente",
+                            "Pack de traspaso para pegar en otro Claude/agente",
+                            ExportFormat::Handoff,
+                            false,
+                            cx,
+                        ))
+                        .child(row(
+                            "exp-save-md",
+                            "Guardar como Markdown…",
+                            "Diálogo de guardar del sistema",
+                            ExportFormat::Markdown,
+                            true,
+                            cx,
+                        ))
+                        .child(row(
+                            "exp-save-json",
+                            "Guardar como JSON…",
+                            "Formato selachi-chat/1 (se puede importar)",
+                            ExportFormat::Json,
+                            true,
+                            cx,
+                        ))
+                        .child(div().flex().flex_row().justify_end().child(
+                            Button::tonal("exp-cancel", &t, "Cancelar").on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    this.export_for = None;
+                                    cx.notify();
+                                },
+                            )),
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn notice_line(&self) -> Option<AnyElement> {
+        let text = self.notice.clone()?;
+        let t = self.theme;
+        let c = t.colors;
+        Some(
+            div()
+                .id("threads-notice")
+                .mx(px(12.0))
+                .mb(px(6.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(Radius::PILL))
+                .bg(c.surface_2)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(t.typography.ui_size_sm))
+                .text_color(c.text)
+                .child(icon(Icon::Check, 14.0, c.accent))
+                .child(SharedString::from(text))
+                .into_any_element(),
+        )
     }
 
     fn delete_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1007,7 +1631,9 @@ impl Render for ThreadListView {
         let c = t.colors;
         let ty = t.typography;
         let error = self.hub.read(cx).last_error().map(str::to_string);
-        let body: AnyElement = if self.items.is_empty() {
+        let body: AnyElement = if self.show_archived {
+            self.archived_view(cx)
+        } else if self.items.is_empty() {
             div()
                 .flex_1()
                 .px(px(18.0))
@@ -1021,26 +1647,46 @@ impl Render for ThreadListView {
                 })
                 .into_any_element()
         } else {
-            list(
-                self.list.clone(),
-                cx.processor(|this, ix: usize, window, cx| match this.items.get(ix) {
-                    Some(ListItem::Header { .. }) => this.group_header(ix, cx),
-                    Some(ListItem::Thread(_) | ListItem::Nested(..)) => {
-                        this.thread_row(ix, window, cx)
-                    }
-                    None => div().into_any_element(),
-                }),
-            )
-            .flex_1()
-            .into_any_element()
+            self.thread_list(cx)
         };
+        let archived_footer = (!self.show_archived).then(|| {
+            let n = self.archived_count;
+            let label = match n {
+                Some(n) => format!("Archivadas ({n})"),
+                None => "Archivadas".to_string(),
+            };
+            div()
+                .id("threads-archived")
+                .debug_selector(|| "threads-archived".to_string())
+                .w_full()
+                .flex_none()
+                .px(px(18.0))
+                .py(px(8.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.muted)
+                .hover(move |s| s.text_color(c.text))
+                .tooltip(ui_kit::Tooltip::text(&t, "Ver los hilos archivados"))
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_archived(cx, true)),
+                )
+                .child(icon(Icon::Archive, 14.0, c.muted))
+                .child(SharedString::from(label))
+                .child(icon(Icon::ChevronRight, 12.0, c.muted))
+        });
         div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .font_family(ty.ui_family)
-            .when(self.show_header, |d| d.child(self.header_row(cx)))
+            .when(self.show_header && !self.show_archived, |d| {
+                d.child(self.header_row(cx))
+            })
             .children(error.map(|e| {
                 div()
                     .id("threads-error")
@@ -1066,7 +1712,10 @@ impl Render for ThreadListView {
                     )
             }))
             .child(body)
+            .children(archived_footer)
+            .children(self.notice_line())
             .children(self.delete_overlay(cx))
+            .children(self.export_overlay(cx))
     }
 }
 
@@ -1148,6 +1797,7 @@ mod tests {
             updated_ms: updated,
             agent_session_id: None,
             archived: false,
+            pinned: false,
             checkpoint_before_turn: false,
             link: chat_core::ThreadLink::default(),
         }

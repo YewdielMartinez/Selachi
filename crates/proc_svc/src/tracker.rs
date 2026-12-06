@@ -21,12 +21,12 @@ use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use crate::actions::{terminate_job_with, terminate_tree_with, TerminateOptions, TerminateOutcome};
+use crate::actions::{TerminateOptions, TerminateOutcome, terminate_job_with, terminate_tree_with};
 use crate::error::{Error, Result};
 use crate::job::{JobGroup, JobOptions};
-use crate::ports::{listening_ports, ports_by_pid, PortInfo};
-use crate::runtime::{classify, Runtime, RuntimeKind};
-use crate::snapshot::{snapshot, snapshot_with, start_time_of, ProcInfo, SnapshotOptions};
+use crate::ports::{PortInfo, listening_ports, ports_by_pid};
+use crate::runtime::{Runtime, RuntimeKind, classify};
+use crate::snapshot::{ProcInfo, SnapshotOptions, snapshot, snapshot_with, start_time_of};
 
 /// Opaque owner id (tab / thread), chosen by the app.
 pub type OwnerId = u64;

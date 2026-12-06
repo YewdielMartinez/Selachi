@@ -4,15 +4,16 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, ElementId, Entity, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, AnyView, App, AppContext as _, ClickEvent, ClipboardItem, Context, ElementId,
+    Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, px, svg,
 };
 use panel_api::{Icon, PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::{Radius, Theme};
 use ui_kit::{
-    Button, ButtonSize, IconButton, Segment, SegmentedControl, Spinner, Tooltip, WireFill,
-    WireRect, Wireframe, icon,
+    Badge, BadgeSize, BadgeTone, Button, ButtonSize, EmptyState, IconButton, MenuItem, ReflowList,
+    RowMenus, ScrollArea, Segment, SegmentedControl, Spinner, Tooltip, WireFill, WireRect,
+    Wireframe, icon,
 };
 
 use crate::assets::{ARROW_UP_RIGHT, runtime_icon_path};
@@ -23,6 +24,9 @@ use crate::state::{Dialog, PortsRequested, ProcsModel};
 
 /// Panel id stored in `layout.right_panel`.
 pub const PANEL_ID: &str = "procs";
+
+/// A row of the list with its stable key (what the reflow follows).
+type Keyed = (SharedString, AnyElement);
 
 /// Rows listed in a confirmation before "... y N más".
 const PREVIEW_ROWS: usize = 8;
@@ -113,6 +117,8 @@ pub struct ProcsPanel {
     tab: Tab,
     collapsed: HashSet<String>,
     show_other_ports: bool,
+    /// Right-click menus of the rows and headers (by row key).
+    menus: RowMenus,
     _observe: Subscription,
     _ports: Subscription,
     _release: Subscription,
@@ -143,6 +149,7 @@ impl ProcsPanel {
             tab: if asked_ports { Tab::Ports } else { Tab::Tree },
             collapsed: HashSet::new(),
             show_other_ports: false,
+            menus: RowMenus::new(),
             _observe: observe,
             _ports: ports,
             _release: release,
@@ -214,51 +221,19 @@ fn text_ellipsis_box() -> gpui::Div {
         .text_ellipsis()
 }
 
-fn state_color(theme: &Theme, state: RowState) -> gpui::Rgba {
-    match state {
-        RowState::Active => theme.colors.accent,
-        RowState::Orphan => theme.colors.warning,
-        RowState::PortZombie => theme.colors.error,
-    }
-}
-
 fn badge(theme: &Theme, state: RowState) -> impl IntoElement {
-    let c = theme.colors;
-    let color = state_color(theme, state);
-    div()
-        .h(px(18.0))
-        .flex_none()
-        .px(px(8.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .rounded_full()
-        .bg(c.surface_3)
-        .text_size(px(theme.typography.ui_size_xs))
-        .text_color(if state == RowState::Active {
-            c.muted
-        } else {
-            color
+    Badge::new(theme, state.label())
+        .size(BadgeSize::Sm)
+        .dot(true)
+        .tone(match state {
+            RowState::Active => BadgeTone::Neutral,
+            RowState::Orphan => BadgeTone::Warning,
+            RowState::PortZombie => BadgeTone::Error,
         })
-        .child(div().size(px(6.0)).flex_none().rounded_full().bg(color))
-        .child(state.label())
 }
 
 fn tag(theme: &Theme, text: impl Into<SharedString>) -> impl IntoElement {
-    let c = theme.colors;
-    div()
-        .h(px(18.0))
-        .flex_none()
-        .px(px(8.0))
-        .flex()
-        .items_center()
-        .rounded_full()
-        .bg(c.surface_2)
-        .whitespace_nowrap()
-        .text_size(px(theme.typography.ui_size_xs))
-        .text_color(c.muted)
-        .child(text.into())
+    Badge::new(theme, text).size(BadgeSize::Sm)
 }
 
 fn runtime_icon(theme: &Theme, kind: proc_svc::RuntimeKind) -> impl IntoElement {
@@ -380,17 +355,21 @@ impl Render for ProcsPanel {
         if let Some(card) = self.dialog_card(&dialog) {
             col = col.child(card);
         }
+        // Rows that appear (a process starts) or leave (it exits) glide into place; at rest the
+        // list asks for no frames.
+        let list_id = match self.tab {
+            Tab::Tree => "procs-tree-list",
+            Tab::Ports => "procs-ports-list",
+        };
         let col = col.child(
-            div()
-                .id("procs-scroll")
+            ScrollArea::new("procs-scroll", &theme)
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .w_full()
                 .pb(px(pad))
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .children(body),
+                .child(ReflowList::new(list_id).w_full().gap(px(2.0)).items(body)),
         );
         // Layout contract (tests): the panel is a region that its text and widgets stay inside.
         ui_kit::layout_probe::mark(
@@ -488,13 +467,16 @@ Muestra una vista previa antes de detener nada"
 
     // ----- tree --------------------------------------------------------------------------
 
-    fn tree_body(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn tree_body(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Vec<Keyed> {
         let theme = self.ctx.theme;
         if snap.is_empty() {
-            return vec![empty_state(
-                &theme,
-                "No hay procesos de agentes en marcha",
-                "Lo que lancen tus pestañas y agentes aparecerá aquí.",
+            return vec![(
+                "procs-empty".into(),
+                empty_state(
+                    &theme,
+                    "No hay procesos de agentes en marcha",
+                    "Lo que lancen tus pestañas y agentes aparecerá aquí.",
+                ),
             )];
         }
         let mut out = Vec::new();
@@ -576,7 +558,7 @@ Muestra una vista previa antes de detener nada"
     }
 
     /// A group header and, when open, its rows.
-    fn owner_block(&self, owner: &OwnerGroup, out: &mut Vec<AnyElement>, cx: &mut Context<Self>) {
+    fn owner_block(&self, owner: &OwnerGroup, out: &mut Vec<Keyed>, cx: &mut Context<Self>) {
         let okey = owner.key.id();
         let ofolded = self.collapsed.contains(&okey);
         out.push(self.owner_header(owner, &okey, ofolded, cx));
@@ -594,7 +576,7 @@ Muestra una vista previa antes de detener nada"
         tip: Option<&'static str>,
         folded: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Keyed {
         let theme = self.ctx.theme;
         let c = theme.colors;
         let view = cx.entity();
@@ -636,7 +618,27 @@ Muestra una vista previa antes de detener nada"
         if let Some(tip) = tip {
             el = el.tooltip(Tooltip::text(&theme, tip));
         }
-        el.into_any_element()
+        let menu = self.menus.get(key.to_string());
+        let items = self.fold_items(key, folded, cx);
+        (
+            SharedString::from(key.to_string()),
+            menu.wrap(format!("ctx-{key}"), &theme, items, el),
+        )
+    }
+
+    /// The menu of a collapsible header: fold / unfold it.
+    fn fold_items(&self, key: &str, folded: bool, cx: &mut Context<Self>) -> Vec<MenuItem> {
+        let view = cx.entity();
+        let k = key.to_string();
+        vec![
+            MenuItem::action("fold", if folded { "Desplegar" } else { "Plegar" })
+                .icon(if folded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                })
+                .on_select(move |_, cx| view.update(cx, |p, cx| p.toggle(k.clone(), cx))),
+        ]
     }
 
     /// The "Detener" control of a row: an icon button with a tooltip, or a muted word when the
@@ -679,7 +681,7 @@ Muestra una vista previa antes de detener nada"
         key: &str,
         folded: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Keyed {
         let theme = self.ctx.theme;
         let c = theme.colors;
         let compact = self.is_compact();
@@ -715,6 +717,7 @@ Muestra una vista previa antes de detener nada"
             head = head.child(
                 div()
                     .flex_none()
+                    .whitespace_nowrap()
                     .text_size(px(theme.typography.ui_size_xs))
                     .text_color(theme.colors.warning)
                     .child(plural(orphans, "huérfano", "huérfanos")),
@@ -746,7 +749,13 @@ Muestra una vista previa antes de detener nada"
         if owner.probable {
             el = el.tooltip(Tooltip::text(&theme, PROBABLE_TIP));
         }
-        el.into_any_element()
+        let items = self.fold_items(key, folded, cx);
+        (
+            SharedString::from(key.to_string()),
+            self.menus
+                .get(key.to_string())
+                .wrap(format!("ctx-{key}"), &theme, items, el),
+        )
     }
 
     /// Agent header: name and its process count.
@@ -756,7 +765,7 @@ Muestra una vista previa antes de detener nada"
         key: &str,
         folded: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Keyed {
         let theme = self.ctx.theme;
         let c = theme.colors;
         let view = cx.entity();
@@ -769,7 +778,7 @@ Muestra una vista previa antes de detener nada"
         if self.is_compact() {
             meta = plural(agent.process_count(), "proceso", "procesos");
         }
-        div()
+        let row = div()
             .id(ElementId::from(SharedString::from(key.to_string())))
             .h(px(30.0))
             .flex_none()
@@ -802,12 +811,18 @@ Muestra una vista previa antes de detener nada"
                     .text_size(px(theme.typography.ui_size_xs))
                     .text_color(c.muted)
                     .child(meta),
-            )
-            .into_any_element()
+            );
+        let items = self.fold_items(key, folded, cx);
+        (
+            SharedString::from(key.to_string()),
+            self.menus
+                .get(key.to_string())
+                .wrap(format!("ctx-{key}"), &theme, items, row),
+        )
     }
 
     /// One process: name with its stop icon, then state, ports and metrics on one line.
-    fn proc_row(&self, r: &ProcRow) -> AnyElement {
+    fn proc_row(&self, r: &ProcRow) -> Keyed {
         let theme = self.ctx.theme;
         let c = theme.colors;
         let compact = self.is_compact();
@@ -876,7 +891,7 @@ Muestra una vista previa antes de detener nada"
             Some(t) => format!("{full}\npid {pid} · {t}"),
             None => format!("{full}\npid {pid}"),
         };
-        div()
+        let row = div()
             .id(ElementId::from(SharedString::from(format!("row-{pid}"))))
             .flex_none()
             .pl(px(indent))
@@ -889,30 +904,98 @@ Muestra una vista previa antes de detener nada"
             .hover(move |s| s.bg(c.surface_2))
             .tooltip(Tooltip::text(&theme, tip))
             .child(l1)
-            .child(l2)
-            .into_any_element()
+            .child(l2);
+        let stoppable = !r.is_root && !r.access_denied;
+        let items = self.process_items(pid, &r.name, &full, stoppable, None);
+        (
+            SharedString::from(format!("row-{pid}")),
+            self.menus
+                .get(format!("row-{pid}"))
+                .wrap(format!("ctx-row-{pid}"), &theme, items, row),
+        )
+    }
+
+    /// The menu of a process row or a port row: stop / free it, copy what identifies it.
+    fn process_items(
+        &self,
+        pid: u32,
+        name: &str,
+        command: &str,
+        stoppable: bool,
+        port: Option<(u16, bool)>,
+    ) -> Vec<MenuItem> {
+        let model = self.model.clone();
+        let mut items = Vec::new();
+        match port {
+            Some((port, tcp)) => items.push(
+                MenuItem::action("free", format!("Liberar :{port}"))
+                    .icon(Icon::Stop)
+                    .danger(true)
+                    .disabled(!stoppable)
+                    .on_select(move |_, cx| {
+                        model.update(cx, |m, cx| m.request_free_port(port, tcp, cx));
+                    }),
+            ),
+            None => items.push(
+                MenuItem::action("stop", format!("Detener {name}"))
+                    .icon(Icon::Stop)
+                    .danger(true)
+                    .disabled(!stoppable)
+                    .on_select(move |_, cx| model.update(cx, |m, cx| m.request_stop(pid, cx))),
+            ),
+        }
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::action("copy-pid", format!("Copiar PID ({pid})"))
+                .icon(Icon::Copy)
+                .on_select(move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(pid.to_string()));
+                }),
+        );
+        let command = command.to_string();
+        items.push(
+            MenuItem::action("copy-command", "Copiar comando")
+                .icon(Icon::Copy)
+                .on_select(move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                }),
+        );
+        if let Some((port, _)) = port {
+            items.push(
+                MenuItem::action("copy-port", format!("Copiar puerto ({port})"))
+                    .icon(Icon::Copy)
+                    .on_select(move |_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(port.to_string()));
+                    }),
+            );
+        }
+        items
     }
 
     // ----- ports -------------------------------------------------------------------------
 
-    fn ports_body(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn ports_body(&self, snap: &Snapshot, cx: &mut Context<Self>) -> Vec<Keyed> {
         let theme = self.ctx.theme;
         let c = theme.colors;
         let (mine, others): (Vec<&PortRow>, Vec<&PortRow>) =
             snap.ports.iter().partition(|p| p.is_agent_related());
         let mut out = Vec::new();
         if mine.is_empty() {
-            out.push(empty_state(
-                &theme,
-                "Ningún agente escucha en un puerto",
-                "Los dev servers de tus pestañas aparecerán aquí.",
+            out.push((
+                "ports-empty".into(),
+                empty_state(
+                    &theme,
+                    "Ningún agente escucha en un puerto",
+                    "Los dev servers de tus pestañas aparecerán aquí.",
+                ),
             ));
         }
         out.extend(mine.iter().map(|p| self.port_row(p, cx)));
         if !others.is_empty() {
             let view = cx.entity();
             let open = self.show_other_ports;
-            out.push(
+            out.push((
+                "ports-others".into(),
                 div()
                     .id("ports-others")
                     .h(px(30.0))
@@ -940,7 +1023,7 @@ Muestra una vista previa antes de detener nada"
                             .child(format!("Otros puertos del equipo ({})", others.len())),
                     )
                     .into_any_element(),
-            );
+            ));
             if open {
                 out.extend(others.iter().map(|p| self.port_row(p, cx)));
             }
@@ -948,7 +1031,7 @@ Muestra una vista previa antes de detener nada"
         out
     }
 
-    fn port_row(&self, p: &PortRow, _cx: &mut Context<Self>) -> AnyElement {
+    fn port_row(&self, p: &PortRow, _cx: &mut Context<Self>) -> Keyed {
         let theme = self.ctx.theme;
         let c = theme.colors;
         let compact = self.is_compact();
@@ -1043,8 +1126,8 @@ Muestra una vista previa antes de detener nada"
             );
         }
 
-        div()
-            .id(ElementId::from(SharedString::from(id_key)))
+        let row = div()
+            .id(ElementId::from(SharedString::from(id_key.clone())))
             .flex_none()
             .px(px(6.0))
             .py(px(5.0))
@@ -1055,8 +1138,20 @@ Muestra una vista previa antes de detener nada"
             .hover(move |s| s.bg(c.surface_2))
             .tooltip(Tooltip::text(&theme, format!("{}\npid {pid}", p.command)))
             .child(l1)
-            .child(l2)
-            .into_any_element()
+            .child(l2);
+        let items = self.process_items(
+            pid,
+            &p.process,
+            &p.command,
+            p.can_stop(),
+            Some((p.port, p.tcp)),
+        );
+        (
+            SharedString::from(id_key.clone()),
+            self.menus
+                .get(id_key.clone())
+                .wrap(format!("ctx-{id_key}"), &theme, items, row),
+        )
     }
 
     // ----- confirmation ---------------------------------------------------------------------
@@ -1288,26 +1383,8 @@ fn plan_row(theme: &Theme, item: &PlanItem, compact: bool) -> impl IntoElement +
 }
 
 fn empty_state(theme: &Theme, title: &'static str, hint: &'static str) -> AnyElement {
-    let c = theme.colors;
-    div()
-        .flex_none()
-        .py(px(24.0))
-        .px(px(8.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(4.0))
-        .child(
-            div()
-                .text_size(px(theme.typography.ui_size_md))
-                .text_color(c.text)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_size(px(theme.typography.ui_size_sm))
-                .text_color(c.muted)
-                .child(hint),
-        )
+    EmptyState::new(theme, title)
+        .body(hint)
+        .padding_y(24.0)
         .into_any_element()
 }

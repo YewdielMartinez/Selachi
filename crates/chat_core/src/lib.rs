@@ -28,8 +28,10 @@ pub mod compact;
 mod db;
 pub mod delegation_env;
 mod error;
+pub mod export;
 pub mod handoff;
 mod hooks;
+pub mod limit;
 mod model;
 mod runtime;
 pub mod slash;
@@ -43,10 +45,15 @@ pub use db::{
     default_db_path, latest_version, migrate, ChatDb, StoredApproval, StoredMessage, StoredToolRun,
 };
 pub use error::{ChatError, Result};
+pub use export::{
+    export_handoff_pack, export_json, export_markdown, import_json, imported_title, Conversation,
+    ImportedConversation, JSON_FORMAT,
+};
 pub use hooks::{
     AgentControl, DefaultDriverFactory, DriverFactory, JobHandle, OwnerInfo, ProcessHooks,
     SpawnedAgent,
 };
+pub use limit::{LimitHit, LimitWindow};
 pub use model::{
     agent_label, group_by_project, now_ms, permission_for_new_thread, should_checkpoint,
     ApprovalDecision, Archived, CostSource, Role, ThreadFilter, ThreadGroup, ThreadGroups,
@@ -56,6 +63,6 @@ pub use runtime::{ThreadHandle, ThreadRuntime, ThreadUpdate, MIN_UPDATE_INTERVAL
 pub use state::{
     classify, AgentInfo, ApprovalRow, ApprovalState, Block, Changed, CheckpointRef, ContextUsage,
     CostPolicy, ExploreCounts, ExploreGroup, Message, MessageCost, MessageUsage, Plan, PlanItem,
-    PolicyDenial, ThinkingBlock, ThreadState, ToolClass, ToolRun, ToolStatus, TurnTokens,
-    UsageTotals, MAX_POLICY_DENIALS, MAX_TOOL_INPUT_BYTES,
+    PolicyDenial, QueuedMessage, ThinkingBlock, ThreadState, ToolClass, ToolRun, ToolStatus,
+    TurnTokens, UsageTotals, MAX_POLICY_DENIALS, MAX_TOOL_INPUT_BYTES,
 };

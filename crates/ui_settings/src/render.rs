@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::*, px,
+    SharedString, Styled, Window, div, prelude::*, px,
 };
-use ui_kit::{Pill, SegmentedControl, Select, SelectEvent, SelectOption, Toggle};
+use ui_kit::{Pill, ScrollArea, SegmentedControl, Select, SelectEvent, SelectOption, Toggle};
 
 use crate::ui::{self, MAX_CONTENT_WIDTH, NARROW_BELOW, NAV_WIDTH};
 use crate::view::apply_error;
@@ -302,16 +302,11 @@ impl Render for SettingsView {
         self.rows_stacked = self.stack_rows(window);
         let blocks = self.render_section(self.rows_stacked, cx);
         let title = ui::page_header(&t, self.section.label(), self.section.subtitle());
-        let content = div()
-            .id("settings-scroll")
-            .flex()
-            .flex_col()
+        let content = ScrollArea::new("settings-scroll", &t)
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .overflow_hidden()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .track_scroll(self.scroll.clone())
             .child(
                 div()
                     .w_full()
@@ -321,9 +316,9 @@ impl Render for SettingsView {
                     .items_center()
                     .child(
                         div()
-                            .w_full()
+                            .w(px(MAX_CONTENT_WIDTH))
+                            .max_w_full()
                             .min_w_0()
-                            .max_w(px(MAX_CONTENT_WIDTH))
                             .flex()
                             .flex_col()
                             .gap(px(20.0))

@@ -145,6 +145,7 @@ mod tests {
             command_line: 0,
             output_start: 1,
             output_end: Some(5),
+            origin: Default::default(),
         }
     }
 

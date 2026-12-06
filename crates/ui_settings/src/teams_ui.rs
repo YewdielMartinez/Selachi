@@ -19,8 +19,8 @@ use gpui::{
 };
 use theme::{Radius, Theme};
 use ui_kit::{
-    Button, EnterMode, GhostButton, Icon, SegmentedControl, Select, SelectEvent, SelectOption,
-    TextField, TextFieldEvent, icon,
+    Button, EnterMode, GhostButton, Icon, MenuItem, RowMenus, ScrollArea, SegmentedControl, Select,
+    SelectEvent, SelectOption, TextField, TextFieldEvent, icon,
 };
 
 use crate::delegation_ui::DELEGATE_AGENTS;
@@ -107,6 +107,8 @@ pub struct TeamsEditor {
     selects: HashMap<&'static str, SelectSlot>,
     notice: Option<(String, bool)>,
     confirm: Option<Confirm>,
+    /// Right-click menus of the rows of the list.
+    row_menus: RowMenus,
     attempted: bool,
     show_dry_run: bool,
     pending_open: Option<(String, bool)>,
@@ -214,6 +216,7 @@ impl TeamsEditor {
             selects: HashMap::new(),
             notice: None,
             confirm: None,
+            row_menus: RowMenus::new(),
             attempted: false,
             show_dry_run: false,
             pending_open: None,
@@ -1004,11 +1007,9 @@ impl TeamsEditor {
 fn mono_preview(theme: &Theme, id: SharedString, text: &str) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
-    div()
-        .id(id)
+    ScrollArea::new(id, theme)
         .w_full()
         .max_h(px(220.0))
-        .overflow_y_scroll()
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(Radius::CONTROL))
@@ -1130,7 +1131,33 @@ impl TeamsEditor {
                 status_pill(&t, e.scope.label(), PillTone::Neutral).into_any_element(),
             )
             .on_click(cx.listener(move |s, _, _, cx| s.select_team(i, cx)));
-            rows.push(el.into_any_element());
+            let menu_items = {
+                let view = cx.entity();
+                let v2 = view.clone();
+                vec![
+                    MenuItem::action("edit", "Editar")
+                        .icon(Icon::Edit)
+                        .on_select(move |_, cx| view.update(cx, |s, cx| s.select_team(i, cx))),
+                    MenuItem::separator(),
+                    MenuItem::action("delete", "Eliminar")
+                        .icon(Icon::Trash)
+                        .danger(true)
+                        .on_select(move |_, cx| {
+                            // Opens it and asks, like the trash button of its form.
+                            v2.update(cx, |s, cx| {
+                                s.select_team(i, cx);
+                                s.confirm = Some(Confirm::Delete);
+                                cx.notify();
+                            });
+                        }),
+                ]
+            };
+            rows.push(self.row_menus.get(format!("team-{i}")).wrap(
+                format!("ctx-team-row-{i}"),
+                &t,
+                menu_items,
+                el,
+            ));
         }
         let team_count = rows.len();
         let _ = team_count;
@@ -1161,7 +1188,33 @@ impl TeamsEditor {
                 status_pill(&t, e.scope.label(), PillTone::Neutral).into_any_element(),
             )
             .on_click(cx.listener(move |s, _, _, cx| s.select_role(i, cx)));
-            rows.push(el.into_any_element());
+            let menu_items = {
+                let view = cx.entity();
+                let v2 = view.clone();
+                vec![
+                    MenuItem::action("edit", "Editar")
+                        .icon(Icon::Edit)
+                        .on_select(move |_, cx| view.update(cx, |s, cx| s.select_role(i, cx))),
+                    MenuItem::separator(),
+                    MenuItem::action("delete", "Eliminar")
+                        .icon(Icon::Trash)
+                        .danger(true)
+                        .on_select(move |_, cx| {
+                            // Opens it and asks, like the trash button of its form.
+                            v2.update(cx, |s, cx| {
+                                s.select_role(i, cx);
+                                s.confirm = Some(Confirm::Delete);
+                                cx.notify();
+                            });
+                        }),
+                ]
+            };
+            rows.push(self.row_menus.get(format!("role-{i}")).wrap(
+                format!("ctx-role-row-{i}"),
+                &t,
+                menu_items,
+                el,
+            ));
         }
         let actions = div()
             .flex()

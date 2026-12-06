@@ -3,7 +3,7 @@
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::*, px,
+    Styled, div, prelude::*, px,
 };
 use panel_api::PanelZone;
 use theme::{Radius, Theme};
@@ -11,87 +11,57 @@ use ui_kit::{Button, Icon, IconButton, SegmentedControl, icon};
 
 use crate::events::AgentMapEvent;
 use crate::fmt;
-use crate::organize::{filter_counts, scope_totals};
+use crate::organize::{filter_counts_in, scope_totals_in};
 use crate::prefs::{
     CLEANUP_GRACE_CHOICES, GroupBy, HIDE_OLDER_CHOICES, SortBy, StatusFilter, cleanup_grace_label,
     hide_older_label,
 };
 use crate::view::{AgentMapView, MAP_ICON, MapMode, Shown};
 
-/// A small pill that toggles (status filters, «Todas las sesiones», fold all).
+/// A small filter/action chip (the kit's `Chip`, not a hand-made div): `active` selects it.
 pub(crate) fn pill_toggle(
     id: impl Into<SharedString>,
     theme: &Theme,
     label: impl Into<SharedString>,
     active: bool,
     on_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let c = theme.colors;
-    let ty = theme.typography;
-    let label: SharedString = label.into();
-    let probe = label.clone();
+) -> AnyElement {
     let id: SharedString = id.into();
     let selector = id.to_string();
-    let el = div()
+    let chip_id = format!("{id}-chip");
+    let chip = ui_kit::Chip::filter(chip_id, theme, label, active)
+        .compact(true)
+        .on_click(move |_, window, cx| on_click(window, cx));
+    div()
         .id(id)
         .debug_selector(move || selector)
-        .flex_none()
-        .h(px(24.0))
-        .px(px(10.0))
-        .whitespace_nowrap()
-        .flex()
-        .items_center()
-        .rounded(px(Radius::PILL))
-        .cursor_pointer()
-        .text_size(px(ty.ui_size_sm))
-        .when(active, |d| d.bg(c.surface_3).text_color(c.text))
-        .when(!active, |d| {
-            d.bg(c.surface_2)
-                .text_color(c.muted)
-                .hover(|s| s.bg(c.surface_3))
-        })
-        .on_click(move |_, window, cx| on_click(window, cx))
-        .child(label);
-    ui_kit::layout_probe::mark(el, ui_kit::layout_probe::BoxKind::Widget, probe, false)
+        .child(chip)
+        .into_any_element()
 }
 
-/// A one-shot action of the toolbar (not a filter): no pill, a quiet icon and label, a tooltip
-/// that says what it does. `on` tints it when it is a setting that is switched on.
+/// A one-shot action of the toolbar (not a filter): the kit's quiet button, with the icon and the
+/// tooltip that says what it does. `on` only picks the icon at the call site; the label stays quiet.
 pub(crate) fn ghost_action(
     id: impl Into<SharedString>,
     theme: &Theme,
     glyph: Icon,
     label: &'static str,
-    on: bool,
+    _on: bool,
     tip: &'static str,
     on_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let c = theme.colors;
-    let ty = theme.typography;
+) -> AnyElement {
     let id: SharedString = id.into();
     let selector = id.to_string();
-    let fg = if on { c.text } else { c.muted };
-    let el = div()
+    let button_id = format!("{id}-button");
+    let button = ui_kit::GhostButton::new(button_id, theme, label)
+        .icon(glyph)
+        .tooltip(tip)
+        .on_click(move |_, window, cx| on_click(window, cx));
+    div()
         .id(id)
         .debug_selector(move || selector)
-        .flex_none()
-        .h(px(24.0))
-        .px(px(6.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .whitespace_nowrap()
-        .rounded(px(Radius::SM))
-        .cursor_pointer()
-        .text_size(px(ty.ui_size_sm))
-        .text_color(fg)
-        .hover(|s| s.bg(c.surface_2).text_color(c.text))
-        .tooltip(ui_kit::Tooltip::text(theme, tip))
-        .on_click(move |_, window, cx| on_click(window, cx))
-        .child(icon(glyph, 14.0, fg))
-        .child(label);
-    ui_kit::layout_probe::mark(el, ui_kit::layout_probe::BoxKind::Widget, label, false)
+        .child(button)
+        .into_any_element()
 }
 
 fn row_label(theme: &Theme, text: &'static str) -> impl IntoElement + use<> {
@@ -116,10 +86,10 @@ impl AgentMapView {
         let ty = t.typography;
         let loaded = self.model.read(cx).is_loaded();
         let forest = shown.forest.clone();
-        let many = forest.roots.len() > 1;
+        let many = shown.roots > 1;
         let prefs = &shown.prefs;
         let scope = shown.scope;
-        let totals = scope.map(|s| scope_totals(&forest, s));
+        let totals = scope.map(|s| scope_totals_in(&forest, s, shown.project.as_ref()));
         let summary: Option<String> = totals.filter(|_| loaded).map(|t| {
             let mut parts: Vec<String> = Vec::new();
             if t.runs == 0 && t.external == 0 {
@@ -270,7 +240,9 @@ impl AgentMapView {
             .child(organize);
 
         // ---- status chips with counts ----
-        let counts = scope.map(|s| filter_counts(&forest, s)).unwrap_or([0; 5]);
+        let counts = scope
+            .map(|s| filter_counts_in(&forest, s, shown.project.as_ref()))
+            .unwrap_or([0; 5]);
         let mut chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
         for (ix, f) in StatusFilter::ALL.into_iter().enumerate() {
             let this = this.clone();
@@ -295,6 +267,26 @@ impl AgentMapView {
         // «Limpiar terminados» (a one-shot action) and «Mostrar terminados» (a view setting) are
         // not filters: they sit on a row of their own, quiet and with an icon, under the chips.
         let actions = {
+            let projects = {
+                let this = this.clone();
+                pill_toggle(
+                    "agentmap-projects",
+                    &t,
+                    if prefs.all_projects {
+                        "Todos los proyectos"
+                    } else {
+                        "Este proyecto"
+                    },
+                    true,
+                    move |_, cx| {
+                        this.update(cx, |v, cx| {
+                            v.model.update(cx, |m, cx| {
+                                m.update_prefs(|p| p.all_projects = !p.all_projects, cx)
+                            })
+                        })
+                    },
+                )
+            };
             let clean = {
                 let this = this.clone();
                 ghost_action(
@@ -337,6 +329,7 @@ impl AgentMapView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(4.0))
+                .child(projects)
                 .child(clean)
                 .child(show)
         };
@@ -504,7 +497,7 @@ impl AgentMapView {
                 .child(row_label(&t, label))
                 .child(body)
         };
-        let many = shown.forest.roots.len() > 1;
+        let many = shown.roots > 1;
         let mut actions = div().flex().flex_row().flex_wrap().gap(px(6.0));
         if many {
             let this = this.clone();

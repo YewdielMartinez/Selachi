@@ -23,6 +23,8 @@ pub enum HintAction {
     SendExpiredSchedules,
     /// "Descartar": drop the scheduled messages that came due while the app was closed.
     DiscardExpiredSchedules,
+    /// "Marcar hecha": check the note task that was assigned to a finished chat thread.
+    CompleteTask { note: PathBuf, line: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

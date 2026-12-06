@@ -17,6 +17,9 @@
 //!   --query TEXT         run the jq-like filter TEXT on the tree (e.g. ".[] | select(.level == \"error\")")
 //!   --select 2.1         select the tree row at path 2 -> 1 (copy buttons, path line; "," also works)
 //!   --touches            show "Que toco el agente" for the files modified in the working tree
+//!   --search TEXT        show the project search panel with TEXT (screenshots)
+//!   --search-filters A,B search only files matching the globs A,B
+//!   --showcase           open the tree context menu for FILE and select all of it (screenshots)
 //!   --size WxH           window size (default 1280x800)
 //!   --bench              generate a 10 MB source file, print open / first-screen times, quit
 //! ```
@@ -34,8 +37,8 @@ use panel_api::{PanelCtx, PanelProvider, PanelZone, WidthClass};
 use theme::{Mode, Theme};
 use ui_kit::{Card, CardTone, Icon, Logo, Pill};
 use ui_viewer::{
-    AgentSession, AgentTouchesView, FileTreePanel, FileTreeProvider, FileViewer, GitMark, Touch,
-    ViewerConfig, ViewerEvent,
+    AgentSession, AgentTouchesView, FileTreePanel, FileTreeProvider, FileViewer, GitMark,
+    ProjectSearchProvider, Touch, ViewerConfig, ViewerEvent,
 };
 
 struct Opts {
@@ -57,6 +60,12 @@ struct Opts {
     query: Option<String>,
     /// `--select 2.1`: select the tree row at that path.
     select: Option<Vec<usize>>,
+    /// `--showcase`: tree context menu open and the whole file selected (screenshots).
+    showcase: bool,
+    /// `--search TEXT`: show the project search panel with TEXT.
+    search: Option<String>,
+    /// `--search-filters A,B`: include globs of the search panel.
+    search_filters: Option<String>,
     bench: bool,
     size: (f32, f32),
 }
@@ -72,7 +81,16 @@ fn parse() -> Opts {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |n: &str| args.iter().any(|a| a == n);
     let valued = [
-        "--root", "--find", "--goto", "--filter", "--size", "--level", "--query", "--select",
+        "--root",
+        "--find",
+        "--goto",
+        "--filter",
+        "--size",
+        "--level",
+        "--query",
+        "--select",
+        "--search",
+        "--search-filters",
     ];
     let file = args
         .iter()
@@ -109,6 +127,9 @@ fn parse() -> Opts {
         query: arg_value(&args, "--query").map(str::to_owned),
         select: arg_value(&args, "--select")
             .map(|s| s.split(['.', ',']).filter_map(|p| p.parse().ok()).collect()),
+        showcase: flag("--showcase"),
+        search: arg_value(&args, "--search").map(str::to_owned),
+        search_filters: arg_value(&args, "--search-filters").map(str::to_owned),
         touches: flag("--touches"),
         bench: flag("--bench"),
         size,
@@ -144,6 +165,8 @@ fn git_marks(root: &Path) -> HashMap<PathBuf, GitMark> {
 enum Main {
     Viewer(Entity<FileViewer>),
     Touches(Entity<AgentTouchesView>),
+    /// A provider-built panel (the project search demo).
+    Panel(AnyView),
 }
 
 struct Host {
@@ -151,6 +174,9 @@ struct Host {
     tree: AnyView,
     main: Main,
     root: PathBuf,
+    panel: Option<Entity<FileTreePanel>>,
+    /// `--showcase`: draw the tree context menu open (no synthetic input in the demo).
+    showcase: bool,
 }
 
 impl Host {
@@ -183,7 +209,7 @@ impl Host {
 }
 
 impl Render for Host {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let c = t.colors;
         let sidebar = Card::new(&t)
@@ -196,6 +222,7 @@ impl Render for Host {
         let main: AnyView = match &self.main {
             Main::Viewer(v) => v.clone().into(),
             Main::Touches(v) => v.clone().into(),
+            Main::Panel(v) => v.clone(),
         };
         let titlebar = div()
             .h(px(40.0))
@@ -212,6 +239,39 @@ impl Render for Host {
                     .label("Archivos")
                     .active(true),
             );
+        // `--showcase` draws the same rows the right click shows, without synthesizing input.
+        let showcase_menu = self.showcase.then(|| {
+            let items = self
+                .panel
+                .as_ref()
+                .map(|p| {
+                    let viewer_file = match &self.main {
+                        Main::Viewer(v) => v.read(cx).path().to_path_buf(),
+                        Main::Touches(_) | Main::Panel(_) => self.root.join("README.md"),
+                    };
+                    p.read(cx).context_items(viewer_file, false, p)
+                })
+                .unwrap_or_default();
+            let trigger = div()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(theme::Radius::PILL))
+                .bg(c.surface_2)
+                .text_size(px(t.typography.ui_size_sm))
+                .text_color(c.muted)
+                .child("Menú contextual del árbol");
+            div()
+                .absolute()
+                .left(px(24.0))
+                .top(px(120.0))
+                .child(
+                    ui_kit::Menu::new("showcase-tree-menu", &t)
+                        .open(true)
+                        .trigger(trigger)
+                        .items(items),
+                )
+                .into_any_element()
+        });
         div()
             .size_full()
             .bg(c.bg)
@@ -232,6 +292,7 @@ impl Render for Host {
                     .child(sidebar)
                     .child(div().flex_1().min_w_0().h_full().child(main)),
             )
+            .children(showcase_menu)
     }
 }
 
@@ -306,7 +367,28 @@ fn main() {
                     line: opts.goto,
                     ..ViewerConfig::default()
                 };
-                let main = if opts.touches {
+                let main = if let Some(query) = &opts.search {
+                    let provider = ProjectSearchProvider::new();
+                    let ctx = PanelCtx {
+                        zone: PanelZone::Right,
+                        width_class: WidthClass::from_width(760.0),
+                        cwd: Some(root.clone()),
+                        project_root: Some(root.clone()),
+                        theme,
+                    };
+                    let view = provider.build(ctx, window, cx);
+                    if let Some(filters) = &opts.search_filters {
+                        let include: Vec<String> = filters
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        provider.set_filters(&include, &[], cx);
+                    }
+                    provider.set_query(query.clone(), cx);
+                    Main::Panel(view)
+                } else if opts.touches {
                     let touched: Vec<Touch> = git_marks(&root)
                         .into_iter()
                         .filter(|(_, m)| matches!(m, GitMark::Modified | GitMark::Added))
@@ -386,7 +468,7 @@ fn main() {
                 if opts.bench {
                     let v = match &main {
                         Main::Viewer(v) => Some(v.clone()),
-                        Main::Touches(_) => None,
+                        Main::Touches(_) | Main::Panel(_) => None,
                     };
                     if let Some(v) = v {
                         window
@@ -417,7 +499,34 @@ fn main() {
                     }
                 }
 
-                let host = cx.new(|_| Host { theme, tree, main, root: root.clone() });
+                let showcase_view = match &main {
+                    Main::Viewer(v) => Some(v.clone()),
+                    Main::Touches(_) | Main::Panel(_) => None,
+                };
+                let host = cx.new(|_| Host {
+                    theme,
+                    tree,
+                    main,
+                    root: root.clone(),
+                    panel: panel.clone(),
+                    showcase: opts.showcase,
+                });
+                if opts.showcase {
+                    // After the first frames (the selection source is built while painting).
+                    if let Some(v) = showcase_view {
+                        window
+                            .spawn(cx, async move |cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(400))
+                                    .await;
+                                let _ = cx.update(|window, cx| {
+                                    v.update(cx, |v, cx| v.select_all(cx));
+                                    window.refresh();
+                                });
+                            })
+                            .detach();
+                    }
+                }
                 if let Some(panel) = &panel {
                     let host = host.clone();
                     cx.subscribe(panel, move |_, ev: &ViewerEvent, cx| {

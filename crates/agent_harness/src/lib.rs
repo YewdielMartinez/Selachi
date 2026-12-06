@@ -59,6 +59,7 @@ pub mod cli;
 pub mod control;
 pub mod events;
 pub mod fake;
+pub mod handoff;
 pub mod jobs;
 pub mod mcp;
 pub mod models;
@@ -82,11 +83,12 @@ pub use approvals::{
     DenyAll, PipeBroker, ServerMessage, Verdict, PROTOCOL_VERSION,
 };
 pub use control::{CancelOutcome, StatusOut};
+pub use handoff::build_handoff;
 pub use models::{ChosenModel, DiskModels, FixedModels, ModelSource, NoModels};
 pub use output::{DiffStat, RunResult, RunStatus, UsageOut};
 pub use policy::{Caller, DelegationConfig, Permission, Policy, Refusal, RefusalCode};
 pub use profiles::{Library, Profile, ProfileError};
 pub use registry::{Registry, RunLimits, RunRecord};
-pub use run::{Harness, HarnessBuilder, RunRequest};
+pub use run::{ContinueRequest, Harness, HarnessBuilder, RunRequest};
 pub use teams::{Mode, ResolvedTeam, Role, Team, TeamLibrary, TeamRecord, TeamStatus};
 pub use usage::{AgentsSvcProbe, LimitRow, UsageProbe};

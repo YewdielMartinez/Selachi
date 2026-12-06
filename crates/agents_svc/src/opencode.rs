@@ -346,11 +346,12 @@ mod tests {
         .unwrap();
         let dbs = find_dbs(&dir);
         assert_eq!(dbs.len(), 2);
-        assert!(dbs.iter().all(|p| p
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("opencode")));
+        assert!(dbs.iter().all(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("opencode")
+        }));
         assert_eq!(legacy_message_files(&dir).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

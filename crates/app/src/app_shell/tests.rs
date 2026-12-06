@@ -88,6 +88,54 @@ fn pane_counts_match_the_layouts() {
     assert_eq!(pane_count(Splits::Grid2x2), 4);
 }
 
+#[test]
+fn panel_zone_preference_is_right_sidebar_main_bottom() {
+    use super::layout::panel_target_zone;
+    use PanelZone::*;
+    assert_eq!(panel_target_zone(&[Right, Sidebar, Main]), Some(Right));
+    assert_eq!(panel_target_zone(&[Sidebar, Main]), Some(Sidebar));
+    assert_eq!(panel_target_zone(&[Main, Bottom]), Some(Main));
+    assert_eq!(panel_target_zone(&[Bottom]), Some(Bottom));
+    assert_eq!(panel_target_zone(&[]), None);
+}
+
+#[test]
+fn panel_zone_keys_cover_every_zone() {
+    use super::layout::{zone_from_key, zone_key};
+    for zone in [
+        PanelZone::Sidebar,
+        PanelZone::Main,
+        PanelZone::Right,
+        PanelZone::Bottom,
+    ] {
+        assert_eq!(zone_from_key(zone_key(zone)), Some(zone));
+    }
+    assert_eq!(zone_from_key("everywhere"), None);
+}
+
+#[test]
+fn panel_placements_round_trip_through_the_session_map() {
+    use super::layout::PanelPlacement;
+    let placement = PanelPlacement::default();
+    placement.remember(PanelId::new("git"), PanelZone::Right);
+    placement.remember(PanelId::new("notes"), PanelZone::Bottom);
+    // A zone that no longer exists must not come back.
+    let mut map = placement.to_session();
+    map.insert("ghost".into(), "nowhere".into());
+
+    let restored = PanelPlacement::default();
+    restored.restore(&map);
+    assert_eq!(
+        restored.zone_of(&PanelId::new("git")),
+        Some(PanelZone::Right)
+    );
+    assert_eq!(
+        restored.zone_of(&PanelId::new("notes")),
+        Some(PanelZone::Bottom)
+    );
+    assert_eq!(restored.zone_of(&PanelId::new("ghost")), None);
+}
+
 // ---------------------------------------------------------------------------------------------
 // gpui tests: the shell in a test window (`ui_kit::testing`), with fake tabs. Nothing here opens a
 // real window, spawns a shell or sends input to the desktop.
@@ -190,7 +238,10 @@ mod window {
             std::fs::create_dir_all(&dir).ok();
             // SAFETY: set once, before the first test builds a shell; it only redirects where
             // the stores of the test process live.
-            unsafe { std::env::set_var(store::paths::DATA_DIR_ENV, &dir) };
+            unsafe {
+                std::env::set_var(store::paths::DATA_DIR_ENV, &dir);
+                std::env::set_var(store::paths::TEST_ENV, "1");
+            }
         });
     }
 
@@ -366,6 +417,87 @@ mod window {
         assert_eq!(zone(&rig, vcx), Zone::Sidebar);
     }
 
+    fn panels_picker(vcx: &mut VisualTestContext) -> Entity<crate::app_shell::layout::PanelsPanel> {
+        vcx.update(|_, cx| {
+            cx.try_global::<crate::app_shell::layout::PanelsUi>()
+                .expect("the picker is mounted with the panels")
+                .panel
+                .clone()
+        })
+    }
+
+    /// Builds the picker entity in the test shell (the real app creates it from `mount_panels`).
+    fn mount_picker(rig: &Rig, vcx: &mut VisualTestContext) {
+        vcx.update(|window, cx| {
+            rig.shell
+                .update(cx, |shell, cx| shell.init_panels_picker(window, cx))
+        });
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_picker_from_the_bar_opens_anchored_to_its_button(cx: &mut TestAppContext) {
+        let (rig, vcx) = rig(cx, false);
+        add_tab(&rig, vcx, "uno", None);
+        mount_picker(&rig, vcx);
+        vcx.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(900.0)));
+        vcx.run_until_parked();
+
+        let button =
+            testing::bounds_of(vcx, "tb-panels").expect("the Paneles button is on the bar");
+        testing::click_at(vcx, button.center());
+        vcx.run_until_parked();
+
+        let picker = panels_picker(vcx);
+        assert!(
+            picker.read_with(vcx, |p, _| p.is_open()),
+            "the button opens the picker"
+        );
+        let card =
+            testing::bounds_of(vcx, "panels-picker-card").expect("the anchored card is on screen");
+        let vp = vcx.update(|window, _| window.viewport_size());
+        assert!(
+            card.origin.x >= gpui::px(0.0)
+                && card.origin.y >= gpui::px(0.0)
+                && card.right() <= vp.width + gpui::px(0.5)
+                && card.bottom() <= vp.height + gpui::px(0.5),
+            "the card stays inside the window: {card:?} in {vp:?}"
+        );
+        // It grows below the button (6 px gap) and overlaps it horizontally.
+        assert!(
+            (f32::from(card.origin.y) - (f32::from(button.bottom()) + 6.0)).abs() < 4.0,
+            "the card sits just below the button: {card:?} vs {button:?}"
+        );
+        assert!(
+            card.origin.x < button.right() && card.right() > button.origin.x,
+            "the card is next to the button horizontally: {card:?} vs {button:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_picker_shortcut_opens_centered_and_escape_closes_it(cx: &mut TestAppContext) {
+        let (rig, vcx) = rig(cx, false);
+        add_tab(&rig, vcx, "uno", None);
+        mount_picker(&rig, vcx);
+        vcx.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(900.0)));
+        vcx.run_until_parked();
+
+        testing::press(vcx, "ctrl-shift-p");
+        vcx.run_until_parked();
+        let picker = panels_picker(vcx);
+        assert!(
+            picker.read_with(vcx, |p, _| p.is_open()),
+            "Ctrl+Shift+P opens the picker"
+        );
+
+        testing::press(vcx, "escape");
+        vcx.run_until_parked();
+        assert!(
+            !picker.read_with(vcx, |p, _| p.is_open()),
+            "Esc closes the centered picker"
+        );
+    }
+
     #[gpui::test]
     fn delete_closes_the_focused_row(cx: &mut TestAppContext) {
         let (rig, vcx) = rig(cx, false);
@@ -470,7 +602,7 @@ mod window {
         let (rig, vcx) = rig(cx, false);
         add_tab(&rig, vcx, "uno", None);
         let model = vcx.update(|_, cx| {
-            let m = cx.global::<Services>().agentmap.clone();
+            let m = cx.global::<Services>().agentmap().unwrap();
             let provider = ui_agentmap::AgentMapPanelProvider::new(m.clone());
             cx.update_global::<PanelRegistry, _>(|r, _| r.register(provider));
             m
@@ -527,7 +659,7 @@ mod window {
     ) {
         let (rig, vcx) = rig(cx, false);
         add_tab(&rig, vcx, "uno", None);
-        let model = vcx.update(|_, cx| cx.global::<Services>().agentmap.clone());
+        let model = vcx.update(|_, cx| cx.global::<Services>().agentmap().unwrap());
         vcx.update(|window, cx| rig.shell.update(cx, |s, cx| s.init_agentmap(window, cx)));
         let hint = |vcx: &mut VisualTestContext| {
             vcx.update(|_, cx| {
@@ -573,7 +705,7 @@ mod window {
     ) {
         let (rig, vcx) = rig(cx, false);
         add_tab(&rig, vcx, "uno", None);
-        let model = vcx.update(|_, cx| cx.global::<Services>().agentmap.clone());
+        let model = vcx.update(|_, cx| cx.global::<Services>().agentmap().unwrap());
         let me = std::process::id();
         let ext = |pid: u32, started_ms: i64| ui_agentmap::ExternalProc {
             agent: "agy".into(),
@@ -792,7 +924,7 @@ mod window {
     fn agents_and_git_settings_reach_their_consumers_on_a_reload(cx: &mut TestAppContext) {
         let (rig, vcx) = rig(cx, false);
         vcx.update(|_, cx| {
-            let git = cx.global::<Services>().git.clone();
+            let git = cx.global::<Services>().git().unwrap();
             rig.shell.update(cx, |s, cx| {
                 // The defaults at startup.
                 assert!(s.usage.read(cx).show_estimates());
@@ -863,9 +995,31 @@ mod window {
         );
     }
 
+    #[gpui::test]
+    fn opening_a_panel_from_the_palette_never_closes_it(cx: &mut TestAppContext) {
+        let (rig, vcx) = rig(cx, false);
+        add_tab(&rig, vcx, "uno", None);
+        let id = PanelId::new("fake-panel");
+        vcx.update(|window, cx| {
+            rig.shell.update(cx, |shell, cx| {
+                shell.toggle_right_panel(id.clone(), cx);
+                assert!(shell.right_panel_active(&id), "the panel opened");
+                // The palette runs the action twice (a double click, two Enter presses): the
+                // second one must focus it, not toggle it closed.
+                shell.show_panel(id.clone(), window, cx);
+                shell.show_panel(id.clone(), window, cx);
+                assert!(
+                    shell.right_panel_active(&id),
+                    "opening an open panel from the palette keeps it open"
+                );
+            });
+        });
+    }
+
     mod agentmap_layout;
     mod chat_send;
     mod keys;
+    mod panel_drag;
     mod projects;
     mod scheduler;
     mod settings;

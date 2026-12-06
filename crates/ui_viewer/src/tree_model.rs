@@ -593,6 +593,39 @@ mod tests {
     }
 
     #[test]
+    fn reveal_expands_only_the_ancestors_of_the_file() {
+        let p = tempfile::tempdir().unwrap();
+        let r = p.path();
+        fs::create_dir_all(r.join("src/inner")).unwrap();
+        fs::create_dir_all(r.join("docs")).unwrap();
+        fs::write(r.join("src/inner/deep.rs"), "x").unwrap();
+        fs::write(r.join("docs/readme.md"), "x").unwrap();
+        let mut t = loaded_tree(r);
+        // Load the two levels the file needs, never the sibling `docs`.
+        for _ in 0..2 {
+            let need = t.reveal(&r.join("src/inner/deep.rs"));
+            if let Some((index, path)) = need.first() {
+                let (index, path) = (*index, path.clone());
+                t.set_children(index, list_dir(&path, true));
+            }
+        }
+        let by_name = |name: &str| {
+            let i = t.find(&r.join(name)).unwrap();
+            t.node(i).unwrap()
+        };
+        assert!(by_name("src").expanded);
+        assert!(by_name("src/inner").expanded);
+        assert!(!by_name("docs").expanded, "the sibling is untouched");
+        let names: Vec<_> = t
+            .rows()
+            .iter()
+            .map(|&i| t.node(i).unwrap().name.clone())
+            .collect();
+        assert!(names.contains(&"deep.rs".to_string()), "{names:?}");
+        assert!(!names.contains(&"readme.md".to_string()), "{names:?}");
+    }
+
+    #[test]
     fn marks_normalize_and_bubble_up_to_folders() {
         let root = Path::new("C:/proj");
         let marks: HashMap<PathBuf, GitMark> = [

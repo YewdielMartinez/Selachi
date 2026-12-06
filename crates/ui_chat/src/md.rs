@@ -4,7 +4,9 @@
 //! frame never parses twice.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
@@ -23,6 +25,99 @@ use viewer_svc::{
 
 /// Code blocks bigger than this are shown without colors (keeps streaming cheap).
 const MAX_HIGHLIGHT_BYTES: usize = 24 * 1024;
+
+/// Which candidate paths exist. The first time a path is seen it is checked once (`stat`) and the
+/// answer is kept for the life of the view, so a frame never stats the same path twice and the
+/// check never runs in a paint loop.
+#[derive(Default)]
+pub struct PathCache {
+    known: RefCell<HashMap<PathBuf, bool>>,
+}
+
+impl PathCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether `path` should be painted as a link (exists on disk). Cached.
+    pub fn linkable(&self, path: &Path) -> bool {
+        if let Some(exists) = self.known.borrow().get(path) {
+            return *exists;
+        }
+        let exists = path.exists();
+        self.known.borrow_mut().insert(path.to_path_buf(), exists);
+        exists
+    }
+}
+
+/// `selachi-file:` URL of an absolute path, with its `:line[:col]` suffix.
+fn file_url(path: &Path, line: Option<u32>, col: Option<u32>) -> String {
+    let p = path.display().to_string();
+    match (line, col) {
+        (Some(l), Some(c)) => format!("selachi-file:{p}:{l}:{c}"),
+        (Some(l), None) => format!("selachi-file:{p}:{l}"),
+        _ => format!("selachi-file:{p}"),
+    }
+}
+
+/// File paths in `text` that exist on disk (relative ones resolved against `cwd`), with the
+/// `selachi-file:` URL a click needs. Without `cwd`/`cache` it falls back to the lexical detector
+/// (used by tests), which does not check existence.
+pub fn file_links(
+    text: &str,
+    cwd: Option<&Path>,
+    cache: Option<&PathCache>,
+) -> Vec<(Range<usize>, String)> {
+    match (cwd, cache) {
+        (Some(cwd), Some(cache)) => viewer_svc::find_paths(text, cwd)
+            .into_iter()
+            .filter(|m| cache.linkable(&m.path))
+            .map(|m| {
+                let url = file_url(&m.path, m.line, m.col);
+                (m.range, url)
+            })
+            .collect(),
+        _ => tint::find_paths(text)
+            .into_iter()
+            .map(|p| {
+                let url = p.url();
+                (p.range, url)
+            })
+            .collect(),
+    }
+}
+
+/// Local image files of a parsed document (`![alt](path)` blocks), resolved against `cwd`. Remote
+/// URLs are skipped; only existing local images are returned.
+pub fn local_images(parsed: &ParsedMd, cwd: &Path) -> Vec<PathBuf> {
+    fn walk(blocks: &[MdBlock], cwd: &Path, out: &mut Vec<PathBuf>) {
+        for b in blocks {
+            match b {
+                MdBlock::Image { src, .. } => {
+                    let raw = Path::new(src);
+                    let path = if raw.is_absolute() {
+                        raw.to_path_buf()
+                    } else {
+                        cwd.join(raw)
+                    };
+                    if path.is_file() && !out.contains(&path) {
+                        out.push(path);
+                    }
+                }
+                MdBlock::List { items, .. } => {
+                    for item in items {
+                        walk(&item.blocks, cwd, out);
+                    }
+                }
+                MdBlock::Quote(inner) => walk(inner, cwd, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&parsed.blocks, cwd, &mut out);
+    out
+}
 
 /// Highlight spans of one code block, per line (line-relative byte ranges).
 pub type LineSpans = Vec<(Range<usize>, HighlightKind)>;
@@ -266,6 +361,10 @@ pub struct MdRender<'a> {
     segs: RefCell<Segments>,
     /// How the next segment joins the previous one in a copy.
     gap: Cell<Gap>,
+    /// Base of relative file paths, when the document belongs to a thread.
+    cwd: Option<PathBuf>,
+    /// Existence cache for the links (see [`PathCache`]).
+    cache: Option<Rc<PathCache>>,
 }
 
 impl<'a> MdRender<'a> {
@@ -280,7 +379,16 @@ impl<'a> MdRender<'a> {
             group: None,
             segs: RefCell::new(Segments::new()),
             gap: Cell::new(Gap::Block),
+            cwd: None,
+            cache: None,
         }
+    }
+
+    /// Resolves relative paths against `cwd` and paints only those in `cache` that exist.
+    pub fn with_links(mut self, cwd: PathBuf, cache: Rc<PathCache>) -> Self {
+        self.cwd = Some(cwd);
+        self.cache = Some(cache);
+        self
     }
 
     /// Makes every text run of the document selectable through `group`.
@@ -351,6 +459,74 @@ pub fn render_md_selectable(
         .into_any_element()
 }
 
+/// [`render_md_selectable`], resolving relative file paths against `cwd` and linking only the
+/// ones that exist (`cache` keeps the checks off the paint path).
+pub fn render_md_selectable_in(
+    parsed: &ParsedMd,
+    theme: Theme,
+    id_base: usize,
+    group: &SelectionGroup,
+    cwd: &Path,
+    cache: &Rc<PathCache>,
+) -> AnyElement {
+    let r = MdRender::new(theme, parsed, id_base)
+        .with_group(group.clone())
+        .with_links(cwd.to_path_buf(), cache.clone());
+    let blocks: Vec<AnyElement> = parsed.blocks.iter().map(|b| render_block(b, &r)).collect();
+    group.set_segments(r.segs.take());
+    group
+        .container(ElementId::named_usize("md-sel", id_base), &theme)
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .children(blocks)
+        .into_any_element()
+}
+
+/// Plain text (the user's own message) as one selectable segment, with its file paths as links.
+pub fn render_plain_selectable(
+    text: &str,
+    theme: Theme,
+    id_base: usize,
+    group: &SelectionGroup,
+    cwd: &Path,
+    cache: &Rc<PathCache>,
+) -> AnyElement {
+    let mut segs = Segments::new();
+    let seg = segs.push(text.to_owned(), Gap::Block);
+    group.set_segments(segs);
+    let links = file_links(text, Some(cwd), Some(cache));
+    let accent = theme.colors.accent;
+    let styles: Vec<(Range<usize>, HighlightStyle)> = links
+        .iter()
+        .map(|(r, _)| {
+            (
+                r.clone(),
+                HighlightStyle {
+                    color: Some(accent.into()),
+                    underline: Some(gpui::UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(accent.into()),
+                        wavy: false,
+                    }),
+                    ..HighlightStyle::default()
+                },
+            )
+        })
+        .collect();
+    group
+        .container(ElementId::named_usize("md-plain", id_base), &theme)
+        .w_full()
+        .min_w_0()
+        .child(
+            SelectableText::new(group, seg, SharedString::from(text.to_owned()))
+                .with_highlights(styles)
+                .links(links),
+        )
+        .into_any_element()
+}
+
 /// Tones found inside one flattened inline (commands in code spans, paths, diff statistics) and
 /// the `selachi-file:` links of the paths.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -360,8 +536,14 @@ pub struct Enrich {
 }
 
 /// What colours a message: shell commands (inline code that reads as one) by token, file paths
-/// (`src/x.ts:12`, clickable) and `+N -N` statistics. Markdown links are left alone.
+/// (`src/x.ts:12`, clickable) and `+N -N` statistics. Markdown links are left alone. (Tests only:
+/// the render path always has a cwd and the existence cache.)
+#[cfg(test)]
 pub fn enrich(flat: &FlatInline) -> Enrich {
+    enrich_with(flat, None, None)
+}
+
+fn enrich_with(flat: &FlatInline, cwd: Option<&Path>, cache: Option<&PathCache>) -> Enrich {
     let mut out = Enrich::default();
     let text = &flat.text;
     let code: Vec<Range<usize>> = flat
@@ -377,12 +559,12 @@ pub fn enrich(flat: &FlatInline) -> Enrich {
             for (rr, tone) in tint::tokenize_command(t) {
                 let abs = r.start + rr.start..r.start + rr.end;
                 if tone == Tone::Path {
-                    add_paths(&text[abs.clone()], abs.start, &mut out);
+                    add_paths(&text[abs.clone()], abs.start, &mut out, cwd, cache);
                 }
                 out.tones.push((abs, tone));
             }
         } else {
-            add_paths(t, r.start, &mut out);
+            add_paths(t, r.start, &mut out, cwd, cache);
         }
         taken.push(r.clone());
     }
@@ -401,7 +583,7 @@ pub fn enrich(flat: &FlatInline) -> Enrich {
     }
     for g in gaps {
         let t = &text[g.clone()];
-        add_paths(t, g.start, &mut out);
+        add_paths(t, g.start, &mut out, cwd, cache);
         for (rr, tone) in tint::find_diffstat(t) {
             out.tones.push((g.start + rr.start..g.start + rr.end, tone));
         }
@@ -420,9 +602,15 @@ pub fn enrich(flat: &FlatInline) -> Enrich {
     out
 }
 
-fn add_paths(t: &str, base: usize, out: &mut Enrich) {
-    for p in tint::find_paths(t) {
-        let r = base + p.range.start..base + p.range.end;
+fn add_paths(
+    t: &str,
+    base: usize,
+    out: &mut Enrich,
+    cwd: Option<&Path>,
+    cache: Option<&PathCache>,
+) {
+    for (r, url) in file_links(t, cwd, cache) {
+        let r = base + r.start..base + r.end;
         if !out
             .tones
             .iter()
@@ -430,7 +618,7 @@ fn add_paths(t: &str, base: usize, out: &mut Enrich) {
         {
             out.tones.push((r.clone(), Tone::Path));
         }
-        out.files.push((r, p.url()));
+        out.files.push((r, url));
     }
 }
 
@@ -473,15 +661,28 @@ pub type OutputTint = (
     Vec<(Range<usize>, String)>,
 );
 
-/// Tones and clickable file links of a command's output (paths with lines, `+N -N`).
+/// Tones and clickable file links of a command's output (paths with lines, `+N -N`). Tests only;
+/// the render path passes the cwd and the existence cache through [`output_tint_in`].
+#[cfg(test)]
 pub fn output_tint(text: &str, theme: &Theme) -> OutputTint {
+    output_tint_in(text, theme, None, None)
+}
+
+/// [`output_tint`] with relative paths resolved against `cwd` and existence checked through
+/// `cache`.
+pub fn output_tint_in(
+    text: &str,
+    theme: &Theme,
+    cwd: Option<&Path>,
+    cache: Option<&PathCache>,
+) -> OutputTint {
     const MAX: usize = 64 * 1024;
     let head = &text[..text.floor_char_boundary(text.len().min(MAX))];
     let mut spans: Vec<(Range<usize>, Tone)> = tint::find_diffstat(head);
     let mut links = Vec::new();
-    for p in tint::find_paths(head) {
-        links.push((p.range.clone(), p.url()));
-        spans.push((p.range, Tone::Path));
+    for (r, url) in file_links(head, cwd, cache) {
+        spans.push((r.clone(), Tone::Path));
+        links.push((r, url));
     }
     spans.sort_by_key(|(r, _)| r.start);
     let mut end = 0;
@@ -677,7 +878,7 @@ fn inline_el(
     color: Rgba,
 ) -> AnyElement {
     let mut flat = flatten(inlines);
-    let en = enrich(&flat);
+    let en = enrich_with(&flat, r.cwd.as_deref(), r.cache.as_deref());
     let has_code = flat.runs.iter().any(|(_, s)| s.code);
     // Paths are clickable like links; the group's `on_link` hook routes `selachi-file:`.
     flat.links
@@ -1202,5 +1403,41 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].1, "selachi-file:crates/a/src/x.rs:41:9");
         assert_eq!(hl.len(), 3, "the path and the two statistics");
+    }
+
+    #[test]
+    fn only_existing_paths_become_links_and_the_check_is_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+        let text = "mira src/a.rs:3:2, src/missing.rs, https://x.dev/a.rs y 1.2.3";
+        let cache = PathCache::new();
+        // First use checks the existing path once; the missing one stays unlinked.
+        assert!(!cache.linkable(&dir.path().join("src").join("missing.rs")));
+        let links = file_links(text, Some(dir.path()), Some(&cache));
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert!(links[0].1.contains("a.rs:3:2"), "{}", links[0].1);
+        // Second use reads the cache (same answer).
+        assert_eq!(file_links(text, Some(dir.path()), Some(&cache)), links);
+        assert!(links[0].1.starts_with("selachi-file:"));
+        assert!(!links[0].1.contains("https://") && !links[0].1.contains("1.2.3"));
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn local_images_resolve_only_existing_relative_and_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = dir.path().join("shot.png");
+        image::RgbaImage::new(4, 4).save(&rel).unwrap();
+        let md = format!(
+            "![a](shot.png)\n\n![b](missing.png)\n\n![c](https://example.com/x.png)\n\n![d]({})\n",
+            rel.display().to_string().replace('\\', "/")
+        );
+        let found = local_images(&parse_markdown(&md), dir.path());
+        assert_eq!(found, vec![rel]);
     }
 }

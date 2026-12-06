@@ -593,6 +593,64 @@ impl GitModel {
         }
     }
 
+    // ----- commits to the agent ------------------------------------------------------------
+
+    /// "Explicar con agente": sends the commit (metadata and its redacted, capped patch) to the
+    /// chat with an explanation prompt.
+    pub fn explain_commit(&mut self, hash: &str, cx: &mut Context<Self>) {
+        self.ask_commit(hash, CommitAsk::Explain, cx);
+    }
+
+    /// "Revisar con agente": same context as [`Self::explain_commit`] with a review prompt.
+    pub fn review_commit(&mut self, hash: &str, cx: &mut Context<Self>) {
+        self.ask_commit(hash, CommitAsk::Review, cx);
+    }
+
+    fn ask_commit(&mut self, hash: &str, action: CommitAsk, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let rev = hash.to_string();
+        let epoch = self.epoch;
+        cx.spawn(async move |this, cx| {
+            let gathered = cx
+                .background_executor()
+                .spawn(async move {
+                    let detail = repo.commit_detail(&rev)?;
+                    let patch = repo.commit_patch(&detail.entry.hash)?;
+                    Ok::<_, git_svc::Error>((detail, patch))
+                })
+                .await;
+            let _ = this.update(cx, |m, cx| {
+                if epoch != m.epoch {
+                    return;
+                }
+                match gathered {
+                    Ok((detail, patch)) => cx.emit(GitPanelEvent::AskAgent {
+                        context_markdown: commit_markdown(action, &detail, &patch),
+                    }),
+                    Err(e) => {
+                        m.quiet_error = Some(format!("No se pudo preparar el commit: {e}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// "Mencionar en el chat": the host puts `@<hash> <subject>` in the composer without sending.
+    pub fn mention_commit(&mut self, hash: &str, summary: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
+        cx.emit(GitPanelEvent::MentionCommit {
+            hash: hash.to_string(),
+            summary: summary.to_string(),
+            root,
+        });
+    }
+
     /// "Abrir en revisión": the whole comparison in a review tab.
     pub fn open_compare_review(&mut self, cx: &mut Context<Self>) {
         let (Some(root), Some(c)) = (
@@ -791,4 +849,71 @@ impl GitModel {
             }
         }
     }
+}
+
+/// What the user asked the agent to do with a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitAsk {
+    Explain,
+    Review,
+}
+
+impl CommitAsk {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Explain => "Explicar commit",
+            Self::Review => "Revisar commit",
+        }
+    }
+
+    fn instruction(self) -> &'static str {
+        match self {
+            Self::Explain => {
+                "Explica qué hace este commit y por qué, en lenguaje claro. Señala los archivos \
+                 y las funciones clave. No ejecutes comandos ni modifiques el repositorio: todo lo \
+                 que necesitas está en este mensaje."
+            }
+            Self::Review => {
+                "Revisa este commit en busca de errores, riesgos de regresión, problemas de \
+                 seguridad y pruebas que falten. Sé concreto (archivo y línea). No ejecutes \
+                 comandos ni modifiques el repositorio: todo lo que necesitas está en este mensaje."
+            }
+        }
+    }
+}
+
+/// Markdown for "Explicar / Revisar con agente": hash, author, date, message, the instruction and
+/// the commit patch (capped and with secrets redacted, as the drafts do).
+fn commit_markdown(action: CommitAsk, detail: &CommitDetail, patch: &str) -> String {
+    let entry = &detail.entry;
+    let patch = git_svc::cap_and_redact(patch);
+    let short: String = entry.hash.chars().take(8).collect();
+    let mut out = format!(
+        "## {} `{}`\n\nAutor: {} <{}>\nFecha: {}\n\nMensaje:\n",
+        action.title(),
+        short,
+        entry.author,
+        entry.email,
+        detail.author_date
+    );
+    let mut message = entry.subject.trim().to_owned();
+    if !detail.body.is_empty() {
+        message.push_str("\n\n");
+        message.push_str(detail.body.trim());
+    }
+    for line in message.lines() {
+        if line.is_empty() {
+            out.push_str(">\n");
+        } else {
+            out.push_str("> ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    out.push_str(action.instruction());
+    out.push_str("\n\n```diff\n");
+    out.push_str(patch.trim_end());
+    out.push_str("\n```\n");
+    out
 }

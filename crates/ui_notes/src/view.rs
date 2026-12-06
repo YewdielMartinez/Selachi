@@ -14,10 +14,12 @@ use panel_api::{Icon, PanelCtx, PanelId, PanelProvider, PanelZone};
 use theme::{Radius, Theme, tokens};
 use ui_chat::{ParsedMd, parse_markdown, render_md};
 use ui_kit::{
-    EmptyState, EnterMode, GhostButton, IconButton, ListRow, Pill, SavePhase, SaveStatus,
-    SegmentedControl, TextField, TextFieldEvent,
+    Checkbox, EmptyState, EnterMode, GhostButton, IconButton, ListRow, MenuItem, Pill, ReflowList,
+    RowMenus, SavePhase, SaveStatus, ScrollArea, SectionLabel, SegmentedControl, TextField,
+    TextFieldEvent,
 };
 
+use crate::editor;
 use crate::model::{Entry, NoteScope, NotesModel};
 
 /// Registry id of the panel.
@@ -110,6 +112,41 @@ struct Open {
     pinned: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuKind {
+    /// `/` at the start of a line: commands, filtered as the user types.
+    Slash,
+    /// Autocomplete of an open `[[`.
+    NoteLink,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuAction {
+    Command(notes_core::Command),
+    Note(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuRow {
+    label: SharedString,
+    hint: SharedString,
+    action: MenuAction,
+}
+
+/// The small popover over the editor (slash commands or `[[note]]` autocomplete).
+struct Menu {
+    kind: MenuKind,
+    rows: Vec<MenuRow>,
+    selected: usize,
+}
+
+/// The rows × columns prompt of "Insertar tabla".
+struct TablePrompt {
+    rows: Entity<TextField>,
+    cols: Entity<TextField>,
+    _subs: Vec<Subscription>,
+}
+
 pub struct NotesPanel {
     model: Entity<NotesModel>,
     theme: Theme,
@@ -130,11 +167,17 @@ pub struct NotesPanel {
     rename_subs: Vec<Subscription>,
     confirm_delete: bool,
     notice: Option<SharedString>,
+    menu: Option<Menu>,
+    table_prompt: Option<TablePrompt>,
+    shortcuts: bool,
+    /// Right-click / "..." menus of the rows of the list.
+    menus: RowMenus,
     _subs: Vec<Subscription>,
 }
 
 impl NotesPanel {
     pub fn new(model: Entity<NotesModel>, theme: Theme, cx: &mut Context<Self>) -> Self {
+        editor::install_keys(cx);
         let search = cx.new(|cx| TextField::new(theme, cx).placeholder("Buscar notas…"));
         let mut subs = Vec::new();
         subs.push(
@@ -145,12 +188,16 @@ impl NotesPanel {
                 }
             }),
         );
-        subs.push(cx.subscribe(&model, |this, _, _: &crate::NotesEvent, cx| {
+        subs.push(cx.subscribe(&model, |this, _, ev: &crate::NotesEvent, cx| {
             // A note deleted or moved outside the panel closes its editor (nothing is written back).
             if let Some(open) = &this.open
                 && !open.path.exists()
             {
                 this.detach();
+            }
+            if matches!(ev, crate::NotesEvent::ShowShortcuts) {
+                this.shortcuts = true;
+                this.close_menu(cx);
             }
             cx.notify();
         }));
@@ -173,6 +220,10 @@ impl NotesPanel {
             rename_subs: Vec::new(),
             confirm_delete: false,
             notice: None,
+            menu: None,
+            table_prompt: None,
+            shortcuts: false,
+            menus: RowMenus::new(),
             _subs: subs,
         }
     }
@@ -187,10 +238,14 @@ impl NotesPanel {
     /// The palette tone changed (light / dark): the fields and the view follow.
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
-        let fields: Vec<Entity<TextField>> = std::iter::once(self.search.clone())
+        let mut fields: Vec<Entity<TextField>> = std::iter::once(self.search.clone())
             .chain(self.editor.clone())
             .chain(self.rename.clone())
             .collect();
+        if let Some(prompt) = &self.table_prompt {
+            fields.push(prompt.rows.clone());
+            fields.push(prompt.cols.clone());
+        }
         for f in fields {
             f.update(cx, |f, cx| f.set_theme(theme, cx));
         }
@@ -220,6 +275,7 @@ impl NotesPanel {
         cx: &mut Context<Self>,
     ) {
         self.flush(cx);
+        editor::install_keys(cx);
         let note = match notes_core::read(&path) {
             Ok(n) => n,
             Err(e) => {
@@ -229,17 +285,30 @@ impl NotesPanel {
             }
         };
         let theme = self.theme;
+        let panel = cx.entity().downgrade();
         let editor = cx.new(|cx| {
+            let panel = panel.clone();
             TextField::area(theme, cx)
                 .bare()
+                .monospace(true)
                 .enter_mode(EnterMode::Newline)
                 .lines(12, 100_000)
                 .placeholder("Escribe en Markdown. Enlaza otra nota con [[nombre]].")
+                .on_key_intercept(move |event, state, window, cx| {
+                    let Some(panel) = panel.upgrade() else {
+                        return false;
+                    };
+                    panel.update(cx, |panel, cx| {
+                        panel.intercept_key(event, state, window, cx)
+                    })
+                })
         });
         editor.update(cx, |e, cx| e.set_text(&note.body, cx));
         let sub = cx.subscribe(&editor, |this, _, ev: &TextFieldEvent, cx| match ev {
             TextFieldEvent::Changed => this.on_edit(cx),
             TextFieldEvent::Blur => this.flush(cx),
+            TextFieldEvent::Nav(nav) => this.on_nav(*nav, cx),
+            TextFieldEvent::Cancel => this.on_cancel(cx),
             _ => {}
         });
         editor.read(cx).focus(window);
@@ -257,6 +326,9 @@ impl NotesPanel {
         self.phase = SavePhase::Idle;
         self.confirm_delete = false;
         self.notice = None;
+        self.menu = None;
+        self.table_prompt = None;
+        self.shortcuts = false;
         cx.notify();
     }
 
@@ -273,6 +345,9 @@ impl NotesPanel {
         self.rename_subs.clear();
         self.confirm_delete = false;
         self.phase = SavePhase::Idle;
+        self.menu = None;
+        self.table_prompt = None;
+        self.shortcuts = false;
     }
 
     /// Writes the open note now if it has unsaved edits (synchronous: a small file, on a user
@@ -309,6 +384,7 @@ impl NotesPanel {
         self.dirty = true;
         self.parsed = None;
         self.phase = SavePhase::Dirty;
+        self.refresh_menus(cx);
         // One pause after the last key; a new edit replaces the pending task (dropping it cancels it).
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DEBOUNCE).await;
@@ -546,6 +622,532 @@ impl NotesPanel {
         }
     }
 
+    /// The selection of the editor, or the whole note when nothing is selected.
+    fn current_text(&self, cx: &gpui::App) -> String {
+        let Some(editor) = &self.editor else {
+            return String::new();
+        };
+        let field = editor.read(cx);
+        let selection = field.selection();
+        if selection.is_empty() {
+            field.text().to_string()
+        } else {
+            field.text().get(selection).unwrap_or_default().to_string()
+        }
+    }
+
+    fn send_chat(&mut self, cx: &mut Context<Self>) {
+        self.flush(cx);
+        let text = self.current_text(cx);
+        self.model.update(cx, |m, cx| m.send_text(text, cx));
+    }
+
+    fn send_to_terminal(&mut self, cx: &mut Context<Self>) {
+        self.flush(cx);
+        let text = self.current_text(cx);
+        self.model.update(cx, |m, cx| m.send_to_terminal(text, cx));
+    }
+
+    // ---- Markdown editing -----------------------------------------------------------------
+
+    /// Text and selection of the open editor.
+    fn caret_state(&self, cx: &gpui::App) -> Option<(String, std::ops::Range<usize>)> {
+        self.editor.as_ref().map(|e| editor::state(e, cx))
+    }
+
+    fn apply(&mut self, edit: Option<notes_core::Edit>, cx: &mut Context<Self>) {
+        let (Some(editor), Some(edit)) = (self.editor.clone(), edit) else {
+            return;
+        };
+        editor::apply_edit(&editor, edit, cx);
+    }
+
+    fn clipboard(&self, cx: &gpui::App) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    fn toggle_mark(&mut self, mark: &str, cx: &mut Context<Self>) {
+        let Some((text, sel)) = self.caret_state(cx) else {
+            return;
+        };
+        self.apply(notes_core::toggle_inline(&text, sel, mark), cx);
+    }
+
+    pub fn bold(&mut self, cx: &mut Context<Self>) {
+        self.toggle_mark("**", cx);
+    }
+
+    pub fn italic(&mut self, cx: &mut Context<Self>) {
+        self.toggle_mark("*", cx);
+    }
+
+    pub fn strike(&mut self, cx: &mut Context<Self>) {
+        self.toggle_mark("~~", cx);
+    }
+
+    pub fn code(&mut self, cx: &mut Context<Self>) {
+        let Some((text, sel)) = self.caret_state(cx) else {
+            return;
+        };
+        self.apply(notes_core::toggle_code(&text, sel), cx);
+    }
+
+    pub fn link(&mut self, cx: &mut Context<Self>) {
+        let Some((text, sel)) = self.caret_state(cx) else {
+            return;
+        };
+        let clip = self.clipboard(cx);
+        let has_url = clip.as_deref().is_some_and(notes_core::looks_like_url);
+        let mut edit = notes_core::toggle_link(&text, sel, clip.as_deref());
+        if !has_url && let Some(edit) = edit.as_mut() {
+            editor::select_url_placeholder(edit);
+        }
+        self.apply(edit, cx);
+    }
+
+    pub fn note_link(&mut self, cx: &mut Context<Self>) {
+        let Some((text, sel)) = self.caret_state(cx) else {
+            return;
+        };
+        self.apply(notes_core::toggle_note_link(&text, sel, None), cx);
+    }
+
+    pub fn heading(&mut self, level: u8, cx: &mut Context<Self>) {
+        let Some((text, sel)) = self.caret_state(cx) else {
+            return;
+        };
+        self.apply(notes_core::toggle_heading(&text, sel, level), cx);
+    }
+
+    pub fn list(&mut self, kind: notes_core::ListKind, cx: &mut Context<Self>) {
+        let Some((text, sel)) = self.caret_state(cx) else {
+            return;
+        };
+        self.apply(notes_core::toggle_list(&text, sel, kind), cx);
+    }
+
+    /// `Tab` / `Shift+Tab`: a table cell, or a list indent.
+    fn indent(&mut self, backward: bool, cx: &mut Context<Self>) {
+        let Some((text, sel)) = self.caret_state(cx) else {
+            return;
+        };
+        if sel.is_empty() && notes_core::in_table(&text, sel.start) {
+            self.apply(notes_core::table_tab(&text, sel.start, backward), cx);
+            return;
+        }
+        self.apply(notes_core::indent_list(&text, sel, backward), cx);
+    }
+
+    pub fn toggle_task_at_caret(&mut self, cx: &mut Context<Self>) {
+        let Some((text, caret)) = self.caret_state(cx) else {
+            return;
+        };
+        self.apply(notes_core::toggle_task_at(&text, caret.start), cx);
+    }
+
+    /// Key hook of the editor, called by the field before it handles the key. `Enter` / `Tab` /
+    /// `Shift+Tab` are handled here (continue a list, add a table row, indent) instead of
+    /// rebinding the field's actions; every other key returns `false` and follows its own path
+    /// (formatting actions or text input).
+    pub fn intercept_key(
+        &mut self,
+        event: &gpui::KeystrokeEvent,
+        _state: &ui_kit::text_field::FieldKeyState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = event.keystroke.modifiers;
+        match event.keystroke.key.as_str() {
+            "enter" => {
+                // Ctrl+Enter toggles a task and Shift+Enter adds a line: their actions do that.
+                if modifiers.control || modifiers.shift || modifiers.alt || modifiers.platform {
+                    return false;
+                }
+                self.enter(window, cx);
+                true
+            }
+            "tab" => {
+                if modifiers.control || modifiers.alt || modifiers.platform {
+                    return false;
+                }
+                // With a completion or the shortcuts sheet open, Tab must not touch the text nor
+                // move the focus: swallow it (the menu list owns Up/Down/Enter).
+                if self.menu.is_some() || self.shortcuts {
+                    return true;
+                }
+                self.indent(modifiers.shift, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `Enter`: accept an open menu, add a table row, continue a list or insert a newline.
+    pub fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            self.accept_menu(window, cx);
+            return;
+        }
+        if self.table_prompt.is_some() {
+            self.accept_table(cx);
+            return;
+        }
+        if self.shortcuts {
+            self.shortcuts = false;
+            cx.notify();
+            return;
+        }
+        let Some((text, caret)) = self.caret_state(cx) else {
+            return;
+        };
+        if notes_core::in_table(&text, caret.start) {
+            self.apply(notes_core::add_table_row(&text, caret.start), cx);
+            return;
+        }
+        if let Some(edit) = notes_core::continue_list(&text, caret.start) {
+            self.apply(Some(edit), cx);
+            return;
+        }
+        if let Some(editor) = self.editor.clone() {
+            editor.update(cx, |e, cx| e.insert("\n", cx));
+        }
+    }
+
+    /// `Ctrl+V`: a URL over a selection becomes a link; anything else is pasted as usual.
+    pub fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = self.clipboard(cx) else {
+            return;
+        };
+        if let Some((text, sel)) = self.caret_state(cx)
+            && !sel.is_empty()
+            && notes_core::looks_like_url(&clip)
+        {
+            self.apply(notes_core::toggle_link(&text, sel, Some(&clip)), cx);
+            return;
+        }
+        if let Some(editor) = self.editor.clone() {
+            editor.update(cx, |e, cx| e.insert(&clip, cx));
+        }
+    }
+
+    // ---- menus ---------------------------------------------------------------------------
+
+    fn sync_capture(&mut self, cx: &mut Context<Self>) {
+        let on = self.menu.is_some();
+        if let Some(editor) = self.editor.clone() {
+            editor.update(cx, |e, _| e.set_capture_nav(on));
+        }
+    }
+
+    fn refresh_menus(&mut self, cx: &mut Context<Self>) {
+        let Some((text, caret)) = self.caret_state(cx) else {
+            self.close_menu(cx);
+            return;
+        };
+        if let Some((_, _, query)) = notes_core::slash_range(&text, caret.start) {
+            let filter = query.split_whitespace().next().unwrap_or("");
+            let rows: Vec<MenuRow> = notes_core::commands_matching(filter)
+                .into_iter()
+                .map(|command| MenuRow {
+                    label: command.label().into(),
+                    hint: SharedString::default(),
+                    action: MenuAction::Command(command),
+                })
+                .collect();
+            if rows.is_empty() {
+                self.close_menu(cx);
+                return;
+            }
+            self.set_menu(MenuKind::Slash, rows, cx);
+            return;
+        }
+        if let Some((_, query)) = editor::note_link_query(&text, caret.start) {
+            let needle = query.to_lowercase();
+            let titles: Vec<String> = {
+                let model = self.model.read(cx);
+                model
+                    .entries()
+                    .iter()
+                    .filter(|e| e.note.title.to_lowercase().contains(&needle))
+                    .take(8)
+                    .map(|e| e.note.title.clone())
+                    .collect()
+            };
+            if titles.is_empty() {
+                self.close_menu(cx);
+                return;
+            }
+            let rows = titles
+                .into_iter()
+                .map(|title| MenuRow {
+                    label: title.clone().into(),
+                    hint: "Nota".into(),
+                    action: MenuAction::Note(title),
+                })
+                .collect();
+            self.set_menu(MenuKind::NoteLink, rows, cx);
+            return;
+        }
+        self.close_menu(cx);
+    }
+
+    fn set_menu(&mut self, kind: MenuKind, rows: Vec<MenuRow>, cx: &mut Context<Self>) {
+        let same = self
+            .menu
+            .as_ref()
+            .is_some_and(|m| m.kind == kind && m.rows == rows);
+        if same {
+            if let Some(menu) = &mut self.menu {
+                menu.selected = menu.selected.min(rows.len().saturating_sub(1));
+            }
+        } else {
+            self.menu = Some(Menu {
+                kind,
+                rows,
+                selected: 0,
+            });
+        }
+        self.sync_capture(cx);
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            self.sync_capture(cx);
+            cx.notify();
+        }
+    }
+
+    fn menu_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.menu
+            && !menu.rows.is_empty()
+        {
+            menu.selected = menu.selected.saturating_sub(1);
+            cx.notify();
+        }
+    }
+
+    fn menu_down(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.menu
+            && !menu.rows.is_empty()
+        {
+            menu.selected = (menu.selected + 1).min(menu.rows.len() - 1);
+            cx.notify();
+        }
+    }
+
+    fn on_nav(&mut self, nav: ui_kit::Nav, cx: &mut Context<Self>) {
+        match nav {
+            ui_kit::Nav::Up => self.menu_up(cx),
+            ui_kit::Nav::Down => self.menu_down(cx),
+            ui_kit::Nav::Tab => {}
+        }
+    }
+
+    fn accept_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.take() else {
+            return;
+        };
+        self.sync_capture(cx);
+        let Some(row) = menu.rows.get(menu.selected).cloned() else {
+            cx.notify();
+            return;
+        };
+        match (menu.kind, row.action) {
+            (MenuKind::Slash, MenuAction::Command(notes_core::Command::Table)) => {
+                let Some((text, caret)) = self.caret_state(cx) else {
+                    return;
+                };
+                if let Some((start, end, _)) = notes_core::slash_range(&text, caret.start)
+                    && let Some(editor) = self.editor.clone()
+                {
+                    editor.update(cx, |e, cx| {
+                        e.replace_range(start..end, "", cx);
+                    });
+                }
+                self.open_table_prompt(window, cx);
+            }
+            (MenuKind::Slash, MenuAction::Command(notes_core::Command::NoteLink)) => {
+                let Some((text, caret)) = self.caret_state(cx) else {
+                    return;
+                };
+                if let Some((start, end, _)) = notes_core::slash_range(&text, caret.start)
+                    && let Some(editor) = self.editor.clone()
+                {
+                    editor.update(cx, |e, cx| {
+                        e.replace_range(start..end, "[[", cx);
+                    });
+                }
+            }
+            (MenuKind::Slash, MenuAction::Command(command)) => {
+                let Some((text, caret)) = self.caret_state(cx) else {
+                    return;
+                };
+                let today = today_label();
+                let edit = notes_core::apply_command(&text, caret.start, command, &today);
+                self.apply(edit, cx);
+            }
+            (MenuKind::NoteLink, MenuAction::Note(title)) => {
+                let Some((text, caret)) = self.caret_state(cx) else {
+                    return;
+                };
+                if let Some((start, _)) = editor::note_link_query(&text, caret.start) {
+                    let end = if text[caret.start..].starts_with("]]") {
+                        caret.start + 2
+                    } else {
+                        caret.start
+                    };
+                    let new = format!("[[{title}]]");
+                    let len = new.len();
+                    let edit = notes_core::Edit::new(start..end, new, start + len..start + len);
+                    self.apply(Some(edit), cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn on_cancel(&mut self, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            self.close_menu(cx);
+        } else if self.table_prompt.is_some() {
+            self.table_prompt = None;
+            cx.notify();
+        } else if self.shortcuts {
+            self.shortcuts = false;
+            cx.notify();
+        }
+    }
+
+    // ---- table prompt --------------------------------------------------------------------
+
+    pub fn open_table_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let theme = self.theme;
+        let rows = cx.new(|cx| TextField::new(theme, cx).with_text("3"));
+        let cols = cx.new(|cx| TextField::new(theme, cx).with_text("3"));
+        let row_sub = cx.subscribe(&rows, |this, _, ev: &TextFieldEvent, cx| match ev {
+            TextFieldEvent::Submit => this.accept_table(cx),
+            TextFieldEvent::Cancel => this.cancel_table(cx),
+            _ => {}
+        });
+        let col_sub = cx.subscribe(&cols, |this, _, ev: &TextFieldEvent, cx| match ev {
+            TextFieldEvent::Submit => this.accept_table(cx),
+            TextFieldEvent::Cancel => this.cancel_table(cx),
+            _ => {}
+        });
+        rows.update(cx, |f, cx| f.select_all(cx));
+        rows.read(cx).focus(window);
+        self.table_prompt = Some(TablePrompt {
+            rows,
+            cols,
+            _subs: vec![row_sub, col_sub],
+        });
+        self.close_menu(cx);
+        cx.notify();
+    }
+
+    fn accept_table(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.table_prompt.take() else {
+            return;
+        };
+        let rows = prompt
+            .rows
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(3);
+        let cols = prompt
+            .cols
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(3);
+        let Some((text, caret)) = self.caret_state(cx) else {
+            return;
+        };
+        self.apply(
+            Some(notes_core::insert_table(&text, caret.start, rows, cols)),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn cancel_table(&mut self, cx: &mut Context<Self>) {
+        self.table_prompt = None;
+        cx.notify();
+    }
+
+    // ---- shortcuts sheet -----------------------------------------------------------------
+
+    /// Opens or closes the Markdown shortcuts sheet (the "?" button and the palette command).
+    pub fn toggle_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts = !self.shortcuts;
+        if self.shortcuts {
+            self.close_menu(cx);
+        }
+        cx.notify();
+    }
+
+    /// Types `text` into the open editor (tests and the demo screenshots).
+    pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.clone() {
+            editor.update(cx, |e, cx| e.insert(text, cx));
+        }
+    }
+
+    /// Inserts a table now (demo screenshots and tests).
+    pub fn insert_table_now(&mut self, rows: usize, cols: usize, cx: &mut Context<Self>) {
+        let Some((text, caret)) = self.caret_state(cx) else {
+            return;
+        };
+        self.apply(
+            Some(notes_core::insert_table(&text, caret.start, rows, cols)),
+            cx,
+        );
+    }
+
+    /// Selects `range` and applies bold (demo screenshots and tests). The selection ends over the
+    /// formatted word, like the same shortcut in the app.
+    pub fn bold_range_now(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.clone() {
+            editor.update(cx, |e, cx| e.set_selection(range, cx));
+        }
+        self.bold(cx);
+    }
+
+    fn toggle_task(&mut self, note: &Path, line: usize, cx: &mut Context<Self>) {
+        if let Err(e) = self.model.update(cx, |m, cx| m.toggle_task(note, line, cx)) {
+            self.notice = Some(format!("No se pudo marcar la tarea: {e}").into());
+            cx.notify();
+        }
+    }
+
+    fn assign_task(&mut self, note: PathBuf, line: usize, text: String, cx: &mut Context<Self>) {
+        self.model
+            .update(cx, |m, cx| m.request_assign_task(note, line, text, cx));
+    }
+
+    /// Open tasks of the project's notes, with their note.
+    fn project_tasks(&self, cx: &gpui::App) -> Vec<(Entry, notes_core::Task)> {
+        let model = self.model.read(cx);
+        let mut out = Vec::new();
+        for entry in model
+            .entries()
+            .iter()
+            .filter(|e| e.scope == NoteScope::Project)
+        {
+            for task in notes_core::tasks(&entry.note) {
+                if !task.done {
+                    out.push((entry.clone(), task));
+                }
+            }
+        }
+        out
+    }
+
     fn entry_title(&self, path: &Path, cx: &gpui::App) -> String {
         let from_model = self
             .model
@@ -581,30 +1183,437 @@ impl NotesPanel {
             let m = self.model.read(cx);
             rows.iter().map(|&i| m.entries()[i].clone()).collect()
         };
-        div()
-            .id("notes-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .children(entries.into_iter().enumerate().map(|(n, e)| {
+        let model = self.model.clone();
+        let keyed: Vec<(String, gpui::AnyElement)> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(n, e)| {
                 let path = e.note.path.clone();
                 let scope = e.scope;
-                let entity = entity.clone();
+                let pinned = e.note.pinned;
+                let key = path.to_string_lossy().into_owned();
                 let meta = match scope {
                     NoteScope::Project => "Proyecto",
                     NoteScope::Global => "Global",
                 };
-                ListRow::new(("notes-row", n), &t)
-                    .icon(if e.note.pinned { Icon::Pin } else { Icon::Note })
-                    .title(e.note.title.clone())
+                let open_entity = entity.clone();
+                let open_path = path.clone();
+                let row = ListRow::new(("notes-row", n), &t)
+                    .icon(if pinned { Icon::Pin } else { Icon::Note })
+                    .title(display_title(&e.note.title))
                     .subtitle(snippet(&e.note.body))
                     .meta(meta)
                     .on_click(move |_: &ClickEvent, window, cx| {
-                        entity.update(cx, |v, cx| v.open_note(path.clone(), scope, window, cx));
+                        open_entity.update(cx, |v, cx| {
+                            v.open_note(open_path.clone(), scope, window, cx)
+                        });
+                    });
+                let menu = self.menus.get(key.clone());
+                let items = {
+                    let (e_open, p_open) = (entity.clone(), path.clone());
+                    let (m_pin, p_pin) = (model.clone(), path.clone());
+                    let (e_ren, p_ren) = (entity.clone(), path.clone());
+                    let (e_del, p_del) = (entity.clone(), path);
+                    vec![
+                        MenuItem::action("open", "Abrir")
+                            .icon(Icon::FolderOpen)
+                            .on_select(move |window, cx| {
+                                e_open.update(cx, |v, cx| {
+                                    v.open_note(p_open.clone(), scope, window, cx);
+                                });
+                            }),
+                        MenuItem::action("pin", if pinned { "Desfijar" } else { "Fijar" })
+                            .icon(Icon::Pin)
+                            .on_select(move |_, cx| {
+                                // A failed write leaves the list as it was; the next reload shows the truth.
+                                let _ = m_pin.update(cx, |m, cx| m.set_pinned(&p_pin, !pinned, cx));
+                            }),
+                        MenuItem::action("rename", "Renombrar")
+                            .icon(Icon::Edit)
+                            .on_select(move |window, cx| {
+                                e_ren.update(cx, |v, cx| {
+                                    v.open_note(p_ren.clone(), scope, window, cx);
+                                    v.start_rename(window, cx);
+                                });
+                            }),
+                        MenuItem::separator(),
+                        MenuItem::action("delete", "Eliminar")
+                            .icon(Icon::Trash)
+                            .danger(true)
+                            .on_select(move |window, cx| {
+                                // The same confirmation as the editor's trash button.
+                                e_del.update(cx, |v, cx| {
+                                    v.open_note(p_del.clone(), scope, window, cx);
+                                    v.confirm_delete = true;
+                                    cx.notify();
+                                });
+                            }),
+                    ]
+                };
+                let el = menu.wrap(format!("ctx-notes-row-{n}"), &t, items, row);
+                (key, el)
+            })
+            .collect();
+        ScrollArea::new("notes-list", &t)
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(ReflowList::new("notes-list-rows").w_full().items(keyed))
+            .into_any_element()
+    }
+
+    fn render_tasks(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let rows = self.project_tasks(cx);
+        if rows.is_empty() {
+            return None;
+        }
+        let t = self.theme;
+        let entity = cx.entity();
+        let mut col = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(tokens::space::S1))
+            .child(SectionLabel::new(&t, "Tareas"));
+        for (ix, (entry, task)) in rows.into_iter().enumerate() {
+            let path = entry.note.path.clone();
+            let note_title = entry.note.title.clone();
+            let line = task.line;
+            let text = task.text.clone();
+            let assigned = task.assigned.clone();
+            let assigned_thread = task.assigned_thread;
+            let check = {
+                let e = entity.clone();
+                let path = path.clone();
+                Checkbox::new(format!("notes-task-{ix}"), &t)
+                    .checked(false)
+                    .label(text.clone())
+                    .on_change(move |_done, _, cx| {
+                        e.update(cx, |v, cx| v.toggle_task(&path, line, cx));
                     })
-            }))
+            };
+            let assign = match assigned_thread {
+                Some(id) => {
+                    let e = entity.clone();
+                    GhostButton::new(format!("notes-task-open-{ix}"), &t, "Abrir hilo").on_click(
+                        move |_, _, cx| {
+                            e.update(cx, |v, cx| {
+                                v.model.update(cx, |m, cx| m.open_thread(id, cx))
+                            })
+                        },
+                    )
+                }
+                None => {
+                    let e = entity.clone();
+                    let path = path.clone();
+                    let text = text.clone();
+                    GhostButton::new(format!("notes-task-assign-{ix}"), &t, "Asignar").on_click(
+                        move |_, _, cx| {
+                            e.update(cx, |v, cx| {
+                                v.assign_task(path.clone(), line, text.clone(), cx)
+                            });
+                        },
+                    )
+                }
+            };
+            let mut meta = div()
+                .flex()
+                .items_center()
+                .gap(px(tokens::space::S1))
+                .pl(px(24.0))
+                .child(Pill::compact(format!("notes-task-note-{ix}"), &t).label(note_title));
+            if let Some(thread) = assigned {
+                let label = format!("agente: {thread}");
+                let pill = Pill::compact(format!("notes-task-agent-{ix}"), &t).label(label);
+                meta = meta.child(match task.assigned_thread {
+                    Some(id) => {
+                        let e = entity.clone();
+                        pill.on_click(move |_, _, cx| {
+                            e.update(cx, |v, cx| {
+                                v.model.update(cx, |m, cx| m.open_thread(id, cx))
+                            })
+                        })
+                    }
+                    None => pill,
+                });
+            }
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(tokens::space::S1))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(tokens::space::S1))
+                            .child(div().flex_1().min_w_0().child(check))
+                            .child(assign),
+                    )
+                    .child(meta),
+            );
+        }
+        Some(col.into_any_element())
+    }
+
+    fn render_format_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        let e = cx.entity();
+        let button = |id: &'static str, label: &'static str| GhostButton::new(id, &t, label);
+        let mut bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(tokens::space::S1))
+            .child({
+                let e = e.clone();
+                button("notes-fmt-bold", "B")
+                    .tooltip("Negrita (Ctrl+B)")
+                    .on_click(move |_, _, cx| e.update(cx, |v, cx| v.bold(cx)))
+            })
+            .child({
+                let e = e.clone();
+                button("notes-fmt-italic", "I")
+                    .tooltip("Cursiva (Ctrl+I)")
+                    .on_click(move |_, _, cx| e.update(cx, |v, cx| v.italic(cx)))
+            })
+            .child({
+                let e = e.clone();
+                button("notes-fmt-strike", "S")
+                    .tooltip("Tachado (Ctrl+Shift+X)")
+                    .on_click(move |_, _, cx| e.update(cx, |v, cx| v.strike(cx)))
+            })
+            .child({
+                let e = e.clone();
+                button("notes-fmt-code", "C")
+                    .tooltip("Código (Ctrl+E)")
+                    .on_click(move |_, _, cx| e.update(cx, |v, cx| v.code(cx)))
+            })
+            .child({
+                let e = e.clone();
+                button("notes-fmt-link", "Enlace")
+                    .icon(Icon::Link)
+                    .tooltip("Enlace (Ctrl+K)")
+                    .on_click(move |_, _, cx| e.update(cx, |v, cx| v.link(cx)))
+            })
+            .child({
+                let e = e.clone();
+                button("notes-fmt-list", "Lista")
+                    .icon(Icon::List)
+                    .tooltip("Viñetas (Ctrl+Shift+8)")
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |v, cx| v.list(notes_core::ListKind::Bullet, cx))
+                    })
+            })
+            .child({
+                let e = e.clone();
+                button("notes-fmt-task", "Tarea")
+                    .icon(Icon::Task)
+                    .tooltip("Tarea (Ctrl+Shift+9)")
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |v, cx| v.list(notes_core::ListKind::Task, cx))
+                    })
+            })
+            .child({
+                let e = e.clone();
+                button("notes-fmt-table", "Tabla")
+                    .icon(Icon::Grid)
+                    .tooltip("Insertar tabla (Ctrl+Alt+T)")
+                    .on_click(move |_, window, cx| {
+                        e.update(cx, |v, cx| v.open_table_prompt(window, cx))
+                    })
+            })
+            .child({
+                button("notes-fmt-help", "?")
+                    .tooltip("Atajos de Markdown")
+                    .on_click(move |_, _, cx| e.update(cx, |v, cx| v.toggle_shortcuts(cx)))
+            });
+        bar = bar.flex_none();
+        bar.into_any_element()
+    }
+
+    fn render_table_prompt(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let prompt = self.table_prompt.as_ref()?;
+        let t = self.theme;
+        let e = cx.entity();
+        let label = |text: &'static str| {
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .text_color(t.colors.muted)
+                .text_size(px(t.typography.ui_size_xs))
+                .child(text)
+        };
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(tokens::space::S2))
+                .p(px(tokens::space::S2))
+                .rounded(px(Radius::CONTROL))
+                .bg(t.colors.surface_2)
+                .child(label("Filas"))
+                .child(div().w(px(56.0)).child(prompt.rows.clone()))
+                .child(label("Columnas"))
+                .child(div().w(px(56.0)).child(prompt.cols.clone()))
+                .child({
+                    let e = e.clone();
+                    GhostButton::new("notes-table-insert", &t, "Insertar")
+                        .on_click(move |_, _, cx| e.update(cx, |v, cx| v.accept_table(cx)))
+                })
+                .child({
+                    GhostButton::new("notes-table-cancel", &t, "Cancelar")
+                        .on_click(move |_, _, cx| e.update(cx, |v, cx| v.cancel_table(cx)))
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(menu) = &self.menu else {
+            return div().into_any_element();
+        };
+        let t = self.theme;
+        let e = cx.entity();
+        // Keyboard focus stays in the editor (the menu filters while typing), so this is a
+        // scrollable list rather than a `Menu`, which takes focus when it opens.
+        let mut card = ScrollArea::new("notes-menu", &t)
+            .flex_none()
+            .max_h(px(220.0))
+            .flex_col()
+            .gap(px(tokens::space::S1))
+            .p(px(tokens::space::S1))
+            .rounded(px(Radius::CONTROL))
+            .bg(t.colors.surface_2);
+        for (ix, row) in menu.rows.iter().enumerate() {
+            let selected = ix == menu.selected;
+            let mut item = div()
+                .id(("notes-menu-row", ix))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(tokens::space::S2))
+                .px(px(tokens::space::S2))
+                .py(px(tokens::space::S1))
+                .rounded(px(Radius::SM))
+                .text_color(t.colors.text)
+                .child(div().flex_1().min_w_0().truncate().child(row.label.clone()));
+            if !row.hint.is_empty() {
+                item = item.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(t.colors.muted)
+                        .text_size(px(t.typography.ui_size_xs))
+                        .child(row.hint.clone()),
+                );
+            }
+            if selected {
+                item = item.bg(t.colors.surface_3);
+            }
+            let e = e.clone();
+            card = card.child(item.on_click(move |_, window, cx| {
+                e.update(cx, |v, cx| {
+                    if let Some(m) = &mut v.menu {
+                        m.selected = ix;
+                    }
+                    v.accept_menu(window, cx);
+                })
+            }));
+        }
+        card.into_any_element()
+    }
+
+    fn render_shortcuts(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        let e = cx.entity();
+        let rows = [
+            ("Ctrl+B", "Negrita"),
+            ("Ctrl+I", "Cursiva"),
+            ("Ctrl+Shift+X", "Tachado"),
+            ("Ctrl+E", "Código (bloque si varias líneas)"),
+            ("Ctrl+K", "Enlace: el portapapeles o la URL seleccionada"),
+            ("Ctrl+Shift+K", "Enlace a nota [[…]] con autocompletado"),
+            ("Ctrl+1 / 2 / 3", "Título 1, 2 o 3 (alterna)"),
+            ("Ctrl+Shift+7", "Lista numerada"),
+            ("Ctrl+Shift+8", "Viñetas"),
+            ("Ctrl+Shift+9", "Tarea - [ ]"),
+            ("Ctrl+Shift+.", "Cita"),
+            (
+                "Tab / Shift+Tab",
+                "Sangrar / desangrar la lista; saltar celdas",
+            ),
+            ("Enter", "Siguiente elemento; nueva fila en una tabla"),
+            ("Ctrl+Enter", "Marcar o desmarcar la tarea del cursor"),
+            ("Ctrl+Alt+T", "Insertar tabla"),
+            ("/", "Comandos al inicio de línea"),
+        ];
+        let mut list = ScrollArea::new("notes-shortcuts-list", &t)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(tokens::space::S1));
+        for (ix, (keys, label)) in rows.iter().enumerate() {
+            list = list.child(
+                div()
+                    .id(("notes-shortcut", ix))
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(tokens::space::S2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(t.colors.text)
+                            .child(*label),
+                    )
+                    .child(Pill::compact(format!("notes-shortcut-key-{ix}"), &t).label(*keys)),
+            );
+        }
+        div()
+            .id("notes-shortcuts")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(tokens::space::S2))
+            .p(px(tokens::space::S3))
+            .rounded(px(Radius::MD))
+            .bg(t.colors.surface_1)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(tokens::space::S2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.colors.text)
+                            .child("Atajos de Markdown"),
+                    )
+                    .child({
+                        IconButton::new("notes-shortcuts-close", &t, Icon::Close)
+                            .on_click(move |_, _, cx| e.update(cx, |v, cx| v.toggle_shortcuts(cx)))
+                    }),
+            )
+            .child(list)
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(t.colors.muted)
+                    .text_size(px(t.typography.ui_size_xs))
+                    .child(
+                        "Ctrl+B, Ctrl+K y Ctrl+1–3 también son atajos globales de la app; \
+                         dentro del editor hacen formato.",
+                    ),
+            )
             .into_any_element()
     }
 
@@ -644,7 +1653,7 @@ impl NotesPanel {
                     .text_ellipsis()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.colors.text)
-                    .child(SharedString::from(title)),
+                    .child(display_title(&title)),
             )
             .child(Pill::compact("notes-scope", &t).label(scope_label))
             .child({
@@ -742,6 +1751,9 @@ impl NotesPanel {
                 );
         }
         col = col.child(toolbar);
+        if !self.preview && !self.shortcuts {
+            col = col.child(self.render_format_bar(cx));
+        }
         if let Some(notice) = &self.notice {
             col = col.child(
                 div()
@@ -750,23 +1762,64 @@ impl NotesPanel {
                     .child(notice.clone()),
             );
         }
+        if let Some(prompt) = self.render_table_prompt(cx) {
+            col = col.child(prompt);
+        }
+        if self.menu.is_some() {
+            col = col.child(self.render_menu(cx));
+        }
 
-        let content = if self.preview {
+        let content = if self.shortcuts {
+            self.render_shortcuts(cx)
+        } else if self.preview {
             let parsed = self.parsed.clone().unwrap_or_else(|| parse_markdown(""));
-            div()
-                .id("notes-preview")
+            ScrollArea::new("notes-preview", &t)
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
                 .child(render_md(&parsed, t, 9_100))
                 .into_any_element()
         } else {
             div()
                 .id("notes-editor")
+                .key_context(editor::WRAPPER_CONTEXT)
+                .on_action(cx.listener(|v, _: &editor::act::Bold, _, cx| v.bold(cx)))
+                .on_action(cx.listener(|v, _: &editor::act::Italic, _, cx| v.italic(cx)))
+                .on_action(cx.listener(|v, _: &editor::act::Strike, _, cx| v.strike(cx)))
+                .on_action(cx.listener(|v, _: &editor::act::InlineCode, _, cx| v.code(cx)))
+                .on_action(cx.listener(|v, _: &editor::act::Link, _, cx| v.link(cx)))
+                .on_action(cx.listener(|v, _: &editor::act::NoteLink, _, cx| v.note_link(cx)))
+                .on_action(cx.listener(|v, _: &editor::act::Heading1, _, cx| v.heading(1, cx)))
+                .on_action(cx.listener(|v, _: &editor::act::Heading2, _, cx| v.heading(2, cx)))
+                .on_action(cx.listener(|v, _: &editor::act::Heading3, _, cx| v.heading(3, cx)))
+                .on_action(cx.listener(|v, _: &editor::act::OrderedList, _, cx| {
+                    v.list(notes_core::ListKind::Ordered, cx)
+                }))
+                .on_action(cx.listener(|v, _: &editor::act::BulletList, _, cx| {
+                    v.list(notes_core::ListKind::Bullet, cx)
+                }))
+                .on_action(cx.listener(|v, _: &editor::act::TaskList, _, cx| {
+                    v.list(notes_core::ListKind::Task, cx)
+                }))
+                .on_action(cx.listener(|v, _: &editor::act::Quote, _, cx| {
+                    v.list(notes_core::ListKind::Quote, cx)
+                }))
+                .on_action(
+                    cx.listener(|v, _: &editor::act::ToggleTask, _, cx| v.toggle_task_at_caret(cx)),
+                )
+                .on_action(cx.listener(|v, _: &editor::act::Table, window, cx| {
+                    v.open_table_prompt(window, cx)
+                }))
+                .on_action(cx.listener(|v, _: &editor::act::Paste, _, cx| v.paste(cx)))
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .children(self.editor.clone())
+                .flex()
+                .flex_col()
+                .child(
+                    ScrollArea::new("notes-editor-scroll", &t)
+                        .flex_1()
+                        .min_h_0()
+                        .children(self.editor.clone()),
+                )
                 .into_any_element()
         };
         col = col.child(content);
@@ -791,14 +1844,49 @@ impl NotesPanel {
             );
         }
 
+        let chat = {
+            let e = entity.clone();
+            GhostButton::new("notes-send-chat", &t, "Enviar al chat")
+                .icon(Icon::Send)
+                .on_click(move |_, _, cx| e.update(cx, |v, cx| v.send_chat(cx)))
+        };
+        let terminal = {
+            let e = entity.clone();
+            GhostButton::new("notes-send-terminal", &t, "Enviar a la terminal")
+                .icon(Icon::Terminal)
+                .on_click(move |_, _, cx| e.update(cx, |v, cx| v.send_to_terminal(cx)))
+        };
         let send = {
             let e = entity;
             GhostButton::new("notes-send", &t, "Enviar al agente")
                 .icon(Icon::Send)
                 .on_click(move |_, _, cx| e.update(cx, |v, cx| v.send_to_agent(cx)))
         };
-        col = col.child(div().flex().justify_end().child(send));
+        col = col.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(tokens::space::S1))
+                .child(chat)
+                .child(terminal)
+                .child(send),
+        );
         col.into_any_element()
+    }
+}
+
+/// `2026-12-05`, for the "Fecha de hoy" `/` command.
+fn today_label() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// The name the UI shows for a note title: `inbox` is the default note, "Bandeja".
+pub fn display_title(title: &str) -> SharedString {
+    if title.eq_ignore_ascii_case("inbox") {
+        "Bandeja".into()
+    } else {
+        SharedString::from(title.to_string())
     }
 }
 
@@ -843,6 +1931,13 @@ impl Render for NotesPanel {
                 let e = entity.clone();
                 IconButton::new("notes-new", &t, Icon::Plus)
                     .on_click(move |_, window, cx| e.update(cx, |v, cx| v.new_note(window, cx)))
+            })
+            .child({
+                let e = entity.clone();
+                IconButton::new("notes-help", &t, Icon::Help)
+                    .tooltip("Atajos de Markdown")
+                    .active(self.shortcuts)
+                    .on_click(move |_, _, cx| e.update(cx, |v, cx| v.toggle_shortcuts(cx)))
             });
         let filter = SegmentedControl::new("notes-filter", &t, ["Todas", "Proyecto", "Global"])
             .compact(true)
@@ -861,6 +1956,11 @@ impl Render for NotesPanel {
             .gap(px(tokens::space::S2))
             .p(px(tokens::space::S3))
             .child(header);
+
+        if self.shortcuts && self.open.is_none() {
+            root = root.child(self.render_shortcuts(cx));
+            return root.rounded(px(Radius::CONTROL));
+        }
 
         if self.open.is_none() {
             root = root
@@ -893,6 +1993,9 @@ impl Render for NotesPanel {
                         .child(notice.clone()),
                 );
             }
+            if let Some(tasks) = self.render_tasks(cx) {
+                root = root.child(tasks);
+            }
             root = root.child(self.render_list(cx));
         } else {
             root = root.child(self.render_note(cx));
@@ -908,10 +2011,35 @@ impl NotesPanel {
         self.visible(cx).len()
     }
 
+    /// Open tasks of the project's notes (the "Tareas" section).
+    pub(crate) fn open_task_count(&self, cx: &gpui::App) -> usize {
+        self.project_tasks(cx).len()
+    }
+
     /// Types `text` into the open editor (emits `Changed` like a keystroke, so autosave runs).
     pub(crate) fn insert_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(editor) = self.editor.clone() {
             editor.update(cx, |e, cx| e.insert(text, cx));
         }
+    }
+
+    pub(crate) fn menu_is_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    pub(crate) fn menu_selected(&self) -> usize {
+        self.menu.as_ref().map_or(0, |m| m.selected)
+    }
+
+    pub(crate) fn shortcuts_open(&self) -> bool {
+        self.shortcuts
+    }
+
+    pub(crate) fn editor_caret(&self, cx: &gpui::App) -> Option<usize> {
+        self.editor.as_ref().map(|e| e.read(cx).caret())
+    }
+
+    pub(crate) fn editor_selection(&self, cx: &gpui::App) -> Option<std::ops::Range<usize>> {
+        self.editor.as_ref().map(|e| e.read(cx).selection())
     }
 }

@@ -39,7 +39,9 @@ mod minimap_view;
 mod open_with;
 mod reveal;
 mod rows;
+mod search_panel;
 mod selection;
+mod selection_actions;
 mod snippet;
 mod spans;
 mod state;
@@ -52,7 +54,7 @@ mod viewer;
 
 pub use data_tree::{DataRow, DataTree};
 pub use diff_rows::{SplitRow, UnifiedRow, split_rows, unified_rows};
-pub use event::ViewerEvent;
+pub use event::{GitignoreMode, ViewerEvent};
 pub use file_icon::{FileGlyph, needed_svgs};
 pub use format::{display_path, find_repo_root, format_bytes};
 pub use image_info::image_dimensions;
@@ -62,6 +64,10 @@ pub use open_with::{
     preview_path,
 };
 pub use reveal::{ExplorerCommand, explorer_command, relative_path, reveal_in_explorer};
+pub use search_panel::{
+    PANEL_ID as SEARCH_PANEL_ID, ProjectSearchPanel, ProjectSearchProvider, SearchFlags,
+};
+pub use selection_actions::{copy_with_path, line_range, line_span, locate_lines, path_with_lines};
 pub use spans::{PreparedLine, find_ranges, overlay, prepare_line};
 pub use state::{
     Body, FindState, Goto, PluginHint, default_body, parse_goto, plugin_hint, reading_cap,
@@ -73,5 +79,6 @@ pub use touches::{
     AgentSession, AgentTouchesTab, AgentTouchesView, DiffStat, FileEntry, Touch, group_touches,
 };
 pub use tree_model::{Entry, FileTree, FilterHit, GitMark, Toggle, filter_files, list_dir};
+pub use tree_panel::DraggedPath;
 pub use tree_panel::{FileTreePanel, FileTreeProvider, PANEL_ID as FILES_PANEL_ID};
 pub use viewer::{FileViewer, ViewerConfig, bind_keys, checker_dark_cells};

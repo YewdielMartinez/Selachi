@@ -8,8 +8,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 use theme::{Radius, Theme};
-use ui_kit::{Icon, VirtualList, icon};
+use ui_kit::{ContextMenu, Icon, MenuItem, VirtualList, icon};
 
+use crate::events::AgentMapEvent;
 use crate::fmt;
 use crate::organize::{GroupHeader, ListRow};
 use crate::parts::{external_badge, lead_mark, metrics, model_chip, status_mark, worktree_pill};
@@ -34,6 +35,92 @@ pub(crate) fn node_id_string(prefix: &str, key: &NodeKey) -> String {
 
 pub(crate) fn node_element_id(prefix: &str, key: &NodeKey) -> ElementId {
     ElementId::Name(SharedString::from(node_id_string(prefix, key)))
+}
+
+/// The actions of a node, shared by the right-click menu of a tree row and of a graph card: open
+/// its detail, its thread, its worktree; for an outside agent show it in Procesos or copy its
+/// command. `fold` is `Some(collapsed)` when the node has children to fold.
+pub(crate) fn node_menu_items(
+    forest: &Forest,
+    node_ix: usize,
+    fold: Option<bool>,
+    this: &Entity<AgentMapView>,
+) -> Vec<MenuItem> {
+    let node = &forest.nodes[node_ix];
+    let key = node.key.clone();
+    let mut items = Vec::new();
+    {
+        let (this, key) = (this.clone(), key.clone());
+        items.push(
+            MenuItem::action("detail", "Ver detalle")
+                .icon(Icon::Info)
+                .on_select(move |_, cx| {
+                    this.update(cx, |v, cx| v.select(Some(key.clone()), cx));
+                }),
+        );
+    }
+    if let (NodeKey::Thread(id), true) = (&key, matches!(node.kind, crate::tree::NodeKind::Thread))
+    {
+        let (this, id) = (this.clone(), *id);
+        items.push(
+            MenuItem::action("thread", "Abrir hilo")
+                .icon(Icon::Chat)
+                .on_select(move |_, cx| {
+                    this.update(cx, |v, cx| v.emit_action(AgentMapEvent::OpenThread(id), cx));
+                }),
+        );
+    }
+    if let Some(path) = node.worktree.clone() {
+        let this = this.clone();
+        items.push(
+            MenuItem::action("worktree", "Abrir carpeta de trabajo")
+                .icon(Icon::FolderOpen)
+                .on_select(move |_, cx| {
+                    this.update(cx, |v, cx| {
+                        v.emit_action(AgentMapEvent::OpenWorktree(path.clone()), cx);
+                    });
+                }),
+        );
+    }
+    if let Some(ext) = node.external() {
+        let (pid, cmd) = (ext.pid, ext.cmdline_redacted.clone());
+        let (a, b) = (this.clone(), this.clone());
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::action("procs", "Ver en Procesos")
+                .icon(Icon::Procs)
+                .on_select(move |_, cx| {
+                    a.update(cx, |v, cx| {
+                        v.emit_action(AgentMapEvent::OpenInProcesses(pid), cx)
+                    });
+                }),
+        );
+        items.push(
+            MenuItem::action("copy-command", "Copiar comando")
+                .icon(Icon::Copy)
+                .on_select(move |_, cx| {
+                    b.update(cx, |v, cx| {
+                        v.emit_action(AgentMapEvent::CopyCommand(cmd.clone()), cx);
+                    });
+                }),
+        );
+    }
+    if let Some(collapsed) = fold {
+        let this = this.clone();
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::action("fold", if collapsed { "Desplegar" } else { "Plegar" })
+                .icon(if collapsed {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                })
+                .on_select(move |_, cx| {
+                    this.update(cx, |v, cx| v.toggle_node(&key, cx));
+                }),
+        );
+    }
+    items
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -179,6 +266,9 @@ fn tree_row(
             .w(px(w))
             .flex()
             .justify_end()
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
             .text_size(px(ty.ui_size_sm))
             .text_color(c.muted)
             .when_some(text, |d, t| d.child(SharedString::from(t)))
@@ -192,7 +282,7 @@ fn tree_row(
             let s = node_id_string("agentmap-row", &key);
             move || s
         })
-        .occlude()
+        .block_mouse_except_scroll()
         .w_full()
         .h(px(layout.height(any_live) - 4.0))
         .my(px(2.0))
@@ -235,7 +325,7 @@ fn tree_row(
     el = el.when_some(status_mark(theme, node.status), |d, s| d.child(s));
     if layout != RowLayout::Compact {
         el = el
-            .child(cell(m[0].clone(), 58.0))
+            .child(cell(m[0].clone(), 70.0))
             .child(cell(m[1].clone(), 48.0))
             .child(cell(m[2].clone(), 52.0));
     }
@@ -251,7 +341,17 @@ fn tree_row(
                 }),
         );
     }
-    el.into_any_element()
+    let items = node_menu_items(
+        forest,
+        row.node,
+        row.has_children.then_some(row.collapsed),
+        this,
+    );
+    ContextMenu::new(node_id_string("agentmap-ctx", &key), theme)
+        .fill(true)
+        .items(items)
+        .target(el)
+        .into_any_element()
 }
 
 /// The header line of a group (tree sections, timeline lanes): chevron, agent mark, name, how many
@@ -277,10 +377,13 @@ pub(crate) fn group_row(
         parts.join(" · ")
     };
     let el_id = format!("agentmap-group-{}", g.id);
-    div()
+    let fold_this = this.clone();
+    let fold_id = g.id.clone();
+    let collapsed = g.collapsed;
+    let row = div()
         .id(ElementId::Name(SharedString::from(el_id.clone())))
         .debug_selector(move || el_id)
-        .occlude()
+        .block_mouse_except_scroll()
         .w_full()
         .h(px(slot_h - 4.0))
         .my(px(2.0))
@@ -335,7 +438,21 @@ pub(crate) fn group_row(
                 .text_size(px(ty.ui_size_sm))
                 .text_color(if g.running > 0 { c.accent } else { c.muted })
                 .child(SharedString::from(counts)),
-        )
+        );
+    ContextMenu::new(format!("agentmap-ctx-group-{}", g.id), theme)
+        .fill(true)
+        .items([
+            MenuItem::action("fold", if collapsed { "Desplegar" } else { "Plegar" })
+                .icon(if collapsed {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                })
+                .on_select(move |_, cx| {
+                    fold_this.update(cx, |v, cx| v.toggle_collapse_id(&fold_id, cx));
+                }),
+        ])
+        .target(row)
         .into_any_element()
 }
 
@@ -394,6 +511,10 @@ impl AgentMapView {
                     .collect()
             },
         )
+        .theme(&theme)
+        // The kit's floating position pill: the list is virtualized, but the user still needs a
+        // hint of where they are while scrolling a long map.
+        .show_position_pill(true)
         .track_scroll(self.tree_scroll.clone())
         .flex_1();
         let this = cx.entity();

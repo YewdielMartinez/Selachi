@@ -239,7 +239,9 @@ impl AppShell {
         let outcome = match &schedule.destination {
             Destination::Terminal { tab_id } => match self.terminal_tab(*tab_id) {
                 Some(tab) => {
-                    tab.update(cx, |t, cx| t.input(&schedule.text, true, cx));
+                    tab.update(cx, |t, cx| {
+                        t.input_as(&schedule.text, true, term_core::CommandOrigin::Agent, cx)
+                    });
                     Delivery::Sent
                 }
                 None => Delivery::NoDestination,

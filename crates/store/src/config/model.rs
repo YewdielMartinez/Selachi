@@ -29,6 +29,9 @@ pub struct Config {
     pub layout: super::LayoutConfig,
     /// Grammar plugins (`[plugins]`).
     pub plugins: Plugins,
+    /// Optional panels (`[panels]`): the ones switched off are not registered and their services
+    /// are never created.
+    pub panels: Panels,
     /// Delegation to other agents (`[delegation]`, PLAN section 20). `selachi-agent` reads the same
     /// section straight from the file, with the same defaults.
     pub delegation: Delegation,
@@ -157,15 +160,49 @@ impl Default for AgentProfiles {
     }
 }
 
-/// `[chat]`: copying text out of the chat (PLAN section 21.1). The toggles of the chat's "..." menu
-/// write these two keys back to `config.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How a new chat starts: the agent, model, reasoning effort and permission last used (or the
+/// default the user pinned in `[chat] default`).
+///
+/// Empty `model` / `effort` mean the agent's own default. `permission` is one of `ask`,
+/// `accept_edits`, `read_only` or `full` (see `agents_driver::PermissionMode`); `agent` is the
+/// picker name (`claude`, `codex`, `opencode`, ...).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatStartConfig {
+    pub agent: String,
+    pub model: String,
+    pub effort: String,
+    pub permission: String,
+}
+
+impl ChatStartConfig {
+    /// `true` when every field is empty (nothing remembered yet).
+    pub fn is_empty(&self) -> bool {
+        self.agent.trim().is_empty()
+            && self.model.trim().is_empty()
+            && self.effort.trim().is_empty()
+            && self.permission.trim().is_empty()
+    }
+}
+
+/// `[chat]`: copying text out of the chat (PLAN section 21.1) and the configuration a new chat
+/// starts with. The chat UI writes the copy toggles and the remembered start configuration back to
+/// `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatConfig {
     /// Hide secrets when copying the output of a command (default on).
     pub redact_copy_commands: bool,
     /// Hide secrets when copying what the user and the assistant wrote (default off).
     pub redact_copy_text: bool,
+    /// New chats start with the configuration last used (default on). Off = the defaults below.
+    pub remember_last: bool,
+    /// The configuration pinned by the user ("Usar como predeterminada"); it wins over
+    /// `remember_last`.
+    pub default: Option<ChatStartConfig>,
+    /// The configuration last used in a chat. Written by the UI when a new chat starts or the
+    /// user changes agent, model, effort or permission.
+    pub last: Option<ChatStartConfig>,
 }
 
 impl Default for ChatConfig {
@@ -173,6 +210,9 @@ impl Default for ChatConfig {
         Self {
             redact_copy_commands: true,
             redact_copy_text: false,
+            remember_last: true,
+            default: None,
+            last: None,
         }
     }
 }
@@ -245,6 +285,266 @@ impl Plugins {
         } else {
             u
         }
+    }
+}
+
+/// One panel the user can switch off. `core` panels are part of the shell and cannot be disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelSpec {
+    /// Stable id, the same one the panel registers with (`"git"`, `"procs"`...).
+    pub id: &'static str,
+    /// Name shown in Ajustes › Complementos and in the wizard.
+    pub title: &'static str,
+    /// One line saying what it does.
+    pub description: &'static str,
+    /// Always on: terminal, files/viewer, settings and chat.
+    pub core: bool,
+}
+
+/// Panels that can be switched off, in the order Ajustes shows them. Core rows come first so the
+/// list explains why they cannot be toggled.
+pub const PANEL_CATALOG: &[PanelSpec] = &[
+    PanelSpec {
+        id: "terminal",
+        title: "Terminal",
+        description: "La terminal y sus pestañas.",
+        core: true,
+    },
+    PanelSpec {
+        id: "files",
+        title: "Archivos",
+        description: "Explorador de archivos y visor.",
+        core: true,
+    },
+    PanelSpec {
+        id: "chat",
+        title: "Chat",
+        description: "Hilos de chat con agentes.",
+        core: true,
+    },
+    PanelSpec {
+        id: "settings",
+        title: "Ajustes",
+        description: "La configuración de Selachi.",
+        core: true,
+    },
+    PanelSpec {
+        id: "git",
+        title: "Git",
+        description: "Cambios, historial, ramas y repositorios.",
+        core: false,
+    },
+    PanelSpec {
+        id: "procs",
+        title: "Procesos",
+        description: "Procesos y puertos de cada pestaña.",
+        core: false,
+    },
+    PanelSpec {
+        id: "env",
+        title: "Entorno",
+        description: "Variables y perfiles de entorno.",
+        core: false,
+    },
+    PanelSpec {
+        id: "notes",
+        title: "Notas",
+        description: "Notas Markdown por proyecto.",
+        core: false,
+    },
+    PanelSpec {
+        id: "usage",
+        title: "Uso",
+        description: "Consumo de los agentes de IA.",
+        core: false,
+    },
+    PanelSpec {
+        id: "attention",
+        title: "Atención",
+        description: "Comandos fallidos y avisos pendientes.",
+        core: false,
+    },
+    PanelSpec {
+        id: "context",
+        title: "Contexto",
+        description: "Contexto de la sesión activa.",
+        core: false,
+    },
+    PanelSpec {
+        id: "agentmap",
+        title: "Mapa de agentes",
+        description: "Subagentes y sus sesiones.",
+        core: false,
+    },
+    PanelSpec {
+        id: "doctor",
+        title: "Diagnóstico",
+        description: "Estado de la instalación y de los datos.",
+        core: false,
+    },
+    PanelSpec {
+        id: "layout",
+        title: "Diseño",
+        description: "Selector de diseño y presets.",
+        core: false,
+    },
+    PanelSpec {
+        id: "review",
+        title: "Revisión",
+        description: "Diferenciales con notas por línea.",
+        core: false,
+    },
+];
+
+/// Panel spec by id (trimmed, lowercase).
+pub fn panel_spec(id: &str) -> Option<&'static PanelSpec> {
+    let id = id.trim().to_ascii_lowercase();
+    PANEL_CATALOG.iter().find(|p| p.id == id)
+}
+
+/// Whether `id` is a core panel that the user can never switch off.
+pub fn panel_is_core(id: &str) -> bool {
+    // `threads` is the registered id of the chat thread list (the `chat` panel is its content).
+    id.trim().eq_ignore_ascii_case("threads") || panel_spec(id).is_some_and(|p| p.core)
+}
+
+/// `[panels]`: optional panels switched off by the user. A disabled panel is not registered, its
+/// service is never created and its commands, rail buttons and shortcuts disappear. The core
+/// panels (`terminal`, `files`, `chat`, `settings`) cannot be disabled: an id that names one is
+/// ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Panels {
+    /// Ids of the optional panels that are off. Unknown ids are kept in the file (a newer version
+    /// may know them) but have no effect.
+    pub disabled: Vec<String>,
+}
+
+impl Panels {
+    /// Whether `id` is enabled. Core panels are always enabled; an id of a panel this version
+    /// does not know has no effect (it is left enabled).
+    pub fn enabled(&self, id: &str) -> bool {
+        let id = id.trim().to_ascii_lowercase();
+        if panel_is_core(&id) || panel_spec(&id).is_none() {
+            return true;
+        }
+        !self
+            .disabled
+            .iter()
+            .any(|d| d.trim().eq_ignore_ascii_case(&id))
+    }
+
+    /// Switches `id` on or off. Core panels are ignored.
+    pub fn set_enabled(&mut self, id: &str, on: bool) {
+        let id = id.trim().to_ascii_lowercase();
+        if panel_is_core(&id) {
+            return;
+        }
+        self.disabled
+            .retain(|d| !d.trim().eq_ignore_ascii_case(&id));
+        if !on {
+            self.disabled.push(id);
+            self.disabled.sort();
+            self.disabled.dedup();
+        }
+    }
+
+    /// The off ids, trimmed, lowercase and sorted (what the file should contain).
+    pub fn normalized(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .disabled
+            .iter()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty() && !panel_is_core(d))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Canonicalises the stored list (drop core/empty ids, sort and dedupe). Returns whether it
+    /// changed.
+    pub fn normalize(&mut self) -> bool {
+        let n = self.normalized();
+        if self.disabled == n {
+            false
+        } else {
+            self.disabled = n;
+            true
+        }
+    }
+
+    /// All optional panel ids that are off.
+    pub fn disabled_optional(&self) -> Vec<&str> {
+        PANEL_CATALOG
+            .iter()
+            .filter(|p| !p.core && !self.enabled(p.id))
+            .map(|p| p.id)
+            .collect()
+    }
+
+    /// A config with every optional panel on (the stock default).
+    pub fn all_enabled() -> Self {
+        Self::default()
+    }
+
+    /// Every optional panel off ("Mínimo": only terminal, files, chat and settings remain).
+    pub fn minimal() -> Self {
+        let mut p = Self::default();
+        for spec in PANEL_CATALOG.iter().filter(|p| !p.core) {
+            p.set_enabled(spec.id, false);
+        }
+        p
+    }
+
+    /// The "Desarrollo" preset: git, processes, environment and notes are on; the rest is off.
+    pub fn development() -> Self {
+        const ON: [&str; 4] = ["git", "procs", "env", "notes"];
+        let mut p = Self::default();
+        for spec in PANEL_CATALOG.iter().filter(|p| !p.core) {
+            p.set_enabled(spec.id, ON.contains(&spec.id));
+        }
+        p
+    }
+}
+
+/// Name of the panel presets of the wizard and Ajustes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelPreset {
+    Minimal,
+    Development,
+    All,
+}
+
+impl PanelPreset {
+    pub const ALL: [PanelPreset; 3] = [
+        PanelPreset::Minimal,
+        PanelPreset::Development,
+        PanelPreset::All,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            PanelPreset::Minimal => "Mínimo",
+            PanelPreset::Development => "Desarrollo",
+            PanelPreset::All => "Todo",
+        }
+    }
+
+    pub fn panels(self) -> Panels {
+        match self {
+            PanelPreset::Minimal => Panels::minimal(),
+            PanelPreset::Development => Panels::development(),
+            PanelPreset::All => Panels::all_enabled(),
+        }
+    }
+
+    /// The preset whose selection matches `panels`, if any. The stored list is normalised first
+    /// (order and unknown ids do not affect the match).
+    pub fn detect(panels: &Panels) -> Option<PanelPreset> {
+        let mut given = panels.clone();
+        given.normalize();
+        Self::ALL.into_iter().find(|p| p.panels() == given)
     }
 }
 
@@ -608,6 +908,9 @@ pub struct Agents {
     pub claude_statusline_hook: bool,
     /// Experimental: ask Anthropic's OAuth usage endpoint for the exact 5 h / weekly limits.
     pub oauth_usage_endpoint: bool,
+    /// `[agents.live_limits]`: which providers the usage panel asks for their live limits, and only
+    /// while it is open.
+    pub live_limits: LiveLimits,
     /// `[agents.auto_compact.<agent>]`: automatic compaction per agent (`claude`, `codex`...).
     /// An agent without a row uses the defaults (on, at 75 %).
     pub auto_compact: BTreeMap<String, AutoCompact>,
@@ -623,8 +926,29 @@ impl Default for Agents {
             permission_default: PermissionDefault::Ask,
             claude_statusline_hook: false,
             oauth_usage_endpoint: false,
+            live_limits: LiveLimits::default(),
             auto_compact: BTreeMap::new(),
             models: BTreeMap::new(),
+        }
+    }
+}
+
+/// `[agents.live_limits]`: one switch per provider whose usage endpoint the usage panel queries.
+/// Opencode Go has a documented endpoint; Claude and Codex use undocumented ones (they may change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveLimits {
+    pub opencode: bool,
+    pub claude: bool,
+    pub codex: bool,
+}
+
+impl Default for LiveLimits {
+    fn default() -> Self {
+        Self {
+            opencode: true,
+            claude: true,
+            codex: true,
         }
     }
 }
@@ -780,6 +1104,11 @@ impl Default for RetentionConfig {
 }
 
 impl Config {
+    /// Whether the panel `id` is enabled (`[panels] disabled`). Core panels are always enabled.
+    pub fn panel_enabled(&self, id: &str) -> bool {
+        self.panels.enabled(id)
+    }
+
     /// Environment variables for the shell integration (Tab mode, predictions, accept-word key).
     ///
     /// Pass them to `term_core::Session::spawn_with_env`.
@@ -930,5 +1259,39 @@ impl Config {
             }
         }
         problems
+    }
+}
+
+#[cfg(test)]
+mod chat_config_tests {
+    use super::*;
+
+    #[test]
+    fn chat_starts_remembering_and_a_pinned_default_wins() {
+        let d = ChatConfig::default();
+        assert!(d.remember_last);
+        assert!(d.default.is_none() && d.last.is_none());
+
+        let toml = r#"
+remember_last = false
+default = { agent = "codex", model = "gpt-5-codex", effort = "high", permission = "accept_edits" }
+last = { agent = "opencode", model = "", effort = "", permission = "ask" }
+"#;
+        let c: ChatConfig = toml::from_str(toml).unwrap();
+        assert!(!c.remember_last);
+        let d = c.default.unwrap();
+        assert_eq!(
+            (d.agent.as_str(), d.model.as_str(), d.permission.as_str()),
+            ("codex", "gpt-5-codex", "accept_edits")
+        );
+        assert_eq!(c.last.unwrap().agent, "opencode");
+    }
+
+    #[test]
+    fn an_empty_start_config_is_ignored() {
+        assert!(ChatStartConfig::default().is_empty());
+        let t: ChatConfig = toml::from_str("default = { agent = \"\", model = \"\", effort = \"\", permission = \"\" }")
+            .unwrap();
+        assert!(t.default.unwrap().is_empty());
     }
 }

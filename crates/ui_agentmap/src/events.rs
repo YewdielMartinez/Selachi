@@ -19,6 +19,13 @@ pub enum AgentMapEvent {
         agent: String,
         model: Option<String>,
     },
+    /// Continue a finished run with another `agent` / `model`: the same task and its handoff (last
+    /// message, files touched, where it stopped) go to the new run, linked as its continuation.
+    Continue {
+        run_id: String,
+        agent: String,
+        model: Option<String>,
+    },
     /// Open the run's worktree folder (in the viewer or the file manager).
     OpenWorktree(PathBuf),
     /// Bring the run's changes to the project. The host shows the preview (`apply` plan) and asks.
@@ -32,6 +39,8 @@ pub enum AgentMapEvent {
     OpenInProcesses(u32),
     /// Copy the redacted command line of an external agent process.
     CopyCommand(String),
+    /// "Abrir log": open the file the external agent's command redirects to (`> ruta.log`).
+    OpenLog(PathBuf),
     /// «Abrir en pestaña»: move the map from the right dock to a tab of the main zone.
     OpenInTab,
     /// «Acoplar a la derecha»: move the map from its tab back to the right dock.

@@ -10,7 +10,7 @@
 use std::any::TypeId;
 use std::collections::{BTreeMap, HashSet};
 
-use gpui::{App, Global, KeyBinding, Keystroke};
+use gpui::{App, Global, KeyBinding, Keystroke, actions};
 use ui_settings::{default_catalog, effective, plan, to_gpui};
 
 use crate::app_shell::{
@@ -18,7 +18,7 @@ use crate::app_shell::{
     ConfirmClose, FocusSidebar, FocusTerminal, Jump1, Jump2, Jump3, Jump4, Jump5, Jump6, Jump7,
     Jump8, Jump9, NewTab, NewTerminalTab, NextAttention, NextTab, NextTabInOrder, NextZone,
     OpenSettings, PinTab, PrevTab, PrevTabInOrder, PrevZone, ShowAllTabs, ToggleFullscreen,
-    ToggleLayoutPanel, ToggleSidebar, ToggleTheme,
+    ToggleLayoutPanel, TogglePanelsPanel, ToggleSidebar, ToggleTheme, shortcuts::RenameActiveTab,
 };
 use crate::sidebar_view;
 
@@ -26,6 +26,8 @@ use crate::sidebar_view;
 /// otherwise the keys must reach the shell), so they are not gpui actions.
 const BLOCK_PREV: &str = "block.prev";
 const BLOCK_NEXT: &str = "block.next";
+
+actions!(selachi, [OpenProjectSearch]);
 
 /// The gpui binding of the catalog id `id` on `k` (gpui keystroke syntax), or `None` when the id
 /// has no action (or is a terminal hook, see [`block_direction`]).
@@ -44,6 +46,7 @@ fn action_binding(id: &str, k: &str) -> Option<KeyBinding> {
         "tab.close_right" => KeyBinding::new(k, CloseTabsToRight, None),
         "tab.close_project" => KeyBinding::new(k, CloseProjectTabs, None),
         "tab.list" => KeyBinding::new(k, ShowAllTabs, None),
+        "tab.rename" => KeyBinding::new(k, RenameActiveTab, None),
         "tab.jump.1" => KeyBinding::new(k, Jump1, None),
         "tab.jump.2" => KeyBinding::new(k, Jump2, None),
         "tab.jump.3" => KeyBinding::new(k, Jump3, None),
@@ -54,6 +57,8 @@ fn action_binding(id: &str, k: &str) -> Option<KeyBinding> {
         "tab.jump.8" => KeyBinding::new(k, Jump8, None),
         "tab.jump.9" => KeyBinding::new(k, Jump9, None),
         "layout.toggle" => KeyBinding::new(k, ToggleLayoutPanel, None),
+        "panels.toggle" => KeyBinding::new(k, TogglePanelsPanel, None),
+        "search.project" => KeyBinding::new(k, OpenProjectSearch, None),
         "theme.toggle" => KeyBinding::new(k, ToggleTheme, None),
         "window.fullscreen" => KeyBinding::new(k, ToggleFullscreen, None),
         "settings.open" => KeyBinding::new(k, OpenSettings, None),
@@ -140,10 +145,38 @@ pub fn block_direction(ks: &Keystroke, cx: &App) -> Option<i32> {
     }
 }
 
+/// Marker so the global action listener of `Ctrl+Shift+F` is registered once per app.
+struct SearchActionInstalled;
+
+impl Global for SearchActionInstalled {}
+
+/// `Ctrl+Shift+F`: opens the project search panel. The action has no element listener in the shell
+/// (the root view is not this module's file), so it is handled globally: the window's root is the
+/// `AppShell`, which owns the panel registry and the layout.
+fn install_search_action(cx: &mut App) {
+    if cx.try_global::<SearchActionInstalled>().is_some() {
+        return;
+    }
+    cx.set_global(SearchActionInstalled);
+    cx.on_action(|_: &OpenProjectSearch, cx| {
+        let Some(handle) = cx.active_window() else {
+            return;
+        };
+        let _ = handle.update(cx, |root, window, cx| {
+            if let Ok(shell) = root.downcast::<crate::app_shell::AppShell>() {
+                shell.update(cx, |shell, cx| {
+                    shell.open_project_search(String::new(), window, cx)
+                });
+            }
+        });
+    });
+}
+
 /// (Re)binds every catalog shortcut from `overrides` (`config.keybindings`). Safe to call again
 /// on every config change: only the catalog's own global bindings are replaced. Two actions on
 /// one chord are logged and only one keeps it (see [`ui_settings::plan`]); Teclado shows it.
 pub fn install(cx: &mut App, overrides: &BTreeMap<String, String>) {
+    install_search_action(cx);
     let catalog = default_catalog();
     for a in catalog.iter().filter(|a| !target_exists(&a.id)) {
         log::error!("[keybindings] {} is in the catalog but runs nothing", a.id);
@@ -205,6 +238,23 @@ mod tests {
             assert!(target_exists(&a.id), "{} has no action", a.id);
         }
         assert!(!target_exists("nope"));
+    }
+
+    #[gpui::test]
+    fn ctrl_shift_f_binds_the_project_search(cx: &mut TestAppContext) {
+        cx.update(|cx| install(cx, &BTreeMap::new()));
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let bound: Vec<_> = keymap
+                .bindings()
+                .filter(|b| b.action().name() == "selachi::OpenProjectSearch")
+                .collect();
+            assert_eq!(bound.len(), 1, "the catalog binds the search once");
+            let chord = bound[0].keystrokes()[0].inner();
+            assert_eq!(chord.key, "f", "the search hotkey is Ctrl+Shift+F");
+            assert!(chord.modifiers.control && chord.modifiers.shift);
+        });
     }
 
     #[gpui::test]

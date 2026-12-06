@@ -3,16 +3,44 @@
 //! file tabs, the tab menu and the empty state that replaces the last tab. The pure rules live in
 //! [`crate::tab_state`]; here is what touches tabs and windows.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use gpui::Point;
-use ui_kit::{Button, Card, ListRow};
+use gpui::{Global, MouseButton, Point};
+use ui_kit::{Button, Card, ListRow, TextField, TextFieldEvent};
 
-use super::projects::{MenuAction, MenuItem};
 use super::*;
 use crate::grouping::project_key;
+use crate::menus::tab_items;
 use crate::paths::{is_within, same_path};
 use crate::tab_state::{self, CloseScope, TabFlags};
+
+/// What an in-place title editor is renaming.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RenameTarget {
+    /// A tab: a terminal stores the title, a chat renames its thread.
+    Tab(TabId),
+    /// A project: only its visible alias changes (never the folder).
+    Project(PathBuf),
+}
+
+/// The title field shown over the tab pill / sidebar row / project header while renaming.
+struct RenameEditor {
+    target: RenameTarget,
+    field: Entity<TextField>,
+    /// Where the field was opened (the click or the menu); clamped to the window when painted.
+    at: Point<Pixels>,
+    /// The field's events: Submit saves, Cancel discards, Blur (a click outside) saves.
+    _subs: Vec<Subscription>,
+}
+
+/// The open title editor, if any. A gpui global so the shell state does not need a new field (the
+/// render tree that paints it lives in this module's `project_overlays`).
+#[derive(Default)]
+pub(super) struct RenameUi {
+    editor: Option<RenameEditor>,
+}
+
+impl Global for RenameUi {}
 
 /// A bulk close waiting for the user's click (some of the tabs have something running).
 pub(super) struct ConfirmMany {
@@ -23,81 +51,8 @@ pub(super) struct ConfirmMany {
     pub remove: Option<PathBuf>,
 }
 
-/// How long the same file must be clicked again to count as a double click.
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
-
-/// The menu of a tab (right click on its pill or row).
-pub(super) fn tab_items(
-    id: TabId,
-    pinned: bool,
-    chat: bool,
-    others: bool,
-    right: bool,
-    project: bool,
-) -> Vec<MenuItem> {
-    let mut items = vec![MenuItem {
-        icon: ui_kit::Icon::Pin,
-        title: if pinned {
-            "Desfijar pestaña"
-        } else {
-            "Fijar pestaña"
-        },
-        hint: "F · Se queda al cerrar las demás",
-        key: 'f',
-        action: MenuAction::TogglePin(id),
-    }];
-    items.push(MenuItem {
-        icon: ui_kit::Icon::Close,
-        title: "Cerrar",
-        hint: "C · Ctrl+W",
-        key: 'c',
-        action: MenuAction::CloseTabAt(id),
-    });
-    if chat {
-        items.push(MenuItem {
-            icon: ui_kit::Icon::SidebarLeft,
-            title: "Acoplar a la derecha",
-            hint: "A · El chat queda junto a las pestañas",
-            key: 'a',
-            action: MenuAction::DockChat(id, super::dock::DockPlace::Right),
-        });
-        items.push(MenuItem {
-            icon: ui_kit::Icon::Layout,
-            title: "Acoplar abajo",
-            hint: "B · El chat queda bajo las pestañas",
-            key: 'b',
-            action: MenuAction::DockChat(id, super::dock::DockPlace::Bottom),
-        });
-    }
-    if others {
-        items.push(MenuItem {
-            icon: ui_kit::Icon::Close,
-            title: "Cerrar las demás del proyecto",
-            hint: "D · Salvo las fijadas",
-            key: 'd',
-            action: MenuAction::CloseScoped(id, CloseScope::Others),
-        });
-    }
-    if right {
-        items.push(MenuItem {
-            icon: ui_kit::Icon::Close,
-            title: "Cerrar las de la derecha",
-            hint: "R · Las que siguen en el proyecto",
-            key: 'r',
-            action: MenuAction::CloseScoped(id, CloseScope::Right),
-        });
-    }
-    if project {
-        items.push(MenuItem {
-            icon: ui_kit::Icon::Close,
-            title: "Cerrar todas las del proyecto",
-            hint: "T · Salvo las fijadas",
-            key: 't',
-            action: MenuAction::CloseScoped(id, CloseScope::Project),
-        });
-    }
-    items
-}
+/// How long the same tab must be clicked again to count as a double click.
+pub(super) const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 impl AppShell {
     // ------------------------------------------------------------------------------------
@@ -405,11 +360,274 @@ impl AppShell {
             self.tabstate.is_pinned(id),
             self.slot(id)
                 .is_some_and(|s| s.handle.downcast::<ChatTab>().is_some()),
+            self.is_renamable(id, cx),
             has(CloseScope::Others),
             has(CloseScope::Right),
             has(CloseScope::Project),
         );
         self.open_menu(items, Some(at), window, cx);
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Renaming (tabs and projects): an in-place field over the pill / row / header
+    // ------------------------------------------------------------------------------------
+
+    /// Terminals keep a title; chat tabs rename their thread. Viewers, review and settings have
+    /// no user-facing name the shell could persist.
+    pub(super) fn is_renamable(&self, id: TabId, _cx: &App) -> bool {
+        self.slot(id).is_some_and(|s| {
+            s.handle.downcast::<TerminalTab>().is_some() || s.handle.downcast::<ChatTab>().is_some()
+        })
+    }
+
+    /// The title the editor starts with: the user's, or the automatic one (the same text the pill
+    /// shows, so the user edits what they see).
+    fn rename_text_of(&self, id: TabId, cx: &App) -> Option<String> {
+        let slot = self.slot(id)?;
+        if slot.handle.downcast::<TerminalTab>().is_some() {
+            return Some(slot.handle.info(cx).title.to_string());
+        }
+        let tab = slot.handle.downcast::<ChatTab>()?;
+        // A draft thread has no stored title yet: the first message creates it.
+        tab.read(cx).thread_id()?;
+        Some(slot.handle.info(cx).title.to_string())
+    }
+
+    /// F2 / the palette / a double click: the editor over the active tab.
+    pub(crate) fn begin_rename_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_id() else {
+            return;
+        };
+        self.begin_rename_tab(id, window.mouse_position(), window, cx);
+    }
+
+    /// Opens the title editor of a tab. `at` is where the field is painted (the click or the menu).
+    pub(crate) fn begin_rename_tab(
+        &mut self,
+        id: TabId,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_renamable(id, cx) {
+            self.show_hint(
+                Hint::text("Esta pestaña no tiene un título que se pueda cambiar"),
+                cx,
+            );
+            return;
+        }
+        let Some(text) = self.rename_text_of(id, cx) else {
+            self.show_hint(
+                Hint::text("Escribe un mensaje primero: el hilo aún no tiene título"),
+                cx,
+            );
+            return;
+        };
+        self.open_rename_editor(RenameTarget::Tab(id), text, at, window, cx);
+    }
+
+    /// Opens the alias editor of a project (`root` is its folder; nothing on disk changes).
+    pub(crate) fn begin_rename_project(
+        &mut self,
+        root: PathBuf,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self
+            .spaces
+            .known
+            .iter()
+            .find(|k| same_path(&k.path, &root))
+            .map(|k| k.label.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| crate::grouping::project_name(&root));
+        self.open_rename_editor(RenameTarget::Project(root), text, at, window, cx);
+    }
+
+    fn open_rename_editor(
+        &mut self,
+        target: RenameTarget,
+        text: String,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A second rename saves the first one (the editor is a single one).
+        self.finish_rename(true, window, cx);
+        let theme = self.theme;
+        let field = cx.new(|cx| TextField::new(theme, cx).placeholder("Nuevo título"));
+        field.update(cx, |f, cx| f.set_text(&text, cx));
+        let sub = cx.subscribe_in(
+            &field,
+            window,
+            |this, _, ev: &TextFieldEvent, window, cx| match ev {
+                TextFieldEvent::Submit | TextFieldEvent::Blur => {
+                    this.finish_rename(true, window, cx)
+                }
+                TextFieldEvent::Cancel => this.finish_rename(false, window, cx),
+                _ => {}
+            },
+        );
+        if cx.try_global::<RenameUi>().is_none() {
+            cx.set_global(RenameUi::default());
+        }
+        cx.update_global::<RenameUi, _>(|ui, _| {
+            ui.editor = Some(RenameEditor {
+                target,
+                field: field.clone(),
+                at,
+                _subs: vec![sub],
+            });
+        });
+        field.read(cx).focus(window);
+        self.refresh(cx);
+    }
+
+    /// Closes the editor: `commit` saves what was typed (Enter, a click outside), otherwise it
+    /// discards it (Esc). An empty title goes back to the automatic one.
+    fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.try_global::<RenameUi>().is_none() {
+            return;
+        }
+        let Some(editor) = cx.update_global::<RenameUi, _>(|ui, _| ui.editor.take()) else {
+            return;
+        };
+        if commit {
+            let text = editor.field.read(cx).text().trim().to_string();
+            self.apply_rename(&editor.target, &text, cx);
+        }
+        drop(editor);
+        self.refocus_active(window, cx);
+        self.refresh(cx);
+    }
+
+    fn apply_rename(&mut self, target: &RenameTarget, text: &str, cx: &mut Context<Self>) {
+        match target {
+            RenameTarget::Tab(id) => {
+                let Some(slot) = self.slot(*id) else { return };
+                if let Some(tab) = slot.handle.downcast::<TerminalTab>() {
+                    let auto = tab.read(cx).auto_title(cx).to_string();
+                    let title =
+                        (!text.is_empty() && text != auto.as_str()).then(|| text.to_string());
+                    tab.update(cx, |t, cx| t.set_user_title(title, cx));
+                } else if let Some(tab) = slot.handle.downcast::<ChatTab>()
+                    && let Some(thread) = tab.read(cx).thread_id()
+                    && let Some(hub) = self.chat.read(cx).hub()
+                {
+                    // The tab shows the thread's title: one name, not two.
+                    hub.update(cx, |h, cx| h.rename_thread(thread, text.to_string(), cx));
+                }
+            }
+            RenameTarget::Project(root) => self.set_project_alias(root.clone(), text, cx),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rename_editor_is_open(&self, cx: &App) -> bool {
+        cx.try_global::<RenameUi>()
+            .is_some_and(|ui| ui.editor.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rename_editor_text(&self, cx: &App) -> Option<String> {
+        cx.try_global::<RenameUi>()?
+            .editor
+            .as_ref()
+            .map(|e| e.field.read(cx).text().to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rename_editor_set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let field = cx
+            .try_global::<RenameUi>()
+            .and_then(|ui| ui.editor.as_ref().map(|e| e.field.clone()));
+        if let Some(field) = field {
+            field.update(cx, |f, cx| f.set_text(text, cx));
+        }
+    }
+
+    /// The open title editor, painted over everything else (`project_overlays`).
+    pub(super) fn rename_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let editor = cx.try_global::<RenameUi>()?.editor.as_ref()?;
+        let theme = self.theme;
+        let c = theme.colors;
+        let ty = theme.typography;
+        let vp = window.viewport_size();
+        let (w, h) = (280.0_f32, 62.0_f32);
+        let x = f32::from(editor.at.x)
+            .min(f32::from(vp.width) - w - 8.0)
+            .max(8.0);
+        let y = f32::from(editor.at.y)
+            .min(f32::from(vp.height) - h - 8.0)
+            .max(8.0);
+        let label = match editor.target {
+            RenameTarget::Tab(_) => "Título de la pestaña",
+            RenameTarget::Project(_) => "Nombre visible del proyecto",
+        };
+        let shell = cx.entity();
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .id("rename-scrim")
+                .occlude()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    shell.update(cx, |s, cx| s.finish_rename(true, window, cx));
+                })
+                .child(
+                    div()
+                        .id("rename-editor")
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Card::new(&theme)
+                                .radius(Radius::MD)
+                                .p(px(8.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(ty.ui_size_sm))
+                                        .text_color(c.muted)
+                                        .child(label),
+                                )
+                                .child(editor.field.clone()),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The alias of a project in the sidebar list (never the folder). Empty = the folder's name.
+    fn set_project_alias(&mut self, root: PathBuf, alias: &str, cx: &mut Context<Self>) {
+        let folder = crate::grouping::project_name(&root);
+        let alias = alias.trim();
+        let label = if alias.is_empty() || alias == folder {
+            String::new()
+        } else {
+            alias.to_string()
+        };
+        super::projects::apply_alias(&mut self.spaces.known, &root, &label);
+        if let Some(db) = self.session.read(cx).db().cloned() {
+            let path = root.to_string_lossy().into_owned();
+            let label = label.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    // Favorites keep the label; an empty one falls back to the folder name.
+                    let _ = db.add_favorite(&path, &label);
+                })
+                .detach();
+        }
+        self.refresh(cx);
     }
 
     // ------------------------------------------------------------------------------------
@@ -605,7 +823,16 @@ impl AppShell {
 /// `tabs-many`: three projects with terminals, files (one pinned, one preview) in the usual
 /// layout. `tabs-list`: the same with the searchable list of all tabs open (`SELACHI_DEMO_QUERY`
 /// is typed in its box). `tabs-menu`: the menu of a tab. `tabs-empty`: every tab closed.
-pub(super) const TAB_DEMOS: &[&str] = &["tabs-many", "tabs-list", "tabs-menu", "tabs-empty"];
+/// `tabs-rename`: a terminal's title editor open in place. `tabs-renamed`: a tab with a title the
+/// user chose (the folder stays as its subtitle).
+pub(super) const TAB_DEMOS: &[&str] = &[
+    "tabs-many",
+    "tabs-list",
+    "tabs-menu",
+    "tabs-empty",
+    "tabs-rename",
+    "tabs-renamed",
+];
 
 impl AppShell {
     pub(super) fn run_tabs_demo(
@@ -677,8 +904,37 @@ impl AppShell {
                     self.open_tab_menu(id, at, window, cx);
                 }
             }
+            "tabs-rename" => {
+                if let Some(id) = self.first_terminal_tab() {
+                    self.select_tab(id, window, cx);
+                    let at = gpui::point(px(380.0), px(64.0));
+                    self.begin_rename_tab(id, at, window, cx);
+                }
+            }
+            "tabs-renamed" => {
+                if let Some(id) = self.first_terminal_tab()
+                    && let Some(tab) = self
+                        .slot(id)
+                        .and_then(|s| s.handle.downcast::<TerminalTab>())
+                {
+                    tab.update(cx, |t, cx| {
+                        t.set_user_title(Some("Servidor de desarrollo".into()), cx)
+                    });
+                    self.select_tab(id, window, cx);
+                }
+            }
             _ => {}
         }
         true
+    }
+
+    /// The first terminal among the tabs (the demos choose one to rename).
+    fn first_terminal_tab(&self) -> Option<TabId> {
+        self.tabs.iter().find_map(|t| {
+            t.handle
+                .downcast::<TerminalTab>()
+                .is_some()
+                .then(|| t.handle.id())
+        })
     }
 }

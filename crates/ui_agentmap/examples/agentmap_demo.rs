@@ -6,9 +6,10 @@
 //! cargo run -p ui_agentmap --example agentmap_demo -- [dark|light] [--mode tree|graph|timeline]
 //!     [--select <thread id>] [--zone main|right] [--size WxH] [--external] [--select-external <pid>]
 //!     [--empty] [--activity] [--tab summary|activity|prompt] [--live]
-//!     [--many] [--group parent|agent|status|project] [--sort start|recent|duration]
+//!     [--many] [--group parent|agent|status|project] [--sort start|recent|duration] [--all-projects]
 //!     [--empty]
 //!     [--filter running|failed|done|external] [--query text] [--hide-older MIN] [--options]
+//!     [--continue]
 //!
 //! `--external` adds three FAKE `agy` processes launched outside the harness under the orchestrator
 //! (two running, one finished); `--select-external 4120` opens the inspector of the first one.
@@ -17,18 +18,23 @@
 //! running delegations show their status line and the "Actividad" tab has a feed; `--tab activity`
 //! opens that tab. With `--external` the first external agent also gets fake child processes.
 //! `--live` keeps appending fake message lines to `3.events.jsonl` every 1.5 s (push check).
+//! `--continue` (with `--select`) opens the "Continuar con otro" confirmation of that run with its
+//! agent/model choices, for screenshots.
 //! ```
 //!
 //! `--many` adds nine FAKE `agy` runs as the harness records them (raw prompts with `Repo:` / `HARD RULES`)
 //! in two projects: what the map has to tidy up.
 //!
 //! Thread ids: 1 orchestrator, 2 tests (done), 3 docs (running), 4 security (waiting for an
-//! approval), 5 lint (failed), 6 migration (done, with a child), 7 its review (done), 8 (cancelled).
+//! approval), 5 lint (failed), 6 migration (done, with a child), 7 its review (done), 8 (interrupted:
+//! the record said `running` but its process was gone).
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use agents_driver::{AgentKind, PermissionMode};
 use chat_core::{ChatDb, ChatStore, ThreadId, ThreadLink, ThreadSpec, ThreadStatus, now_ms};
@@ -40,7 +46,8 @@ use panel_api::{PanelCtx, PanelProvider, PanelZone, WidthClass};
 use theme::{Mode, Theme};
 use ui_agentmap::{
     AgentMapEvent, AgentMapModel, AgentMapPanelProvider, AgentMapView, ChatStoreSource,
-    ExternalChild, ExternalProc, GroupBy, InspectorTab, MapMode, NodeKey, SortBy, StatusFilter,
+    ExternalChild, ExternalMeta, ExternalProc, GroupBy, InspectorTab, MapMode, NodeKey, SortBy,
+    StatusFilter,
 };
 use ui_kit::{Assets, Card, CardTone};
 
@@ -154,7 +161,7 @@ fn specs() -> Vec<Spec> {
             title: "Auditoría de seguridad del callback",
             agent: AgentKind::OpenCode,
             agent_id: "opencode",
-            model: "claude-sonnet-4.5",
+            model: "opencode-go/deepseek-v4.1-flash",
             effort: "high",
             parent: Some(1),
             start_min_ago: 7.0,
@@ -229,7 +236,7 @@ fn specs() -> Vec<Spec> {
             parent: Some(1),
             start_min_ago: 3.0,
             ran_min: Some(0.5),
-            status: "cancelled",
+            status: "interrupted",
             tokens: 2_000,
             cost: 0.01,
             files: 0,
@@ -364,7 +371,72 @@ fn add_many(store: &ChatStore, runs: &Path, root: &Path, parent: i64) {
     }
 }
 
-fn build_fake_data(root: &Path, many: bool) -> (ChatStore, std::path::PathBuf) {
+/// `--many-nodes N`: N extra fake delegations under the orchestrator, enough to overflow any
+/// panel. One in five is finished (visible with `--show-terminated`); the rest are running.
+fn add_bulk(store: &ChatStore, runs: &Path, root: &Path, parent: i64, total: usize) {
+    let now = now_ms();
+    let project = root.join("proyecto");
+    let db = ChatDb::open_with(&root.join("chat.db"), false).expect("db");
+    for i in 0..total {
+        let n = i + 1;
+        let mut spec = ThreadSpec::new(
+            &project,
+            AgentKind::Acp {
+                command: "agy acp".into(),
+            },
+        );
+        spec.title = Some(format!("Subagente {n:02}: revisa el módulo {n}"));
+        spec.model = Some(
+            if i % 2 == 0 {
+                "gemini-3-pro"
+            } else {
+                "gpt-5.1-codex"
+            }
+            .into(),
+        );
+        spec.effort = Some(if i % 3 == 0 { "high" } else { "medium" }.into());
+        spec.permission = PermissionMode::ReadOnly;
+        spec.link = Some(ThreadLink {
+            parent_thread_id: Some(ThreadId(parent)),
+            parent_tab: None,
+            depth: 1,
+            delegated_by: Some("mcp".into()),
+        });
+        let Ok(rec) = store.create_thread(spec) else {
+            continue;
+        };
+        let id = rec.id.0;
+        let running = i % 5 != 0;
+        let started = now - (total as i64 - i as i64) * 45_000;
+        let fin = (!running).then(|| started + 40_000);
+        let json = format!(
+            r#"{{"run_id":"{id}","thread_id":{id},"agent":"agy","model":"gemini-3-pro","effort":"medium","permission":"read-only",
+            "cwd":"C:/Users/demo/proyecto","project_root":"C:/Users/demo/proyecto","prompt":"Revisa el módulo {n} y cita archivo y línea.",
+            "parent_thread_id":{parent},"depth":1,"started_ms":{started},{f}"status":"{status}","launcher":"mcp",
+            "deadline_ms":{dl},"result":{{"summary":"Sin hallazgos en el módulo {n}.","files_changed":[],"usage":{{"billable":{tok}}},"cost":{{"usd":{cost},"exact":false}},"notes":[]}}}}"#,
+            f = fin
+                .map(|f| format!(r#""finished_ms":{f},"#))
+                .unwrap_or_default(),
+            status = if running { "running" } else { "done" },
+            dl = started + 900_000,
+            tok = 4_000 + 1_500 * n as u64,
+            cost = 0.02 + 0.01 * n as f64,
+        );
+        std::fs::write(runs.join(format!("{id}.json")), json).expect("run");
+        db.set_status(
+            ThreadId(id),
+            if running {
+                ThreadStatus::Working
+            } else {
+                ThreadStatus::Done
+            },
+        )
+        .expect("status");
+    }
+    drop(db);
+}
+
+fn build_fake_data(root: &Path, many: bool, bulk: usize) -> (ChatStore, std::path::PathBuf) {
     let project = root.join("proyecto");
     std::fs::create_dir_all(&project).expect("project");
     let db_path = root.join("chat.db");
@@ -487,6 +559,9 @@ fn build_fake_data(root: &Path, many: bool) -> (ChatStore, std::path::PathBuf) {
     if many {
         add_many(&store, &runs, root, ids[0]);
     }
+    if bulk > 0 {
+        add_bulk(&store, &runs, root, ids[0], bulk);
+    }
     (store, runs)
 }
 
@@ -606,6 +681,59 @@ fn write_fake_events(runs: &Path) {
     std::fs::write(runs.join("4.events.jsonl"), four).expect("events 4");
 }
 
+/// Real detection: agent CLIs (`opencode run ...`) working in `project` that do not hang from a
+/// Selachi session (orphans / another terminal). The demo feeds them to the map under thread 1.
+/// Returns each row with the `--title` it carried, to name the node once the forest exists.
+fn scan_real(project: &Path) -> Vec<(ExternalProc, Option<String>)> {
+    let procs = proc_svc::snapshot();
+    let roots = [project.to_path_buf()];
+    let loose =
+        proc_svc::find_loose_agents(&procs, &HashMap::new(), &roots, &[], &[], &HashSet::new());
+    eprintln!(
+        "agentes externos detectados en {}: {}",
+        project.display(),
+        loose.len()
+    );
+    loose
+        .into_iter()
+        .map(|l| {
+            let started_ms = l
+                .agent
+                .start_time
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as i64);
+            (
+                ExternalProc {
+                    agent: l.agent.agent.clone(),
+                    pid: l.agent.pid,
+                    cmdline_redacted: l.agent.cmdline_redacted.clone(),
+                    cwd: l.agent.cwd.clone(),
+                    model: l.agent.model.clone(),
+                    effort: l.agent.effort.clone(),
+                    started_ms,
+                    ended_ms: None,
+                    exit_code: None,
+                    cpu_pct: l.agent.cpu_pct,
+                    rss_bytes: l.agent.rss_bytes,
+                },
+                l.agent.title,
+            )
+        })
+        .collect()
+}
+
+/// Finished OpenCode sessions (last 24 h) of `project`, read from the real `opencode.db`.
+fn scan_finished_sessions(project: &Path) -> Vec<agents_svc::SessionSummary> {
+    let Some(dir) = agents_svc::opencode::default_data_dir() else {
+        return Vec::new();
+    };
+    let Some(db) = agents_svc::opencode::find_dbs(&dir).into_iter().next() else {
+        return Vec::new();
+    };
+    let since = now_ms() - 24 * 60 * 60 * 1000;
+    agents_svc::sessions_in_projects(&db, &[project.to_path_buf()], since)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = if args.iter().any(|a| a == "light") {
@@ -619,13 +747,21 @@ fn main() {
         _ => MapMode::Tree,
     };
     let select: Option<i64> = arg_value(&args, "--select").and_then(|s| s.parse().ok());
+    let open_continue = args.iter().any(|a| a == "--continue");
     let zone = match arg_value(&args, "--zone") {
         Some("right") => PanelZone::Right,
         _ => PanelZone::Main,
     };
     let external = args.iter().any(|a| a == "--external");
     let many = args.iter().any(|a| a == "--many");
+    let bulk: usize = arg_value(&args, "--many-nodes")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let scroll_end = args.iter().any(|a| a == "--scroll-end");
+    let show_terminated = args.iter().any(|a| a == "--show-terminated");
     let options = args.iter().any(|a| a == "--options");
+    let empty = args.iter().any(|a| a == "--empty");
+    let all_projects = args.iter().any(|a| a == "--all-projects");
     let group = match arg_value(&args, "--group") {
         Some("agent") => GroupBy::Agent,
         Some("status") => GroupBy::Status,
@@ -660,8 +796,46 @@ fn main() {
         .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))
         .unwrap_or((1180.0, 700.0));
 
+    // `--scan-project <folder>`: show the *real* agent CLIs running in that folder right now
+    // (e.g. the opencode agents of EX4-*), not fake ones.
+    let scan_rows: Vec<(ExternalProc, Option<String>)> = arg_value(&args, "--scan-project")
+        .map(|p| scan_real(Path::new(p)))
+        .unwrap_or_default();
+    let scan_titles: Vec<(u32, String)> = scan_rows
+        .iter()
+        .filter_map(|(e, t)| t.clone().map(|t| (e.pid, t)))
+        .collect();
+    // Finished OpenCode sessions of the project (from `opencode.db`), like the app feeds them:
+    // they show up under «Terminados» even though their process is gone.
+    let scan_sessions: Vec<agents_svc::SessionSummary> = arg_value(&args, "--scan-project")
+        .map(|p| scan_finished_sessions(Path::new(p)))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.finished)
+        .collect();
+    let scan_session_meta: Vec<(i64, ExternalMeta, u64, Option<f64>)> = scan_sessions
+        .iter()
+        .map(|s| {
+            (
+                s.created_ms,
+                ExternalMeta {
+                    title: Some(s.name()),
+                    last_step: s.last_step.clone(),
+                    log_path: None,
+                    parent_title: s
+                        .parent_id
+                        .as_ref()
+                        .and_then(|pid| scan_sessions.iter().find(|x| &x.id == pid))
+                        .map(agents_svc::SessionSummary::name),
+                },
+                s.tokens,
+                s.cost_usd,
+            )
+        })
+        .collect();
+
     let dir = tempfile::tempdir().expect("temp dir");
-    let (store, runs) = build_fake_data(dir.path(), many);
+    let (store, runs) = build_fake_data(dir.path(), many, bulk);
     eprintln!("fake data in {}", dir.path().display());
     if activity {
         write_fake_events(&runs);
@@ -706,6 +880,7 @@ fn main() {
             cx.subscribe(&model, |_, ev: &AgentMapEvent, _| println!("event: {ev:?}"))
                 .detach();
             let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+            let demo_project = dir.path().join("proyecto");
             let keep = Some(dir);
             let _ = cx.open_window(
                 WindowOptions {
@@ -729,10 +904,38 @@ fn main() {
                                 p.group = group;
                                 p.sort = sort;
                                 p.filter = filter;
+                                p.all_projects = all_projects;
                             },
                             cx,
                         );
+                        if !empty {
+                            m.set_active_project(Some(demo_project.clone()), cx);
+                        }
                         m.update_session(|s| s.hide_older_min = hide_older, cx);
+                        if show_terminated {
+                            m.set_show_terminated(true, cx);
+                        }
+                        let mut models: HashMap<String, Vec<(String, String)>> = HashMap::new();
+                        models.insert(
+                            "claude".into(),
+                            vec![
+                                ("claude-opus-5-5".into(), "Opus 5.5".into()),
+                                ("claude-sonnet-5-5".into(), "Sonnet 5.5".into()),
+                                ("claude-haiku-5-5".into(), "Haiku 5.5".into()),
+                            ],
+                        );
+                        models.insert(
+                            "codex".into(),
+                            vec![("gpt-5-codex".into(), "GPT-5 Codex".into())],
+                        );
+                        models.insert(
+                            "opencode".into(),
+                            vec![(
+                                "opencode-go/deepseek-v4.1-flash".into(),
+                                "DeepSeek V4.1 Flash".into(),
+                            )],
+                        );
+                        m.set_model_choices(models, cx);
                     });
                     model.update(cx, |m, cx| {
                         m.set_inspector_tab(tab, cx);
@@ -743,7 +946,7 @@ fn main() {
                                     agent: "agy".into(),
                                     pid,
                                     cmdline_redacted: cmd.into(),
-                                    cwd: Some("C:/Users/demo/proyecto".into()),
+                                    cwd: Some(demo_project.clone()),
                                     model: Some("gemini-3-pro".into()),
                                     effort: Some("medium".into()),
                                     started_ms: now - ago_min * 60_000,
@@ -774,9 +977,61 @@ fn main() {
                                         "agy -p \"lista los TODO\" --effort low",
                                         Some(9),
                                     ),
+                                    ExternalProc {
+                                        agent: "opencode".into(),
+                                        pid: 4300,
+                                        cmdline_redacted: "opencode run --auto -m opencode-go/deepseek-v4.1-flash --dir C:/Users/demo/proyecto --title EX4-T \"revisa el mapa\"".into(),
+                                        cwd: Some(demo_project.clone()),
+                                        model: Some("opencode-go/deepseek-v4.1-flash".into()),
+                                        effort: None,
+                                        started_ms: now - 6 * 60_000,
+                                        ended_ms: None,
+                                        exit_code: None,
+                                        cpu_pct: Some(2.1),
+                                        rss_bytes: 96 << 20,
+                                    },
                                 ],
                                 cx,
                             );
+                        }
+                        if !scan_rows.is_empty() {
+                            // Real agent CLIs working in an open project but not under any
+                            // session: they belong to the map like any other external agent.
+                            // `set_external` replaces the live set of the parent (what is missing
+                            // is marked as ended): keep the FAKE agents of `--external` in it.
+                            let parent = NodeKey::Thread(ThreadId(1));
+                            let mut procs: Vec<ExternalProc> = m
+                                .external_procs(&parent)
+                                .iter()
+                                .filter(|p| p.ended_ms.is_none())
+                                .cloned()
+                                .collect();
+                            procs.extend(scan_rows.iter().map(|(e, _)| e.clone()));
+                            m.set_external(parent, procs, cx);
+                        }
+                        if !scan_sessions.is_empty() {
+                            // Finished OpenCode sessions of the project: history nodes, no process.
+                            let procs: Vec<ExternalProc> = scan_sessions
+                                .iter()
+                                .map(|s| ExternalProc {
+                                    agent: "opencode".into(),
+                                    pid: 0,
+                                    cmdline_redacted: format!(
+                                        "opencode run --title {} --dir {}",
+                                        s.name(),
+                                        s.directory.display()
+                                    ),
+                                    cwd: Some(s.directory.clone()),
+                                    model: s.model.clone(),
+                                    effort: None,
+                                    started_ms: s.created_ms,
+                                    ended_ms: Some(s.updated_ms.max(s.created_ms)),
+                                    exit_code: None,
+                                    cpu_pct: None,
+                                    rss_bytes: 0,
+                                })
+                                .collect();
+                            m.set_external_history(NodeKey::Thread(ThreadId(1)), procs, cx);
                         }
                         if let Some(id) = select {
                             m.open_run(ThreadId(id), cx);
@@ -784,6 +1039,8 @@ fn main() {
                         // The external nodes exist once the first forest load finished: select and
                         // feed their children then (a load that ends before would drop them).
                         let model2 = model.clone();
+                        let scan_titles = scan_titles.clone();
+                        let scan_session_meta = scan_session_meta.clone();
                         cx.spawn(async move |_, cx| {
                             cx.background_executor()
                                 .timer(std::time::Duration::from_millis(1200))
@@ -797,6 +1054,34 @@ fn main() {
                                     .map(ExternalProc::key)
                             {
                                 m.select(Some(key), cx);
+                            }
+                            // FAKE OpenCode session data (title/last step/log) for the node.
+                            if external
+                                && let Some(key) = m
+                                    .external_procs(&NodeKey::Thread(ThreadId(1)))
+                                    .iter()
+                                    .find(|e| e.pid == 4300)
+                                    .map(ExternalProc::key)
+                            {
+                                m.set_external_meta(
+                                    key.clone(),
+                                    ExternalMeta {
+                                        title: Some("EX4-T".into()),
+                                        last_step: Some(
+                                            "bash: cargo test -p ui_agentmap --lib".into(),
+                                        ),
+                                        log_path: Some("C:/tmp/ex4t.log".into()),
+                                        parent_title: Some(
+                                            "Migrar la autenticación a OAuth".into(),
+                                        ),
+                                    },
+                                    cx,
+                                );
+                                m.set_external_usage(
+                                    key,
+                                    Some((214_000, Some(0.42))),
+                                    cx,
+                                );
                             }
                             if external && activity {
                                 // FAKE child processes of the first external agent.
@@ -858,10 +1143,68 @@ fn main() {
                                     );
                                 }
                             }
+                            // Real orphan agents: name each node after its `--title`.
+                            for (pid, title) in &scan_titles {
+                                if let Some(key) = m
+                                    .external_procs(&NodeKey::Thread(ThreadId(1)))
+                                    .iter()
+                                    .find(|e| e.pid == *pid)
+                                    .map(ExternalProc::key)
+                                {
+                                    m.set_external_meta(
+                                        key,
+                                        ExternalMeta {
+                                            title: Some(title.clone()),
+                                            ..ExternalMeta::default()
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }
+                            // Real finished OpenCode sessions: title, last step, tokens and cost.
+                            for (created, meta, tokens, cost) in &scan_session_meta {
+                                if let Some(key) = m
+                                    .external_procs(&NodeKey::Thread(ThreadId(1)))
+                                    .iter()
+                                    .find(|e| e.pid == 0 && e.started_ms == *created)
+                                    .map(ExternalProc::key)
+                                {
+                                    m.set_external_meta(key.clone(), meta.clone(), cx);
+                                    if *tokens > 0 || cost.is_some() {
+                                        m.set_external_usage(
+                                            key,
+                                            Some((*tokens, *cost)),
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
                             });
                         })
                         .detach();
                     });
+                    if scroll_end
+                        && let Ok(v) = panel.clone().downcast::<AgentMapView>()
+                    {
+                        cx.spawn(async move |cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(1500))
+                                .await;
+                            let _ = v.update(cx, |v, cx| v.scroll_to_end(cx));
+                        })
+                        .detach();
+                    }
+                    if open_continue
+                        && let Ok(v) = panel.clone().downcast::<AgentMapView>()
+                    {
+                        cx.spawn(async move |cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(1500))
+                                .await;
+                            let _ = v.update(cx, |v, cx| v.debug_open_continue(cx));
+                        })
+                        .detach();
+                    }
                     cx.new(move |_| Host {
                         theme,
                         panel,

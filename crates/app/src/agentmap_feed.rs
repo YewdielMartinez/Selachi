@@ -17,11 +17,15 @@
 //! unit-tested), and turns the results into the map's [`ExternalProc`] rows.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
-use proc_svc::{CpuSampler, ExternalAgentProc, OwnerReport, ProcInfo, find_external_agents_cfg};
-use ui_agentmap::{ExternalChild, ExternalProc, NodeKey};
+use proc_svc::{
+    CpuSampler, ExternalAgentProc, OwnerReport, ProcInfo, find_external_agents_cfg,
+    find_loose_agents,
+};
+use ui_agentmap::{ExternalChild, ExternalMeta, ExternalProc, NodeKey};
 use ui_procs::SharedTracker;
 
 use crate::chat_host::OWNER_BASE;
@@ -146,6 +150,66 @@ pub fn externals_by_parent(
     out
 }
 
+/// Case-insensitive, component-aware containment (`C:\repo` contains `C:\repo\src\a`).
+fn path_within(root: &std::path::Path, path: &std::path::Path) -> bool {
+    let r = root.to_string_lossy().replace('\\', "/").to_lowercase();
+    let p = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let r = r.trim_end_matches('/');
+    p == r || p.strip_prefix(r).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// [`externals_by_parent`] plus agent CLIs that do **not** hang from a session (orphans left by a
+/// launcher that died, or ones started from another terminal) whose working directory is inside one
+/// of `project_roots` (`(project folder, map node of that project)`). Each one is attached under the
+/// deepest project that contains it; nothing already found by the tree walk is duplicated.
+pub fn externals_by_parent_with_loose(
+    reports: &[OwnerReport],
+    procs: &[ProcInfo],
+    cpu_by_pid: &HashMap<u32, f32>,
+    extra_agents: &[String],
+    project_roots: &[(PathBuf, NodeKey)],
+) -> Vec<(NodeKey, Vec<ExternalProc>)> {
+    let mut rows = externals_by_parent(reports, procs, cpu_by_pid, extra_agents);
+    if project_roots.is_empty() {
+        return rows;
+    }
+    let session_roots: Vec<u32> = reports
+        .iter()
+        .flat_map(|r| r.processes.iter().filter(|p| p.is_root).map(|p| p.info.pid))
+        .collect();
+    let already: HashSet<u32> = rows
+        .iter()
+        .flat_map(|(_, l)| l.iter().map(|e| e.pid))
+        .collect();
+    let roots: Vec<PathBuf> = project_roots.iter().map(|(p, _)| p.clone()).collect();
+    let refs: Vec<&str> = extra_agents.iter().map(String::as_str).collect();
+    let loose = find_loose_agents(procs, cpu_by_pid, &roots, &refs, &session_roots, &already);
+    for l in loose {
+        if already.contains(&l.agent.pid) {
+            continue;
+        }
+        let Some((_, key)) = project_roots
+            .iter()
+            .filter(|(p, _)| path_within(p, &l.project))
+            .max_by_key(|(p, _)| p.components().count())
+        else {
+            continue;
+        };
+        let ix = match rows.iter().position(|(k, _)| k == key) {
+            Some(ix) => ix,
+            None => {
+                rows.push((key.clone(), Vec::new()));
+                rows.len() - 1
+            }
+        };
+        if rows[ix].1.iter().any(|e| e.pid == l.agent.pid) {
+            continue;
+        }
+        rows[ix].1.push(to_row(&l.agent));
+    }
+    rows
+}
+
 /// Most descendants listed per external agent (what `agy` started: its shells, `cargo`, `git`...).
 pub const MAX_CHILDREN_PER_AGENT: usize = 48;
 
@@ -225,11 +289,53 @@ pub struct Sample {
     pub rows: Vec<(NodeKey, Vec<ExternalProc>)>,
     /// The processes under each external agent (`ExternalProc::key()` -> children).
     pub children: Vec<(NodeKey, Vec<ExternalChild>)>,
+    /// What the command line says beyond the row: the `--title` (opencode) and the log redirect.
+    pub metas: Vec<(NodeKey, ExternalMeta)>,
+}
+
+/// `--title` and a `> ruta.log` redirect of every live external agent, keyed by its node.
+pub fn external_metas(
+    rows: &[(NodeKey, Vec<ExternalProc>)],
+    procs: &[ProcInfo],
+) -> Vec<(NodeKey, ExternalMeta)> {
+    let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut out = Vec::new();
+    for (_, list) in rows {
+        for ext in list {
+            if ext.pid == 0 {
+                // A session read from `opencode.db` (no live process): the host feeds its meta.
+                continue;
+            }
+            let Some(info) = by_pid.get(&ext.pid) else {
+                continue;
+            };
+            let Some(cmd) = info.cmdline.as_deref() else {
+                continue;
+            };
+            let parsed = proc_svc::parse_agent_cli_args(cmd);
+            let meta = ExternalMeta {
+                title: parsed.title.map(|t| store::redact(&t).text),
+                last_step: None,
+                log_path: proc_svc::parse_log_redirect(cmd),
+                parent_title: None,
+            };
+            if !meta.is_empty() {
+                out.push((ext.key(), meta));
+            }
+        }
+    }
+    out
 }
 
 /// One sample, blocking: meant for the background executor. `extra_agents` is
-/// `[delegation] extra_agents` of the config.
-pub fn sample(tracker: &SharedTracker, cpu: &Mutex<CpuSampler>, extra_agents: &[String]) -> Sample {
+/// `[delegation] extra_agents` of the config. `project_roots` are the open projects
+/// (`(folder, map node)`) where orphan / other-terminal agents are looked for.
+pub fn sample(
+    tracker: &SharedTracker,
+    cpu: &Mutex<CpuSampler>,
+    extra_agents: &[String],
+    project_roots: &[(PathBuf, NodeKey)],
+) -> Sample {
     // Heavy syscalls first, with no lock held.
     let procs = proc_svc::snapshot();
     let cores = proc_svc::logical_cores().max(1) as f32;
@@ -244,9 +350,15 @@ pub fn sample(tracker: &SharedTracker, cpu: &Mutex<CpuSampler>, extra_agents: &[
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .report_from(&procs, &HashMap::new());
-    let rows = externals_by_parent(&reports, &procs, &cpu_by_pid, extra_agents);
+    let rows =
+        externals_by_parent_with_loose(&reports, &procs, &cpu_by_pid, extra_agents, project_roots);
     let children = children_of_externals(&rows, &procs, &cpu_by_pid);
-    Sample { rows, children }
+    let metas = external_metas(&rows, &procs);
+    Sample {
+        rows,
+        children,
+        metas,
+    }
 }
 
 /// What the map saw of the agents a session launched outside Selachi: the data of the chat row
@@ -332,6 +444,9 @@ pub struct AgentMapFeed {
     /// What the map last saw of each parent. Kept after the map closes: the chat row and the
     /// sidebar icon only know what the feed found while it ran (nothing else watches for them).
     pub(crate) seen: HashMap<NodeKey, ExternalSeen>,
+    /// The finished OpenCode sessions of the open projects were read already (once per run of the
+    /// feed; they do not need to be re-read every sample).
+    pub(crate) sessions_loaded: bool,
 }
 
 impl AgentMapFeed {
@@ -343,6 +458,7 @@ impl AgentMapFeed {
     pub fn stop(&mut self) {
         self.task = None;
         self.usage.clear();
+        self.sessions_loaded = false;
         self.cpu.lock().unwrap_or_else(|p| p.into_inner()).reset();
     }
 }

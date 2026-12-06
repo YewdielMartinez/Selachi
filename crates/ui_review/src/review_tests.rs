@@ -427,3 +427,144 @@ fn escape_discards_the_note_being_written(cx: &mut TestAppContext) {
         assert_eq!(v.counts(), (0, 0));
     });
 }
+
+/// A repo with 40 small changed files and `long.txt`: 400 added lines (a diff taller than any window).
+fn long_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    for i in 0..40 {
+        std::fs::write(root.join(format!("f{i:02}.txt")), "uno\n").unwrap();
+    }
+    std::fs::write(root.join("long.txt"), "").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    for i in 0..40 {
+        std::fs::write(root.join(format!("f{i:02}.txt")), "uno\ndos\n").unwrap();
+    }
+    std::fs::write(root.join("long.txt"), numbered(400, None)).unwrap();
+    dir
+}
+
+/// Scrolls `dy` pixels (negative = down) with the wheel over the middle of `area`.
+fn wheel(vcx: &mut VisualTestContext, area: gpui::Bounds<gpui::Pixels>, dy: f32) {
+    vcx.simulate_event(gpui::ScrollWheelEvent {
+        position: area.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
+        ..Default::default()
+    });
+}
+
+#[gpui::test]
+fn the_diff_scrolls_with_the_wheel(cx: &mut TestAppContext) {
+    let dir = long_repo();
+    let (view, vcx, _) = open(cx, dir.path());
+    view.update(vcx, |v, cx| v.select_path("long.txt", cx));
+    vcx.run_until_parked();
+    let diff = view.read_with(vcx, |v, _| v.diff_scroll().clone());
+    let max = diff.max_offset().height;
+    assert!(
+        max > gpui::px(500.0),
+        "the diff overflows its pane: {max:?}"
+    );
+    assert_eq!(diff.offset().y, gpui::px(0.0));
+
+    wheel(vcx, diff.bounds(), -240.0);
+    vcx.run_until_parked();
+    assert!(diff.offset().y < gpui::px(0.0), "the wheel moves the diff");
+
+    wheel(vcx, diff.bounds(), -100_000.0);
+    vcx.run_until_parked();
+    assert_eq!(diff.offset().y, -max, "the last line is reachable");
+}
+
+#[gpui::test]
+fn the_file_list_scrolls_with_the_wheel(cx: &mut TestAppContext) {
+    let dir = long_repo();
+    let (view, vcx, _) = open(cx, dir.path());
+    vcx.run_until_parked();
+    let files = view.read_with(vcx, |v, _| v.files_scroll().clone());
+    let max = files.max_offset().height;
+    assert!(max > gpui::px(0.0), "41 files do not fit the list: {max:?}");
+
+    wheel(vcx, files.bounds(), -100_000.0);
+    vcx.run_until_parked();
+    assert_eq!(files.offset().y, -max, "the last file is reachable");
+}
+
+#[gpui::test]
+fn page_and_home_end_keys_scroll_the_focused_pane(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+    use ui_kit::testing::press;
+    let dir = long_repo();
+    let (view, vcx, _) = open(cx, dir.path());
+    view.update(vcx, |v, cx| v.select_path("long.txt", cx));
+    vcx.run_until_parked();
+    let files = view.read_with(vcx, |v, _| v.files_scroll().clone());
+    let diff = view.read_with(vcx, |v, _| v.diff_scroll().clone());
+    let diff_max = diff.max_offset().height;
+
+    let focus = view.read_with(vcx, |v, cx| v.focus_handle(cx));
+    vcx.update(|window, _| focus.focus(window));
+    press(vcx, "pagedown");
+    assert!(diff.offset().y < gpui::px(0.0), "PageDown scrolls the diff");
+    press(vcx, "end");
+    assert_eq!(diff.offset().y, -diff_max, "End goes to the last line");
+    press(vcx, "home");
+    assert_eq!(diff.offset().y, gpui::px(0.0), "Home goes back to the top");
+    press(vcx, "pagedown pageup");
+    assert_eq!(diff.offset().y, gpui::px(0.0));
+
+    let files_focus = view.read_with(vcx, |v, _| v.files_focus_handle());
+    vcx.update(|window, _| files_focus.focus(window));
+    press(vcx, "end");
+    assert_eq!(
+        files.offset().y,
+        -files.max_offset().height,
+        "the file list scrolls too"
+    );
+    assert_eq!(diff.offset().y, gpui::px(0.0), "and the diff stays put");
+}
+
+#[gpui::test]
+fn a_file_row_opens_its_menu_with_right_click_and_with_the_more_button(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton};
+    use ui_kit::testing::{bounds_of, click_id};
+
+    let dir = repo();
+    let (view, vcx, _events) = open(cx, dir.path());
+    let ctx = "review-file-ctx-other.txt";
+    let item = |name: &str| format!("{ctx}-menu-{name}");
+    let row = bounds_of(vcx, "review-file-other.txt").expect("the file row is on screen");
+
+    vcx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+    vcx.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    for name in [
+        "review-ctx-show",
+        "review-ctx-copy-path",
+        "review-ctx-copy-name",
+    ] {
+        assert!(
+            bounds_of(vcx, &item(name)).is_some(),
+            "{name} is in the menu"
+        );
+    }
+    click_id(vcx, &item("review-ctx-copy-path"));
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()),
+        Some("other.txt".to_string())
+    );
+
+    // The "..." button opens the same menu.
+    vcx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    let more = bounds_of(vcx, "review-file-other.txt-more").expect("the ... button is painted");
+    vcx.simulate_click(more.center(), Modifiers::none());
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    assert!(bounds_of(vcx, &item("review-ctx-show")).is_some());
+    drop(view);
+}

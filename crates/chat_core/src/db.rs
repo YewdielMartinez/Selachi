@@ -23,7 +23,7 @@ use crate::model::{
     agent_from_db, agent_to_db, now_ms, permission_from_db, permission_to_db, Role, ThreadId,
     ThreadLink, ThreadRecord, ThreadSpec, ThreadStatus,
 };
-use crate::state::{ApprovalWrite, MessageWrite};
+use crate::state::{ApprovalWrite, MessageWrite, QueuedMessage};
 
 const BATCH_WINDOW: Duration = Duration::from_millis(20);
 const MAX_BATCH: usize = 1024;
@@ -110,6 +110,22 @@ CREATE INDEX idx_threads_parent ON threads(parent_thread_id);
          thread_id    INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
          auto_compact INTEGER NOT NULL DEFAULT 1
      );",
+    // v5: pinned conversations («Fijadas»). Archiving clears the pin (see `set_archived`).
+    r#"
+ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX idx_threads_pinned ON threads(pinned DESC, updated DESC);
+"#,
+    // v6: messages the user sent while the agent was busy, delivered in order after the turn.
+    r#"
+CREATE TABLE queued_messages(
+    thread_id        INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    id               INTEGER NOT NULL,
+    text             TEXT    NOT NULL,
+    attachments_json TEXT    NOT NULL DEFAULT '[]',
+    created          INTEGER NOT NULL,
+    PRIMARY KEY(thread_id, id)
+);
+"#,
 ];
 
 /// Latest schema version this build knows.
@@ -470,11 +486,23 @@ impl ChatDb {
         })
     }
 
+    /// Archive / restore. Archiving also drops the pin («Archivar una fijada la desfija»).
     pub fn set_archived(&self, id: ThreadId, archived: bool) -> Result<()> {
         self.exec_sync(move |c| {
             c.execute(
-                "UPDATE threads SET archived = ?2, updated = ?3 WHERE id = ?1",
+                "UPDATE threads SET archived = ?2, pinned = CASE WHEN ?2 THEN 0 ELSE pinned END, \
+                 updated = ?3 WHERE id = ?1",
                 params![id.0, archived, now_ms()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn set_pinned(&self, id: ThreadId, pinned: bool) -> Result<()> {
+        self.exec_sync(move |c| {
+            c.execute(
+                "UPDATE threads SET pinned = ?2 WHERE id = ?1",
+                params![id.0, pinned],
             )?;
             Ok(())
         })
@@ -706,6 +734,45 @@ impl ChatDb {
         })
     }
 
+    // ----- queued messages -------------------------------------------------
+
+    /// Pending messages of a thread, in delivery order.
+    pub fn load_queue(&self, id: ThreadId) -> Result<Vec<QueuedMessage>> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT id, text, attachments_json, created FROM queued_messages \
+                 WHERE thread_id = ?1 ORDER BY id",
+            )?;
+            let rows = st.query_map([id.0], |r| {
+                let attachments_json: String = r.get(2)?;
+                Ok(QueuedMessage {
+                    id: r.get(0)?,
+                    text: r.get(1)?,
+                    attachments: serde_json::from_str(&attachments_json).unwrap_or_default(),
+                    created_ms: r.get(3)?,
+                })
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// Replace the whole queue of a thread (fire-and-forget).
+    pub fn save_queue(&self, id: ThreadId, items: Vec<QueuedMessage>) -> Result<()> {
+        self.exec_async("save_queue", move |c| {
+            c.execute("DELETE FROM queued_messages WHERE thread_id = ?1", [id.0])?;
+            for q in &items {
+                let attachments =
+                    serde_json::to_string(&q.attachments).unwrap_or_else(|_| "[]".to_string());
+                c.execute(
+                    "INSERT INTO queued_messages(thread_id, id, text, attachments_json, created) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id.0, q.id, q.text, attachments, q.created_ms],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn load_plan(&self, id: ThreadId) -> Result<Option<String>> {
         self.read(|c| {
             Ok(
@@ -720,7 +787,7 @@ impl ChatDb {
 
 const THREAD_SELECT: &str =
     "SELECT id, title, project_root, worktree_path, agent_kind, model, permission_mode, status, \
-     created, updated, agent_session_id, archived, checkpoint_before_turn, effort, \n     parent_thread_id, parent_tab, depth, delegated_by FROM threads";
+     created, updated, agent_session_id, archived, checkpoint_before_turn, effort, \n     parent_thread_id, parent_tab, depth, delegated_by, pinned FROM threads";
 
 const LINK_COLS: &str = "parent_thread_id, parent_tab, depth, delegated_by";
 
@@ -747,6 +814,7 @@ fn thread_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord> {
         updated_ms: r.get(9)?,
         agent_session_id: r.get(10)?,
         archived: r.get::<_, i64>(11)? != 0,
+        pinned: r.get::<_, i64>(18)? != 0,
         checkpoint_before_turn: r.get::<_, i64>(12)? != 0,
         effort: r.get(13)?,
         link: ThreadLink {
@@ -883,12 +951,12 @@ mod tests {
         let n: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN \
-                 ('threads','messages','tool_runs','approvals','plans')",
+                 ('threads','messages','tool_runs','approvals','plans','queued_messages')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(n, 5);
+        assert_eq!(n, 6);
     }
 
     #[test]
@@ -1046,6 +1114,47 @@ mod tests {
         assert!(db.load_tool_runs(id).unwrap().is_empty());
         assert!(db.load_approvals(id).unwrap().is_empty());
         assert!(db.load_plan(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn pin_and_archive_are_independent_until_archive_wins() {
+        let (_d, db) = temp_db();
+        let id = new_thread(&db, "t");
+        db.set_pinned(id, true).unwrap();
+        let t = db.get_thread(id).unwrap().unwrap();
+        assert!(t.pinned && !t.archived);
+        db.set_archived(id, true).unwrap();
+        let t = db.get_thread(id).unwrap().unwrap();
+        assert!(t.archived && !t.pinned, "archivar una fijada la desfija");
+        db.set_archived(id, false).unwrap();
+        assert!(!db.get_thread(id).unwrap().unwrap().pinned);
+    }
+
+    #[test]
+    fn queue_roundtrips_in_order_and_cascades() {
+        let (_d, db) = temp_db();
+        let id = new_thread(&db, "t");
+        let q = |id: i64, text: &str| QueuedMessage {
+            id,
+            text: text.into(),
+            attachments: if id == 2 {
+                vec![PathBuf::from("C:/x/a.png")]
+            } else {
+                vec![]
+            },
+            created_ms: 10 * id,
+        };
+        db.save_queue(id, vec![q(2, "segundo"), q(1, "primero")])
+            .unwrap();
+        db.flush().unwrap();
+        let loaded = db.load_queue(id).unwrap();
+        assert_eq!(
+            loaded.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(),
+            ["primero", "segundo"]
+        );
+        assert_eq!(loaded[1].attachments, [PathBuf::from("C:/x/a.png")]);
+        db.delete_thread(id).unwrap();
+        assert!(db.load_queue(id).unwrap().is_empty());
     }
 
     #[test]

@@ -674,6 +674,26 @@ impl Repo {
         Ok(run_git_ok(&self.root, &args)?.stdout_string())
     }
 
+    /// The whole patch of one commit against its first parent (`git show --patch`). Merge commits
+    /// are diffed against the first parent too, so a merge never comes back empty.
+    pub fn commit_patch(&self, rev: &str) -> Result<String> {
+        let rev = check_rev(rev)?;
+        let raw = run_git_ok(
+            &self.root,
+            &[
+                "show",
+                "--no-color",
+                "--no-ext-diff",
+                "--format=",
+                "--patch",
+                "--first-parent",
+                "-m",
+                rev,
+            ],
+        )?;
+        Ok(raw.stdout_string())
+    }
+
     /// The content of `path` at `rev` (`git cat-file blob rev:path`).
     pub fn file_at(&self, rev: &str, path: &Path) -> Result<Vec<u8>> {
         let rev = check_rev(rev)?;

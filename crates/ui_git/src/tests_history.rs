@@ -812,3 +812,150 @@ async fn a_click_on_a_commit_in_the_history_opens_its_files(cx: &mut TestAppCont
     assert!(names.contains(&Path::new("a.txt")), "{names:?}");
     assert!(names.contains(&Path::new("new.rs")), "{names:?}");
 }
+
+#[gpui::test]
+async fn a_commit_goes_to_the_agent_to_explain_review_or_mention(cx: &mut TestAppContext) {
+    let dir = temp_repo();
+    let d = dir.path();
+    std::fs::write(
+        d.join("credentials.txt"),
+        "aws_access_key_id = \"AKIAIOSFODNN7EXAMPLE\"\n",
+    )
+    .unwrap();
+    git(d, &["add", "-A"]);
+    git(
+        d,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "feat(config): añade credenciales de ejemplo",
+            "-m",
+            "Usa el ejemplo público de AWS, no una clave real.",
+        ],
+    );
+    let model = visible_model(cx, d);
+    let (panel_ev, _) = panel_events(cx, &model);
+    model.update(cx, |m, cx| m.ensure_history(cx));
+    cx.run_until_parked();
+    let (hash, subject) = model.read_with(cx, |m, _| {
+        let first = m.history().entries.first().unwrap();
+        (first.hash.clone(), first.subject.clone())
+    });
+
+    // "Explicar": metadata, message, instruction, patch and no secret.
+    model.update(cx, |m, cx| m.explain_commit(&hash, cx));
+    cx.run_until_parked();
+    let md = panel_ev
+        .borrow()
+        .iter()
+        .find_map(|e| match e {
+            GitPanelEvent::AskAgent { context_markdown } => Some(context_markdown.clone()),
+            _ => None,
+        })
+        .expect("AskAgent for the explanation");
+    assert!(md.contains("Explicar commit"), "{md}");
+    assert!(md.contains(&hash[..8]), "{md}");
+    assert!(md.contains("Autor: Tester <t@example.com>"), "{md}");
+    assert!(md.contains("Fecha:"), "{md}");
+    assert!(
+        md.contains("feat(config): añade credenciales de ejemplo"),
+        "{md}"
+    );
+    assert!(md.contains("Usa el ejemplo público de AWS"), "{md}");
+    assert!(md.contains("```diff"), "{md}");
+    assert!(md.contains("No ejecutes comandos"), "{md}");
+    assert!(!md.contains("AKIAIOSFODNN7EXAMPLE"), "secret leaked: {md}");
+    assert!(md.contains("oculto"), "the secret is redacted: {md}");
+
+    // "Revisar": same context, review instruction.
+    model.update(cx, |m, cx| m.review_commit(&hash, cx));
+    cx.run_until_parked();
+    let md = panel_ev
+        .borrow()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            GitPanelEvent::AskAgent { context_markdown } => Some(context_markdown.clone()),
+            _ => None,
+        })
+        .expect("AskAgent for the review");
+    assert!(md.contains("Revisar commit"), "{md}");
+    assert!(md.contains("riesgos de regresión"), "{md}");
+    assert!(!md.contains("AKIAIOSFODNN7EXAMPLE"), "secret leaked: {md}");
+
+    // "Mencionar": the host gets hash, subject and root; nothing is sent.
+    model.update(cx, |m, cx| m.mention_commit(&hash, &subject, cx));
+    let mentioned = panel_ev.borrow().iter().rev().find_map(|e| match e {
+        GitPanelEvent::MentionCommit {
+            hash: h,
+            summary,
+            root,
+        } => Some((h.clone(), summary.clone(), root.clone())),
+        _ => None,
+    });
+    let (h, summary, root) = mentioned.expect("MentionCommit");
+    assert_eq!(h, hash);
+    assert_eq!(summary, subject);
+    assert_eq!(root.as_path(), d);
+}
+
+#[gpui::test]
+async fn a_commit_row_opens_its_menu_with_right_click_and_with_the_more_button(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton};
+    use ui_kit::testing::{bounds_of, click_id};
+
+    let dir = temp_repo();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("new.rs"), "fn x() {}\n").unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "feat: change"]);
+    let hash = head(&root);
+
+    let model = visible_model(cx, &root);
+    let (m, c) = (model, ctx(WidthClass::Compact, &root));
+    let (panel, vcx) = cx.add_window_view(move |_, cx| GitPanel::new(c, m, cx));
+    let vcx: &mut VisualTestContext = vcx;
+    vcx.simulate_resize(gpui::size(gpui::px(360.0), gpui::px(400.0)));
+    vcx.run_until_parked();
+    panel.update(vcx, |p, cx| p.select_tab(Tab::History, cx));
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    let ctx_id = format!("git-commit-ctx-{hash}");
+    let item = |name: &str| format!("{ctx_id}-menu-{name}");
+    let row =
+        bounds_of(vcx, &format!("git-commit-row-{hash}")).expect("the history rows are on screen");
+
+    vcx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+    vcx.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    for name in [
+        "git-commit-ctx-open",
+        "git-commit-ctx-explain",
+        "git-commit-ctx-copy",
+    ] {
+        assert!(
+            bounds_of(vcx, &item(name)).is_some(),
+            "{name} is in the menu"
+        );
+    }
+    click_id(vcx, &item("git-commit-ctx-copy"));
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()),
+        Some(hash.clone()),
+        "Copiar hash puts the hash on the clipboard"
+    );
+
+    // The "..." button of the same row opens the same menu.
+    vcx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    let more = bounds_of(vcx, &format!("commit-{hash}-more")).expect("the ... button is painted");
+    vcx.simulate_click(more.center(), Modifiers::none());
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    assert!(bounds_of(vcx, &item("git-commit-ctx-checkout")).is_some());
+}

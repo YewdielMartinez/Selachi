@@ -58,6 +58,75 @@ pub fn agent_name(kind: &AgentKind) -> &'static str {
     }
 }
 
+/// The agent by the name used in `[chat]` / the picker (`claude`, `codex`, `opencode`, ...).
+/// Unknown names fall back to Claude Code (the config is user-editable).
+pub fn agent_from_name(name: &str) -> AgentKind {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "codex" => AgentKind::Codex,
+        "opencode" | "open-code" => AgentKind::OpenCode,
+        _ => AgentKind::ClaudeCode,
+    }
+}
+
+/// Stable key of a permission mode in `[chat]` (`ask`, `accept_edits`, `read_only`, `full`).
+pub fn permission_key(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => "ask",
+        PermissionMode::AcceptEdits => "accept_edits",
+        PermissionMode::ReadOnly => "read_only",
+        PermissionMode::Full => "full",
+    }
+}
+
+/// See [`permission_key`]; unknown keys fall back to `Ask`.
+pub fn permission_from_key(key: &str) -> PermissionMode {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "accept_edits" | "acceptedits" | "accept-edits" => PermissionMode::AcceptEdits,
+        "read_only" | "readonly" | "read-only" => PermissionMode::ReadOnly,
+        "full" => PermissionMode::Full,
+        _ => PermissionMode::Ask,
+    }
+}
+
+/// What a new chat starts with: agent, model, effort and permission (see
+/// [`store::config::ChatStartConfig`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatStart {
+    pub agent: AgentKind,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission: PermissionMode,
+}
+
+impl ChatStart {
+    /// The values in the shape the config stores.
+    pub fn to_store(&self) -> store::config::ChatStartConfig {
+        store::config::ChatStartConfig {
+            agent: agent_name(&self.agent).to_string(),
+            model: self.model.clone().unwrap_or_default(),
+            effort: self.effort.clone().unwrap_or_default(),
+            permission: permission_key(self.permission).to_string(),
+        }
+    }
+
+    /// Reads a stored configuration. `None` when it is empty (nothing remembered).
+    pub fn from_store(c: &store::config::ChatStartConfig) -> Option<Self> {
+        if c.is_empty() {
+            return None;
+        }
+        let non_empty = |s: &str| {
+            let s = s.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        };
+        Some(Self {
+            agent: agent_from_name(&c.agent),
+            model: non_empty(&c.model),
+            effort: non_empty(&c.effort),
+            permission: permission_from_key(&c.permission),
+        })
+    }
+}
+
 /// A model the agent accepts (`--model <id>`): what to pass and what to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelOption {
@@ -74,6 +143,21 @@ const CLAUDE_MODELS: [(&str, &str, &str); 4] = [
     ("claude-haiku-5-5", "Haiku 5.5", "haiku"),
     ("claude-fable-5-2", "Fable 5.2", "fable"),
 ];
+
+/// Claude Code's fixed catalogue as picker models: the CLI cannot list them, so the hub is seeded
+/// with this list (otherwise the picker would show only the default row for Claude).
+pub fn claude_catalog() -> Vec<ModelInfo> {
+    CLAUDE_MODELS
+        .iter()
+        .map(|(id, label, _)| ModelInfo {
+            id: (*id).to_string(),
+            label: (*label).to_string(),
+            efforts: Vec::new(),
+            default_effort: None,
+            detail: Default::default(),
+        })
+        .collect()
+}
 
 /// Models listed for an agent: Claude's fixed catalogue; for every other agent what it told us
 /// (`catalog`: Codex `model/list`, ACP `session/new`, see `agents_driver::probe_models`). Empty
@@ -407,6 +491,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_picker_lists_claudes_fixed_models() {
+        let groups = picker_groups(&claude_catalog(), &store::AgentModelPrefs::default(), "");
+        let ids: Vec<&str> = groups
+            .iter()
+            .flat_map(|g| g.rows.iter().map(|r| r.id.as_str()))
+            .collect();
+        assert!(ids.contains(&"claude-opus-5-5"), "{ids:?}");
+        assert!(ids.contains(&"claude-sonnet-5-5"), "{ids:?}");
+    }
+
+    #[test]
     fn model_names_are_prettified() {
         assert_eq!(pretty_model("claude-opus-4-5-20251101"), "Opus 4.5");
         assert_eq!(pretty_model("claude-3-5-sonnet-20241022"), "Sonnet 3.5");
@@ -648,5 +743,42 @@ mod tests {
         // while typing the pinned and recent groups are gone
         let typed = picker_groups(&catalog(), &prefs, "glm");
         assert!(typed.iter().all(|g| g.header != "Fijados"));
+    }
+
+    #[test]
+    fn start_config_round_trips_through_the_store_shape() {
+        let start = ChatStart {
+            agent: AgentKind::Codex,
+            model: Some("gpt-5-codex".into()),
+            effort: Some("high".into()),
+            permission: PermissionMode::AcceptEdits,
+        };
+        let stored = start.to_store();
+        assert_eq!(
+            (
+                stored.agent.as_str(),
+                stored.model.as_str(),
+                stored.effort.as_str(),
+                stored.permission.as_str()
+            ),
+            ("codex", "gpt-5-codex", "high", "accept_edits")
+        );
+        assert_eq!(ChatStart::from_store(&stored), Some(start));
+        // Empty strings mean "the agent's default" / "not set".
+        let bare = store::config::ChatStartConfig {
+            agent: "opencode".into(),
+            ..Default::default()
+        };
+        let parsed = ChatStart::from_store(&bare).unwrap();
+        assert_eq!(parsed.agent, AgentKind::OpenCode);
+        assert_eq!(parsed.model, None);
+        assert_eq!(parsed.permission, PermissionMode::Ask);
+        // A fully empty entry is ignored.
+        assert_eq!(
+            ChatStart::from_store(&store::config::ChatStartConfig::default()),
+            None
+        );
+        assert_eq!(permission_key(PermissionMode::ReadOnly), "read_only");
+        assert_eq!(permission_from_key("FULL"), PermissionMode::Full);
     }
 }

@@ -86,6 +86,34 @@ pub struct ExternalProc {
     pub rss_bytes: u64,
 }
 
+/// Extra data about an external (non-harness) agent node that is not on the process itself: the
+/// `--title` of `opencode run` (or the session title OpenCode stored), the last tool the session
+/// ran (read from `opencode.db`) and the log file its command redirects to (`> ruta.log`).
+///
+/// Kept apart from [`ExternalProc`] (which mirrors the process snapshot) so the host can enrich a
+/// node after it exists without changing the per-process row shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExternalMeta {
+    /// Node name (the `--title` / session title).
+    pub title: Option<String>,
+    /// What the session did last (`bash: cargo test -p auth`).
+    pub last_step: Option<String>,
+    /// Log file the command redirects to, when it does.
+    pub log_path: Option<PathBuf>,
+    /// Title of the OpenCode session that delegated this one (`session.parent_id`), if any.
+    pub parent_title: Option<String>,
+}
+
+impl ExternalMeta {
+    /// True when it carries nothing (the map then shows the command line title).
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.last_step.is_none()
+            && self.log_path.is_none()
+            && self.parent_title.is_none()
+    }
+}
+
 impl ExternalProc {
     /// Unique map key for this process instance (PID + start time prevents PID-reuse collisions).
     pub fn key(&self) -> NodeKey {
@@ -144,6 +172,9 @@ pub enum NodeStatus {
     TimedOut,
     OverBudget,
     Refused,
+    /// The record said `running` but its process was gone or its deadline had long passed: it was
+    /// interrupted (Selachi or selachi-agent closed mid-run), not the agent failing.
+    Interrupted,
     /// Nothing is known (an orchestrator that is idle, a thread that never ran).
     Idle,
 }
@@ -159,7 +190,8 @@ impl NodeStatus {
             | NodeStatus::TimedOut
             | NodeStatus::OverBudget
             | NodeStatus::Refused => Some(RowStatus::Error),
-            NodeStatus::Cancelled | NodeStatus::Idle => None,
+            // Interrupted gets its own mark in `parts::status_mark`, not the generic failure glyph.
+            NodeStatus::Cancelled | NodeStatus::Interrupted | NodeStatus::Idle => None,
         }
     }
 
@@ -173,6 +205,7 @@ impl NodeStatus {
             NodeStatus::TimedOut => "Tiempo agotado",
             NodeStatus::OverBudget => "Sin presupuesto",
             NodeStatus::Refused => "Rechazado",
+            NodeStatus::Interrupted => "Interrumpida",
             NodeStatus::Idle => "Inactivo",
         }
     }
@@ -192,8 +225,8 @@ impl NodeStatus {
         )
     }
 
-    /// Finished for good (done, failed, cancelled, timed out, over budget, refused): eligible for
-    /// the «Limpiar terminados» cleanup. Idle (an orchestrator with no run) is not.
+    /// Finished for good (done, failed, cancelled, timed out, over budget, refused, interrupted):
+    /// eligible for the «Limpiar terminados» cleanup. Idle (an orchestrator with no run) is not.
     pub fn is_terminated(self) -> bool {
         matches!(
             self,
@@ -203,6 +236,7 @@ impl NodeStatus {
                 | NodeStatus::TimedOut
                 | NodeStatus::OverBudget
                 | NodeStatus::Refused
+                | NodeStatus::Interrupted
         )
     }
 }
@@ -219,6 +253,7 @@ pub fn derive_status(run: Option<&RunInfo>, thread: Option<&ThreadRecord>) -> No
             RunStatus::Cancelled => NodeStatus::Cancelled,
             RunStatus::TimedOut => NodeStatus::TimedOut,
             RunStatus::BudgetExceeded => NodeStatus::OverBudget,
+            RunStatus::Interrupted => NodeStatus::Interrupted,
             RunStatus::Refused => NodeStatus::Refused,
         };
     }
@@ -536,6 +571,46 @@ fn make_external_node(ext: &ExternalProc, project_roots: &[PathBuf]) -> MapNode 
         run: None,
         thread: None,
         team: None,
+    }
+}
+
+/// Normalized key of a project folder (`C:\Repo` and `c:/repo` are the same project); empty for
+/// "Sin proyecto".
+pub fn project_key(path: Option<&Path>) -> String {
+    path.map(|p| p.to_string_lossy().replace('\\', "/").to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Label of a project folder (`Sin proyecto` when there is none).
+pub fn project_label(path: Option<&Path>) -> String {
+    path.map(crate::fmt::leaf)
+        .unwrap_or_else(|| "Sin proyecto".to_string())
+}
+
+/// The project a node belongs to: its project folder, else its worktree.
+pub fn node_project(node: &MapNode) -> Option<&Path> {
+    node.project.as_deref().or(node.worktree.as_deref())
+}
+
+/// Filter of the map by the project of the active tab. The key is normalized; the label is what
+/// the empty state shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectFilter {
+    pub key: String,
+    pub label: String,
+}
+
+impl ProjectFilter {
+    pub fn new(active: Option<&Path>) -> Self {
+        Self {
+            key: project_key(active),
+            label: project_label(active),
+        }
+    }
+
+    /// Whether a node belongs to this project ("Sin proyecto" included).
+    pub fn matches(&self, node: &MapNode) -> bool {
+        project_key(node_project(node)) == self.key
     }
 }
 
@@ -867,9 +942,18 @@ impl Forest {
     }
 
     pub fn totals(&self, root: usize) -> Totals {
+        self.totals_in(root, None)
+    }
+
+    /// [`Self::totals`] restricted to the nodes that pass `project` (roots themselves are kept:
+    /// they are the session being summarized).
+    pub fn totals_in(&self, root: usize, project: Option<&ProjectFilter>) -> Totals {
         let mut t = Totals::default();
         for n in self.subtree(root) {
             let node = &self.nodes[n];
+            if n != root && project.is_some_and(|p| !p.matches(node)) {
+                continue;
+            }
             // a team group and the roles that never ran are not runs: their real runs are counted
             let counts = matches!(
                 node.kind,
@@ -1222,6 +1306,7 @@ mod tests {
             updated_ms: 1_000 * id + 500,
             agent_session_id: None,
             archived: false,
+            pinned: false,
             checkpoint_before_turn: false,
             link,
         }
@@ -1421,6 +1506,7 @@ mod tests {
             ("cancelled", NodeStatus::Cancelled),
             ("timed_out", NodeStatus::TimedOut),
             ("budget_exceeded", NodeStatus::OverBudget),
+            ("interrupted", NodeStatus::Interrupted),
             ("refused", NodeStatus::Refused),
         ] {
             assert_eq!(
@@ -1439,6 +1525,10 @@ mod tests {
         assert_eq!(NodeStatus::Running.glyph(), Some(RowStatus::Working));
         assert_eq!(NodeStatus::TimedOut.glyph(), Some(RowStatus::Error));
         assert_eq!(NodeStatus::Cancelled.glyph(), None);
+        assert_eq!(NodeStatus::Interrupted.glyph(), None);
+        assert!(NodeStatus::Interrupted.is_terminated());
+        assert!(!NodeStatus::Interrupted.is_active());
+        assert!(!NodeStatus::Interrupted.is_failure());
         assert!(NodeStatus::Waiting.is_active() && !NodeStatus::Done.is_active());
     }
 

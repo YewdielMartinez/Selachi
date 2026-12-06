@@ -15,6 +15,9 @@ chat_core = { version = "0.1.0", path = "../chat_core" }
 env_logger.workspace = true
 futures.workspace = true
 git_svc = { version = "0.1.0", path = "../git_svc" }
+history_core = { path = "../history_core" }
+notes_core = { version = "0.1.0", path = "../notes_core" }
+secrets_core = { path = "../secrets_core" }
 gpui.workspace = true
 log.workspace = true
 panel_api = { version = "0.1.0", path = "../panel_api" }
@@ -39,6 +42,7 @@ ui_settings = { path = "../ui_settings" }
 ui_usage = { path = "../ui_usage" }
 ui_notes = { path = "../ui_notes" }
 ui_env = { path = "../ui_env" }
+ui_http = { path = "../ui_http" }
 ui_viewer = { path = "../ui_viewer" }
 updater = { version = "0.1.0", path = "../updater" }
 viewer_svc = { version = "0.1.0", path = "../viewer_svc" }

@@ -18,6 +18,7 @@ use theme::Theme;
 
 use crate::git_monitor::GitMonitor;
 use crate::paths;
+use crate::services::Services;
 use crate::terminal_view::{TerminalEvent, TerminalView};
 
 /// What a terminal asks of the shell beyond `TabEvent`s (the shell subscribes to the tab entity).
@@ -32,6 +33,8 @@ pub enum TermRequest {
     },
     /// "Arreglar con agente": a prompt already redacted, plus how many secrets were hidden.
     AskAgent { markdown: String, redactions: usize },
+    /// "Explicar error": the redacted prompt for the chat, plus how many secrets were hidden.
+    ExplainError { markdown: String, redactions: usize },
     /// A command ended in a way that deserves the user's attention (failed, long). The shell
     /// decides whether to queue it (not when the user is looking at the tab).
     Attention {
@@ -41,6 +44,24 @@ pub enum TermRequest {
     },
     /// A `git push` finished in this terminal: the PR / CI state of the branch may have changed.
     PushFinished,
+}
+
+/// Actions a terminal asks of the host that have no [`TermRequest`] yet: revealing a path in the
+/// Explorer and sending the selection (or a block) to the chat, to a note or to an agent. The
+/// shell subscribes to this event on the tab and decides where each one lands; the terminal stays
+/// independent of that wiring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalAction {
+    /// Shift+click on a path: show it in the Explorer.
+    RevealPath { path: PathBuf },
+    /// Put the text in the chat composer as a code block.
+    SendToChat { text: String, cwd: Option<PathBuf> },
+    /// Add the text to the notes.
+    SendToNote { text: String, cwd: Option<PathBuf> },
+    /// Open an agent chat that explains the text.
+    ExplainWithAgent { text: String, cwd: Option<PathBuf> },
+    /// "Mis comandos recientes de este proyecto": the history overlay, on this project.
+    RecentCommands,
 }
 
 /// Is this the command of a push (`git push`, `git -C x push`, `git push -u origin x`)?
@@ -66,8 +87,19 @@ pub struct TerminalTab {
     view: Entity<TerminalView>,
     git: Entity<GitMonitor>,
     status: Option<RowStatus>,
+    /// A title the user chose for the tab. Empty (`None`) keeps the automatic one (the folder or
+    /// the shell); a title printed by the program never replaces it.
+    user_title: Option<String>,
     last_activity: Instant,
     _subs: Vec<Subscription>,
+}
+
+/// The title a tab shows: the user's, when there is one, else the automatic one.
+pub(crate) fn title_from(user: Option<&str>, auto: SharedString) -> SharedString {
+    match user.map(str::trim) {
+        Some(t) if !t.is_empty() => SharedString::from(t.to_string()),
+        _ => auto,
+    }
 }
 
 impl TerminalTab {
@@ -142,14 +174,56 @@ impl TerminalTab {
             view,
             git,
             status: None,
+            user_title: None,
             last_activity: Instant::now(),
             _subs: subs,
+        }
+    }
+
+    /// The title without the user's override: the folder, or the shell name when there is none.
+    pub fn auto_title(&self, cx: &App) -> SharedString {
+        let view = self.view.read(cx);
+        match view.cwd() {
+            Some(cwd) => paths::tab_label(cwd).into(),
+            None => view.shell_name().clone(),
+        }
+    }
+
+    /// The title the user chose, when it is still in effect.
+    pub fn user_title(&self) -> Option<&str> {
+        self.user_title.as_deref()
+    }
+
+    /// Renames the tab. Empty (or whitespace) clears the override: the title goes back to the
+    /// automatic one (the folder or the shell name).
+    pub fn set_user_title(&mut self, title: Option<String>, cx: &mut Context<Self>) {
+        let title = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        if self.user_title != title {
+            self.user_title = title;
+            cx.emit(TabEvent::TitleChanged);
+            cx.emit(TabEvent::SubtitleChanged);
+            cx.notify();
         }
     }
 
     /// Types `text` at this terminal's prompt (see `TerminalView::send_text`).
     pub fn input(&self, text: &str, enter: bool, cx: &mut Context<Self>) {
         self.view.update(cx, |v, cx| v.send_text(text, enter, cx));
+    }
+
+    /// Like [`TerminalTab::input`], for a command the app submits for an agent, the chat or a
+    /// task: the history records the command it starts with `origin`.
+    pub fn input_as(
+        &self,
+        text: &str,
+        enter: bool,
+        origin: term_core::CommandOrigin,
+        cx: &mut Context<Self>,
+    ) {
+        self.view
+            .update(cx, |v, cx| v.send_text_as(text, enter, origin, cx));
     }
 
     /// What was typed into a shell that has not started yet (tests).
@@ -172,6 +246,27 @@ impl TerminalTab {
         }
     }
 
+    /// Queues a finished block in `history_core` (never on the UI thread: `record` only sends it).
+    fn record_history(&self, block: &term_core::Block, cx: &mut Context<Self>) {
+        let Some(services) = cx.try_global::<Services>() else {
+            return;
+        };
+        let Some(db) = &services.history else {
+            return;
+        };
+        let info = self.git.read(cx).info();
+        let project = info
+            .map(|i| i.root.display().to_string())
+            .or_else(|| block.cwd.as_ref().map(|p| p.display().to_string()));
+        let tab = self.title(cx).to_string();
+        let Some(row) = history_core::from_block(block, Some(&tab), project.as_deref()) else {
+            return;
+        };
+        if let Err(e) = db.record(row) {
+            log::debug!("history_core: no se pudo guardar el comando: {e}");
+        }
+    }
+
     fn on_terminal_event(&mut self, event: &TerminalEvent, cx: &mut Context<Self>) {
         match event {
             TerminalEvent::CwdChanged(cwd) => {
@@ -181,6 +276,7 @@ impl TerminalTab {
             }
             TerminalEvent::CommandStarted => self.set_status(Some(RowStatus::Working), cx),
             TerminalEvent::BlockFinished(block) => {
+                self.record_history(block, cx);
                 if let Some(kind) = attention_kind(block) {
                     let id = format!("block-{}-{}", cx.entity_id().as_u64(), block.id.0);
                     let mut label = self.title(cx).to_string();
@@ -198,6 +294,7 @@ impl TerminalTab {
                     crate::notify::long_command_toast(cx.entity_id().as_u64(), block);
                 }
             }
+            TerminalEvent::RecentCommands => cx.emit(TerminalAction::RecentCommands),
             TerminalEvent::OpenPath {
                 path,
                 line,
@@ -209,6 +306,23 @@ impl TerminalTab {
                 col: *col,
                 is_dir: *is_dir,
             }),
+            TerminalEvent::RevealPath { path } => {
+                cx.emit(TerminalAction::RevealPath { path: path.clone() })
+            }
+            TerminalEvent::SendToChat { text, cwd } => cx.emit(TerminalAction::SendToChat {
+                text: text.clone(),
+                cwd: cwd.clone(),
+            }),
+            TerminalEvent::SendToNote { text, cwd } => cx.emit(TerminalAction::SendToNote {
+                text: text.clone(),
+                cwd: cwd.clone(),
+            }),
+            TerminalEvent::ExplainWithAgent { text, cwd } => {
+                cx.emit(TerminalAction::ExplainWithAgent {
+                    text: text.clone(),
+                    cwd: cwd.clone(),
+                })
+            }
             TerminalEvent::FixWithAgent { block, output } => {
                 let branch = self.git.read(cx).info().map(|i| i.branch.clone());
                 // Long output: the last lines and the errors of the rest (chat_core::budget).
@@ -216,6 +330,26 @@ impl TerminalTab {
                 let ctx = term_core::agent_context(block, &output, branch.as_deref());
                 cx.emit(TermRequest::AskAgent {
                     markdown: ctx.to_prompt_markdown(),
+                    redactions: ctx.redactions,
+                });
+            }
+            TerminalEvent::ExplainError { block, output } => {
+                let info = self.git.read(cx).info().cloned();
+                let branch = info.as_ref().map(|i| i.branch.clone());
+                // Long output: the last lines and the errors of the rest (chat_core::budget).
+                let output = chat_core::budget::trim_terminal_output(output).text;
+                let known: Vec<String> = block
+                    .cwd
+                    .as_deref()
+                    .map(secrets_core::project_vars)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, value)| value)
+                    .collect();
+                let ctx =
+                    history_core::build_error_context(block, &output, branch.as_deref(), &known);
+                cx.emit(TermRequest::ExplainError {
+                    markdown: ctx.to_markdown(),
                     redactions: ctx.redactions,
                 });
             }
@@ -250,14 +384,11 @@ fn attention_kind(block: &term_core::Block) -> Option<ui_review::AttentionKind> 
 
 impl EventEmitter<TabEvent> for TerminalTab {}
 impl EventEmitter<TermRequest> for TerminalTab {}
+impl EventEmitter<TerminalAction> for TerminalTab {}
 
 impl TabModel for TerminalTab {
     fn title(&self, cx: &App) -> SharedString {
-        let view = self.view.read(cx);
-        match view.cwd() {
-            Some(cwd) => paths::tab_label(cwd).into(),
-            None => view.shell_name().clone(),
-        }
+        title_from(self.user_title.as_deref(), self.auto_title(cx))
     }
 
     fn icon(&self, _cx: &App) -> TabIcon {
@@ -266,7 +397,16 @@ impl TabModel for TerminalTab {
 
     fn subtitle(&self, cx: &App) -> Option<SharedString> {
         let git = self.git.read(cx);
-        git.info().map(|i| i.branch.clone().into())
+        if let Some(info) = git.info() {
+            return Some(info.branch.clone().into());
+        }
+        // A renamed tab still shows where it is: the folder becomes the subtitle without a branch.
+        self.user_title.as_ref().and_then(|_| {
+            self.view
+                .read(cx)
+                .cwd()
+                .map(|cwd| SharedString::from(paths::tab_label(cwd)))
+        })
     }
 
     fn status(&self, _cx: &App) -> Option<RowStatus> {
@@ -315,7 +455,16 @@ impl TabModel for TerminalTab {
 
 #[cfg(test)]
 mod tests {
-    use super::is_git_push;
+    use super::{is_git_push, title_from};
+
+    #[test]
+    fn a_user_title_wins_and_empty_falls_back_to_the_automatic_one() {
+        let auto = gpui::SharedString::from("selachi");
+        assert_eq!(title_from(Some("build"), auto.clone()).to_string(), "build");
+        assert_eq!(title_from(Some("   "), auto.clone()).to_string(), "selachi");
+        assert_eq!(title_from(None, auto.clone()).to_string(), "selachi");
+        assert_eq!(title_from(Some("  build  "), auto).to_string(), "build");
+    }
 
     #[test]
     fn recognizes_pushes() {

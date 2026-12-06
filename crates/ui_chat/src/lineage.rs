@@ -308,6 +308,7 @@ mod tests {
             updated_ms: created,
             agent_session_id: None,
             archived: false,
+            pinned: false,
             checkpoint_before_turn: false,
             link: ThreadLink {
                 parent_thread_id: parent.map(ThreadId),

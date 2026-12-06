@@ -39,8 +39,11 @@
 //!     ChatEvent::CopySettingsChanged(s) => shell.save_chat_copy_settings(*s), // `[chat]` in config.toml
 //! }).detach();
 //!
-//! // 4b. A path clicked in a message or a command output (`src/x.ts:12`). Separate event type.
-//! cx.subscribe(&hub, |_, ev: &ui_chat::OpenFile, cx| viewer.open_at(ev.cwd.join(&ev.path), ev.line)).detach();
+//! // 4b. A path clicked in a message or a command output (`src/x.ts:12`). `path` is absolute;
+//! //     Shift+click = RevealPath, Ctrl+click = OpenInEditor. `SendToNote` / `SendToTerminal`
+//! //     come from the selection menu, `NewLike` from "Nuevo chat igual que este".
+//! //     (`ChatEvent` gained variants: hosts must handle them or add a catch-all.)
+//! hub.update(cx, |h, cx| h.set_chat_config(&config.chat, cx)); // remember_last/default/last
 //!
 //! // 5. Keep the list's highlight in step with the front tab.
 //! hub.update(cx, |h, cx| h.set_active_thread(Some(thread_id), cx));
@@ -59,6 +62,7 @@ mod composer;
 pub mod copy;
 mod copy_ui;
 mod hub;
+pub mod limit_card;
 mod lineage;
 mod md;
 mod mentions;
@@ -72,6 +76,8 @@ mod thread_list;
 mod thumb;
 pub mod tint;
 mod util;
+mod viewer;
+mod welcome;
 mod widgets;
 
 #[cfg(test)]
@@ -84,8 +90,8 @@ pub use composer::{
     ButtonMode, Composer, ComposerEvent, ComposerState, Popup, Preview, button_mode, is_image_path,
 };
 pub use hub::{
-    ChatEvent, ChatHub, DraftPrefill, FilesReady, ModelsReady, OpenFile, ScheduleGlobal,
-    SchedulesChanged, pending_for_thread,
+    ChatEvent, ChatHub, DraftPrefill, ExportFormat, FilesReady, LimitOptions, LimitOptionsChanged,
+    ModelsReady, PathAction, ScheduleGlobal, SchedulesChanged, pending_for_thread,
 };
 pub use lineage::{
     COLLAPSE_AFTER, DelegationRun, ExternalNote, MAX_NEST_DEPTH, RunState, children_of,
@@ -95,8 +101,9 @@ pub use lineage::{
 pub use md::{MdBody, ParsedMd, parse_markdown, render_md, render_md_selectable};
 pub use mentions::{MentionQuery, filter_files, mention_at, walk_files};
 pub use options::{
-    AgentOption, EFFORTS, ModelOption, PERMISSION_ORDER, agent_mark, default_agents, effort_label,
-    efforts_for, model_effort_label, model_label, models_for, permission_hint, permission_label,
+    AgentOption, ChatStart, EFFORTS, ModelOption, PERMISSION_ORDER, agent_from_name, agent_mark,
+    claude_catalog, default_agents, effort_label, efforts_for, model_effort_label, model_label,
+    models_for, permission_from_key, permission_hint, permission_key, permission_label,
     pretty_model,
 };
 pub use panel::{CHAT_PANEL_ID, ChatPanel, ChatPanelEvent, ChatPanelProvider};

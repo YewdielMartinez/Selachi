@@ -5,11 +5,19 @@
 //! ```text
 //! cargo run -p ui_chat --example chat_demo --release -- [dark|light] [options]
 //!
-//!   --scene thread|approval|streaming|empty|list|failed   what to show (default thread)
+//!   --scene thread|approval|streaming|empty|list|failed|limit|near   what to show (default thread);
+//!                                                          limit: the weekly limit ended the turn (the card);
+//!                                                          near: a window at 93 % (the composer chip)
 //!   --size WxH                                             window size (default 1280x800)
+//!   --side-panel PX                                        reserve a right panel of PX logical px
+//!   --side-panel-late                                      add that panel after the compose (stale-width repro)
 //!   --no-sidebar                                           hide the thread list column
 //!   --width-class compact|regular                          class the sidebar list is built for
 //!   --popup model|effort|permission|agent|info|slash        open that composer menu (no clicks needed)
+//!   --skills N                                             with --popup slash: list N synthetic skills (scroll test)
+//!   --sections N                                           with --popup slash: Comandos + N skills + MCP (headers)
+//!   --skill-dialog                                         open the "Agregar skill" dialog
+//!   --drop                                                 show the "Soltar para mencionar" drop highlight
 //!   --select text|menu                                    force a text selection (and the copy menu) without input
 //!   --long N                                               a long synthetic thread of about N rows (thinking, explored,
 //!                                                          Markdown, 2 commands with big output, edit, footer per turn)
@@ -22,6 +30,9 @@
 //!   --models-many                                          the OpenCode model picker lists 23 models (two providers, names, prices)
 //!   --agent opencode                                       with --scene empty: the new chat starts on OpenCode (for --popup model)
 //!   --compose-file F                                       prefill the composer with the text of file F (the advice hints)
+//!   --secret-warning                                       prefill a fake credential and ask to send (the secret warning)
+//!   --static-list                                          paint the conversation in one scroll column (screenshots)
+//!   --queue-hover                                          with --scene queue: show the first row's actions as if hovered
 //! ```
 //!
 //! Memory bench (docs/olas/ola-9.md 9C): `bench/chat-ram.ps1`, which runs `--long N --scroll-through`.
@@ -207,6 +218,22 @@ fn session(pace: u64, stop_at_approval: bool) -> Vec<Step> {
 }
 
 /// The tail of the session: plan 4/4, closing text, usage, Done.
+/// The agents the limit card offers in the demo (the app finds the real ones).
+fn demo_alternatives() -> Vec<chat_core::limit::Alternative> {
+    vec![
+        chat_core::limit::Alternative {
+            agent: AgentKind::Codex,
+            model: None,
+            used_percent: Some(12.0),
+        },
+        chat_core::limit::Alternative {
+            agent: AgentKind::OpenCode,
+            model: Some("DeepSeek Flash".into()),
+            used_percent: None,
+        },
+    ]
+}
+
 fn finish(pace: u64) -> Vec<Step> {
     let d = |ms: u64| ms * pace;
     let mut s = vec![
@@ -328,6 +355,62 @@ fn script(
             .and_then(|n| n.parse::<usize>().ok())
         {
             long_turn(i, out_bytes)
+        } else if prompt.starts_with("[limit]") {
+            // The weekly window is full: the CLI says so, then the turn fails with the reset time.
+            let reset = store::now_ms() / 1000 + 29 * 3600; // 1 d 5 h from now
+            vec![
+                Step::now(AgentEvent::Status(AgentStatus::Working)),
+                Step::now(AgentEvent::Text {
+                    text: "Empiezo con la migración de las pestañas: primero la barra de título…"
+                        .into(),
+                    delta: true,
+                }),
+                Step::now(AgentEvent::RateLimits {
+                    windows: vec![
+                        agents_driver::RateWindow {
+                            name: "five_hour".into(),
+                            used_percent: 38.0,
+                            window_mins: Some(300),
+                            resets_at: Some(store::now_ms() / 1000 + 2 * 3600),
+                        },
+                        agents_driver::RateWindow {
+                            name: "seven_day".into(),
+                            used_percent: 100.0,
+                            window_mins: Some(10_080),
+                            resets_at: Some(reset),
+                        },
+                    ],
+                }),
+                Step::now(AgentEvent::Status(AgentStatus::Error(format!(
+                    "Claude AI usage limit reached|{reset}"
+                )))),
+            ]
+        } else if prompt.starts_with("[near]") {
+            // The weekly window is at 93 %: the composer chip, no card (the turn still ends).
+            vec![
+                Step::now(AgentEvent::Status(AgentStatus::Working)),
+                Step::now(AgentEvent::RateLimits {
+                    windows: vec![
+                        agents_driver::RateWindow {
+                            name: "five_hour".into(),
+                            used_percent: 41.0,
+                            window_mins: Some(300),
+                            resets_at: Some(store::now_ms() / 1000 + 2 * 3600),
+                        },
+                        agents_driver::RateWindow {
+                            name: "seven_day".into(),
+                            used_percent: 93.0,
+                            window_mins: Some(10_080),
+                            resets_at: Some(store::now_ms() / 1000 + 29 * 3600),
+                        },
+                    ],
+                }),
+                Step::now(AgentEvent::Text {
+                    text: "Revisado: la sesión caduca por inactividad y el token se renueva en cada turno.".into(),
+                    delta: true,
+                }),
+                Step::now(AgentEvent::Status(AgentStatus::Done)),
+            ]
         } else if prompt.starts_with("[working]") {
             vec![
                 Step::now(AgentEvent::SessionStarted {
@@ -470,6 +553,17 @@ fn make_project(root: &Path, name: &str) -> PathBuf {
     let _ = std::fs::write(p.join("src").join("main.rs"), "fn main() {}\n");
     let _ = std::fs::write(p.join("README.md"), "# demo\n");
     let _ = std::fs::write(p.join("Cargo.toml"), "[package]\nname = \"demo\"\n");
+    // The paths the scripted assistant mentions, so they exist and paint as links.
+    let _ = std::fs::create_dir_all(p.join("crates").join("parser").join("src"));
+    let _ = std::fs::create_dir_all(p.join("tests"));
+    let _ = std::fs::write(
+        p.join("crates").join("parser").join("src").join("lexer.rs"),
+        "fn skip_comment() {}\n",
+    );
+    let _ = std::fs::write(
+        p.join("tests").join("nested.rs"),
+        "// nested comment test\n",
+    );
     p
 }
 
@@ -600,6 +694,8 @@ struct Host {
     theme: Theme,
     tab: TabHandle,
     list: Option<Entity<ThreadListView>>,
+    /// Right panel width reserved next to the chat (0 = none), to reproduce a narrow chat zone.
+    side_panel: f32,
     log: String,
     project: PathBuf,
 }
@@ -649,6 +745,37 @@ impl Render for Host {
             .h_full()
             .overflow_hidden()
             .child(self.tab.content(cx));
+        let side = (self.side_panel > 0.0).then(|| {
+            div()
+                .w(px(self.side_panel))
+                .h_full()
+                .flex_none()
+                .min_w_0()
+                .rounded(px(16.0))
+                .bg(c.surface_1)
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.muted)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child("Panel lateral"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child("Contenido del panel derecho que deja al chat una zona más estrecha que la ventana."),
+                )
+        });
         let status = div()
             .h(px(28.0))
             .flex_none()
@@ -676,7 +803,8 @@ impl Render for Host {
                     .flex_row()
                     .gap(px(8.0))
                     .children(sidebar)
-                    .child(main),
+                    .child(main)
+                    .children(side),
             )
             .child(status)
     }
@@ -696,9 +824,26 @@ fn main() {
         .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
         .unwrap_or((1280.0f32, 800.0f32));
     let sidebar = !flag("--no-sidebar") && !matches!(scene.as_str(), "empty" | "failed");
+    let side_panel: f32 = arg_value(&args, "--side-panel")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    let side_panel_late = flag("--side-panel-late");
+    let queue_hover = flag("--queue-hover");
     let compact = arg_value(&args, "--width-class") == Some("compact");
     let popup: Option<String> = arg_value(&args, "--popup").map(str::to_string);
+    let skills: usize = arg_value(&args, "--skills")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    // `--sections N`: the `/` palette with Comandos + N skills + MCP (headers and origin tags).
+    let sections: usize = arg_value(&args, "--sections")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    // `--drop`: show the "Soltar para mencionar" highlight without a real drag.
+    let drop_hint = flag("--drop");
+    // `--skill-dialog`: open the "Agregar skill" dialog (no clicks needed).
+    let skill_dialog = flag("--skill-dialog");
     let select: Option<String> = arg_value(&args, "--select").map(str::to_string);
+    let static_list = flag("--static-list");
     let long_rows: usize = arg_value(&args, "--long")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
@@ -715,11 +860,22 @@ fn main() {
     let models_many = flag("--models-many");
     let demo_agent_opencode = arg_value(&args, "--agent") == Some("opencode");
     // The text to type (a file: spaces and line breaks survive; a long paste is just a big file).
-    let compose: Option<String> =
-        arg_value(&args, "--compose-file").and_then(|p| std::fs::read_to_string(p).ok());
+    let secret_warning = flag("--secret-warning");
+    let compose: Option<String> = arg_value(&args, "--compose-file")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .or_else(|| {
+            secret_warning.then(|| {
+                // AWS's published example key: a fake value that only matches the rule's shape.
+                "configura aws_access_key_id = AKIAIOSFODNN7EXAMPLE".to_string()
+            })
+        });
     let images: usize = arg_value(&args, "--images")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let open_viewer = flag("--open-viewer");
+    let open_export = flag("--open-export");
+    let pin_one = flag("--pinned");
+    let archive_one = flag("--archived");
 
     let tmp = std::env::temp_dir().join(format!("selachi-chat-demo-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
@@ -728,7 +884,11 @@ fn main() {
         .map(|n| make_project(&tmp, n))
         .collect();
 
-    let pace = if scene == "streaming" { 1 } else { 0 };
+    let pace = if scene == "streaming" || scene == "queue" {
+        1
+    } else {
+        0
+    };
     let stop_at_approval = scene == "approval";
     let factory = FakeFactory::new(script(pace, stop_at_approval, out_bytes));
     *factory.on_approve.lock().unwrap_or_else(|p| p.into_inner()) = {
@@ -745,7 +905,10 @@ fn main() {
     // The main thread of the scene: the scripted session.
     let main_project = projects[0].clone();
     let mut main_id: Option<ThreadId> = None;
-    if matches!(scene.as_str(), "thread" | "approval" | "streaming" | "list") {
+    if matches!(
+        scene.as_str(),
+        "thread" | "approval" | "streaming" | "list" | "queue" | "limit" | "near"
+    ) {
         let mut spec = ThreadSpec::new(&main_project, AgentKind::ClaudeCode);
         spec.model = Some(MODEL.into());
         spec.permission = PermissionMode::AcceptEdits;
@@ -765,13 +928,19 @@ fn main() {
                 "chat_demo: --long {long_rows}: {} messages",
                 rt.with_state(|s| s.messages.len())
             );
-        } else if scene != "streaming" {
-            let _ = rt.send(
-                "Refactoriza el parser para que soporte comentarios anidados y añade tests",
-                Vec::new(),
-            );
+        } else if scene != "streaming" && scene != "queue" {
+            let prompt = if scene == "limit" {
+                "[limit] Migra las pestañas a la barra nueva"
+            } else if scene == "near" {
+                "[near] Revisa el módulo de sesiones"
+            } else {
+                "Refactoriza el parser para que soporte comentarios anidados y añade tests"
+            };
+            let _ = rt.send(prompt, Vec::new());
             let want_status = if stop_at_approval {
                 ThreadStatus::WaitingForInput
+            } else if scene == "limit" {
+                ThreadStatus::Error
             } else {
                 ThreadStatus::Done
             };
@@ -825,6 +994,19 @@ fn main() {
         }
     }
 
+    // Pin / archive seeds for the screenshots (`--pinned`, `--archived`).
+    if pin_one || archive_one {
+        if let Ok(list) = store.list_threads(&chat_core::ThreadFilter::default()) {
+            if pin_one && let Some(first) = list.first() {
+                store.pin_thread(first.id, true).ok();
+            }
+            if archive_one && let Some(last) = list.last() {
+                store.archive_thread(last.id, true).ok();
+            }
+        }
+        store.flush().ok();
+    }
+
     // Synthetic 4K screenshots (real, big PNGs).
     let image_paths: Vec<PathBuf> = (0..images)
         .map(|i| {
@@ -871,6 +1053,7 @@ fn main() {
         }
         let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
         let streaming = scene == "streaming";
+        let queue_scene = scene == "queue";
         let _ = cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, move |window, cx| {
             let list = sidebar.then(|| {
                 let hub = hub.clone();
@@ -878,7 +1061,8 @@ fn main() {
             });
             let host = cx.new(|cx| {
                 let _ = ThreadsPanelProvider::new(hub.clone());
-                let host = Host { theme, tab: tab.clone(), list, log: "Host: los eventos del chat se anotan aquí".into(), project: main_project.clone() };
+                let side = if side_panel_late { 0.0 } else { side_panel };
+                let host = Host { theme, tab: tab.clone(), list, side_panel: side, log: "Host: los eventos del chat se anotan aquí".into(), project: main_project.clone() };
                 cx.subscribe(&hub.clone(), |this: &mut Host, hub, ev: &ChatEvent, cx| {
                     this.log = format!("Host recibe: {ev:?}");
                     match ev {
@@ -887,6 +1071,14 @@ fn main() {
                             let p = project.clone().or_else(|| Some(this.project.clone()));
                             this.tab = hub.update(cx, |h, cx| h.new_thread_tab(p, cx));
                         }
+                        // The host's job in the app: which agents can take over. Here, fixed answers.
+                        ChatEvent::LimitReached { thread, hit } => {
+                            let options = ui_chat::LimitOptions {
+                                detected_ms: hit.detected_ms,
+                                alternatives: demo_alternatives(),
+                            };
+                            hub.update(cx, |h, cx| h.set_limit_options(*thread, options, cx));
+                        }
                         _ => {}
                     }
                     cx.notify();
@@ -894,6 +1086,38 @@ fn main() {
                 .detach();
                 host
             });
+            if side_panel_late {
+                // Open the side panel AFTER the composer already painted its text: the repro of the
+                // stale wrap width (the field keeps wrapping at the old, wider chat zone).
+                let host = host.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(1500)).await;
+                        let _ = cx.update(|_, cx| {
+                            host.update(cx, |h, cx| {
+                                h.side_panel = side_panel;
+                                cx.notify();
+                            });
+                        });
+                    })
+                    .detach();
+            }
+            if static_list {
+                // Screenshots: the conversation as one scroll column (the virtualized `list`
+                // paints on its own surface, which PrintWindow does not always capture).
+                let tab = tab.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(250)).await;
+                        let _ = cx.update(|_, cx| {
+                            if let Some(t) = tab.downcast::<ui_chat::ChatTab>() {
+                                let view = t.read(cx).view().clone();
+                                view.update(cx, |v, cx| v.debug_static_rows(true, cx));
+                            }
+                        });
+                    })
+                    .detach();
+            }
             if let Some(spec) = select.clone() {
                 // `--select` forces a selection (and, with `menu`, the copy menu) after the first
                 // frame, without any pointer input.
@@ -966,7 +1190,55 @@ fn main() {
                                     };
                                     view.update(cx, |v, cx| v.prefill_draft(draft, window, cx));
                                 }
-                                view.update(cx, |v, cx| v.open_composer_popup(&name, cx));
+                                if name == "slash" && sections > 0 {
+                                    let composer = view.read(cx).composer().clone();
+                                    composer.update(cx, |c, cx| c.debug_slash_sections(sections, cx));
+                                    let again = composer.clone();
+                                    window.on_next_frame(move |_, cx| {
+                                        again.update(cx, |c, cx| c.debug_reveal_slash(cx));
+                                    });
+                                } else if name == "slash" && skills > 0 {
+                                    let composer = view.read(cx).composer().clone();
+                                    composer.update(cx, |c, cx| c.debug_slash_many(skills, cx));
+                                    // The list is created and revealed in one frame; the rows are
+                                    // laid out after it, so reveal the highlighted one once more.
+                                    let again = composer.clone();
+                                    window.on_next_frame(move |_, cx| {
+                                        again.update(cx, |c, cx| c.debug_reveal_slash(cx));
+                                    });
+                                } else {
+                                    view.update(cx, |v, cx| v.open_composer_popup(&name, cx));
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+            }
+            if skill_dialog {
+                // Open the "Agregar skill" dialog after the first frame.
+                let tab = tab.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(600)).await;
+                        let _ = cx.update(|_, cx| {
+                            if let Some(t) = tab.downcast::<ui_chat::ChatTab>() {
+                                let composer = t.read(cx).view().read(cx).composer().clone();
+                                composer.update(cx, |c, cx| c.debug_open_skill_dialog(cx));
+                            }
+                        });
+                    })
+                    .detach();
+            }
+            if drop_hint {
+                // Show the internal drop-zone highlight without a real drag.
+                let tab = tab.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(700)).await;
+                        let _ = cx.update(|_, cx| {
+                            if let Some(t) = tab.downcast::<ui_chat::ChatTab>() {
+                                let composer = t.read(cx).view().read(cx).composer().clone();
+                                composer.update(cx, |c, cx| c.debug_show_drop_hint(cx));
                             }
                         });
                     })
@@ -981,7 +1253,13 @@ fn main() {
                         let _ = cx.update(|_, cx| {
                             if let Some(t) = tab.downcast::<ui_chat::ChatTab>() {
                                 let view = t.read(cx).view().clone();
-                                view.update(cx, |v, cx| v.debug_compose(&text, cx));
+                                view.update(cx, |v, cx| {
+                                    v.debug_compose(&text, cx);
+                                    if secret_warning {
+                                        let composer = v.composer().clone();
+                                        composer.update(cx, |c, cx| c.submit(cx));
+                                    }
+                                });
                             }
                         });
                     })
@@ -999,6 +1277,69 @@ fn main() {
                                 view.update(cx, |v, cx| {
                                     v.send("Refactoriza el parser para que soporte comentarios anidados y añade tests".into(), Vec::new(), cx);
                                 });
+                            }
+                        });
+                    })
+                    .detach();
+            }
+            if queue_scene {
+                // Start one turn and send two more while it runs: they wait in the queue.
+                let tab = tab.clone();
+                let hover_first = queue_hover;
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(600)).await;
+                        let view = cx
+                            .update(|_, cx| tab.downcast::<ui_chat::ChatTab>().map(|t| t.read(cx).view().clone()))
+                            .ok()
+                            .flatten();
+                        let Some(view) = view else { return };
+                        let _ = cx.update(|_, cx| {
+                            view.update(cx, |v, cx| {
+                                v.send("Refactoriza el parser para que soporte comentarios anidados".into(), Vec::new(), cx);
+                            })
+                        });
+                        cx.background_executor().timer(Duration::from_millis(350)).await;
+                        let _ = cx.update(|_, cx| {
+                            view.update(cx, |v, cx| {
+                                v.send("Añade tests de comentarios anidados".into(), Vec::new(), cx);
+                                v.send("Actualiza el CHANGELOG".into(), Vec::new(), cx);
+                            })
+                        });
+                        if hover_first {
+                            cx.background_executor().timer(Duration::from_millis(250)).await;
+                            let _ = cx.update(|_, cx| {
+                                view.update(cx, |v, cx| v.debug_hover_first_queue(cx));
+                            });
+                        }
+                    })
+                    .detach();
+            }
+            if open_viewer {
+                // Open the image viewer on the first attached 4K screenshot.
+                let tab = tab.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(1500)).await;
+                        let _ = cx.update(|window, cx| {
+                            if let Some(t) = tab.downcast::<ui_chat::ChatTab>() {
+                                let view = t.read(cx).view().clone();
+                                view.update(cx, |v, cx| v.debug_open_viewer(0, window, cx));
+                            }
+                        });
+                    })
+                    .detach();
+            }
+            if open_export {
+                // Open the thread's "Exportar" menu.
+                let tab = tab.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor().timer(Duration::from_millis(900)).await;
+                        let _ = cx.update(|_, cx| {
+                            if let Some(t) = tab.downcast::<ui_chat::ChatTab>() {
+                                let view = t.read(cx).view().clone();
+                                view.update(cx, |v, cx| v.debug_open_export(cx));
                             }
                         });
                     })

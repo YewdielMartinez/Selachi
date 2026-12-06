@@ -10,6 +10,16 @@ pub fn format_elapsed(secs: u64) -> String {
     mk_panels::format_elapsed_with(secs, "ahora")
 }
 
+/// Spanish name of a zone, for the panel picker and the "move to…" menu.
+pub fn zone_label(zone: PanelZone) -> &'static str {
+    match zone {
+        PanelZone::Sidebar => "Lateral",
+        PanelZone::Main => "Principal",
+        PanelZone::Right => "Derecha",
+        PanelZone::Bottom => "Abajo",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -22,5 +32,13 @@ mod tests {
         assert_eq!(format_elapsed(49 * 60), "49m");
         assert_eq!(format_elapsed(2 * 3_600 + 5), "2h");
         assert_eq!(format_elapsed(3 * 86_400), "3d");
+    }
+
+    #[test]
+    fn every_zone_has_a_spanish_label() {
+        assert_eq!(zone_label(PanelZone::Sidebar), "Lateral");
+        assert_eq!(zone_label(PanelZone::Main), "Principal");
+        assert_eq!(zone_label(PanelZone::Right), "Derecha");
+        assert_eq!(zone_label(PanelZone::Bottom), "Abajo");
     }
 }

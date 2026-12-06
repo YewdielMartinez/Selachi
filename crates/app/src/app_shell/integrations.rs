@@ -2,15 +2,24 @@
 //! viewer tabs, the review tab, terminal requests, the attention queue, the inline hint, the
 //! command palette, the settings tab and the first-run wizard.
 
+use super::chat::Deliver;
 use super::*;
 use crate::git_monitor::GitInfo;
 use crate::hint::HintAction;
 use crate::settings_tab::SettingsTab;
-use crate::terminal_tab::TermRequest;
+use crate::terminal_tab::{TermRequest, TerminalAction};
 use crate::viewer_host;
 use ui_git::{GitPanelEvent, HistoryEvent, OpFinished, RepoEvent, RepoSources};
 use ui_review::{AttentionItem, ReviewEvent, ReviewSource};
-use ui_viewer::{GitMark, ViewerConfig};
+use ui_viewer::{GitMark, ProjectSearchProvider, ViewerConfig};
+
+/// The `search` panel provider, kept alive so every «Buscar en el proyecto» goes to the same panel
+/// (and so a `SearchText` can seed its query before the first build).
+struct SearchUi {
+    provider: ProjectSearchProvider,
+}
+
+impl gpui::Global for SearchUi {}
 
 /// The file tree's markers for the changed files of a repository (absolute paths).
 fn git_marks(info: &GitInfo) -> HashMap<PathBuf, GitMark> {
@@ -41,72 +50,82 @@ impl AppShell {
     /// Wires the git panel, the file tree and the grammar plugins to the shell. Nothing here reads
     /// a repository or a folder: the panels do that when they are first shown.
     pub(super) fn mount_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.init_panels_picker(window, cx);
         self.mount_notes(window, cx);
         let Some(services) = cx.try_global::<Services>().cloned() else {
             return;
         };
         // Closed tabs keep their job until it is empty (orphans); the process model notifies on job
-        // events, which is when to check.
-        self._subs
-            .push(cx.observe(&services.procs, |this, _, cx| this.prune_closed_owners(cx)));
-        // Git panel: its events and the end of its operations.
-        self._subs.push(cx.subscribe_in(
-            &services.git,
-            window,
-            |this, _, ev: &GitPanelEvent, window, cx| {
-                this.on_git_event(ev.clone(), window, cx);
-            },
-        ));
-        self._subs.push(cx.subscribe_in(
-            &services.git,
-            window,
-            |this, _, _: &OpFinished, _, cx| {
-                this.after_git_operation(cx);
-            },
-        ));
-        // History: a commit or comparison diff opens in a review tab.
-        self._subs.push(cx.subscribe_in(
-            &services.git,
-            window,
-            |this, _, ev: &HistoryEvent, window, cx| {
-                this.on_history_event(ev.clone(), window, cx);
-            },
-        ));
-        // "Repositorios": the row actions of the list are host work (projects, terminals, explorer).
-        self._subs.push(cx.subscribe_in(
-            &services.git,
-            window,
-            |this, _, ev: &RepoEvent, window, cx| {
-                this.on_repo_event(ev.clone(), window, cx);
-            },
-        ));
-        // Attention queue: a click on an item brings its tab forward.
-        self._subs.push(cx.subscribe_in(
-            &services.attention,
-            window,
-            |this, _, ev: &AttentionEvent, window, cx| match ev {
-                AttentionEvent::Jump(target) => this.focus_attention_target(target, window, cx),
-                AttentionEvent::Dismiss(_) | AttentionEvent::Changed { .. } => this.refresh(cx),
-            },
-        ));
-        // Status bar badge: shows the count, opens the attention panel.
-        let weak = cx.weak_entity();
-        self.status.update(cx, |s, cx| {
-            s.set_attention(
-                services.attention.clone(),
-                move |_, cx| {
-                    weak.update(cx, |shell, cx| {
-                        shell.toggle_right_panel(PanelId::new(ui_review::ATTENTION_PANEL_ID), cx);
-                    })
-                    .ok();
+        // events, which is when to check. Only when the procs panel is on.
+        if let Some(procs) = services.procs() {
+            self._subs
+                .push(cx.observe(&procs, |this, _, cx| this.prune_closed_owners(cx)));
+        }
+        // Git panel: its events and the end of its operations (only when the panel is on).
+        if let Some(git) = services.git() {
+            self._subs.push(cx.subscribe_in(
+                &git,
+                window,
+                |this, _, ev: &GitPanelEvent, window, cx| {
+                    this.on_git_event(ev.clone(), window, cx);
                 },
-                cx,
+            ));
+            self._subs.push(
+                cx.subscribe_in(&git, window, |this, _, _: &OpFinished, _, cx| {
+                    this.after_git_operation(cx);
+                }),
             );
-        });
+            // History: a commit or comparison diff opens in a review tab.
+            self._subs.push(cx.subscribe_in(
+                &git,
+                window,
+                |this, _, ev: &HistoryEvent, window, cx| {
+                    this.on_history_event(ev.clone(), window, cx);
+                },
+            ));
+            // "Repositorios": the row actions of the list are host work (projects, terminals,
+            // explorer).
+            self._subs.push(cx.subscribe_in(
+                &git,
+                window,
+                |this, _, ev: &RepoEvent, window, cx| {
+                    this.on_repo_event(ev.clone(), window, cx);
+                },
+            ));
+        }
+        // Attention queue: a click on an item brings its tab forward.
+        if let Some(attention) = services.attention() {
+            self._subs.push(cx.subscribe_in(
+                &attention,
+                window,
+                |this, _, ev: &AttentionEvent, window, cx| match ev {
+                    AttentionEvent::Jump(target) => this.focus_attention_target(target, window, cx),
+                    AttentionEvent::Dismiss(_) | AttentionEvent::Changed { .. } => this.refresh(cx),
+                },
+            ));
+            // Status bar badge: shows the count, opens the attention panel.
+            let weak = cx.weak_entity();
+            self.status.update(cx, |s, cx| {
+                s.set_attention(
+                    attention,
+                    move |_, cx| {
+                        weak.update(cx, |shell, cx| {
+                            shell.toggle_right_panel(
+                                PanelId::new(ui_review::ATTENTION_PANEL_ID),
+                                cx,
+                            );
+                        })
+                        .ok();
+                    },
+                    cx,
+                );
+            });
+        }
         // PR / CI of the current branch (backlog B1): the pill follows the git model; the model
         // only talks to `gh` once it is enabled, and never in the background.
-        self.status
-            .update(cx, |s, cx| s.set_pr_model(services.git.clone(), cx));
+        if let Some(git) = services.git() {
+            self.status.update(cx, |s, cx| s.set_pr_model(git, cx));
+        }
         self.apply_pr_status(cx);
         self.apply_git_confirm(cx);
         // File tree: events come through a channel because the provider is built before the shell.
@@ -145,7 +164,7 @@ impl AppShell {
 
     /// `[git] pr_status`: turns the PR / CI integration on (system `gh`) or off.
     pub(super) fn apply_pr_status(&mut self, cx: &mut Context<Self>) {
-        let Some(git) = cx.try_global::<Services>().map(|s| s.git.clone()) else {
+        let Some(git) = cx.try_global::<Services>().and_then(|s| s.git()) else {
             return;
         };
         let on = self.config.git.pr_status;
@@ -161,7 +180,7 @@ impl AppShell {
     /// `[git] confirm_sensitive`: pushes the setting to the git model (startup and every config
     /// change). Destructive operations keep their confirmation either way.
     pub(super) fn apply_git_confirm(&mut self, cx: &mut Context<Self>) {
-        let Some(git) = cx.try_global::<Services>().map(|s| s.git.clone()) else {
+        let Some(git) = cx.try_global::<Services>().and_then(|s| s.git()) else {
             return;
         };
         let confirm = self.config.git.confirm_sensitive;
@@ -170,7 +189,7 @@ impl AppShell {
 
     /// The window gained focus: the PR / CI state refreshes when it is older than five minutes.
     pub(super) fn git_window_focus(&mut self, cx: &mut Context<Self>) {
-        if let Some(git) = cx.try_global::<Services>().map(|s| s.git.clone()) {
+        if let Some(git) = cx.try_global::<Services>().and_then(|s| s.git()) {
             git.update(cx, |g, cx| g.on_window_focus(cx));
         }
     }
@@ -178,11 +197,9 @@ impl AppShell {
     /// The user is looking at the active tab: whatever it had in the attention queue is seen.
     pub(super) fn clear_attention_of_active(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.active_id() else { return };
-        if let Some(services) = cx.try_global::<Services>().cloned() {
+        if let Some(attention) = cx.try_global::<Services>().and_then(|s| s.attention()) {
             let target = FocusTarget::new(id.as_u64().to_string());
-            services
-                .attention
-                .update(cx, |m, cx| m.remove_target(&target, cx));
+            attention.update(cx, |m, cx| m.remove_target(&target, cx));
         }
     }
 
@@ -204,8 +221,8 @@ impl AppShell {
 
     /// Ctrl+Shift+A: jump to the next thing that needs attention.
     pub(super) fn next_attention(&mut self, cx: &mut Context<Self>) {
-        if let Some(services) = cx.try_global::<Services>().cloned() {
-            services.attention.update(cx, |m, cx| {
+        if let Some(attention) = cx.try_global::<Services>().and_then(|s| s.attention()) {
+            attention.update(cx, |m, cx| {
                 m.jump_next(cx);
             });
         }
@@ -343,42 +360,42 @@ impl AppShell {
     /// «Liberar puerto…»: opens the procs panel on its Puertos list; nothing is terminated until a
     /// row's "Liberar" is confirmed in the panel.
     pub(super) fn open_ports_from_palette(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = cx.try_global::<Services>().cloned() else {
+        let Some(procs) = cx.try_global::<Services>().and_then(|s| s.procs()) else {
             return;
         };
-        services.procs.update(cx, |m, cx| m.request_ports(cx));
-        let procs = PanelId::new(ui_procs::PANEL_ID);
-        if !self.right_panel_active(&procs) {
-            self.toggle_right_panel(procs, cx);
+        procs.update(cx, |m, cx| m.request_ports(cx));
+        let id = PanelId::new(ui_procs::PANEL_ID);
+        if !self.right_panel_active(&id) {
+            self.toggle_right_panel(id, cx);
         }
     }
 
     pub(super) fn open_git_history(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = cx.try_global::<Services>().cloned() else {
+        let Some(git) = cx.try_global::<Services>().and_then(|s| s.git()) else {
             return;
         };
-        services.git.update(cx, |m, cx| m.request_history_view(cx));
-        let git = PanelId::new(ui_git::PANEL_ID);
-        if !self.right_panel_active(&git) {
-            self.toggle_right_panel(git, cx);
+        git.update(cx, |m, cx| m.request_history_view(cx));
+        let id = PanelId::new(ui_git::PANEL_ID);
+        if !self.right_panel_active(&id) {
+            self.toggle_right_panel(id, cx);
         }
     }
 
     /// "Git: repositorios": the panel opens on its list. The sources are the open projects plus the
     /// folders of `[git] repo_roots`; the list itself is read by the panel, only when it is shown.
     pub(super) fn open_git_repos(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = cx.try_global::<Services>().cloned() else {
+        let Some(git) = cx.try_global::<Services>().and_then(|s| s.git()) else {
             return;
         };
         let projects: Vec<PathBuf> = self.spaces.known.iter().map(|k| k.path.clone()).collect();
         let roots = self.config.git.repo_roots.clone();
         let stale_days = self.config.git.repo_stale_days;
-        services.git.update(cx, |m, cx| {
+        git.update(cx, |m, cx| {
             m.request_repos_view(RepoSources::new(projects, roots), stale_days, cx)
         });
-        let git = PanelId::new(ui_git::PANEL_ID);
-        if !self.right_panel_active(&git) {
-            self.toggle_right_panel(git, cx);
+        let id = PanelId::new(ui_git::PANEL_ID);
+        if !self.right_panel_active(&id) {
+            self.toggle_right_panel(id, cx);
         }
     }
 
@@ -413,7 +430,8 @@ impl AppShell {
                 let clean = chat_core::budget::cap_diff(&clean, chat_core::budget::DIFF_MAX_BYTES);
                 let cwd = cx
                     .try_global::<Services>()
-                    .and_then(|s| s.git.read(cx).root().map(PathBuf::from));
+                    .and_then(|s| s.git())
+                    .and_then(|git| git.read(cx).root().map(PathBuf::from));
                 self.send_to_agent(clean, hidden, cwd, window, cx);
             }
             GitPanelEvent::WorktreeSelected { path } => {
@@ -422,6 +440,16 @@ impl AppShell {
                     Hint::text(text).with_action("cd aquí", HintAction::Cd(path)),
                     cx,
                 );
+            }
+            // "Mencionar en el chat" from the history: the commit lands in the composer, unsent.
+            GitPanelEvent::MentionCommit {
+                hash,
+                summary,
+                root,
+            } => {
+                let short = hash.get(..7).unwrap_or(&hash);
+                let mention = format!("@{short} {summary}");
+                self.insert_text_in_chat(&mention, Some(root), window, cx);
             }
             // "Redactar con agente" (6d.1, B3): the only moment tokens are spent. One read-only
             // turn of the user's agent; the answer fills the commit box / PR form.
@@ -435,7 +463,7 @@ impl AppShell {
     /// Runs the drafting agent off the UI thread and gives the text (or the reason it failed) back to
     /// the git model.
     fn run_draft(&mut self, kind: ui_git::DraftKind, prompt: String, cx: &mut Context<Self>) {
-        let Some(git) = cx.try_global::<Services>().map(|s| s.git.clone()) else {
+        let Some(git) = cx.try_global::<Services>().and_then(|s| s.git()) else {
             return;
         };
         let fail = |cx: &mut Context<Self>, msg: &str| {
@@ -522,7 +550,7 @@ impl AppShell {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(markdown));
         let cwd = cwd.or_else(|| self.active_cwd(cx));
         self.open_tab(cwd, window, cx);
-        self.type_in_active("claude", true, cx);
+        self.type_in_active_as("claude", true, term_core::CommandOrigin::Agent, cx);
         let secrets = if redactions > 0 {
             format!(" ({})", crate::block_ui::secrets_hint(redactions))
         } else {
@@ -560,7 +588,7 @@ impl AppShell {
                 }
             }
             TermRequest::PushFinished => {
-                if let Some(git) = cx.try_global::<Services>().map(|s| s.git.clone()) {
+                if let Some(git) = cx.try_global::<Services>().and_then(|s| s.git()) {
                     git.update(cx, |g, cx| g.notify_push_finished(cx));
                 }
             }
@@ -569,7 +597,8 @@ impl AppShell {
                 if self.active_id() == Some(tab) && notify::window_active() {
                     return;
                 }
-                let Some(services) = cx.try_global::<Services>().cloned() else {
+                let Some(attention) = cx.try_global::<Services>().and_then(|s| s.attention())
+                else {
                     return;
                 };
                 let item = AttentionItem {
@@ -580,7 +609,7 @@ impl AppShell {
                     since: Instant::now(),
                     focus_target: FocusTarget::new(tab.as_u64().to_string()),
                 };
-                services.attention.update(cx, |m, cx| m.upsert(item, cx));
+                attention.update(cx, |m, cx| m.upsert(item, cx));
             }
             TermRequest::AskAgent {
                 markdown,
@@ -589,6 +618,68 @@ impl AppShell {
                 let cwd = self.slot(tab).and_then(|s| s.handle.info(cx).cwd);
                 self.send_to_agent(markdown, redactions, cwd, window, cx);
             }
+            TermRequest::ExplainError {
+                markdown,
+                redactions,
+            } => {
+                let info = self.slot(tab).map(|s| s.handle.info(cx));
+                let cwd = info.as_ref().and_then(|i| i.cwd.clone());
+                let project = info
+                    .as_ref()
+                    .and_then(|i| i.project_root.clone().or_else(|| i.cwd.clone()));
+                let intent = crate::chat_host::ChatIntent::ExplainError {
+                    project,
+                    markdown: markdown.clone(),
+                };
+                if self.chat.read(cx).hub().is_some() {
+                    self.run_chat_intent(intent, window, cx);
+                    self.show_hint(
+                        Hint::text("El chat abre el error con la salida recortada"),
+                        cx,
+                    );
+                } else if self.chat.update(cx, |c, cx| c.queue(intent, cx)) {
+                    self.show_hint(Hint::text("Abriendo el chat con el error…"), cx);
+                } else {
+                    self.send_to_agent(markdown, redactions, cwd, window, cx);
+                }
+            }
+        }
+    }
+
+    /// A selection or a block of a terminal was sent out: to the chat (as a code block), to a
+    /// note, to an agent ("explicar") or to the file tree (a revealed path).
+    pub(super) fn on_terminal_action(
+        &mut self,
+        action: TerminalAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TerminalAction::RevealPath { path } => self.reveal_in_tree(&path, window, cx),
+            TerminalAction::SendToChat { text, cwd } => {
+                let block = format!("```\n{text}\n```\n\n");
+                self.insert_text_in_chat(&block, cwd, window, cx);
+            }
+            TerminalAction::SendToNote { text, cwd } => {
+                let cwd = cwd
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| ".".into());
+                self.deliver_text(
+                    Deliver::Note(notes_core::NoteSource::terminal(cwd)),
+                    &text,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            TerminalAction::RecentCommands => self.open_history_browser(window, cx),
+            TerminalAction::ExplainWithAgent { text, cwd } => {
+                let intent = crate::chat_host::ChatIntent::ExplainError {
+                    project: cwd,
+                    markdown: text,
+                };
+                self.run_chat_intent(intent, window, cx);
+            }
         }
     }
 
@@ -596,6 +687,9 @@ impl AppShell {
         match event {
             ViewerEvent::OpenFile { path } => {
                 self.open_viewer_as(path, None, false, None, true, window, cx)
+            }
+            ViewerEvent::OpenFileAt { path, line } => {
+                self.open_viewer_as(path, Some(line as usize), false, None, false, window, cx)
             }
             ViewerEvent::OpenDiff { path, base } => {
                 self.open_viewer(path, None, true, base, window, cx)
@@ -627,7 +721,112 @@ impl AppShell {
             ViewerEvent::SendToAgent { path, root } => {
                 self.send_path_to_agent(path, root, window, cx)
             }
+            // "Enviar al agente" on a selection: a `@ruta:a-b` mention followed by the text, as a
+            // draft in the chat in front (nothing is sent).
+            ViewerEvent::SendSelection {
+                path,
+                lines,
+                text,
+                root,
+            } => {
+                let rel = root
+                    .as_deref()
+                    .and_then(|r| ui_viewer::relative_path(r, &path))
+                    .unwrap_or_else(|| path.display().to_string());
+                let (first, last) = lines;
+                let mention = if first == last {
+                    format!("@{rel}:{first}")
+                } else {
+                    format!("@{rel}:{first}-{last}")
+                };
+                let quote = format!("{mention}\n\n{text}\n\n");
+                self.insert_text_in_chat(&quote, root, window, cx);
+            }
+            ViewerEvent::SendToNote { path, lines, text } => {
+                let (first, last) = lines;
+                let lines = if first == last {
+                    first.to_string()
+                } else {
+                    format!("{first}-{last}")
+                };
+                let source = notes_core::NoteSource::file(path.display().to_string(), lines);
+                self.deliver_text(Deliver::Note(source), &text, None, window, cx);
+            }
+            // "Buscar en el proyecto": the search panel opens with the text as its query.
+            ViewerEvent::SearchText { text } => self.open_project_search(text, window, cx),
+            ViewerEvent::OpenTerminalAt { dir } => {
+                self.open_tab(Some(dir), window, cx);
+            }
+            ViewerEvent::RevealActive => {
+                let path = self
+                    .active_id()
+                    .and_then(|id| self.slot(id))
+                    .and_then(|s| s.handle.downcast::<ViewerTab>())
+                    .map(|tab| tab.read(cx).path().to_path_buf());
+                if let Some(path) = path {
+                    self.reveal_in_tree(&path, window, cx);
+                }
+            }
+            ViewerEvent::AddToGitignore { path, mode } => {
+                let mode = match mode {
+                    ui_viewer::GitignoreMode::File => git_svc::GitignoreMode::File,
+                    ui_viewer::GitignoreMode::Folder => git_svc::GitignoreMode::Folder,
+                    ui_viewer::GitignoreMode::Extension => git_svc::GitignoreMode::Extension,
+                };
+                self.add_to_gitignore(path, mode, cx);
+            }
         }
+    }
+
+    /// Writes `path` into its repository's `.gitignore` (off the UI thread) and marks it in the
+    /// tree as "Ya ignorado". `path` for `Folder` mode is the row itself; the folder is its parent
+    /// for a file (the same rule as `git_svc`'s menu).
+    fn add_to_gitignore(
+        &mut self,
+        path: PathBuf,
+        mode: git_svc::GitignoreMode,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match mode {
+            git_svc::GitignoreMode::Folder => git_svc::gitignore::folder_of(&path).unwrap_or(path),
+            _ => path,
+        };
+        let Some(root) = ui_viewer::find_repo_root(&target) else {
+            self.show_hint(
+                Hint::text("No se encontró el repositorio de ese archivo"),
+                cx,
+            );
+            return;
+        };
+        let dirty = target.clone();
+        cx.spawn(async move |this, cx| {
+            let done = {
+                let root = root.clone();
+                let target = target.clone();
+                cx.background_executor()
+                    .spawn(async move { git_svc::gitignore::add(&root, &target, mode) })
+                    .await
+            };
+            this.update(cx, |shell, cx| match done {
+                Ok(wrote) => {
+                    shell.ignored_paths.insert(dirty.clone());
+                    if let Some(files) = cx.try_global::<Services>().map(|s| s.files.clone()) {
+                        files.set_ignored(shell.ignored_paths.clone(), cx);
+                    }
+                    let msg = if wrote {
+                        "Añadido a .gitignore"
+                    } else {
+                        "Ya estaba en .gitignore"
+                    };
+                    shell.show_hint(Hint::text(msg), cx);
+                }
+                Err(e) => {
+                    shell.show_hint(Hint::text(format!("No se pudo editar .gitignore: {e}")), cx)
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// "Enviar al agente" from the file tree: `path` is mentioned (`@relative/path`, the same as a
@@ -834,6 +1033,7 @@ impl AppShell {
             HintAction::OpenSchedules => self.open_schedule_list(window, cx),
             HintAction::SendExpiredSchedules => self.send_expired_schedules(cx),
             HintAction::DiscardExpiredSchedules => self.discard_expired_schedules(cx),
+            HintAction::CompleteTask { note, line } => self.complete_note_task(note, line, cx),
         }
         self.dismiss_hint(cx);
     }
@@ -861,12 +1061,107 @@ impl AppShell {
         }
     }
 
+    /// Like [`Self::type_in_active`], for a command an agent, the chat or a task submits: with
+    /// `enter`, the command it starts is recorded in the history as `origin`'s, not the user's.
+    pub(super) fn type_in_active_as(
+        &mut self,
+        text: &str,
+        enter: bool,
+        origin: term_core::CommandOrigin,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_terminal() {
+            tab.update(cx, |t, cx| t.input_as(text, enter, origin, cx));
+        }
+    }
+
     /// "Entorno: revisar .env": shows the environment panel (opens the right panel if it is not shown).
     pub(super) fn open_env_panel(&mut self, cx: &mut Context<Self>) {
         let id = PanelId::new(ui_env::PANEL_ID);
         if !self.right_panel_active(&id) {
             self.toggle_right_panel(id, cx);
         }
+    }
+
+    /// "API: ejecutar petición…": runs the request under the active viewer's line (or the first
+    /// request of an `.http` / `.rest` file shown as source) in the API Runner panel.
+    pub(super) fn open_http_from_palette(&mut self, cx: &mut Context<Self>) {
+        let viewer = self
+            .active_id()
+            .and_then(|tab| self.slot(tab))
+            .and_then(|s| s.handle.downcast::<ViewerTab>());
+        let Some(viewer) = viewer else {
+            self.show_hint(Hint::text("La pestaña activa no es un archivo"), cx);
+            return;
+        };
+        let (path, line) = {
+            let tab = viewer.read(cx);
+            let path = tab.path().to_path_buf();
+            let line = tab.viewer().read(cx).top_line();
+            (path, line)
+        };
+        if !ui_http::is_http_path(&path) {
+            self.show_hint(Hint::text("El archivo activo no es .http ni .rest"), cx);
+            return;
+        }
+        ui_http::launch(cx, path, line);
+        let id = PanelId::new(ui_http::PANEL_ID);
+        if !self.right_panel_active(&id) {
+            self.toggle_right_panel(id, cx);
+        } else {
+            // Already on screen: repaint it so its next render picks up the pending run.
+            self.refresh(cx);
+        }
+    }
+
+    /// "Buscar en el proyecto" (palette, Ctrl+Shift+F, or `ViewerEvent::SearchText`): shows the
+    /// `search` panel and, when `text` is not empty, puts it in its query box. The provider is
+    /// registered lazily the first time so the panel exists even though `main.rs` predates it.
+    pub(crate) fn open_project_search(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cx.try_global::<PanelRegistry>().is_none() {
+            self.show_hint(Hint::text("Los paneles no están montados todavía"), cx);
+            return;
+        }
+        let provider = match cx.try_global::<SearchUi>() {
+            Some(ui) => ui.provider.clone(),
+            None => {
+                let (tx, mut rx) = futures::channel::mpsc::unbounded();
+                let provider = ProjectSearchProvider::new().on_event(move |ev, _| {
+                    let _ = tx.unbounded_send(ev.clone());
+                });
+                cx.update_global::<PanelRegistry, _>(|registry, _| {
+                    registry.register(provider.clone());
+                });
+                cx.set_global(SearchUi {
+                    provider: provider.clone(),
+                });
+                // The panel's events (open a file at a line, mention in the chat) go through the
+                // same handler the tree and the viewer use.
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Some(ev) = rx.next().await {
+                        if this
+                            .update_in(cx, |shell, window, cx| {
+                                shell.on_viewer_event(ev, window, cx)
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                provider
+            }
+        };
+        if !text.trim().is_empty() {
+            provider.set_query(text, cx);
+        }
+        self.show_panel(PanelId::new(ui_viewer::SEARCH_PANEL_ID), window, cx);
     }
 
     /// Handles what the palette picked (it emits and closes; focus is already back on the terminal).
@@ -911,8 +1206,12 @@ impl AppShell {
             E::Action(id) => self.run_action(id.as_ref(), window, cx),
             E::Closed => {
                 // The palette closes right after an action that opened a menu or a dialog: those
-                // keep the focus they just took.
-                if self.projects.overlay_open() || self.prompts.new_tab_menu {
+                // keep the focus they just took. The same goes for a panel: "Panel: …" focuses its
+                // zone, and stealing it back to the terminal would undo that.
+                if self.projects.overlay_open()
+                    || self.prompts.new_tab_menu
+                    || self.current_zone(window, cx) == Zone::Right
+                {
                     return;
                 }
                 // Focus went back to what had it; make sure that is the terminal.
@@ -981,28 +1280,72 @@ impl AppShell {
                 self.close_scope_of_active(crate::tab_state::CloseScope::Project, window, cx)
             }
             action_id::TAB_LIST => self.show_all_tabs(window, cx),
+            action_id::TAB_RENAME => self.begin_rename_active(window, cx),
             action_id::CHAT_DOCK_RIGHT => self.dock_active_chat(dock::DockPlace::Right, window, cx),
             action_id::CHAT_DOCK_BOTTOM => {
                 self.dock_active_chat(dock::DockPlace::Bottom, window, cx)
             }
             action_id::CHAT_UNDOCK => self.undock_chat(true, window, cx),
-            action_id::LAYOUT_TOGGLE => self.toggle_layout_panel(window, cx),
+            action_id::LAYOUT_TOGGLE => {
+                if self.config.panel_enabled(panel_ids::LAYOUT) {
+                    self.toggle_layout_panel(window, cx);
+                }
+            }
             action_id::THEME_TOGGLE => self.toggle_theme(&ToggleTheme, window, cx),
             id if id.starts_with(action_id::FILE_PREFIX) => self.run_active_file_action(id, cx),
             action_id::FULLSCREEN => window.toggle_fullscreen(),
-            action_id::REVIEW_OPEN => self.open_review(window, cx),
-            action_id::ATTENTION_NEXT => self.next_attention(cx),
+            action_id::REVIEW_OPEN => {
+                if self.config.panel_enabled(panel_ids::REVIEW) {
+                    self.open_review(window, cx);
+                }
+            }
+            action_id::ATTENTION_NEXT => {
+                if self.config.panel_enabled(panel_ids::ATTENTION) {
+                    self.next_attention(cx);
+                }
+            }
             action_id::SETTINGS_OPEN => self.open_settings(window, cx),
             action_id::SIDEBAR_TOGGLE => self.toggle_sidebar_collapsed(cx),
-            action_id::AGENTMAP_OPEN => self.open_agentmap_from_palette(cx),
-            action_id::AGENTMAP_CLEANUP => self.agentmap_cleanup(cx),
+            action_id::AGENTMAP_OPEN => {
+                if self.config.panel_enabled(panel_ids::AGENTMAP) {
+                    self.open_agentmap_from_palette(cx);
+                }
+            }
+            action_id::AGENTMAP_CLEANUP => {
+                if self.config.panel_enabled(panel_ids::AGENTMAP) {
+                    self.agentmap_cleanup(cx);
+                }
+            }
             action_id::TEAM_SEND => self.ask_team_picker(window, cx),
             action_id::SCHEDULE_TERMINAL => self.open_schedule_terminal(window, cx),
             action_id::SCHEDULE_LIST => self.open_schedule_list(window, cx),
-            action_id::GIT_HISTORY => self.open_git_history(cx),
-            action_id::GIT_REPOS => self.open_git_repos(cx),
-            action_id::PORT_FREE => self.open_ports_from_palette(cx),
-            action_id::ENV_REVIEW => self.open_env_panel(cx),
+            action_id::HISTORY_OPEN | action_id::TERMINAL_RECENT => {
+                self.open_history_browser(window, cx)
+            }
+            action_id::GIT_HISTORY => {
+                if self.config.panel_enabled(panel_ids::GIT) {
+                    self.open_git_history(cx);
+                }
+            }
+            action_id::GIT_REPOS => {
+                if self.config.panel_enabled(panel_ids::GIT) {
+                    self.open_git_repos(cx);
+                }
+            }
+            action_id::PORT_FREE => {
+                if self.config.panel_enabled(panel_ids::PROCS) {
+                    self.open_ports_from_palette(cx);
+                }
+            }
+            action_id::ENV_REVIEW => {
+                if self.config.panel_enabled(panel_ids::ENV) {
+                    self.open_env_panel(cx);
+                }
+            }
+            action_id::HTTP_RUN => self.open_http_from_palette(cx),
+            action_id::SEARCH_PROJECT => {
+                self.open_project_search(String::new(), window, cx);
+            }
             other => {
                 if other == ui_notes::ACTION_QUICK {
                     self.quick_note(cx);
@@ -1011,7 +1354,9 @@ impl AppShell {
                 } else if let Some(team) = other.strip_prefix(super::teams::TEAM_RUN_PREFIX) {
                     self.send_to_team(team.to_string(), cx);
                 } else if let Some(panel) = other.strip_prefix(action_id::PANEL_PREFIX) {
-                    self.toggle_right_panel(PanelId::new(panel), cx);
+                    // From the palette a panel is *shown*: if it is already open it is focused,
+                    // never toggled closed.
+                    self.show_panel(PanelId::new(panel), window, cx);
                 } else {
                     log::warn!("unknown palette action {other}");
                 }
@@ -1126,7 +1471,26 @@ impl AppShell {
             ),
             E::CheckUpdates => self.check_updates_now(cx),
             E::InstallUpdate => self.install_update_now(cx),
+            E::RestartRequested => self.restart_now(cx),
             E::Saved | E::InstallGrammar { .. } => {}
+        }
+    }
+
+    /// "Reiniciar ahora" (Ajustes › Complementos › Paneles): close and start Selachi again so the
+    /// registry and the services match the new `[panels] disabled`. The child waits briefly for
+    /// this process to release the single-instance pipe.
+    fn restart_now(&mut self, cx: &mut Context<Self>) {
+        match std::env::current_exe() {
+            Ok(exe) => {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    if let Err(e) = std::process::Command::new(&exe).spawn() {
+                        log::warn!("could not restart Selachi: {e}");
+                    }
+                });
+                cx.quit();
+            }
+            Err(e) => self.show_hint(Hint::text(format!("No se pudo reiniciar Selachi: {e}")), cx),
         }
     }
 

@@ -1,0 +1,18 @@
+[package]
+name = "http_core"
+version = "0.1.0"
+edition = "2024"
+description = "Selachi HTTP core (ecosistema 5.5 API Runner, 8): .http/.rest parser (VS Code REST Client compatible), variables and environments, a small cancellable HTTP client, local run history with secret masking and curl export. Pure logic, no UI."
+
+[lints]
+workspace = true
+
+[dependencies]
+secrets_core = { path = "../secrets_core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+store = { path = "../store" }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+tempfile = "3"

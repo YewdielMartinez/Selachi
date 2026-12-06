@@ -356,7 +356,12 @@ async fn finishing_writes_config_projects_favorites_and_the_flag(cx: &mut TestAp
         v.set_theme_choice(crate::model::ThemeChoice::Light, cx);
         v.draft_mut().density = store::Density::Compact;
     });
-    press(&h, cx, |v, w, cx| v.skip(w, cx)); // skip Appearance -> Terminal: its choices must not apply
+    press(&h, cx, |v, w, cx| v.skip(w, cx)); // skip Appearance -> Panels: its choices must not apply
+    press(&h, cx, |v, _, cx| {
+        v.draft_mut().panels = store::Panels::minimal();
+        cx.notify();
+    });
+    press(&h, cx, |v, w, cx| v.primary(w, cx)); // -> Terminal
     press(&h, cx, |v, _, cx| {
         v.draft_mut().restore_session = false;
         cx.notify();
@@ -383,6 +388,12 @@ async fn finishing_writes_config_projects_favorites_and_the_flag(cx: &mut TestAp
         "skipped step keeps the base"
     );
     assert!(!config.session.restore);
+    assert_eq!(
+        config.panels,
+        store::Panels::minimal(),
+        "the panels step is saved"
+    );
+    assert!(!config.panel_enabled(store::config::panel_ids::GIT));
     assert_eq!(projects.len(), 2);
     assert_eq!(favorites.len(), 1);
 
@@ -442,8 +453,8 @@ async fn tab_reaches_the_shell_rows_and_enter_picks_one_without_continuing(
         h.view.read_with(cx, |v, _| v.draft().shell.is_none()),
         "starts on the recommended shell"
     );
-    // The four reachable breadcrumbs come first (Enter on one would go back to its step).
-    for _ in 0..4 {
+    // The five reachable breadcrumbs come first (Enter on one would go back to its step).
+    for _ in 0..5 {
         ui_kit::testing::press(cx, "tab");
     }
     // Then walk the stops until Enter picks the second shell ("Símbolo del sistema").
@@ -468,5 +479,97 @@ async fn tab_reaches_the_shell_rows_and_enter_picks_one_without_continuing(
     assert!(
         picked,
         "Tab + Enter reached and activated the second shell row"
+    );
+}
+
+/// The panels step (wide column) at the two widths the wizard is reviewed at: wrapping text inside
+/// its row, checkboxes inside the row, nothing past the window.
+#[gpui::test]
+fn panels_step_lays_out_cleanly_at_800_and_1280(cx: &mut TestAppContext) {
+    use ui_kit::layout_probe::BoxKind;
+
+    let (_, vcx) = setup(cx, Step::Panels, false);
+    assert!(
+        ui_kit::testing::bounds_of(vcx, "panel-check-git").is_some(),
+        "the optional panels are listed"
+    );
+    let mut bad = Vec::new();
+    for width in [800.0_f32, 1280.0] {
+        let frame = ui_kit::layout_audit::measure(vcx, width, 4000.0);
+        let at = |what: &str| format!("Paneles at {width}px: {what}");
+        ui_kit::layout_audit::check_texts(&at, &frame.texts, true, &mut bad);
+        let rows: Vec<_> = frame
+            .boxes
+            .iter()
+            .filter(|b| b.kind == BoxKind::Row)
+            .collect();
+        let contains = |b: &gpui::Bounds<gpui::Pixels>, x: f32, y: f32| {
+            x >= f32::from(b.left()) - 0.5
+                && x <= f32::from(b.right()) + 0.5
+                && y >= f32::from(b.top()) - 0.5
+                && y <= f32::from(b.bottom()) + 0.5
+        };
+        // The panels step is the wide column (640 px) centered in the window: no row may leave it.
+        let column_left = (width - 640.0) / 2.0;
+        let column_right = (width + 640.0) / 2.0;
+        for row in &rows {
+            let (left, right) = (f32::from(row.bounds.left()), f32::from(row.bounds.right()));
+            if left < column_left - 1.0 || right > column_right + 1.0 {
+                bad.push(at(&format!(
+                    "row `{}` [{left}..{right}] leaves the centered 640 px column [{column_left}..{column_right}]",
+                    row.label
+                )));
+            }
+        }
+        let area = |b: &ui_kit::layout_probe::BoxProbe| {
+            f32::from(b.bounds.size.width) * f32::from(b.bounds.size.height)
+        };
+        let row_at = |x: f32, y: f32| {
+            rows.iter()
+                .filter(|r| contains(&r.bounds, x, y))
+                .min_by(|a, b| area(a).total_cmp(&area(b)))
+                .copied()
+        };
+        for c in frame.boxes.iter().filter(|b| b.kind == BoxKind::Control) {
+            let (x, y) = (
+                f32::from(c.bounds.left()) + 1.0,
+                f32::from(c.bounds.top()) + 1.0,
+            );
+            if let Some(row) = row_at(x, y)
+                && f32::from(c.bounds.right()) > f32::from(row.bounds.right()) + 1.0
+            {
+                bad.push(at(&format!(
+                    "control of `{}` ends at {} past its row at {}",
+                    c.label,
+                    f32::from(c.bounds.right()),
+                    f32::from(row.bounds.right())
+                )));
+            }
+        }
+        for t in &frame.texts {
+            let (x, y) = (
+                f32::from(t.bounds.left()) + 1.0,
+                f32::from(t.bounds.top()) + 1.0,
+            );
+            let right = f32::from(t.bounds.left())
+                + f32::from(t.bounds.size.width).max(f32::from(t.painted_width));
+            if let Some(row) = row_at(x, y)
+                && right > f32::from(row.bounds.right()) + 1.0
+            {
+                bad.push(at(&format!(
+                    "text `{}` reaches {right}, past its row ending at {}",
+                    t.text.replace('\n', "|"),
+                    f32::from(row.bounds.right())
+                )));
+            }
+        }
+    }
+    bad.sort();
+    bad.dedup();
+    assert!(
+        bad.is_empty(),
+        "{} layout problems in the panels step:\n{}",
+        bad.len(),
+        bad.join("\n")
     );
 }

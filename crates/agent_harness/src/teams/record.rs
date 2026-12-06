@@ -144,6 +144,9 @@ pub struct RoleEntry {
     pub permission: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
+    /// Model the role's run used (the requested/profile one until the agent reports its own).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl RoleEntry {
@@ -165,6 +168,7 @@ impl RoleEntry {
             worktree_path: None,
             permission: None,
             agent: None,
+            model: None,
         }
     }
 }

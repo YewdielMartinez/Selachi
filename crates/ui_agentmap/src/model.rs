@@ -29,7 +29,8 @@ use crate::prefs::{MapPrefs, MapSession};
 use crate::registry::{ApprovalEntry, read_runs};
 use crate::source::SessionSource;
 use crate::tree::{
-    ExternalProc, Forest, ForestInput, NodeKey, NodeStatus, build_forest, cap_external,
+    ExternalMeta, ExternalProc, Forest, ForestInput, NodeKey, NodeStatus, ProjectFilter,
+    build_forest, cap_external, node_project,
 };
 
 /// Debounce of the registry watcher (the harness writes a record in a few steps).
@@ -39,6 +40,9 @@ pub const CHAT_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// Folds the bursts of chat updates and log appends of the activity feed into one read.
 pub const ACTIVITY_DEBOUNCE: Duration = Duration::from_millis(200);
+/// How often the clock of running nodes is refreshed (one low-frequency timer, only while the map
+/// is open and at least one node is in flight).
+pub const LIVE_TICK: Duration = Duration::from_millis(1000);
 /// Raw log events one feed keeps (the feed itself keeps 500 rows).
 const MAX_RAW_LOG: usize = 4_000;
 
@@ -132,6 +136,11 @@ pub struct AgentMapModel {
     forest: Arc<Forest>,
     /// The orchestrator the host asked for (always present in the forest).
     wanted: Option<NodeKey>,
+    /// The project of the active tab: the map shows only its agents unless «Todos los proyectos».
+    active_project: Option<PathBuf>,
+    /// The host already told the model which project is active (`None` = "Sin proyecto"). Until
+    /// then the project filter stays off, so a map built without a host keeps showing everything.
+    project_known: bool,
     tab_titles: HashMap<String, String>,
     /// The project folder of each terminal tab (`tab id -> folder`): how a terminal parent is grouped.
     tab_projects: HashMap<String, PathBuf>,
@@ -139,6 +148,8 @@ pub struct AgentMapModel {
     external: HashMap<NodeKey, Vec<ExternalProc>>,
     /// Tokens and estimated cost of external nodes, matched by the host from the ingested usage logs.
     ext_usage: HashMap<NodeKey, (u64, Option<f64>)>,
+    /// Extra data of external nodes: title, last step (opencode.db) and log file.
+    ext_meta: HashMap<NodeKey, ExternalMeta>,
     /// Thread ids previously observed from `SessionSource::threads`, so deleted threads prune their
     /// external processes automatically.
     seen_threads: HashSet<ThreadId>,
@@ -160,6 +171,8 @@ pub struct AgentMapModel {
     pending_focus: Option<NodeKey>,
     /// The inspector tab (shared by every view, like `selected`).
     tab: InspectorTab,
+    /// Models offered per agent id for "Continuar con otro", fed by the host (`(id, label)`).
+    model_choices: HashMap<String, Vec<(String, String)>>,
     /// How the map is organized and where it lives (remembered between runs).
     prefs: MapPrefs,
     /// Search text and "hide old" (only while the app runs).
@@ -181,6 +194,8 @@ pub struct AgentMapModel {
     sig_task: Option<Task<()>>,
     /// The single cleanup timer: wakes at the next expiration, never polls.
     cleanup_task: Option<Task<()>>,
+    /// The single live-clock timer: only while the map is open and something is running.
+    live_task: Option<Task<()>>,
     /// Fingerprint of the registry files the last forest was built from.
     reg_sig: Option<u64>,
     passes: usize,
@@ -324,10 +339,13 @@ impl AgentMapModel {
             runs_dir: runs_dir.into(),
             forest: Arc::new(Forest::default()),
             wanted: None,
+            active_project: None,
+            project_known: false,
             tab_titles: HashMap::new(),
             tab_projects: HashMap::new(),
             external: HashMap::new(),
             ext_usage: HashMap::new(),
+            ext_meta: HashMap::new(),
             seen_threads: HashSet::new(),
             viewers: 0,
             watcher: None,
@@ -344,6 +362,7 @@ impl AgentMapModel {
             selected: None,
             pending_focus: None,
             tab: InspectorTab::Summary,
+            model_choices: HashMap::new(),
             prefs: MapPrefs::default(),
             session: MapSession::default(),
             ext_children: HashMap::new(),
@@ -357,6 +376,7 @@ impl AgentMapModel {
             pass_debounce: None,
             sig_task: None,
             cleanup_task: None,
+            live_task: None,
             reg_sig: None,
             passes: 0,
         }
@@ -366,6 +386,24 @@ impl AgentMapModel {
 
     pub fn forest(&self) -> &Arc<Forest> {
         &self.forest
+    }
+
+    /// Replaces the model choices the "Continuar con otro" selector offers per agent id
+    /// (`(id, label)`), from the host's cached catalog.
+    pub fn set_model_choices(
+        &mut self,
+        models: HashMap<String, Vec<(String, String)>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_choices != models {
+            self.model_choices = models;
+            cx.notify();
+        }
+    }
+
+    /// The models known for `agent` (`claude`, `codex`, ...), empty when none are known.
+    pub fn model_choices(&self, agent: &str) -> &[(String, String)] {
+        self.model_choices.get(agent).map_or(&[], Vec::as_slice)
     }
 
     /// How the map is organized (shared by every view).
@@ -408,24 +446,71 @@ impl AgentMapModel {
         self.watcher.is_some() || !self.tasks.is_empty()
     }
 
-    /// The orchestrator being shown: the one the host asked for, else the busiest / newest.
-    pub fn root_index(&self) -> Option<usize> {
-        self.wanted
-            .as_ref()
-            .and_then(|k| self.forest.index_of(k))
-            .or_else(|| self.forest.default_root())
+    /// The project of the active tab (`None` = "Sin proyecto").
+    pub fn active_project(&self) -> Option<&Path> {
+        self.active_project.as_deref()
     }
 
-    /// `(key, title, has work in flight)` of every orchestrator, for the selector.
-    pub fn root_choices(&self) -> Vec<(NodeKey, String, bool)> {
+    /// The filter of the map: `None` means «Todos los proyectos» (or the host has not said yet).
+    pub fn project_filter(&self) -> Option<ProjectFilter> {
+        if self.prefs.all_projects || !self.project_known {
+            return None;
+        }
+        Some(ProjectFilter::new(self.active_project.as_deref()))
+    }
+
+    /// The orchestrators of the project in force (every one with «Todos los proyectos»).
+    pub fn visible_roots(&self) -> Vec<usize> {
+        let Some(filter) = self.project_filter() else {
+            return self.forest.roots.clone();
+        };
         self.forest
             .roots
             .iter()
+            .copied()
+            .filter(|r| filter.matches(&self.forest.nodes[*r]))
+            .collect()
+    }
+
+    /// The orchestrator being shown: the one the host asked for (when it belongs to the project in
+    /// force), else the busiest / newest of that project.
+    pub fn root_index(&self) -> Option<usize> {
+        let roots = self.visible_roots();
+        let wanted = self
+            .wanted
+            .as_ref()
+            .and_then(|k| self.forest.index_of(k))
+            .filter(|i| roots.contains(i));
+        wanted
+            .or_else(|| roots.iter().copied().find(|r| self.forest.has_active(*r)))
+            .or_else(|| roots.first().copied())
+    }
+
+    /// `(key, title, has work in flight)` of every orchestrator of the project in force, for the
+    /// selector.
+    pub fn root_choices(&self) -> Vec<(NodeKey, String, bool)> {
+        self.visible_roots()
+            .into_iter()
             .map(|r| {
                 (
-                    self.forest.nodes[*r].key.clone(),
-                    self.forest.nodes[*r].title.clone(),
-                    self.forest.has_active(*r),
+                    self.forest.nodes[r].key.clone(),
+                    self.forest.nodes[r].title.clone(),
+                    self.forest.has_active(r),
+                )
+            })
+            .collect()
+    }
+
+    /// The orchestrators of the project in force with the folder each one works in (for matching
+    /// orphan / other-terminal agent processes to the project they belong to).
+    pub fn roots_with_project(&self) -> Vec<(NodeKey, Option<PathBuf>)> {
+        self.visible_roots()
+            .into_iter()
+            .map(|r| {
+                let n = &self.forest.nodes[r];
+                (
+                    n.key.clone(),
+                    node_project(n).map(std::path::Path::to_path_buf),
                 )
             })
             .collect()
@@ -459,15 +544,30 @@ impl AgentMapModel {
     /// The status line of a running node (`ejecutando `cargo test -p store``, `escribiendo…`,
     /// `esperando aprobación`). `None` for nodes that are not in flight or when nothing is known.
     pub fn live_line(&self, key: &NodeKey) -> Option<&str> {
-        self.live
-            .get(key)
-            .or_else(|| self.live_ext.get(key))
-            .map(String::as_str)
+        if let Some(s) = self.live.get(key).or_else(|| self.live_ext.get(key)) {
+            return Some(s.as_str());
+        }
+        // An external agent with no child process still has a live line: the last tool its
+        // OpenCode session ran (only while it is in flight).
+        let active = self
+            .forest
+            .index_of(key)
+            .is_some_and(|i| self.forest.nodes[i].status.is_active());
+        active
+            .then(|| self.ext_meta.get(key).and_then(|m| m.last_step.as_deref()))
+            .flatten()
     }
 
     /// Whether any node has a status line (the tree makes its rows taller then).
     pub fn has_live_lines(&self) -> bool {
-        !self.live.is_empty() || !self.live_ext.is_empty()
+        !self.live.is_empty()
+            || !self.live_ext.is_empty()
+            || self.ext_meta.values().any(|m| m.last_step.is_some())
+    }
+
+    /// The extra data (title, last step, log) of an external node, if the host fed any.
+    pub fn external_meta(&self, key: &NodeKey) -> Option<&ExternalMeta> {
+        self.ext_meta.get(key)
     }
 
     /// Activity passes run so far (tests use it to prove nothing is read while hidden).
@@ -628,6 +728,17 @@ impl AgentMapModel {
         }
     }
 
+    /// The project of the active tab (the root of its project; `None` = "Sin proyecto"). The map
+    /// shows only its agents unless «Todos los proyectos» is on. Event-driven: the host calls this
+    /// when the active tab or its project changes.
+    pub fn set_active_project(&mut self, project: Option<PathBuf>, cx: &mut Context<Self>) {
+        if !self.project_known || self.active_project != project {
+            self.project_known = true;
+            self.active_project = project;
+            cx.notify();
+        }
+    }
+
     /// Feeds the live external (non-harness) agent processes descending from `parent` (obtained by
     /// the host from `proc_svc` snapshots). The map never polls on its own.
     ///
@@ -659,6 +770,49 @@ impl AgentMapModel {
         }
         let entry = self.external.entry(parent).or_default();
         if merge_external(entry, procs, now_ms) {
+            self.refresh(cx);
+        }
+    }
+
+    /// Feeds **finished** sessions read from a database (pid `0` history nodes) without touching
+    /// the live processes of the same parent: unlike [`Self::set_external`], missing live rows are
+    /// never marked ended. History nodes that are no longer in `procs` are dropped, so a session
+    /// that ages out of the window leaves the map.
+    pub fn set_external_history(
+        &mut self,
+        parent: NodeKey,
+        procs: Vec<ExternalProc>,
+        cx: &mut Context<Self>,
+    ) {
+        if procs.is_empty() && !self.external.contains_key(&parent) {
+            return;
+        }
+        let mut incoming: Vec<ExternalProc> = procs.into_iter().filter(|p| p.pid == 0).collect();
+        let keys: HashSet<(u32, i64)> = incoming.iter().map(|p| (p.pid, p.started_ms)).collect();
+        let entry = self.external.entry(parent).or_default();
+        let before = entry.len();
+        entry.retain(|e| e.pid != 0 || keys.contains(&(e.pid, e.started_ms)));
+        let mut changed = entry.len() != before;
+        for mut p in incoming.drain(..) {
+            if !p.cmdline_redacted.is_empty() {
+                p.cmdline_redacted = store::redact(&p.cmdline_redacted).text;
+            }
+            if let Some(e) = entry
+                .iter_mut()
+                .find(|e| e.pid == p.pid && e.started_ms == p.started_ms)
+            {
+                if *e != p {
+                    *e = p;
+                    changed = true;
+                }
+            } else {
+                entry.push(p);
+                changed = true;
+            }
+        }
+        if changed {
+            entry.sort_by_key(|p| (p.started_ms, p.pid));
+            cap_external(entry);
             self.refresh(cx);
         }
     }
@@ -755,6 +909,41 @@ impl AgentMapModel {
         self.schedule_cleanup(cx);
     }
 
+    /// Every node still in flight (running or waiting): the clock has something to refresh.
+    pub fn has_running(&self) -> bool {
+        self.forest.nodes.iter().any(|n| n.status.is_active())
+    }
+
+    /// Whether the single live-clock timer is armed right now (tests prove it is not when nothing
+    /// runs, the map is hidden or there is nothing to update).
+    pub fn live_timer_armed(&self) -> bool {
+        self.live_task.is_some()
+    }
+
+    /// (Re)arms the single live-clock timer: one wake per [`LIVE_TICK`] while a view is attached and
+    /// something is running. When the last run ends (or the map goes away) it is dropped, so a map
+    /// at rest asks for no frames.
+    fn schedule_live_tick(&mut self, cx: &mut Context<Self>) {
+        self.live_task = None;
+        if self.viewers == 0 || !self.has_running() {
+            return;
+        }
+        self.live_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LIVE_TICK).await;
+            this.update(cx, |m, cx| m.on_live_tick(cx)).ok();
+        }));
+    }
+
+    fn on_live_tick(&mut self, cx: &mut Context<Self>) {
+        self.live_task = None;
+        if self.viewers == 0 || !self.has_running() {
+            cx.notify();
+            return;
+        }
+        cx.notify();
+        self.schedule_live_tick(cx);
+    }
+
     /// Feeds the live **child processes** of an external agent (what `agy` started: `cargo`, `git`...),
     /// obtained by the host from the same `proc_svc` snapshot as [`Self::set_external`]. `agent` is
     /// the external node (`ExternalProc::key()`). The Activity tab of that node shows them as
@@ -823,8 +1012,74 @@ impl AgentMapModel {
         self.ext_usage.get(key).copied()
     }
 
+    /// Enriches an external node with the `--title` / OpenCode session data (name, last step,
+    /// log file, parent session). Applies in place (renames the node when it has a title) and, as
+    /// with [`Self::set_external_usage`], stores nothing while the map is hidden: the host only
+    /// reads `opencode.db` while the map is visible. `None` (or an empty value) clears it.
+    pub fn set_external_meta(&mut self, key: NodeKey, meta: ExternalMeta, cx: &mut Context<Self>) {
+        if self.viewers == 0 || !matches!(key, NodeKey::External { .. }) {
+            return;
+        }
+        // Merge field by field: the live sample brings title/log, the session read brings the last
+        // step and the parent; neither should wipe what the other learned.
+        let mut merged = self.ext_meta.get(&key).cloned().unwrap_or_default();
+        if meta.title.is_some() {
+            merged.title = meta.title;
+        }
+        if meta.last_step.is_some() {
+            merged.last_step = meta.last_step;
+        }
+        if meta.log_path.is_some() {
+            merged.log_path = meta.log_path;
+        }
+        if meta.parent_title.is_some() {
+            merged.parent_title = meta.parent_title;
+        }
+        let changed = if merged.is_empty() {
+            self.ext_meta.remove(&key).is_some()
+        } else if self.ext_meta.get(&key) == Some(&merged) {
+            false
+        } else {
+            self.ext_meta.insert(key.clone(), merged.clone());
+            true
+        };
+        if !changed {
+            return;
+        }
+        // The title is part of the node (the tree row, search, groups): keep the forest in sync.
+        if let Some(title) = merged.title.as_deref().filter(|t| !t.trim().is_empty())
+            && let Some(idx) = self.forest.index_of(&key)
+        {
+            let f = Arc::make_mut(&mut self.forest);
+            if f.nodes[idx].title != title {
+                f.nodes[idx].title = title.to_string();
+            }
+        }
+        self.refresh_external_feed(&key, store::now_ms());
+        cx.notify();
+    }
+
     /// Writes the matched usage into the external nodes of the forest (a node that is not in the
     /// forest yet gets it when it is).
+    /// Writes the titles the host learned for external nodes into the forest (a meta that arrived
+    /// before the node existed is applied here, when the reload finally creates it).
+    fn apply_ext_titles(&mut self) {
+        if self.ext_meta.is_empty() {
+            return;
+        }
+        let f = Arc::make_mut(&mut self.forest);
+        for (key, meta) in &self.ext_meta {
+            let Some(title) = meta.title.as_deref().filter(|t| !t.trim().is_empty()) else {
+                continue;
+            };
+            if let Some(idx) = f.index.get(key).copied()
+                && f.nodes[idx].title != title
+            {
+                f.nodes[idx].title = title.to_string();
+            }
+        }
+    }
+
     fn apply_ext_usage(&mut self) {
         if self.ext_usage.is_empty()
             && self
@@ -912,6 +1167,7 @@ impl AgentMapModel {
         self.pass_debounce = None;
         self.sig_task = None;
         self.cleanup_task = None;
+        self.live_task = None;
         self.pass_loading = false;
         self.pass_again = false;
         self.tails.clear();
@@ -919,6 +1175,7 @@ impl AgentMapModel {
         self.live_ext.clear();
         self.ext_children.clear();
         self.ext_usage.clear();
+        self.ext_meta.clear();
         self.activity = None;
         self.reg_sig = None;
     }
@@ -1070,6 +1327,10 @@ impl AgentMapModel {
         self.ext_usage
             .retain(|k, _| external.values().any(|v| v.iter().any(|p| &p.key() == k)));
         self.forest = Arc::new(forest);
+        // and so does its extra data (title, last step, log)
+        self.ext_meta
+            .retain(|k, _| self.forest.index_of(k).is_some());
+        self.apply_ext_titles();
         self.apply_ext_usage();
         if let Some(key) = self.pending_focus.take()
             && self.apply_focus(&key)
@@ -1099,6 +1360,7 @@ impl AgentMapModel {
         self.sync_activity(cx);
         self.run_pass(cx);
         self.schedule_cleanup(cx);
+        self.schedule_live_tick(cx);
         cx.emit(MapChanged);
         cx.notify();
         if std::mem::take(&mut self.again) {

@@ -18,11 +18,11 @@ use panel_api::{PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::{Radius, Theme};
 use ui_kit::text_field::act as text_act;
 use ui_kit::{
-    ContextMenu, FocusNext, FocusPrev, Icon, InputModality, MenuItem, TextField, TextFieldEvent,
-    UniformListScrollHandle, VirtualList, icon, input_modality,
+    ContextMenu, FocusNext, FocusPrev, GhostButton, Icon, InputModality, MenuItem, RowMenus,
+    TextField, TextFieldEvent, UniformListScrollHandle, VirtualList, icon, input_modality,
 };
 
-use crate::event::ViewerEvent;
+use crate::event::{GitignoreMode, ViewerEvent};
 use crate::file_icon::FileGlyph;
 use crate::open_with::file_menu_items;
 use crate::reveal::{relative_path, reveal_in_explorer};
@@ -35,6 +35,14 @@ pub const PANEL_ID: &str = "files";
 
 /// Fixed row height of the tree (px).
 pub const ROW_H: f32 = 28.0;
+
+/// Payload of a drag started on a tree row. The chat composer should accept it (TODO `ui_chat`:
+/// `cx.on_drop<DraggedPath>` in the composer attaches / mentions `path`, the same as a drop from
+/// Explorer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraggedPath {
+    pub path: PathBuf,
+}
 
 actions!(
     ui_viewer_tree,
@@ -79,6 +87,7 @@ type EventHandler = Rc<dyn Fn(&ViewerEvent, &mut App)>;
 #[derive(Default)]
 struct Shared {
     marks: HashMap<PathBuf, GitMark>,
+    ignored: HashSet<PathBuf>,
     panels: Vec<WeakEntity<FileTreePanel>>,
 }
 
@@ -139,6 +148,40 @@ impl FileTreeProvider {
             p.update(cx, |panel, cx| panel.refresh(cx));
         }
     }
+
+    /// Replaces the set of ignored paths (absolute, or relative to each panel's root). The host
+    /// computes it with `git_svc::gitignore::is_ignored` after every status read; a path in this
+    /// set shows "Ya ignorado" disabled in the "Añadir a .gitignore" menu.
+    pub fn set_ignored(&self, paths: HashSet<PathBuf>, cx: &mut App) {
+        let panels: Vec<_> = {
+            let mut shared = self.shared.borrow_mut();
+            shared.ignored = paths.clone();
+            shared.panels.retain(|p| p.upgrade().is_some());
+            shared.panels.clone()
+        };
+        for p in panels {
+            if let Some(p) = p.upgrade() {
+                let paths = paths.clone();
+                p.update(cx, |panel, cx| panel.set_ignored(paths, cx));
+            }
+        }
+    }
+
+    /// Expands the folders above `path`, selects it and scrolls to it. The host calls this for
+    /// Shift+click on a path in the chat / terminal and for "Revelar archivo activo" (with the
+    /// viewer's path). Folders that are not listed yet load in the background.
+    pub fn reveal(&self, path: &Path, cx: &mut App) {
+        let panels: Vec<_> = self
+            .shared
+            .borrow()
+            .panels
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+            .collect();
+        for p in panels {
+            p.update(cx, |panel, cx| panel.reveal(path, cx));
+        }
+    }
 }
 
 impl PanelProvider for FileTreeProvider {
@@ -163,6 +206,10 @@ impl PanelProvider for FileTreeProvider {
         let marks = self.shared.borrow().marks.clone();
         if !marks.is_empty() {
             panel.update(cx, |p, cx| p.set_git_status(marks, cx));
+        }
+        let ignored = self.shared.borrow().ignored.clone();
+        if !ignored.is_empty() {
+            panel.update(cx, |p, cx| p.set_ignored(ignored, cx));
         }
         self.shared.borrow_mut().panels.push(panel.downgrade());
         if let Some(handler) = self.on_event.clone() {
@@ -200,10 +247,15 @@ enum Mode {
 /// The tree view entity.
 pub struct FileTreePanel {
     ctx: PanelCtx,
+    /// The context menu of each row (right click and its "..." button).
+    row_menus: std::rc::Rc<RowMenus>,
     tree: Option<FileTree>,
     /// Bumped when the root changes so late listings of the old root are dropped.
     epoch: u64,
     marks: HashMap<PathBuf, GitMark>,
+    ignored: HashSet<PathBuf>,
+    /// The root has a `.git` entry: only then the "Añadir a .gitignore" menu is offered.
+    root_is_repo: bool,
     dirty: HashSet<PathBuf>,
     selected: Option<PathBuf>,
     scroll: UniformListScrollHandle,
@@ -246,10 +298,13 @@ impl FileTreePanel {
             tree: None,
             epoch: 0,
             marks: HashMap::new(),
+            ignored: HashSet::new(),
+            root_is_repo: false,
             dirty: HashSet::new(),
             selected: None,
             scroll: UniformListScrollHandle::new(),
             hit_scroll: UniformListScrollHandle::new(),
+            row_menus: std::rc::Rc::new(RowMenus::new()),
             focus: cx.focus_handle().tab_stop(true),
             filter,
             mode: Mode::Tree,
@@ -287,8 +342,13 @@ impl FileTreePanel {
         self.epoch += 1;
         self.mode = Mode::Tree;
         self.tree = root.filter(|r| r.is_dir()).map(FileTree::new);
+        self.root_is_repo = self
+            .tree
+            .as_ref()
+            .is_some_and(|t| t.root().join(".git").exists());
         self.selected = None;
         self.marks.clear();
+        self.ignored.clear();
         self.dirty.clear();
         self.kick_loads(cx);
         cx.notify();
@@ -306,6 +366,18 @@ impl FileTreePanel {
         };
         self.marks = normalize_marks(&root, marks);
         self.dirty = dirty_dirs(&root, &self.marks);
+        cx.notify();
+    }
+
+    /// Replaces the set of ignored paths shown as "Ya ignorado" in the tree menu.
+    pub fn set_ignored(&mut self, paths: HashSet<PathBuf>, cx: &mut Context<Self>) {
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
+        self.ignored = paths
+            .into_iter()
+            .map(|p| if p.is_absolute() { p } else { root.join(p) })
+            .collect();
         cx.notify();
     }
 
@@ -615,46 +687,28 @@ impl FileTreePanel {
 
     // ---- painting ----------------------------------------------------------------------------
 
-    /// Right-click / Shift+F10 over a tree row or a filter hit: open it in Explorer and copy its
-    /// path. The absolute path and its project-relative form are fixed when the menu is built.
-    fn context_items(&self, path: PathBuf, is_dir: bool, this: &Entity<Self>) -> Vec<MenuItem> {
+    /// Right-click / Shift+F10 over a tree row or a filter hit: the path actions of the explorer
+    /// (copy relative / absolute, mention in the chat, terminal here, reveal in Explorer, editor).
+    /// The absolute path and its project-relative form are fixed when the menu is built. Public so
+    /// the demo (and the host, if it wants a menu elsewhere) can render the same rows.
+    pub fn context_items(&self, path: PathBuf, is_dir: bool, this: &Entity<Self>) -> Vec<MenuItem> {
         let reveal = this.clone();
         let reveal_path = path.clone();
         let send = this.clone();
         let send_path = path.clone();
         let send_root = self.root().map(Path::to_path_buf);
+        let term = this.clone();
+        let term_dir = if is_dir {
+            path.clone()
+        } else {
+            path.parent()
+                .map_or_else(|| path.clone(), Path::to_path_buf)
+        };
         let full = path.display().to_string();
         let rel = self.root().and_then(|root| relative_path(root, &path));
         let rel_value = rel.clone();
         let theme = self.ctx.theme;
         let mut items = vec![
-            MenuItem::action("tree-reveal", "Abrir en el Explorador de archivos")
-                .icon(Icon::FolderOpen)
-                .on_select(move |_, cx| {
-                    let path = reveal_path.clone();
-                    reveal.update(cx, |panel, cx| {
-                        panel.reveal_path_in_explorer(path, is_dir, cx)
-                    });
-                }),
-            MenuItem::action("tree-send-agent", "Enviar al agente")
-                .icon(Icon::Send)
-                .on_select(move |_, cx| {
-                    let (path, root) = (send_path.clone(), send_root.clone());
-                    send.update(cx, |_, cx| cx.emit(ViewerEvent::SendToAgent { path, root }));
-                }),
-        ];
-        // Files only: the browser, the preview of Markdown, "Abrir con" and the default app.
-        if !is_dir {
-            items.push(MenuItem::separator());
-            items.extend(file_menu_items(&path, theme, this));
-        }
-        items.extend([
-            MenuItem::separator(),
-            MenuItem::action("tree-copy-path", "Copiar ruta")
-                .icon(Icon::Copy)
-                .on_select(move |_, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(full.clone()));
-                }),
             MenuItem::action("tree-copy-relative", "Copiar ruta relativa")
                 .icon(Icon::Copy)
                 .disabled(rel.is_none())
@@ -663,7 +717,125 @@ impl FileTreePanel {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(rel));
                     }
                 }),
-        ]);
+            MenuItem::action("tree-copy-path", "Copiar ruta absoluta")
+                .icon(Icon::Copy)
+                .on_select(move |_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(full.clone()));
+                }),
+            MenuItem::action("tree-send-agent", "Mencionar en el chat")
+                .icon(Icon::Send)
+                .on_select(move |_, cx| {
+                    let (path, root) = (send_path.clone(), send_root.clone());
+                    send.update(cx, |_, cx| cx.emit(ViewerEvent::SendToAgent { path, root }));
+                }),
+            MenuItem::action("tree-open-terminal", "Abrir terminal aquí")
+                .icon(Icon::Terminal)
+                .on_select(move |_, cx| {
+                    let dir = term_dir.clone();
+                    term.update(cx, |_, cx| cx.emit(ViewerEvent::OpenTerminalAt { dir }));
+                }),
+            MenuItem::action("tree-reveal", "Revelar en el Explorador de Windows")
+                .icon(Icon::FolderOpen)
+                .on_select(move |_, cx| {
+                    let path = reveal_path.clone();
+                    reveal.update(cx, |panel, cx| {
+                        panel.reveal_path_in_explorer(path, is_dir, cx)
+                    });
+                }),
+        ];
+        if self.root_is_repo {
+            items.push(MenuItem::separator());
+            items.push(MenuItem::label("Añadir a .gitignore ▸"));
+            if self.ignored.contains(&path) {
+                items.push(
+                    MenuItem::action("tree-gitignore-done", "Ya ignorado")
+                        .icon(Icon::Check)
+                        .disabled(true),
+                );
+            } else {
+                let file_this = this.clone();
+                let file_path = path.clone();
+                items.push(
+                    MenuItem::action("tree-gitignore-file", "Este archivo")
+                        .icon(Icon::Files)
+                        .on_select(move |_, cx| {
+                            let path = file_path.clone();
+                            file_this.update(cx, |_, cx| {
+                                cx.emit(ViewerEvent::AddToGitignore {
+                                    path,
+                                    mode: GitignoreMode::File,
+                                })
+                            });
+                        }),
+                );
+                let folder = if is_dir {
+                    Some(path.clone())
+                } else {
+                    path.parent().map(Path::to_path_buf)
+                }
+                .filter(|f| self.root().is_none_or(|root| root != f));
+                let folder_this = this.clone();
+                let folder_path = folder.clone();
+                items.push(
+                    MenuItem::action("tree-gitignore-folder", "Esta carpeta")
+                        .icon(Icon::Folder)
+                        .disabled(folder.is_none())
+                        .on_select(move |_, cx| {
+                            let Some(path) = folder_path.clone() else {
+                                return;
+                            };
+                            folder_this.update(cx, |_, cx| {
+                                cx.emit(ViewerEvent::AddToGitignore {
+                                    path,
+                                    mode: GitignoreMode::Folder,
+                                })
+                            });
+                        }),
+                );
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_owned);
+                let label = ext.as_deref().map_or_else(
+                    || "Todos los de esta extensión".to_string(),
+                    |e| format!("Todos los *.{e}"),
+                );
+                let ext_this = this.clone();
+                let ext_path = path.clone();
+                items.push(
+                    MenuItem::action("tree-gitignore-ext", label)
+                        .icon(Icon::Files)
+                        .disabled(ext.is_none())
+                        .on_select(move |_, cx| {
+                            let path = ext_path.clone();
+                            ext_this.update(cx, |_, cx| {
+                                cx.emit(ViewerEvent::AddToGitignore {
+                                    path,
+                                    mode: GitignoreMode::Extension,
+                                })
+                            });
+                        }),
+                );
+            }
+        }
+        if !is_dir {
+            let edit = this.clone();
+            let edit_path = path.clone();
+            items.push(
+                MenuItem::action("tree-open-editor", "Abrir en editor")
+                    .icon(Icon::Edit)
+                    .on_select(move |_, cx| {
+                        let path = edit_path.clone();
+                        edit.update(cx, |_, cx| {
+                            cx.emit(ViewerEvent::OpenInEditor { path, line: None })
+                        });
+                    }),
+            );
+            // The browser, the preview of Markdown, "Abrir con" and the default app.
+            items.push(MenuItem::separator());
+            items.extend(file_menu_items(&path, theme, this));
+        }
         items
     }
 
@@ -742,10 +914,12 @@ impl FileTreePanel {
         let select_path = path.clone();
         let click_this = this.clone();
         let row_selector = format!("tree-row-{}", path.display());
+        let menu = self.row_menus.get(format!("tree-{}", path.display()));
         let row_el = div()
             // Keyed by path: expanding a folder above does not hand this row's hover to another.
             .id(SharedString::from(row_selector.clone()))
             .debug_selector(move || row_selector)
+            .group("tree-row")
             .w_full()
             .h(px(ROW_H))
             .pl(px(4.0 + f32::from(node.depth) * indent))
@@ -798,15 +972,27 @@ impl FileTreePanel {
                         .opacity(0.7),
                 )
             })
+            .child(
+                div()
+                    .flex_none()
+                    .opacity(0.0)
+                    .group_hover("tree-row", |s| s.opacity(1.0))
+                    .child(menu.more_button(format!("tree-{}", path.display()), &theme)),
+            )
             .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                 select_this.update(cx, |p, cx| p.select_path(select_path.clone(), cx));
             })
-            .on_click(move |_, _, cx| click_this.update(cx, |p, cx| p.click_row(row, cx)));
+            .on_click(move |_, _, cx| click_this.update(cx, |p, cx| p.click_row(row, cx)))
+            // The chat composer accepts this payload to attach / mention the file.
+            .on_drag(DraggedPath { path: path.clone() }, |_, _, _, cx| {
+                cx.new(|_| DragGhost)
+            });
         Some(
             ContextMenu::new(
                 SharedString::from(format!("tree-ctx-{}", path.display())),
                 &theme,
             )
+            .handle(menu.handle())
             .fill(true)
             .items(items)
             .target(row_el)
@@ -837,10 +1023,13 @@ impl FileTreePanel {
         let select_this = this.clone();
         let select_path = path.clone();
         let click_this = this.clone();
+        let drag_path = path.clone();
         let row_selector = format!("hit-row-{}", path.display());
+        let menu = self.row_menus.get(format!("hit-{}", path.display()));
         let row_el = div()
             .id(SharedString::from(row_selector.clone()))
             .debug_selector(move || row_selector)
+            .group("hit-row")
             .w_full()
             .h(px(ROW_H))
             .px(px(6.0))
@@ -887,17 +1076,28 @@ impl FileTreePanel {
                         .child(SharedString::from(dir)),
                 )
             })
+            .child(
+                div()
+                    .flex_none()
+                    .opacity(0.0)
+                    .group_hover("hit-row", |s| s.opacity(1.0))
+                    .child(menu.more_button(format!("hit-{}", hit.path.display()), &theme)),
+            )
             .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                 select_this.update(cx, |p, cx| p.select_path(select_path.clone(), cx));
             })
             .on_click(move |_, _, cx| {
                 let path = path.clone();
                 click_this.update(cx, |p, cx| p.activate_file(path, cx));
+            })
+            .on_drag(DraggedPath { path: drag_path }, |_, _, _, cx| {
+                cx.new(|_| DragGhost)
             });
         ContextMenu::new(
             SharedString::from(format!("hit-ctx-{}", hit.path.display())),
             &theme,
         )
+        .handle(menu.handle())
         .fill(true)
         .items(items)
         .target(row_el)
@@ -929,6 +1129,7 @@ impl Render for FileTreePanel {
             .then(|| self.cursor())
             .flatten();
 
+        let reveal_active = this.clone();
         let header = div()
             .flex_none()
             .px(px(12.0))
@@ -938,23 +1139,36 @@ impl Render for FileTreePanel {
             .flex_col()
             .gap(px(8.0))
             .child(
-                div().flex().flex_row().items_center().gap(px(6.0)).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_size(px(ty.ui_size_lg))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(c.text)
-                        .child(SharedString::from(
-                            self.tree
-                                .as_ref()
-                                .map_or("Archivos", FileTree::root_name)
-                                .to_owned(),
-                        )),
-                ),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(ty.ui_size_lg))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(c.text)
+                            .child(SharedString::from(
+                                self.tree
+                                    .as_ref()
+                                    .map_or("Archivos", FileTree::root_name)
+                                    .to_owned(),
+                            )),
+                    )
+                    .child(
+                        GhostButton::new("tree-reveal-active", &theme, "Revelar activo")
+                            .icon(Icon::FolderOpen)
+                            .on_click(move |_, _, cx| {
+                                reveal_active
+                                    .update(cx, |_, cx| cx.emit(ViewerEvent::RevealActive));
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -1069,6 +1283,15 @@ impl Render for FileTreePanel {
             .text_color(c.text)
             .child(header)
             .child(list)
+    }
+}
+
+/// Invisible drag preview: the drop target reads [`DraggedPath`]; the ghost itself adds no chrome.
+struct DragGhost;
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
     }
 }
 
@@ -1323,6 +1546,32 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn the_more_button_of_a_row_opens_the_same_menu(cx: &mut TestAppContext) {
+        use ui_kit::motion::testing::{reduced_motion_override, render_frame};
+        use ui_kit::testing::bounds_of;
+        let _r = reduced_motion_override(true);
+        let p = project();
+        let root = p.path().to_path_buf();
+        let (_panel, vcx, _events) = window_panel(cx, &root);
+        let path = root.join("README.md");
+        let ctx = format!("tree-ctx-{}", path.display());
+        let row = bounds_of(vcx, &format!("tree-row-{}", path.display()))
+            .expect("the README row is on screen");
+        vcx.simulate_mouse_move(row.center(), None, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        render_frame(vcx);
+        let more = bounds_of(vcx, &format!("tree-{}-more", path.display()))
+            .expect("the ... button is painted");
+        vcx.simulate_click(more.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        render_frame(vcx);
+        assert!(
+            bounds_of(vcx, &format!("{ctx}-menu-tree-copy-path")).is_some(),
+            "the button opens the menu of the right click"
+        );
+    }
+
+    #[gpui::test]
     async fn send_to_agent_asks_the_host_to_mention_the_file(cx: &mut TestAppContext) {
         use ui_kit::motion::testing::{reduced_motion_override, render_frame};
         use ui_kit::testing::bounds_of;
@@ -1350,6 +1599,104 @@ mod tests {
                 root: Some(root),
             }]
         );
+    }
+
+    #[gpui::test]
+    async fn the_menu_opens_a_terminal_and_the_editor(cx: &mut TestAppContext) {
+        use ui_kit::motion::testing::{reduced_motion_override, render_frame};
+        use ui_kit::testing::{bounds_of, click_id};
+        let _r = reduced_motion_override(true);
+        let p = project();
+        let root = p.path().to_path_buf();
+        let (_panel, vcx, events) = window_panel(cx, &root);
+        let readme = root.join("README.md");
+        let ctx = format!("tree-ctx-{}", readme.display());
+        let open = |vcx: &mut gpui::VisualTestContext| {
+            let row = bounds_of(vcx, &format!("tree-row-{}", readme.display())).unwrap();
+            vcx.simulate_mouse_down(row.center(), MouseButton::Right, gpui::Modifiers::none());
+            vcx.simulate_mouse_up(row.center(), MouseButton::Right, gpui::Modifiers::none());
+            vcx.run_until_parked();
+            render_frame(vcx);
+        };
+        open(vcx);
+        for id in [
+            "tree-copy-relative",
+            "tree-copy-path",
+            "tree-send-agent",
+            "tree-open-terminal",
+            "tree-reveal",
+            "tree-open-editor",
+        ] {
+            assert!(
+                bounds_of(vcx, &format!("{ctx}-menu-{id}")).is_some(),
+                "{id} is in the menu"
+            );
+        }
+        click_id(vcx, &format!("{ctx}-menu-tree-open-terminal"));
+        assert_eq!(
+            events.borrow().as_slice(),
+            [ViewerEvent::OpenTerminalAt { dir: root.clone() }]
+        );
+
+        open(vcx);
+        click_id(vcx, &format!("{ctx}-menu-tree-open-editor"));
+        assert_eq!(
+            events.borrow().last(),
+            Some(&ViewerEvent::OpenInEditor {
+                path: readme.clone(),
+                line: None
+            })
+        );
+
+        // A folder opens the terminal in itself and gets no editor row.
+        let src = root.join("src");
+        let src_row = bounds_of(vcx, &format!("tree-row-{}", src.display())).unwrap();
+        vcx.simulate_mouse_down(
+            src_row.center(),
+            MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            src_row.center(),
+            MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        vcx.run_until_parked();
+        render_frame(vcx);
+        let src_ctx = format!("tree-ctx-{}", src.display());
+        assert!(bounds_of(vcx, &format!("{src_ctx}-menu-tree-open-terminal")).is_some());
+        assert!(bounds_of(vcx, &format!("{src_ctx}-menu-tree-open-editor")).is_none());
+        click_id(vcx, &format!("{src_ctx}-menu-tree-open-terminal"));
+        assert_eq!(
+            events.borrow().last(),
+            Some(&ViewerEvent::OpenTerminalAt { dir: src })
+        );
+    }
+
+    #[gpui::test]
+    async fn reveal_expands_only_the_ancestors_and_selects_the_file(cx: &mut TestAppContext) {
+        let p = tempfile::tempdir().unwrap();
+        fs::create_dir_all(p.path().join("src/inner")).unwrap();
+        fs::create_dir_all(p.path().join("docs")).unwrap();
+        fs::write(p.path().join("src/inner/deep.rs"), "x").unwrap();
+        fs::write(p.path().join("docs/readme.md"), "x").unwrap();
+        let root = p.path().to_path_buf();
+        let panel = cx.update(|cx| cx.new(|cx| FileTreePanel::new(ctx(&root), cx)));
+        cx.executor().run_until_parked();
+        let target = root.join("src/inner/deep.rs");
+        panel.update(cx, |p, cx| p.reveal(&target, cx));
+        cx.executor().run_until_parked();
+        panel.read_with(cx, |p, _| {
+            assert_eq!(p.selected.as_deref(), Some(target.as_path()));
+            let tree = p.tree.as_ref().unwrap();
+            let node = |path: &Path| tree.node(tree.find(path).unwrap()).unwrap();
+            assert!(node(&root.join("src")).expanded);
+            assert!(node(&root.join("src/inner")).expanded);
+            assert!(
+                !node(&root.join("docs")).expanded,
+                "a sibling folder stays collapsed"
+            );
+        });
     }
 
     #[gpui::test]
@@ -1387,6 +1734,83 @@ mod tests {
             bounds_of(vcx, &format!("{ctx}-menu-open-open-with")).is_none(),
             "folders get no shell actions"
         );
+    }
+
+    #[gpui::test]
+    async fn the_gitignore_menu_appears_only_in_git_roots_and_emits_the_mode(
+        cx: &mut TestAppContext,
+    ) {
+        use ui_kit::motion::testing::{reduced_motion_override, render_frame};
+        use ui_kit::testing::bounds_of;
+        let _r = reduced_motion_override(true);
+        // Without a `.git` entry the menu is not offered.
+        let plain = project();
+        let plain_root = plain.path().to_path_buf();
+        let (_panel, vcx, _events) = window_panel(cx, &plain_root);
+        let readme = plain_root.join("README.md");
+        let ctx_id = format!("tree-ctx-{}", readme.display());
+        let row = bounds_of(vcx, &format!("tree-row-{}", readme.display())).unwrap();
+        vcx.simulate_mouse_down(row.center(), MouseButton::Right, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(row.center(), MouseButton::Right, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        render_frame(vcx);
+        assert!(bounds_of(vcx, &format!("{ctx_id}-menu-tree-gitignore-file")).is_none());
+
+        // With it, the three modes are there and `Este archivo` emits the event.
+        let p = project();
+        fs::create_dir_all(p.path().join(".git")).unwrap();
+        let root = p.path().to_path_buf();
+        let (_panel, vcx, events) = window_panel(cx, &root);
+        let readme = root.join("README.md");
+        let ctx_id = format!("tree-ctx-{}", readme.display());
+        let open = |vcx: &mut gpui::VisualTestContext| {
+            let row = bounds_of(vcx, &format!("tree-row-{}", readme.display())).unwrap();
+            vcx.simulate_mouse_down(row.center(), MouseButton::Right, gpui::Modifiers::none());
+            vcx.simulate_mouse_up(row.center(), MouseButton::Right, gpui::Modifiers::none());
+            vcx.run_until_parked();
+            render_frame(vcx);
+        };
+        open(vcx);
+        for id in [
+            "tree-gitignore-file",
+            "tree-gitignore-folder",
+            "tree-gitignore-ext",
+        ] {
+            assert!(
+                bounds_of(vcx, &format!("{ctx_id}-menu-{id}")).is_some(),
+                "{id} is in the menu"
+            );
+        }
+        ui_kit::testing::click_id(vcx, &format!("{ctx_id}-menu-tree-gitignore-file"));
+        assert_eq!(
+            events.borrow().last(),
+            Some(&ViewerEvent::AddToGitignore {
+                path: readme.clone(),
+                mode: GitignoreMode::File,
+            })
+        );
+        // A folder row targets the folder itself.
+        let src = root.join("src");
+        let src_ctx = format!("tree-ctx-{}", src.display());
+        let row = bounds_of(vcx, &format!("tree-row-{}", src.display())).unwrap();
+        vcx.simulate_mouse_down(row.center(), MouseButton::Right, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(row.center(), MouseButton::Right, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        render_frame(vcx);
+        ui_kit::testing::click_id(vcx, &format!("{src_ctx}-menu-tree-gitignore-folder"));
+        assert_eq!(
+            events.borrow().last(),
+            Some(&ViewerEvent::AddToGitignore {
+                path: src,
+                mode: GitignoreMode::Folder,
+            })
+        );
+
+        // An ignored path shows "Ya ignorado" disabled instead of the three modes.
+        let panel = cx.update(|cx| cx.new(|cx| FileTreePanel::new(ctx(&root), cx)));
+        cx.executor().run_until_parked();
+        panel.update(cx, |p, cx| p.set_ignored([readme.clone()].into(), cx));
+        assert!(panel.read_with(cx, |p, _| p.ignored.contains(&readme)));
     }
 
     #[gpui::test]

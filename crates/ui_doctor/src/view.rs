@@ -2,12 +2,12 @@
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, fill, point, px, size,
+    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Window, canvas, div,
+    fill, point, px, size,
 };
 use panel_api::{Icon, PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::{Radius, Rgba, Theme};
-use ui_kit::{Button, WireFill, WireRect, Wireframe};
+use ui_kit::{Button, ScrollArea, WireFill, WireRect, Wireframe};
 
 use crate::health::{
     ChildProc, HISTORY, Health, format_bytes, format_count, format_ms, format_pct, format_uptime,
@@ -440,11 +440,9 @@ impl Render for DoctorPanel {
             .text_color(c.text)
             .child(div().flex().flex_row().child(copy))
             .child(
-                div()
-                    .id("doctor-scroll")
+                ScrollArea::new("doctor-scroll", &theme)
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .pb(px(pad))
                     .child(body),
             )

@@ -763,6 +763,104 @@ async fn confirm_sensitive_off_commits_without_a_card_and_on_still_asks(cx: &mut
 }
 
 #[gpui::test]
+async fn a_secret_in_the_staged_diff_blocks_the_commit(cx: &mut TestAppContext) {
+    let dir = temp_repo();
+    // AWS's published example key: a fake value that only matches the rule's shape.
+    std::fs::write(
+        dir.path().join("config.txt"),
+        "aws_access_key_id = AKIAIOSFODNN7EXAMPLE\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "config.txt"]);
+    let model = model_for(cx, dir.path());
+    model.update(cx, |m, cx| m.set_visible(true, cx));
+    cx.run_until_parked();
+
+    model.update(cx, |m, cx| {
+        m.request(
+            GitOp::Action(GitAction::Commit {
+                message: "feat: subir config".into(),
+            }),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+
+    let g = model.read_with(cx, |m, _| m.gate().clone());
+    let Gate::Confirm { review, .. } = &g else {
+        panic!("expected the review card: {g:?}")
+    };
+    assert_eq!(review.secrets.len(), 1, "{:?}", review.secrets);
+    assert_eq!(review.secrets[0].rule, "aws-access-key");
+    assert_eq!(review.secrets[0].file, "config.txt");
+    assert!(
+        review
+            .blocked
+            .as_deref()
+            .is_some_and(|b| b.contains("secretos")),
+        "the card is blocked: {:?}",
+        review.blocked
+    );
+    assert_eq!(commit_count(dir.path()), 1, "nothing is committed yet");
+
+    // "Ignorar este" writes the allowlist and unblocks.
+    let finding = review.secrets[0].clone();
+    model.update(cx, |m, cx| m.allow_secret(0, cx));
+    let g = model.read_with(cx, |m, _| m.gate().clone());
+    let Gate::Confirm { review, .. } = &g else {
+        panic!("still the card: {g:?}")
+    };
+    assert!(review.secrets.is_empty());
+    assert!(review.blocked.is_none());
+    let allow = secrets_core::Allowlist::load(dir.path());
+    assert!(
+        allow.allows(&finding),
+        "the finding was written to the allowlist"
+    );
+
+    // The confirm button runs it now.
+    model.update(cx, |m, cx| m.confirm(cx));
+    cx.run_until_parked();
+    assert_eq!(commit_count(dir.path()), 2);
+}
+
+#[gpui::test]
+async fn confirming_a_secret_anyway_lifts_the_block(cx: &mut TestAppContext) {
+    let dir = temp_repo();
+    std::fs::write(
+        dir.path().join("a.txt"),
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "a.txt"]);
+    let model = model_for(cx, dir.path());
+    model.update(cx, |m, cx| m.set_visible(true, cx));
+    cx.run_until_parked();
+    model.update(cx, |m, cx| {
+        m.request(
+            GitOp::Action(GitAction::Commit {
+                message: "feat: x".into(),
+            }),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(model.read_with(
+        cx,
+        |m, _| matches!(m.gate(), Gate::Confirm { review, .. } if !review.secrets.is_empty())
+    ),);
+
+    model.update(cx, |m, cx| m.override_secrets(cx));
+    let g = model.read_with(cx, |m, _| m.gate().clone());
+    let Gate::Confirm { review, .. } = &g else {
+        panic!("{g:?}")
+    };
+    assert!(review.secret_override);
+    assert!(review.blocked.is_none());
+    assert_eq!(commit_count(dir.path()), 1);
+}
+
+#[gpui::test]
 async fn confirm_sensitive_off_in_terminal_mode_still_runs_visibly(cx: &mut TestAppContext) {
     let dir = temp_repo();
     std::fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
@@ -831,4 +929,192 @@ async fn confirm_sensitive_off_never_skips_the_card_of_a_destructive_operation(
         );
         model.update(cx, |m, cx| m.dismiss(cx));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// "Añadir a .gitignore"
+// ---------------------------------------------------------------------------------------------
+
+#[gpui::test]
+async fn the_file_menu_adds_to_gitignore_and_asks_before_untracking(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+    use ui_kit::testing::bounds_of;
+
+    let (dir, model, _panel, vcx) = commit_window(cx, false);
+    let right_click = |vcx: &mut VisualTestContext, selector: &str| {
+        let row = bounds_of(vcx, selector).expect("the row is on screen");
+        vcx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+        vcx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+        vcx.run_until_parked();
+    };
+
+    // An untracked file: the pattern is written at once.
+    let untracked = dir.path().join("new.rs");
+    std::fs::write(&untracked, "fn x() {}\n").unwrap();
+    model.update(vcx, |m, cx| m.refresh(false, cx));
+    vcx.run_until_parked();
+    right_click(vcx, "untracked-row-new.rs");
+    ui_kit::testing::click_id(vcx, "git-ctx-untracked-new.rs-menu-git-ignore-file");
+    vcx.run_until_parked();
+    let ignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+    assert_eq!(ignore, "/new.rs\n");
+    model.update(vcx, |m, cx| m.refresh(true, cx));
+    vcx.run_until_parked();
+    assert!(
+        model.read_with(vcx, |m, _| {
+            m.data().is_some_and(|d| {
+                !d.status
+                    .untracked
+                    .iter()
+                    .any(|p| p == std::path::Path::new("new.rs"))
+            })
+        }),
+        "the status refreshes after the pattern lands"
+    );
+
+    // A tracked file asks first; "Añadir y dejar de seguir" runs add + untrack and keeps it on disk.
+    right_click(vcx, "changes-row-a.txt");
+    ui_kit::testing::click_id(vcx, "git-ctx-changes-a.txt-menu-git-ignore-file");
+    vcx.run_until_parked();
+    let pending = model.read_with(vcx, |m, _| m.gitignore_confirm().cloned());
+    assert!(pending.is_some(), "a tracked file opens the confirmation");
+    assert!(
+        !std::fs::read_to_string(dir.path().join(".gitignore")).is_ok_and(|s| s.contains("/a.txt"))
+    );
+    model.update(vcx, |m, cx| m.confirm_gitignore(true, cx));
+    vcx.run_until_parked();
+    let ignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+    assert!(ignore.contains("/a.txt"), "{ignore}");
+    assert!(dir.path().join("a.txt").exists(), "the file stays on disk");
+    let tracked = std::process::Command::new("git")
+        .args(["ls-files", "--error-unmatch", "--", "a.txt"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!tracked.status.success(), "a.txt is no longer tracked");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scroll of the long lists (a regression: the lists were clipped instead of scrolling)
+// ---------------------------------------------------------------------------------------------
+
+fn wheel_down(vcx: &mut VisualTestContext, handle: &gpui::ScrollHandle) {
+    let bounds = handle.bounds();
+    vcx.simulate_mouse_move(bounds.center(), None, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_event(gpui::ScrollWheelEvent {
+        position: bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-240.0))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    vcx.run_until_parked();
+}
+
+fn assert_scrolls(vcx: &mut VisualTestContext, handle: &gpui::ScrollHandle) {
+    assert!(
+        handle.max_offset().height > gpui::px(0.0),
+        "the list is taller than its box"
+    );
+    wheel_down(vcx, handle);
+    assert!(
+        handle.offset().y != gpui::px(0.0),
+        "the wheel moved the list"
+    );
+}
+
+#[gpui::test]
+async fn long_changes_history_and_branch_lists_scroll(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+
+    // Changes: more untracked files than fit in a short compact panel.
+    let dir = temp_repo();
+    for i in 0..40 {
+        std::fs::write(dir.path().join(format!("f{i:02}.txt")), "x\n").unwrap();
+    }
+    let model = cx.new(|_| GitModel::new());
+    let root = dir.path().to_path_buf();
+    let c = ctx(WidthClass::Compact, &root);
+    let (panel, vcx) = ui_kit::testing::open_window(cx, move |_, cx| {
+        model.update(cx, |m, cx| m.set_root(Some(root.clone()), cx));
+        GitPanel::new(c, model, cx)
+    });
+    vcx.simulate_resize(size(px(320.0), px(300.0)));
+    vcx.run_until_parked();
+    let handle = panel
+        .read_with(vcx, |p, _| p.test_scroll("git-scroll-changes"))
+        .expect("the Changes list has a handle");
+    assert_scrolls(vcx, &handle);
+
+    // History: many commits in a short panel.
+    let dir = temp_repo();
+    for i in 0..40 {
+        std::fs::write(dir.path().join("a.txt"), format!("{i}\n")).unwrap();
+        git(dir.path(), &["add", "a.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", &format!("commit {i}")]);
+    }
+    for i in 0..30 {
+        git(dir.path(), &["branch", &format!("b{i}")]);
+    }
+    let model = cx.new(|_| GitModel::new());
+    let root = dir.path().to_path_buf();
+    let c = ctx(WidthClass::Compact, &root);
+    let (panel, vcx) = ui_kit::testing::open_window(cx, move |_, cx| {
+        model.update(cx, |m, cx| m.set_root(Some(root.clone()), cx));
+        GitPanel::new(c, model, cx)
+    });
+    vcx.simulate_resize(size(px(360.0), px(300.0)));
+    vcx.run_until_parked();
+    panel.update(vcx, |p, cx| p.select_tab(Tab::History, cx));
+    vcx.run_until_parked();
+    let history = panel
+        .read_with(vcx, |p, _| p.test_list_scroll("history"))
+        .expect("the history list has a handle");
+    let base = history.0.borrow().base_handle.clone();
+    assert_scrolls(vcx, &base);
+
+    panel.update(vcx, |p, cx| p.select_tab(Tab::Branches, cx));
+    vcx.run_until_parked();
+    let branches = panel
+        .read_with(vcx, |p, _| p.test_list_scroll("branches"))
+        .expect("the branch list has a handle");
+    let base = branches.0.borrow().base_handle.clone();
+    assert_scrolls(vcx, &base);
+}
+
+#[gpui::test]
+async fn the_worktree_popover_scrolls_when_it_has_many_rows(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+
+    let dir = temp_repo();
+    for i in 0..10 {
+        let wt = dir.path().join(format!("wt{i}"));
+        let branch = format!("selachi/wt{i}");
+        git(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &branch,
+                wt.to_string_lossy().as_ref(),
+            ],
+        );
+    }
+    let model = cx.new(|_| GitModel::new());
+    let root = dir.path().to_path_buf();
+    let c = ctx(WidthClass::Regular, &root);
+    let (panel, vcx) = ui_kit::testing::open_window(cx, move |_, cx| {
+        model.update(cx, |m, cx| m.set_root(Some(root.clone()), cx));
+        GitPanel::new(c, model, cx)
+    });
+    vcx.simulate_resize(size(px(420.0), px(420.0)));
+    vcx.run_until_parked();
+    panel.update(vcx, |p, cx| p.set_worktree_menu(true, cx));
+    vcx.run_until_parked();
+    let handle = panel
+        .read_with(vcx, |p, _| p.test_scroll("git-wt-scroll"))
+        .expect("the worktree menu has a scroll handle");
+    assert_scrolls(vcx, &handle);
 }

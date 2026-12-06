@@ -12,14 +12,13 @@ use std::time::Instant;
 
 use chat_core::{ThreadId, ThreadUpdate};
 use gpui::{
-    AnyElement, Context, Entity, Hsla, IntoElement, KeyDownEvent, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, Context, Entity, Hsla, IntoElement, SharedString, Window, div, prelude::*, px,
 };
-use panel_api::TabId;
+use panel_api::{PanelId, TabId};
 use theme::Radius;
 use ui_chat::copy::CopySettings;
 use ui_chat::{ChatEvent, ChatHub, ChatTab};
-use ui_kit::{Button, Card, CardTone, Icon, ListRow};
+use ui_kit::{Button, Card, Icon};
 use ui_review::{AttentionItem, AttentionKind, FocusTarget};
 
 use super::{AppShell, ChatHostEvent, RestoreConfirm};
@@ -28,6 +27,7 @@ use crate::hint::Hint;
 use crate::notify;
 use crate::services::Services;
 use crate::titlebar::TITLEBAR_H;
+use crate::viewer_host;
 
 /// `[chat]` as the hub wants it.
 pub(crate) fn copy_settings_of(chat: &store::ChatConfig) -> CopySettings {
@@ -39,6 +39,16 @@ pub(crate) fn copy_settings_of(chat: &store::ChatConfig) -> CopySettings {
 
 /// Most warnings listed in the restore prompt.
 const MAX_RESTORE_LINES: usize = 8;
+
+/// Where "Enviar a…" delivers the selected text.
+pub(super) enum Deliver {
+    /// The chat's composer keeps it as a draft (a `@` mention and/or quoted text).
+    Chat,
+    /// The active terminal: typed at the prompt, **without** Enter.
+    Terminal,
+    /// A note under the chat's project (or Bandeja without one).
+    Note(notes_core::NoteSource),
+}
 
 impl AppShell {
     // ------------------------------------------------------------------------------------
@@ -86,11 +96,6 @@ impl AppShell {
             }
             ChatHostEvent::Chat(ev) => self.on_chat_event(ev.clone(), window, cx),
             ChatHostEvent::Thread(u) => self.on_thread_update(u, cx),
-            ChatHostEvent::OpenFile(f) => {
-                let p = PathBuf::from(&f.path);
-                let abs = if p.is_absolute() { p } else { f.cwd.join(p) };
-                self.open_viewer(abs, f.line.map(|l| l as usize), false, None, window, cx);
-            }
             ChatHostEvent::OwnerClosed(owner) => {
                 self.closed_owners.push(*owner);
                 self.prune_closed_owners(cx);
@@ -205,6 +210,19 @@ impl AppShell {
                 let handle = hub.update(cx, |h, cx| h.new_thread_tab(project, cx));
                 self.add_handle_tab(handle, window, cx);
             }
+            ChatIntent::ExplainError { project, markdown } => {
+                self.new_chat_tab_from_draft(
+                    ui_chat::DraftPrefill {
+                        project,
+                        agent: agents_driver::AgentKind::ClaudeCode,
+                        model: None,
+                        text: markdown,
+                        attachments: Vec::new(),
+                    },
+                    window,
+                    cx,
+                );
+            }
             ChatIntent::Demo => self.run_chat_demo(hub, window, cx),
         }
     }
@@ -256,6 +274,8 @@ impl AppShell {
         let model_prefs = self.config.agents.models.clone();
         hub.update(cx, |h, cx| {
             h.set_copy_settings(settings, cx);
+            // The whole `[chat]`: the copy toggles and the remembered start configuration.
+            h.set_chat_config(&self.config.chat, cx);
             h.set_default_permission(permission);
             h.set_auto_compact(&auto_compact);
             h.set_model_prefs(&model_prefs);
@@ -282,10 +302,27 @@ impl AppShell {
     /// The user flipped a toggle in a chat menu: keep it in the config and write it back to
     /// `config.toml` (the writer edits in place, so comments and key order survive).
     pub(super) fn save_copy_settings(&mut self, s: CopySettings, cx: &mut Context<Self>) {
-        let chat = store::ChatConfig {
-            redact_copy_commands: s.redact_commands,
-            redact_copy_text: s.redact_text,
-        };
+        // Never rebuild `[chat]` from scratch: that would drop `remember_last`, `default` and
+        // `last` (the whole section also holds the chat's remembered start configuration).
+        let mut chat = self.config.chat.clone();
+        chat.redact_copy_commands = s.redact_commands;
+        chat.redact_copy_text = s.redact_text;
+        if self.config.chat == chat {
+            return;
+        }
+        let mut cfg = (*self.config).clone();
+        cfg.chat = chat;
+        self.config = std::sync::Arc::new(cfg);
+        self.schedule_save(cx);
+        if let Some(settings) = self.settings_view() {
+            let cfg = (*self.config).clone();
+            settings.update(cx, |v, cx| v.set_config(cfg, cx));
+        }
+    }
+
+    /// The chat remembered a different start configuration (`remember_last`, `default` or `last`):
+    /// keep the whole `[chat]` section and write it back.
+    pub(super) fn save_chat_config(&mut self, chat: store::ChatConfig, cx: &mut Context<Self>) {
         if self.config.chat == chat {
             return;
         }
@@ -304,7 +341,7 @@ impl AppShell {
     // ------------------------------------------------------------------------------------
 
     /// Shows a tab model's handle in the main zone (first empty pane, else the focused one).
-    fn add_handle_tab(
+    pub(super) fn add_handle_tab(
         &mut self,
         handle: panel_api::TabHandle,
         window: &mut Window,
@@ -376,7 +413,7 @@ impl AppShell {
     }
 
     /// "Nuevo hilo con este mensaje": a new chat tab whose composer takes the draft (not sent).
-    fn new_chat_tab_from_draft(
+    pub(super) fn new_chat_tab_from_draft(
         &mut self,
         draft: ui_chat::DraftPrefill,
         window: &mut Window,
@@ -390,11 +427,51 @@ impl AppShell {
         }
     }
 
+    /// A usage limit ended a turn: find the agents that can take over (background: live limits and
+    /// installed CLIs) and hand the answer to the hub, where the thread's card shows it.
+    fn request_limit_options(
+        &mut self,
+        thread: ThreadId,
+        hit: chat_core::LimitHit,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hub) = self.chat.read(cx).hub() else {
+            return;
+        };
+        let live = self.config.agents.live_limits;
+        let task = cx.background_spawn(async move { chat_host::limit_candidates(live) });
+        cx.spawn(async move |_this, cx| {
+            let candidates = task.await;
+            let detected_ms = hit.detected_ms;
+            let _ = hub.update(cx, |h, cx| {
+                let mut alternatives = chat_core::limit::rank_alternatives(&hit.agent, &candidates);
+                for alt in &mut alternatives {
+                    alt.model = h
+                        .model_prefs(&alt.agent)
+                        .default_model()
+                        .map(str::to_string);
+                }
+                h.set_limit_options(
+                    thread,
+                    ui_chat::LimitOptions {
+                        detected_ms,
+                        alternatives,
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     fn on_chat_event(&mut self, event: ChatEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             ChatEvent::OpenThread(id) => self.open_chat_thread(id, window, cx),
             ChatEvent::NewThread { project } => self.new_chat_tab(project, window, cx),
             ChatEvent::NewThreadFromDraft(draft) => self.new_chat_tab_from_draft(draft, window, cx),
+            ChatEvent::ThreadStarted { thread, origin } => {
+                self.link_task_thread(thread, &origin, cx)
+            }
             ChatEvent::OpenInTerminal { command, cwd, .. } => {
                 self.open_terminal_running(&command, cwd, window, cx)
             }
@@ -413,6 +490,7 @@ impl AppShell {
                 at_ms,
             } => self.schedule_chat(thread, text, at_ms, cx),
             ChatEvent::OpenSchedules => self.open_schedule_list(window, cx),
+            ChatEvent::LimitReached { thread, hit } => self.request_limit_options(thread, hit, cx),
             ChatEvent::ThreadRemoved(id) => {
                 if let Some((tab, _)) = self.chat_tab_of(id, cx) {
                     self.close_tab(tab, window, cx);
@@ -420,7 +498,194 @@ impl AppShell {
                 self.chat.update(cx, |c, _| c.set_attention(id, None));
                 self.remove_chat_attention(id, cx);
             }
+            // A path in a message was clicked: the viewer, or the file explorer / external editor.
+            ChatEvent::OpenPath { path, line } => {
+                self.open_viewer(
+                    PathBuf::from(&path),
+                    line.map(|l| l as usize),
+                    false,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            ChatEvent::RevealPath { path } => {
+                self.reveal_in_tree(&PathBuf::from(&path), window, cx)
+            }
+            ChatEvent::OpenExternally { path } => {
+                let path = PathBuf::from(&path);
+                if let Err(e) =
+                    ui_viewer::open_in_shell(ui_viewer::OpenAction::DefaultApp, &path, &self.theme)
+                {
+                    self.show_hint(Hint::text(e), cx);
+                }
+            }
+            ChatEvent::OpenInEditor { path, line } => {
+                self.open_in_external_editor(PathBuf::from(&path), line.map(|l| l as usize), cx);
+            }
+            ChatEvent::SendToNote { text, root } => self.deliver_text(
+                Deliver::Note(notes_core::NoteSource::chat(ui_notes::now_stamp())),
+                &text,
+                Some(root),
+                window,
+                cx,
+            ),
+            ChatEvent::SendToTerminal { text } => {
+                self.deliver_text(Deliver::Terminal, &text, None, window, cx)
+            }
+            ChatEvent::NewLike { thread } => {
+                let Some(hub) = self.chat.read(cx).hub() else {
+                    return;
+                };
+                if let Some(handle) = hub.update(cx, |h, cx| h.new_like_tab(thread, cx)) {
+                    self.add_handle_tab(handle, window, cx);
+                }
+            }
+            ChatEvent::ChatConfigChanged(cfg) => self.save_chat_config(cfg, cx),
         }
+    }
+
+    /// The one "Enviar a…" of the shell (chat / terminal / nota): every selection and block action
+    /// (chat, viewer, terminal, notes) lands here instead of three copied paths.
+    pub(super) fn deliver_text(
+        &mut self,
+        where_to: Deliver,
+        text: &str,
+        root: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match where_to {
+            Deliver::Chat => self.insert_text_in_chat(text, root, window, cx),
+            Deliver::Terminal => {
+                if self.active_terminal().is_none() {
+                    let cwd = root.or_else(|| self.active_cwd(cx));
+                    self.open_tab(cwd, window, cx);
+                }
+                self.type_in_active(text, false, cx);
+                self.show_hint(Hint::text("Texto pegado en la terminal"), cx);
+            }
+            Deliver::Note(source) => {
+                let Some(notes) = cx.try_global::<Services>().and_then(|s| s.notes()) else {
+                    self.show_hint(Hint::text("El panel Notas está desactivado"), cx);
+                    return;
+                };
+                if let Some(root) = root {
+                    notes.update(cx, |m, cx| m.set_project_root(Some(root), cx));
+                }
+                match notes.update(cx, |m, cx| m.append(None, text, source, cx)) {
+                    Ok((path, _)) => {
+                        let name = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "nota".into());
+                        self.show_hint(Hint::text(format!("Guardado en la nota «{name}»")), cx);
+                    }
+                    Err(e) => self.show_hint(
+                        Hint::text(format!("No se pudo guardar en la nota: {e}")),
+                        cx,
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Inserts `text` into the composer of the chat in front (or a new one in `root`), focused,
+    /// without sending it. Used for `@` mentions, quotes and "Enviar al chat".
+    pub(super) fn insert_text_in_chat(
+        &mut self,
+        text: &str,
+        root: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(composer) = self.chat_composer(root, window, cx) else {
+            self.show_hint(
+                Hint::text("El chat todavía no está disponible; espera un momento"),
+                cx,
+            );
+            return;
+        };
+        composer.update(cx, |c, cx| {
+            let field = c.field().clone();
+            field.update(cx, |f, cx| f.insert(text, cx));
+        });
+        composer.read(cx).focus(window, cx);
+    }
+
+    /// The composer of the chat to deliver into: the active tab, else the docked one, else any
+    /// open chat tab; with no chat open, a new thread in `root`.
+    fn chat_composer(
+        &mut self,
+        root: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ui_chat::Composer>> {
+        let target = self
+            .active_chat_tab(cx)
+            .or_else(|| {
+                self.dock
+                    .as_ref()
+                    .and_then(|d| d.slot.handle.downcast::<ChatTab>())
+            })
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .find_map(|t| t.handle.downcast::<ChatTab>())
+            });
+        let target = match target {
+            Some(tab) => Some(tab),
+            None => {
+                self.chat.read(cx).hub()?;
+                self.run_chat_intent(ChatIntent::NewThread(root), window, cx);
+                self.active_chat_tab(cx)
+            }
+        };
+        let target = target?;
+        if let Some(id) = self
+            .tabs
+            .iter()
+            .find(|t| t.handle.downcast::<ChatTab>().is_some_and(|x| x == target))
+            .map(|t| t.handle.id())
+        {
+            self.select_tab(id, window, cx);
+        }
+        let view = target.read(cx).view().clone();
+        Some(view.read(cx).composer().clone())
+    }
+
+    /// Shows `path` in the file tree (expanding what is needed) and opens the «Archivos» panel.
+    pub(super) fn reveal_in_tree(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(files) = cx.try_global::<Services>().map(|s| s.files.clone()) {
+            files.reveal(path, cx);
+        }
+        self.show_panel(PanelId::new(ui_viewer::FILES_PANEL_ID), window, cx);
+    }
+
+    /// Opens `path` in the user's external editor (`[git] external_editor`), off the UI thread.
+    pub(super) fn open_in_external_editor(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self.config.git.external_editor.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { viewer_host::spawn_editor(&path, line, &editor) })
+                .await;
+            if let Err(e) = res {
+                this.update(cx, |shell, cx| shell.show_hint(Hint::text(e), cx))
+                    .ok();
+            }
+        })
+        .detach();
     }
 
     /// The chat-terminal bridge ("Abrir en terminal"): a new terminal in `cwd` that runs the
@@ -434,7 +699,12 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.open_tab(Some(cwd), window, cx);
-        self.type_in_active(command, !command.contains('\n'), cx);
+        self.type_in_active_as(
+            command,
+            !command.contains('\n'),
+            term_core::CommandOrigin::Agent,
+            cx,
+        );
     }
 
     // ------------------------------------------------------------------------------------
@@ -456,10 +726,8 @@ impl AppShell {
                 .runtime()
                 .and_then(|rt| rt.record().agent_session_id)
         });
-        if let Some(services) = cx.try_global::<Services>().cloned() {
-            services
-                .usage
-                .update(cx, |m, cx| m.set_session_id(session, cx));
+        if let Some(usage) = cx.try_global::<Services>().and_then(|s| s.usage()) {
+            usage.update(cx, |m, cx| m.set_session_id(session, cx));
         }
     }
 
@@ -473,13 +741,14 @@ impl AppShell {
         if u.changed.status || u.changed.approvals {
             self.feed_chat_attention(u.thread_id, cx);
         }
+        if u.changed.status && u.status == chat_core::ThreadStatus::Done {
+            self.offer_complete_task(u.thread_id, cx);
+        }
     }
 
     fn remove_chat_attention(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
-        if let Some(services) = cx.try_global::<Services>().cloned() {
-            services
-                .attention
-                .update(cx, |m, cx| m.remove(&format!("chat-{}", thread.0), cx));
+        if let Some(attention) = cx.try_global::<Services>().and_then(|s| s.attention()) {
+            attention.update(cx, |m, cx| m.remove(&format!("chat-{}", thread.0), cx));
         }
     }
 
@@ -516,7 +785,7 @@ impl AppShell {
         self.chat
             .update(cx, |c, _| c.set_attention(thread, Some(kind.clone())));
         let agent = chat_core::agent_label(&record.agent);
-        if let Some(services) = cx.try_global::<Services>().cloned() {
+        if let Some(attention) = cx.try_global::<Services>().and_then(|s| s.attention()) {
             let item = AttentionItem {
                 id: format!("chat-{}", thread.0).into(),
                 owner_label: format!("{} · {}", record.display_title(), agent).into(),
@@ -525,7 +794,7 @@ impl AppShell {
                 since: Instant::now(),
                 focus_target: FocusTarget::new(tab_id.as_u64().to_string()),
             };
-            services.attention.update(cx, |m, cx| m.upsert(item, cx));
+            attention.update(cx, |m, cx| m.upsert(item, cx));
         }
         if changed && !notify::window_active() {
             // What the agent wants to run may carry secrets: through the redactor like the rest.
@@ -557,6 +826,7 @@ impl AppShell {
             Ok("chat") if chat_host::fake_requested() => {
                 self.run_chat_intent(ChatIntent::Demo, window, cx)
             }
+            Ok("history") => self.run_history_demo(window, cx),
             Ok(name) if self.run_tabs_demo(name, window, cx) => {}
             Ok(name) if self.run_projects_demo(name, window, cx) => {}
             Ok(other) => {
@@ -773,10 +1043,9 @@ impl AppShell {
     // ------------------------------------------------------------------------------------
 
     /// Ctrl+N and the sidebar's "Nueva pestaña": a small menu. Ctrl+Shift+N skips it.
-    pub(crate) fn open_new_tab_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_new_tab_menu(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.prompts.new_tab_menu = true;
         self.chrome.titlebar.update(cx, |t, cx| t.close_menus(cx));
-        window.focus(&self.prompts.menu_focus);
         self.refresh(cx);
     }
 
@@ -801,9 +1070,9 @@ impl AppShell {
         }
         self.refresh(cx);
     }
-
-    /// The menu card, placed under the sidebar's "Nueva pestaña" row (or the top-left corner when
-    /// the layout has no unified sidebar). A transparent scrim behind it closes it on click.
+    /// The menu, anchored under the sidebar's "Nueva pestaña" row (or the top-left corner when the
+    /// layout has no unified sidebar). `Menu` flips and clamps it inside the window, handles the
+    /// keyboard (arrows, type-ahead, Esc) and dismisses on an outside press.
     pub(super) fn new_tab_menu_el(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
         let l = &self.eff.layout;
@@ -811,81 +1080,41 @@ impl AppShell {
         let unified = Self::is_unified(l) && left_w > 0.0;
         let x = Self::rail_w(l) + if left_w > 0.0 { 18.0 } else { 12.0 };
         let y = TITLEBAR_H + if unified { 42.0 } else { 6.0 };
-        let (scrim, a, b, keys) = (cx.entity(), cx.entity(), cx.entity(), cx.entity());
-        let theme = self.theme;
-        let row = |id: &'static str, icon: Icon, title: &'static str, hint: &'static str| {
-            ListRow::new(id, &theme)
-                .icon(icon)
-                .title(title)
-                .subtitle(hint)
-        };
+        let (a, b, dismiss) = (cx.entity(), cx.entity(), cx.entity());
+        let items = vec![
+            // Where the new tab goes: the selected project, or the current folder.
+            ui_kit::MenuItem::label(format!("Destino · {}", self.dest().line())),
+            ui_kit::MenuItem::action("nt-terminal", "Terminal")
+                .icon(Icon::Terminal)
+                .shortcut("Ctrl+Shift+N")
+                .on_select(move |window, cx| {
+                    a.update(cx, |s, cx| s.pick_new_tab(false, window, cx))
+                }),
+            ui_kit::MenuItem::action("nt-chat", "Chat")
+                .icon(Icon::Agents)
+                .on_select(move |window, cx| {
+                    b.update(cx, |s, cx| s.pick_new_tab(true, window, cx))
+                }),
+        ];
         div()
+            .id("new-tab-menu")
             .absolute()
             .inset_0()
-            .id("new-tab-scrim")
-            .occlude()
-            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
-                scrim.update(cx, |s, cx| s.close_new_tab_menu(window, cx));
-            })
             .child(
-                div()
-                    .id("new-tab-menu")
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(250.0))
-                    .track_focus(&self.prompts.menu_focus)
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_key_down(move |e: &KeyDownEvent, window, cx| {
-                        let key = e.keystroke.key.as_str();
-                        keys.update(cx, |s, cx| match key {
-                            "escape" => s.close_new_tab_menu(window, cx),
-                            "enter" | "t" => s.pick_new_tab(false, window, cx),
-                            "c" => s.pick_new_tab(true, window, cx),
-                            _ => {}
-                        });
+                ui_kit::Menu::new("new-tab-menu-list", &self.theme)
+                    .open(true)
+                    .min_width(250.0)
+                    .items(items)
+                    .on_dismiss(move |window, cx| {
+                        dismiss.update(cx, |s, cx| s.close_new_tab_menu(window, cx));
                     })
-                    .child(
-                        Card::new(&self.theme)
-                            .tone(CardTone::High, &self.theme)
-                            .radius(Radius::MD)
-                            .p(px(4.0))
-                            .flex()
-                            .flex_col()
-                            // Where the new tab goes: the selected project, or the current folder.
-                            .child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .text_size(px(self.theme.typography.ui_size_sm))
-                                    .text_color(self.theme.colors.muted)
-                                    .child(SharedString::from(format!(
-                                        "Destino · {}",
-                                        self.dest().line()
-                                    ))),
-                            )
-                            .child(
-                                row(
-                                    "nt-terminal",
-                                    Icon::Terminal,
-                                    "Terminal",
-                                    "T · Ctrl+Shift+N",
-                                )
-                                .on_click(move |_, window, cx| {
-                                    a.update(cx, |s, cx| s.pick_new_tab(false, window, cx))
-                                }),
-                            )
-                            .child(
-                                row(
-                                    "nt-chat",
-                                    Icon::Agents,
-                                    "Chat",
-                                    "C · Elige el agente dentro",
-                                )
-                                .on_click(move |_, window, cx| {
-                                    b.update(cx, |s, cx| s.pick_new_tab(true, window, cx))
-                                }),
-                            ),
+                    .trigger(
+                        div()
+                            .id("new-tab-anchor")
+                            .absolute()
+                            .left(px(x))
+                            .top(px(y))
+                            .size(px(1.0)),
                     ),
             )
             .into_any_element()

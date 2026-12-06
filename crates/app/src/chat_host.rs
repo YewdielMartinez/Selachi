@@ -131,6 +131,57 @@ pub fn open_store(hooks: Arc<ProcHooks>) -> chat_core::Result<ChatStore> {
     b.open()
 }
 
+/// The agents a usage limit can hand over to: each one with a live reading (Claude, Codex, opencode
+/// Go) that `[agents.live_limits]` allows, and whether its CLI is installed. Blocking (HTTP reads
+/// with a 10 s timeout each, PATH probes): call it on a background executor. Nothing here is stored
+/// or logged with a credential.
+pub fn limit_candidates(live: store::config::LiveLimits) -> Vec<chat_core::limit::Candidate> {
+    use agents_svc::live_limits::{self, LimitProvider};
+    use chat_core::limit::{self, Candidate};
+    let installed = agents_driver::detect();
+    let now = chat_core::now_ms();
+    LimitProvider::ALL
+        .into_iter()
+        .map(|provider| {
+            let agent = limit::kind_of(provider);
+            let here = installed.iter().any(|d| d.kind == agent);
+            let allowed = match provider {
+                LimitProvider::OpenCodeGo => live.opencode,
+                LimitProvider::Claude => live.claude,
+                LimitProvider::Codex => live.codex,
+            };
+            if !allowed {
+                return Candidate {
+                    agent,
+                    model: None,
+                    ready: false,
+                    used_percent: None,
+                    limited: false,
+                };
+            }
+            match live_limits::fetch(provider) {
+                Ok(lim) => Candidate {
+                    agent,
+                    model: None,
+                    ready: here,
+                    used_percent: limit::max_used_percent(&lim),
+                    limited: limit::detect_live(&lim, now).is_some(),
+                },
+                Err(e) => {
+                    log::debug!("usage limits of {agent:?} not read: {}", e.user_message());
+                    Candidate {
+                        agent,
+                        model: None,
+                        ready: false,
+                        used_percent: None,
+                        limited: false,
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
 /// What a thread's state asks of the user. `approval` is the first pending approval's
 /// `(tool, detail)`. `Done` and `Idle` ask nothing (the sidebar row shows the check).
 pub fn attention_for(
@@ -230,6 +281,11 @@ pub enum ChatIntent {
     OpenThread(ThreadId),
     /// "Nuevo chat" (the project to start in, if any).
     NewThread(Option<PathBuf>),
+    /// "Explicar error": a new thread of the project with the redacted prompt prefilled.
+    ExplainError {
+        project: Option<PathBuf>,
+        markdown: String,
+    },
     /// `SELACHI_DEMO=chat`.
     Demo,
 }
@@ -253,8 +309,6 @@ pub enum ChatHostEvent {
     Chat(ChatEvent),
     /// A thread changed (status, approvals...).
     Thread(chat_core::ThreadUpdate),
-    /// A path clicked in the chat: open it in the viewer.
-    OpenFile(ui_chat::OpenFile),
     /// A thread runtime closed: its process owner can be pruned by the shell.
     OwnerClosed(u64),
 }
@@ -346,13 +400,17 @@ impl ChatHost {
         self.phase = ChatPhase::Loading;
         let (tx, mut rx) = unbounded::<HookMsg>();
         let hooks = Arc::new(ProcHooks::new(services.tracker.clone(), tx));
-        // The hooks run on chat worker threads; what needs the UI thread arrives here.
-        let procs = services.procs;
+        // The hooks run on chat worker threads; what needs the UI thread arrives here. Without the
+        // procs panel there is no model to feed: the channel is still drained (nothing polls).
+        let procs = services.procs();
         self._hooks = Some(cx.spawn(async move |this, cx| {
             while let Some(msg) = rx.next().await {
+                let model = procs.clone();
                 let done = this.update(cx, |_, cx| match msg {
                     HookMsg::Events(events) => {
-                        procs.update(cx, |m, cx| m.watch_job_events(events, cx))
+                        if let Some(procs) = &model {
+                            procs.update(cx, |m, cx| m.watch_job_events(events, cx));
+                        }
                     }
                     HookMsg::Closed(owner) => cx.emit(ChatHostEvent::OwnerClosed(owner)),
                 });
@@ -401,11 +459,6 @@ impl ChatHost {
         self.subs
             .push(cx.subscribe(&hub, |_, _, u: &chat_core::ThreadUpdate, cx| {
                 cx.emit(ChatHostEvent::Thread(u.clone()))
-            }));
-        // A file path clicked in a message or a command's output: the viewer opens it.
-        self.subs
-            .push(cx.subscribe(&hub, |_, _, f: &ui_chat::OpenFile, cx| {
-                cx.emit(ChatHostEvent::OpenFile(f.clone()))
             }));
         self.phase = ChatPhase::Ready(hub.clone());
         self.projects.clear();

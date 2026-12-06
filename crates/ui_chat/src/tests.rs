@@ -185,7 +185,7 @@ fn round_button_is_send_then_stop(cx: &mut TestAppContext) {
     );
     c.update(vcx, |c, cx| c.press_round_button(cx));
     assert_eq!(events.borrow().len(), 1);
-    // A turn is running: the same button interrupts, with or without text.
+    // A turn is running: with text the button queues, without text it stops.
     c.update(vcx, |c, cx| {
         c.set_state(
             ComposerState {
@@ -198,15 +198,19 @@ fn round_button_is_send_then_stop(cx: &mut TestAppContext) {
     });
     assert_eq!(
         c.read_with(vcx, |c, cx| c.button_mode(cx)),
-        ButtonMode::Stop
+        ButtonMode::Queue
     );
     c.update(vcx, |c, cx| c.press_round_button(cx));
+    assert!(matches!(
+        events.borrow().last(),
+        Some(ComposerEvent::Send { text, .. }) if text == "otra cosa"
+    ));
+    // With an empty field the same button interrupts.
+    c.update(vcx, |c, cx| {
+        c.set_text("", cx);
+        c.press_round_button(cx);
+    });
     assert_eq!(events.borrow().last(), Some(&ComposerEvent::Stop));
-    assert_eq!(
-        events.borrow().len(),
-        2,
-        "stopping does not send the typed text"
-    );
 }
 
 #[gpui::test]
@@ -364,7 +368,7 @@ fn ctrl_enter_also_sends_and_attachments_are_removed_by_path(cx: &mut TestAppCon
     press(vcx, "ctrl-enter");
     assert_eq!(
         *events.borrow(),
-        vec![ComposerEvent::Send {
+        vec![ComposerEvent::SendNow {
             text: "mira".into(),
             attachments: vec![a]
         }]
@@ -502,6 +506,42 @@ fn a_draft_needs_a_project_then_creates_the_thread_on_send(cx: &mut TestAppConte
     }
     assert_eq!(e.factory.sent(), vec!["hola".to_string()]);
     assert_eq!(e.store.list_threads(&Default::default()).unwrap().len(), 1);
+}
+
+#[gpui::test]
+fn a_tagged_draft_reports_its_thread_when_the_first_message_is_sent(cx: &mut TestAppContext) {
+    let e = env(
+        cx,
+        FakeFactory::new(|_, _| vec![Step::now(AgentEvent::Status(AgentStatus::Done))]),
+    );
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    cx.update(|cx| {
+        cx.subscribe(&e.hub, move |_, ev: &crate::hub::ChatEvent, _| {
+            if let crate::hub::ChatEvent::ThreadStarted { thread, origin } = ev {
+                sink.borrow_mut().push((thread.0, origin.clone()));
+            }
+        })
+        .detach();
+    });
+    let start = e.hub.update(cx, |h, _| h.effective_start());
+    let handle = e.hub.update(cx, |h, cx| {
+        h.new_tagged_thread_tab_with(Some(e.project()), start, "task-1".into(), cx)
+    });
+    let view = handle
+        .downcast::<crate::tab::ChatTab>()
+        .expect("a chat tab")
+        .read_with(cx, |t, _| t.view().clone());
+    view.update(cx, |v, cx| v.send("hola".into(), vec![], cx));
+    let end = Instant::now() + Duration::from_secs(10);
+    while seen.borrow().is_empty() && Instant::now() < end {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let seen = seen.borrow().clone();
+    assert_eq!(seen.len(), 1, "one thread reported");
+    assert!(seen[0].0 > 0, "the real thread id");
+    assert_eq!(seen[0].1, "task-1", "the origin tag travels back");
 }
 
 #[gpui::test]
@@ -712,10 +752,13 @@ fn a_parent_chat_lists_its_delegations_and_sums_their_cost(cx: &mut TestAppConte
     );
 }
 
+mod card_tests;
 mod copy_tests;
 mod layout_tests;
 mod mem_tests;
 mod model_picker_tests;
+mod threads_tests;
+mod welcome_tests;
 
 // ---------------------------------------------------------------------------------------------
 // Slash commands, drops, file links and the panel
@@ -793,23 +836,40 @@ fn a_file_sent_from_the_tree_mentions_it_in_a_new_chat_of_its_project(cx: &mut T
 
 #[gpui::test]
 fn clicking_a_path_in_the_conversation_asks_the_host_to_open_it(cx: &mut TestAppContext) {
+    use crate::hub::{ChatEvent, PathAction};
     let e = env(cx, FakeFactory::silent());
-    let (view, vcx, rt) = thread_view(cx, &e);
-    let got: Rc<RefCell<Vec<crate::hub::OpenFile>>> = Rc::default();
+    let (view, vcx, _rt) = thread_view(cx, &e);
+    let got: Rc<RefCell<Vec<ChatEvent>>> = Rc::default();
     let log = got.clone();
     let sub = vcx.update(|_, cx| {
-        cx.subscribe(&e.hub, move |_, ev: &crate::hub::OpenFile, _| {
-            log.borrow_mut().push(ev.clone())
+        cx.subscribe(&e.hub, move |_, ev: &ChatEvent, _| {
+            if matches!(
+                ev,
+                ChatEvent::OpenPath { .. }
+                    | ChatEvent::RevealPath { .. }
+                    | ChatEvent::OpenInEditor { .. }
+            ) {
+                log.borrow_mut().push(ev.clone());
+            }
         })
     });
-    view.update(vcx, |v, cx| v.open_file("src/lib.rs".into(), Some(12), cx));
+    let abs = e.project().join("src").join("lib.rs").display().to_string();
+    view.update(vcx, |v, cx| {
+        v.open_path(abs.clone(), Some(12), PathAction::Open, cx);
+        v.open_path(abs.clone(), None, PathAction::Reveal, cx);
+        v.open_path(abs.clone(), Some(3), PathAction::OpenInEditor, cx);
+    });
     let g = got.borrow().clone();
-    assert_eq!(g.len(), 1);
-    assert_eq!(
-        (g[0].path.as_str(), g[0].line, g[0].thread),
-        ("src/lib.rs", Some(12), rt.id())
-    );
-    assert_eq!(g[0].cwd, e.project());
+    assert_eq!(g.len(), 3);
+    assert!(matches!(
+        &g[0],
+        ChatEvent::OpenPath { path, line } if path == &abs && *line == Some(12)
+    ));
+    assert!(matches!(&g[1], ChatEvent::RevealPath { path } if path == &abs));
+    assert!(matches!(
+        &g[2],
+        ChatEvent::OpenInEditor { path, line } if path == &abs && *line == Some(3)
+    ));
     drop(sub);
 }
 
@@ -1099,4 +1159,245 @@ fn a_new_thread_from_a_draft_takes_its_agent_and_text_and_sends_nothing(cx: &mut
     assert_eq!(model.as_deref(), Some("gpt-x"));
     let text = view.read_with(vcx, |v, cx| v.composer().read(cx).text(cx));
     assert_eq!(text, "Ahora arregla el color del botón");
+}
+
+#[gpui::test]
+fn a_new_chat_uses_the_pinned_default_or_the_last_configuration(cx: &mut TestAppContext) {
+    use agents_driver::PermissionMode;
+    use store::config::ChatStartConfig;
+
+    let e = env(cx, FakeFactory::silent());
+    let start = |agent: &str, model: &str, permission: &str| ChatStartConfig {
+        agent: agent.into(),
+        model: model.into(),
+        effort: "high".into(),
+        permission: permission.into(),
+    };
+    let mut cfg = store::ChatConfig {
+        last: Some(start("opencode", "big-pickle", "read_only")),
+        ..store::ChatConfig::default()
+    };
+    e.hub.update(cx, |h, cx| h.set_chat_config(&cfg, cx));
+    let spec_of = |hub: &Entity<ChatHub>, cx: &mut TestAppContext| {
+        cx.update(|app| {
+            let tab = hub.update(app, |h, cx| h.new_thread_tab(None, cx));
+            let view = tab
+                .downcast::<crate::tab::ChatTab>()
+                .expect("a chat tab")
+                .read(app)
+                .view()
+                .clone();
+            view.read(app).draft_spec().cloned().expect("a draft")
+        })
+    };
+
+    // Nothing pinned: the last configuration is remembered.
+    let spec = spec_of(&e.hub, cx);
+    assert_eq!(spec.agent, AgentKind::OpenCode);
+    assert_eq!(spec.model.as_deref(), Some("big-pickle"));
+    assert_eq!(spec.effort.as_deref(), Some("high"));
+    assert_eq!(spec.permission, PermissionMode::ReadOnly);
+
+    // A pinned default wins over the last one.
+    cfg.default = Some(start("codex", "gpt-5-codex", "accept_edits"));
+    e.hub.update(cx, |h, cx| h.set_chat_config(&cfg, cx));
+    let spec = spec_of(&e.hub, cx);
+    assert_eq!(spec.agent, AgentKind::Codex);
+    assert_eq!(spec.model.as_deref(), Some("gpt-5-codex"));
+    assert_eq!(spec.permission, PermissionMode::AcceptEdits);
+
+    // With remember_last off and no default, an unpinned chat starts on the agent default.
+    let bare = store::ChatConfig {
+        remember_last: false,
+        ..store::ChatConfig::default()
+    };
+    e.hub.update(cx, |h, cx| {
+        h.set_chat_config(&bare, cx);
+        h.set_default_permission(PermissionMode::Ask);
+    });
+    let spec = spec_of(&e.hub, cx);
+    assert_eq!(spec.agent, AgentKind::ClaudeCode);
+    assert_eq!(spec.model, None);
+    assert_eq!(spec.permission, PermissionMode::Ask);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wave EX2-I: queue, pin/archive, viewer, export
+// ---------------------------------------------------------------------------------------------
+
+use crate::hub::ExportFormat;
+
+fn working_factory() -> Arc<FakeFactory> {
+    FakeFactory::new(|_, _| vec![Step::now(AgentEvent::Status(AgentStatus::Working))])
+}
+
+#[gpui::test]
+fn messages_sent_while_busy_wait_in_the_queue_and_can_be_edited_or_removed(
+    cx: &mut TestAppContext,
+) {
+    let e = env(cx, working_factory());
+    let (view, vcx, rt) = thread_view(cx, &e);
+    view.update(vcx, |v, cx| v.send("primero".into(), vec![], cx));
+    settle(vcx, "working", |_| {
+        rt.with_state(|s| s.status == ThreadStatus::Working)
+    });
+    view.update(vcx, |v, cx| v.send("segundo".into(), vec![], cx));
+    settle(vcx, "queued", |_| rt.queued().len() == 1);
+    let q = rt.queued();
+    assert_eq!(q[0].text, "segundo");
+
+    // The queue card is built (it only exists while there is a queue).
+    assert!(view.update(vcx, |v, cx| v.queue_card(cx).is_some()));
+
+    // Editar: it goes back to the composer and leaves the queue.
+    let id = q[0].id;
+    view.update(vcx, |v, cx| v.queue_edit(id, "editado".into(), cx));
+    assert!(rt.queued().is_empty());
+    assert_eq!(
+        view.read_with(vcx, |v, cx| v.composer().read(cx).text(cx)),
+        "editado"
+    );
+
+    // Quitar: dropped from the queue.
+    view.update(vcx, |v, cx| v.send("tercero".into(), vec![], cx));
+    settle(vcx, "queued again", |_| rt.queued().len() == 1);
+    let id = rt.queued()[0].id;
+    view.update(vcx, |v, cx| v.queue_remove(id, cx));
+    assert!(rt.queued().is_empty());
+}
+
+#[gpui::test]
+fn the_queue_row_text_stays_painted_while_hovered(cx: &mut TestAppContext) {
+    let e = env(cx, working_factory());
+    let (view, vcx, rt) = thread_view(cx, &e);
+    view.update(vcx, |v, cx| v.send("primero".into(), vec![], cx));
+    settle(vcx, "working", |_| {
+        rt.with_state(|s| s.status == ThreadStatus::Working)
+    });
+    view.update(vcx, |v, cx| v.send(LONG_QUEUE_TEXT.into(), vec![], cx));
+    settle(vcx, "queued", |_| rt.queued().len() == 1);
+    let id = rt.queued()[0].id;
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let sel = format!("queue-text-{id}");
+    let before = ui_kit::testing::bounds_of(vcx, &sel).expect("queue row text painted");
+    assert!(
+        before.size.width > gpui::px(0.0),
+        "empty queue text: {before:?}"
+    );
+
+    // Hover the row: only the background and the actions change; the text keeps painting.
+    vcx.simulate_mouse_move(before.center(), None, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    let after = ui_kit::testing::bounds_of(vcx, &sel).expect("queue row text vanished on hover");
+    assert!(
+        after.size.width > gpui::px(0.0) && after.size.height > gpui::px(0.0),
+        "queue row text collapsed on hover: {after:?}"
+    );
+
+    // The header label is a whole word, never clipped to "En" by the badge that follows it.
+    let label = ui_kit::testing::bounds_of(vcx, "queue-label").expect("queue header label");
+    assert!(
+        label.size.width > gpui::px(30.0),
+        "queue header label clipped: {label:?}"
+    );
+}
+
+const LONG_QUEUE_TEXT: &str = "Al acomodar el panel utiliza el resizable del motion kit y tambien al intentar acomodar se pone en negro el chat hasta que se acomoda";
+
+#[gpui::test]
+fn send_now_interrupts_the_running_turn(cx: &mut TestAppContext) {
+    let e = env(cx, working_factory());
+    *e.factory.on_interrupt.lock().unwrap() = vec![AgentEvent::Status(AgentStatus::Done)];
+    let (view, vcx, rt) = thread_view(cx, &e);
+    view.update(vcx, |v, cx| v.send("primero".into(), vec![], cx));
+    settle(vcx, "working", |_| {
+        rt.with_state(|s| s.status == ThreadStatus::Working)
+    });
+    view.update(vcx, |v, cx| v.send("segundo".into(), vec![], cx));
+    settle(vcx, "queued", |_| rt.queued().len() == 1);
+    let id = rt.queued()[0].id;
+    view.update(vcx, |v, cx| v.queue_send_now(id, cx));
+    settle(vcx, "interrupted", |_| e.factory.interrupts() >= 1);
+}
+
+#[gpui::test]
+fn pinned_threads_get_their_own_group(cx: &mut TestAppContext) {
+    use crate::thread_list::{GroupMode, ListItem, build_items};
+    let e = env(cx, FakeFactory::silent());
+    let proj = e.project();
+    let mut spec = ThreadSpec::new(&proj, AgentKind::ClaudeCode);
+    spec.title = Some("fijado".into());
+    let pinned = e.store.create_thread(spec).unwrap();
+    e.store.pin_thread(pinned.id, true).unwrap();
+    let mut spec = ThreadSpec::new(&proj, AgentKind::ClaudeCode);
+    spec.title = Some("normal".into());
+    e.store.create_thread(spec).unwrap();
+    let threads = e
+        .store
+        .list_threads(&chat_core::ThreadFilter::default())
+        .unwrap();
+    let items = build_items(
+        &threads,
+        GroupMode::Status,
+        &std::collections::HashSet::new(),
+    );
+    let labels: Vec<String> = items
+        .iter()
+        .filter_map(|i| match i {
+            ListItem::Header { label, .. } => Some(label.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels.first().map(String::as_str), Some("Fijadas"));
+}
+
+#[gpui::test]
+fn the_image_viewer_opens_decodes_and_releases_its_bitmap(cx: &mut TestAppContext) {
+    let e = env(cx, FakeFactory::silent());
+    let (view, vcx, _rt) = thread_view(cx, &e);
+    let path = e.dir.path().join("shot.png");
+    image::RgbaImage::from_fn(2400, 1600, |x, y| image::Rgba([x as u8, y as u8, 3, 255]))
+        .save(&path)
+        .unwrap();
+    view.update(vcx, |v, cx| v.debug_attach(vec![path.clone()], cx));
+    view.update_in(vcx, |v, window, cx| v.debug_open_viewer(0, window, cx));
+    settle(vcx, "the viewer decodes", |vcx| {
+        vcx.update(|w, _| w.refresh());
+        view.read_with(vcx, |v, _| v.viewer_has_image())
+    });
+    assert!(view.read_with(vcx, |v, _| v.viewer_is_open()));
+    view.update_in(vcx, |v, window, cx| v.close_viewer(window, cx));
+    assert!(!view.read_with(vcx, |v, _| v.viewer_is_open()));
+    assert!(!view.read_with(vcx, |v, _| v.viewer_has_image()));
+}
+
+#[gpui::test]
+fn export_copies_the_markdown_to_the_clipboard(cx: &mut TestAppContext) {
+    let e = env(
+        cx,
+        FakeFactory::new(|_, _| {
+            vec![
+                Step::now(AgentEvent::Status(AgentStatus::Working)),
+                Step::now(AgentEvent::Text {
+                    text: "respuesta de prueba".into(),
+                    delta: false,
+                }),
+                Step::now(AgentEvent::Status(AgentStatus::Done)),
+            ]
+        }),
+    );
+    let (view, vcx, rt) = thread_view(cx, &e);
+    view.update(vcx, |v, cx| v.send("pregunta".into(), vec![], cx));
+    assert!(rt.wait_for(Duration::from_secs(10), |s| s.status == ThreadStatus::Done));
+    vcx.run_until_parked();
+    view.update(vcx, |v, cx| v.export_copy(ExportFormat::Markdown, cx));
+    let copied = vcx
+        .read_from_clipboard()
+        .and_then(|i| i.text())
+        .unwrap_or_default();
+    assert!(copied.contains("pregunta"), "{copied}");
+    assert!(copied.contains("respuesta de prueba"), "{copied}");
+    assert!(view.read_with(vcx, |v, _| v.toast.is_some()));
 }

@@ -16,7 +16,11 @@ use std::path::Path;
 
 use gpui::{Point, point};
 use store::db::SELECTED_PROJECT;
-use ui_kit::{Button, Card, CardTone, Checkbox, Icon, ListRow, TextField, TextFieldEvent};
+use ui_kit::{Button, Card, Checkbox, Menu, TextField, TextFieldEvent};
+
+#[cfg(test)]
+use crate::menus::child_items;
+pub(super) use crate::menus::{MenuAction, MenuItem, MenuPick, add_items, space_items};
 
 use crate::grouping::project_name;
 use crate::paths::same_path;
@@ -27,150 +31,25 @@ const MENU_W: f32 = 276.0;
 /// Width of the "crear proyecto" dialog.
 const DIALOG_W: f32 = 480.0;
 
-/// What a menu entry does.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum MenuAction {
-    OpenExisting,
-    CreateNew,
-    NewTerminal(PathBuf),
-    NewChat(PathBuf),
-    Remove(PathBuf),
-    /// Tab menu (ola 12A).
-    TogglePin(TabId),
-    CloseTabAt(TabId),
-    /// A chat tab becomes the dock (right or bottom).
-    DockChat(TabId, super::dock::DockPlace),
-    CloseScoped(TabId, crate::tab_state::CloseScope),
-    /// Closes every tab of a project without taking it off the list.
-    CloseProjectTabs(PathBuf),
-    /// Right click on a delegated thread of the sidebar (PLAN section 21):
-    /// «Abrir hilo», «Ver en el mapa», «Cancelar» and «Archivar terminados».
-    OpenChild(i64),
-    ViewChildInMap(i64),
-    CancelChild(i64),
-    ArchiveFinished(Vec<i64>),
-}
-
-/// One row of a menu: `key` is the letter that picks it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct MenuItem {
-    pub icon: Icon,
-    pub title: &'static str,
-    pub hint: &'static str,
-    pub key: char,
-    pub action: MenuAction,
-}
-
 /// An open menu (add project, or the menu of one project) and the row the keyboard is on.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ProjectMenu {
     pub items: Vec<MenuItem>,
     pub at: Point<Pixels>,
-    pub sel: usize,
 }
-
-/// «Agregar proyecto».
-pub(super) fn add_items() -> Vec<MenuItem> {
-    vec![
-        MenuItem {
-            icon: Icon::FolderOpen,
-            title: "Abrir carpeta existente…",
-            hint: "A · Elige una carpeta que ya tienes",
-            key: 'a',
-            action: MenuAction::OpenExisting,
-        },
-        MenuItem {
-            icon: Icon::Plus,
-            title: "Crear proyecto nuevo…",
-            hint: "C · Nombre y ubicación",
-            key: 'c',
-            action: MenuAction::CreateNew,
-        },
-    ]
-}
-
-/// The menu of a project. `full` adds «Quitar de la lista»; a vanished folder only offers that.
-pub(super) fn space_items(root: &Path, full: bool, missing: bool, has_tabs: bool) -> Vec<MenuItem> {
-    let mut items = Vec::new();
-    if !missing {
-        items.push(MenuItem {
-            icon: Icon::Terminal,
-            title: "Nueva terminal aquí",
-            hint: "T · En esta carpeta",
-            key: 't',
-            action: MenuAction::NewTerminal(root.to_path_buf()),
-        });
-        items.push(MenuItem {
-            icon: Icon::Agents,
-            title: "Nuevo chat aquí",
-            hint: "C · El agente trabaja en esta carpeta",
-            key: 'c',
-            action: MenuAction::NewChat(root.to_path_buf()),
-        });
+/// Sets (or clears, with an empty `label`) the visible alias of `root` in the sidebar's list. An
+/// alias makes the project a favorite, so it stays listed and is never trimmed as a recent one.
+pub(super) fn apply_alias(known: &mut Vec<Known>, root: &Path, label: &str) {
+    match known.iter_mut().find(|k| same_path(&k.path, root)) {
+        Some(k) => {
+            k.label = label.to_string();
+            if !label.trim().is_empty() {
+                k.explicit = true;
+            }
+        }
+        None => known.push(Known::new(root.to_path_buf(), label.to_string(), true)),
     }
-    if has_tabs && full {
-        items.push(MenuItem {
-            icon: Icon::Close,
-            title: "Cerrar las pestañas del proyecto",
-            hint: "X · El proyecto sigue en la lista",
-            key: 'x',
-            action: MenuAction::CloseProjectTabs(root.to_path_buf()),
-        });
-    }
-    if full || missing {
-        items.push(MenuItem {
-            icon: Icon::Close,
-            title: "Quitar de la lista",
-            hint: if has_tabs {
-                "Q · También cierra sus pestañas · no borra archivos"
-            } else {
-                "Q · No borra ningún archivo"
-            },
-            key: 'q',
-            action: MenuAction::Remove(root.to_path_buf()),
-        });
-    }
-    items
-}
-
-/// The menu of a delegated thread listed under its parent: what can be done with it, and with its
-/// finished siblings.
-pub(super) fn child_items(thread: i64, running: bool, finished: Vec<i64>) -> Vec<MenuItem> {
-    let mut items = vec![
-        MenuItem {
-            icon: Icon::Agents,
-            title: "Abrir hilo",
-            hint: "A · La conversación del subagente",
-            key: 'a',
-            action: MenuAction::OpenChild(thread),
-        },
-        MenuItem {
-            icon: Icon::Map,
-            title: "Ver en el mapa",
-            hint: "M · Su lugar en el mapa de subagentes",
-            key: 'm',
-            action: MenuAction::ViewChildInMap(thread),
-        },
-    ];
-    if running {
-        items.push(MenuItem {
-            icon: Icon::Close,
-            title: "Cancelar",
-            hint: "C · Detiene la ejecución",
-            key: 'c',
-            action: MenuAction::CancelChild(thread),
-        });
-    }
-    if !finished.is_empty() {
-        items.push(MenuItem {
-            icon: Icon::Archive,
-            title: "Archivar terminados",
-            hint: "T · Quita de la lista los que ya acabaron",
-            key: 't',
-            action: MenuAction::ArchiveFinished(finished),
-        });
-    }
-    items
+    known.sort_by_key(|k| !k.explicit);
 }
 
 /// The "crear proyecto nuevo" form.
@@ -194,19 +73,17 @@ pub(super) struct ProjectsState {
     pub missing: HashSet<PathBuf>,
     pub menu: Option<ProjectMenu>,
     pub create: Option<CreateDialog>,
-    pub menu_focus: FocusHandle,
     persist: Option<Task<()>>,
     check: Option<Task<()>>,
 }
 
 impl ProjectsState {
-    pub fn new(selected: Option<PathBuf>, menu_focus: FocusHandle) -> Self {
+    pub fn new(selected: Option<PathBuf>) -> Self {
         Self {
             selected,
             missing: HashSet::new(),
             menu: None,
             create: None,
-            menu_focus,
             persist: None,
             check: None,
         }
@@ -580,7 +457,7 @@ impl AppShell {
         &mut self,
         items: Vec<MenuItem>,
         at: Option<Point<Pixels>>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if items.is_empty() {
@@ -588,9 +465,8 @@ impl AppShell {
         }
         let at = at.unwrap_or_else(|| self.default_menu_anchor());
         self.prompts.new_tab_menu = false;
-        self.projects.menu = Some(ProjectMenu { items, at, sel: 0 });
+        self.projects.menu = Some(ProjectMenu { items, at });
         self.chrome.titlebar.update(cx, |t, cx| t.close_menus(cx));
-        window.focus(&self.projects.menu_focus);
         self.refresh(cx);
     }
 
@@ -630,7 +506,7 @@ impl AppShell {
         }
     }
 
-    fn refocus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refocus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(slot) = self.active_id().and_then(|id| self.slot(id)) {
             slot.handle.focus(window, cx);
         }
@@ -642,6 +518,13 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Where the menu was: the in-place editor opens over the same row.
+        let anchor = self
+            .projects
+            .menu
+            .as_ref()
+            .map(|m| m.at)
+            .unwrap_or_else(|| window.mouse_position());
         self.projects.menu = None;
         match action {
             MenuAction::OpenExisting => {
@@ -670,6 +553,8 @@ impl AppShell {
             }
             MenuAction::TogglePin(id) => self.toggle_pin(id, cx),
             MenuAction::CloseTabAt(id) => self.request_close(id, window, cx),
+            MenuAction::RenameTab(id) => self.begin_rename_tab(id, anchor, window, cx),
+            MenuAction::RenameProject(root) => self.begin_rename_project(root, anchor, window, cx),
             MenuAction::DockChat(id, place) => self.dock_chat(id, place, window, cx),
             MenuAction::CloseScoped(id, scope) => self.close_scope(id, scope, window, cx),
             MenuAction::CloseProjectTabs(root) => {
@@ -683,35 +568,6 @@ impl AppShell {
             MenuAction::ArchiveFinished(ids) => self.archive_threads(&ids, cx),
         }
         self.refresh(cx);
-    }
-
-    fn menu_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = &mut self.projects.menu else {
-            return;
-        };
-        let n = menu.items.len();
-        match key {
-            "escape" => self.close_project_menu(window, cx),
-            "down" | "tab" => {
-                menu.sel = (menu.sel + 1) % n;
-                cx.notify();
-            }
-            "up" => {
-                menu.sel = (menu.sel + n - 1) % n;
-                cx.notify();
-            }
-            "enter" => {
-                let action = menu.items[menu.sel.min(n - 1)].action.clone();
-                self.run_menu_action(action, window, cx);
-            }
-            k => {
-                let pick = k.chars().next().filter(|_| k.chars().count() == 1);
-                if let Some(item) = pick.and_then(|c| menu.items.iter().find(|i| i.key == c)) {
-                    let action = item.action.clone();
-                    self.run_menu_action(action, window, cx);
-                }
-            }
-        }
     }
 
     // ------------------------------------------------------------------------------------
@@ -895,74 +751,45 @@ impl AppShell {
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
         if let Some(menu) = &self.projects.menu {
-            out.push(self.project_menu_el(menu, window, cx));
+            out.push(self.project_menu_el(menu, cx));
         }
         if let Some(d) = &self.projects.create {
             out.push(self.create_dialog_el(d, cx));
         }
+        // The in-place title editor (tab pill / sidebar row / project header) lives with the
+        // overlays: it is one card over the shell, focused while it is open.
+        if let Some(overlay) = self.rename_overlay(window, cx) {
+            out.push(overlay);
+        }
         out
     }
 
-    fn project_menu_el(
-        &self,
-        menu: &ProjectMenu,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn project_menu_el(&self, menu: &ProjectMenu, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
-        let vp = window.viewport_size();
-        let h = menu.items.len() as f32 * 52.0 + 10.0;
-        let x = f32::from(menu.at.x)
-            .min(f32::from(vp.width) - MENU_W - 8.0)
-            .max(8.0);
-        let y = f32::from(menu.at.y)
-            .min(f32::from(vp.height) - h - 8.0)
-            .max(8.0);
-        let (scrim, keys) = (cx.entity(), cx.entity());
-        let mut card = Card::new(&theme)
-            .tone(CardTone::High, &theme)
-            .radius(Radius::MD)
-            .p(px(4.0))
-            .flex()
-            .flex_col();
-        for (i, item) in menu.items.iter().enumerate() {
-            let shell = cx.entity();
-            let action = item.action.clone();
-            card = card.child(
-                ListRow::new(("project-menu", i), &theme)
-                    .icon(item.icon)
-                    .title(item.title)
-                    .subtitle(item.hint)
-                    .selected(i == menu.sel)
-                    .on_click(move |_, window, cx| {
-                        let a = action.clone();
-                        shell.update(cx, |s, cx| s.run_menu_action(a, window, cx));
-                    }),
-            );
-        }
+        let (shell, dismiss) = (cx.entity(), cx.entity());
+        let pick: MenuPick = Rc::new(move |action, window, cx| {
+            shell.update(cx, |s, cx| s.run_menu_action(action, window, cx));
+        });
+        // The menu is anchored to a 1 px trigger at the point that asked for it; `Menu` flips and
+        // clamps it inside the window, handles the keyboard (arrows, type-ahead, Esc) and gives
+        // the focus back. `Menu` measures the box it wraps the trigger in, so that box is what sits
+        // at the point: an absolute trigger would leave it 0x0 at the overlay's corner.
+        let trigger = div().size(px(1.0)).id("project-menu-anchor");
         div()
+            .id("project-menu")
             .absolute()
             .inset_0()
-            .id("project-menu-scrim")
-            .occlude()
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                scrim.update(cx, |s, cx| s.close_project_menu(window, cx));
-            })
             .child(
-                div()
-                    .id("project-menu")
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(MENU_W))
-                    .track_focus(&self.projects.menu_focus)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
-                        let key = e.keystroke.key.clone();
-                        keys.update(cx, |s, cx| s.menu_key(&key, window, cx));
-                        cx.stop_propagation();
-                    })
-                    .child(card),
+                div().absolute().left(menu.at.x).top(menu.at.y).child(
+                    Menu::new("project-menu-list", &theme)
+                        .open(true)
+                        .min_width(MENU_W)
+                        .items(crate::menus::to_mk_items(&menu.items, pick))
+                        .on_dismiss(move |window, cx| {
+                            dismiss.update(cx, |s, cx| s.close_project_menu(window, cx));
+                        })
+                        .trigger(trigger),
+                ),
             )
             .into_any_element()
     }
@@ -1235,6 +1062,41 @@ impl AppShell {
 #[cfg(test)]
 mod child_menu_tests {
     use super::*;
+
+    #[test]
+    fn a_project_alias_is_kept_in_the_list_and_can_be_cleared() {
+        let root = PathBuf::from(r"C:\dev\api-gateway");
+        let mut known = vec![Known::new(root.clone(), String::new(), false)];
+        apply_alias(&mut known, &root, "API");
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0].label, "API");
+        assert!(known[0].explicit, "a renamed project stays listed");
+        apply_alias(&mut known, &root, "");
+        assert_eq!(known[0].label, "");
+        // A folder that was not listed gets an entry with the alias.
+        let other = PathBuf::from(r"C:\dev\web");
+        apply_alias(&mut known, &other, "Web");
+        assert!(known.iter().any(|k| k.path == other && k.label == "Web"));
+    }
+
+    #[test]
+    fn a_project_menu_offers_renaming_only_in_the_full_menu() {
+        let root = PathBuf::from(r"C:\dev\api");
+        let titles = |items: Vec<MenuItem>| -> Vec<&'static str> {
+            items.into_iter().map(|i| i.title).collect()
+        };
+        let full = titles(space_items(&root, true, false, true));
+        assert!(full.contains(&"Renombrar proyecto"));
+        let short = titles(space_items(&root, false, false, true));
+        assert!(!short.contains(&"Renombrar proyecto"));
+        // No two entries share a key.
+        let keys: std::collections::HashSet<char> = space_items(&root, true, false, true)
+            .iter()
+            .map(|i| i.key)
+            .collect();
+        let items = space_items(&root, true, false, true);
+        assert_eq!(keys.len(), items.len());
+    }
 
     #[test]
     fn the_menu_of_a_subagent_offers_cancel_only_while_it_runs_and_archive_when_something_ended() {

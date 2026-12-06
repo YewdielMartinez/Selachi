@@ -5,7 +5,7 @@
 //! the rows are rebuilt from `ThreadState` when the view is painted. A hidden thread is never
 //! painted, so it reads nothing. Only the rows whose fingerprint changed are re-measured.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -15,24 +15,32 @@ use chat_core::{
     ApprovalDecision, ChatError, ContextUsage, Plan, ThreadId, ThreadRecord, ThreadRuntime,
     ThreadSpec, ThreadStatus, ThreadUpdate, should_checkpoint,
 };
+use chrono::Timelike;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    IntoElement, ListAlignment, ListState, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Styled as _, Subscription, Task, Window, div, list, prelude::*, px, relative,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, PathPromptOptions, Render,
+    ScrollDelta, ScrollWheelEvent, SharedString, Styled as _, Subscription, Task, Window, div, img,
+    list, prelude::*, px, relative,
 };
 use panel_api::WidthClass;
 use theme::{Radius, Theme};
-use ui_kit::{Button, Icon, Logo, Pill, Placement, Popover, Spinner, agent_icon, icon};
+use ui_kit::{Button, Icon, IconButton, Logo, Menu, MenuItem, Pill, Spinner, agent_icon, icon};
 
 use crate::composer::{CompactInfo, Composer, ComposerEvent, ComposerState, Hygiene};
 use crate::hub::{ChatEvent, ChatHub};
+use crate::limit_card;
 use crate::lineage::{DelegationRun, RunState, delegation_line, run_state_label};
 use crate::options::{agent_mark, model_label};
-use crate::rows::{ChatRow, RowCache, RowKey, build_rows, diff_rows, keys_of};
+use crate::rows::{ChatRow, RowCache, RowKey, build_rows, diff_rows, keys_of, limit_row};
 use crate::util::{format_cost, format_tokens, project_name, read_branch};
-use crate::widgets::menu_row;
+use crate::welcome;
 
 /// Widest reading column at XL (docs/DESIGN.md, Responsive).
+/// Where the "¿Qué construimos?" block starts, as a share of the height: a fixed anchor so the
+/// composer can grow downward without moving the title or the selectors.
+const WELCOME_TOP_SHARE: f32 = 0.2;
+
 pub const READING_WIDTH_XL: f32 = 860.0;
 /// Window width from which the reading column is capped.
 pub const XL_FROM: f32 = 2560.0;
@@ -133,6 +141,10 @@ pub struct ChatView {
     keys: Vec<(RowKey, u64)>,
     cache: RowCache,
     list: ListState,
+    /// Demos only: paint every row in one scroll column instead of the virtualized `list` (its
+    /// separate scroll surface is not captured by `PrintWindow` in every driver). Never on in the
+    /// app.
+    static_rows: bool,
     pub(crate) expanded: HashSet<RowKey>,
     synced_rev: u64,
     dirty: bool,
@@ -150,9 +162,18 @@ pub struct ChatView {
     notice: Option<String>,
     /// Pending schedules for this thread (the "1 programado · 14:30" chip), soonest first.
     scheduled: Vec<store::Schedule>,
+    /// `detected_ms` of the limit the host was last asked about (one lookup per limit).
+    limit_asked: Option<i64>,
+    /// When the message of the limit was scheduled for the reset (unix ms).
+    limit_scheduled: Option<i64>,
+    /// The composer chip: a window of this thread is close to its limit.
+    near_limit: Option<String>,
     project_menu_open: bool,
     /// Selection group of each selectable block, by `(row, block)` (see `copy_ui`).
     pub(crate) selections: HashMap<(RowKey, u8), ui_kit::SelectionGroup>,
+    /// Which file paths of the rows exist (relative ones resolved against the thread's cwd), so a
+    /// path is a link only when it is real and the check never runs on the paint path.
+    pub(crate) paths: Rc<crate::md::PathCache>,
     /// Rows the list asked for since the last `render` (see [`Self::prune_selections`]).
     pub(crate) frame_rows: HashSet<RowKey>,
     pub(crate) hover_row: Option<RowKey>,
@@ -164,13 +185,38 @@ pub struct ChatView {
     pub(crate) bar_focus: HashMap<RowKey, gpui::FocusHandle>,
     /// The row whose action bar was built in the last frame.
     pub(crate) bar_built: Option<RowKey>,
+    /// A demo asked for a `⋯` menu: the bar or the header opens it once its button is placed.
     pub(crate) menu: Option<crate::copy_ui::CopyMenu>,
+    /// The `⋯` menu of each message bar that was built.
+    pub(crate) msg_menus: HashMap<RowKey, crate::widgets::MoreMenu>,
+    /// The `⋯` menu of the thread header.
+    pub(crate) thread_more: crate::widgets::MoreMenu,
     pub(crate) toast: Option<crate::copy_ui::Toast>,
     pub(crate) toast_task: Option<Task<()>>,
+    /// The message queue card above the composer is expanded (the collapse is a view preference).
+    queue_open: bool,
+    /// Queue row under the pointer (its actions show only then, the text never hides).
+    queue_hover: Option<i64>,
+    /// Demos / screenshots: force the hovered look on the first queue row (no synthetic input).
+    queue_demo_hover: Option<i64>,
+    /// The in-chat image viewer, when open.
+    viewer: Option<crate::viewer::Viewer>,
+    /// The focus handle of the viewer overlay (`Esc`/arrows close it and walk its images).
+    viewer_focus: FocusHandle,
+    /// The decode running for the viewer's current image.
+    viewer_task: Option<Task<()>>,
+    /// An image the UI asked to open; the next paint opens the viewer (it needs the window).
+    pub(crate) pending_image: Option<PathBuf>,
+    /// A "send now" was requested while the agent was busy: the id of the message it queued is sent
+    /// right away on the next queue update.
+    send_now_pending: bool,
     /// Delegation rows that are expanded.
     open_delegations: HashSet<ThreadId>,
     /// Width of the chat zone itself (measured while painting; the window's before that).
     viewport_w: f32,
+    /// Width this view was laid out with last render (see `resize_probe`): the conversation gets
+    /// that width as a definite constraint, never an indefinite one that collapses to 0 px.
+    laid_out_w: Rc<Cell<f32>>,
     /// Width of the window (only the XL reading cap depends on it).
     window_w: f32,
     measured: ui_kit::MeasuredWidth,
@@ -202,6 +248,10 @@ impl ChatView {
                 this.cstate_dirty = true;
                 cx.notify();
             }),
+            cx.subscribe(&hub, |this, _h, _: &crate::hub::LimitOptionsChanged, cx| {
+                this.dirty = true;
+                cx.notify();
+            }),
         ];
         Self {
             hub,
@@ -215,6 +265,7 @@ impl ChatView {
             keys: Vec::new(),
             cache: RowCache::default(),
             list: ListState::new(0, ListAlignment::Bottom, px(1200.0)),
+            static_rows: false,
             expanded: HashSet::new(),
             synced_rev: u64::MAX,
             dirty: true,
@@ -230,8 +281,12 @@ impl ChatView {
             pending_effort: None,
             notice: None,
             scheduled: Vec::new(),
+            limit_asked: None,
+            limit_scheduled: None,
+            near_limit: None,
             project_menu_open: false,
             selections: HashMap::new(),
+            paths: Rc::new(crate::md::PathCache::new()),
             frame_rows: HashSet::new(),
             hover_row: None,
             bar_zone: Rc::new(RefCell::new(None)),
@@ -239,10 +294,21 @@ impl ChatView {
             bar_focus: HashMap::new(),
             bar_built: None,
             menu: None,
+            msg_menus: HashMap::new(),
+            thread_more: Default::default(),
             toast: None,
             toast_task: None,
+            queue_open: true,
+            queue_hover: None,
+            queue_demo_hover: None,
+            viewer: None,
+            viewer_focus: cx.focus_handle(),
+            viewer_task: None,
+            pending_image: None,
+            send_now_pending: false,
             open_delegations: HashSet::new(),
             viewport_w: 1200.0,
+            laid_out_w: Rc::new(Cell::new(1200.0)),
             window_w: 1200.0,
             measured: ui_kit::MeasuredWidth::with_breaks(&[WidthClass::COMPACT_BELOW_PX, 640.0]),
             reading_width: None,
@@ -276,9 +342,33 @@ impl ChatView {
         permission: PermissionMode,
         cx: &mut Context<Self>,
     ) -> Self {
-        // A new thread starts with the permission the user picked in Ajustes → Agentes.
+        Self::draft_with_start(
+            hub,
+            theme,
+            project,
+            crate::options::ChatStart {
+                agent: AgentKind::ClaudeCode,
+                model: None,
+                effort: None,
+                permission,
+            },
+            cx,
+        )
+    }
+
+    /// [`ChatView::draft`] with the configuration a new chat starts with (remembered or pinned).
+    pub(crate) fn draft_with_start(
+        hub: Entity<ChatHub>,
+        theme: Theme,
+        project: Option<PathBuf>,
+        start: crate::options::ChatStart,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut spec = DraftSpec::new(project);
-        spec.permission = permission;
+        spec.agent = start.agent;
+        spec.model = start.model;
+        spec.effort = start.effort;
+        spec.permission = start.permission;
         Self::base(
             hub,
             theme,
@@ -348,6 +438,39 @@ impl ChatView {
         self.rows.len()
     }
 
+    /// The start configuration this view shows (a draft's spec, or the thread with its pending
+    /// agent/model/effort/permission changes).
+    pub fn start_config(&self) -> Option<crate::options::ChatStart> {
+        match (&self.mode, &self.record) {
+            (ViewMode::Draft { spec, .. }, _) => Some(crate::options::ChatStart {
+                agent: spec.agent.clone(),
+                model: spec.model.clone(),
+                effort: spec.effort.clone(),
+                permission: spec.permission,
+            }),
+            (_, Some(r)) => Some(crate::options::ChatStart {
+                agent: r.agent.clone(),
+                model: match &self.pending_model {
+                    Some(m) => m.clone(),
+                    None => r.model.clone(),
+                },
+                effort: self
+                    .pending_effort
+                    .clone()
+                    .unwrap_or_else(|| r.effort.clone()),
+                permission: self.pending_perm.unwrap_or(r.permission),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Remembers what this chat uses (`[chat] last`) so the next new chat starts the same way.
+    fn note_start_used(&self, cx: &mut Context<Self>) {
+        if let Some(start) = self.start_config() {
+            self.hub.update(cx, |h, cx| h.note_start_used(start, cx));
+        }
+    }
+
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         self.composer.update(cx, |c, cx| c.set_theme(theme, cx));
@@ -360,6 +483,29 @@ impl ChatView {
         self.reading_width = Some(width);
         self.list.reset(self.rows.len());
         cx.notify();
+    }
+
+    /// Invisible child of the (relative) root: when the room this view got differs from the width
+    /// it rendered with, ask for one more frame so `viewport_w` (and the definite width the
+    /// conversation is laid out with) follows the real box. Without it a drag ends on a frame laid
+    /// out for the previous width. One request per new width, never a frame at rest.
+    fn resize_probe(&self) -> impl IntoElement + use<> {
+        let laid_out = self.laid_out_w.clone();
+        let asked = Rc::new(Cell::new(-1.0_f32));
+        gpui::canvas(
+            move |bounds, window, cx| {
+                let w = f32::from(bounds.size.width);
+                if (w - laid_out.get()).abs() > 0.5 && (w - asked.get()).abs() > 0.5 {
+                    asked.set(w);
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
     }
 
     pub(crate) fn column_max(&self) -> Option<f32> {
@@ -427,6 +573,14 @@ impl ChatView {
         self.list.scroll_to_reveal_item(ix);
         cx.notify();
         true
+    }
+
+    /// Demos only: paint the conversation as one scroll column (see [`Self::static_rows`]).
+    pub fn debug_static_rows(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.static_rows != on {
+            self.static_rows = on;
+            cx.notify();
+        }
     }
 
     /// Demos and memory benches: expands every expandable row (as clicking each would).
@@ -510,6 +664,8 @@ impl ChatView {
             }),
         );
         self.refresh_branch(cx);
+        // A limit that ended a turn before this view existed still needs its alternatives.
+        self.announce_limit(cx);
         cx.emit(ChatViewEvent::Bound(id));
         cx.notify();
     }
@@ -524,6 +680,7 @@ impl ChatView {
     pub fn release(&mut self) {
         self.selections.clear();
         self.menu = None;
+        self.msg_menus.clear();
         self.thread_sub = None;
         self.title_edit = None;
         self.title_subs.clear();
@@ -532,6 +689,24 @@ impl ChatView {
     fn on_update(&mut self, u: &ThreadUpdate, cx: &mut Context<Self>) {
         if u.changed.list {
             self.dirty = true;
+        }
+        if u.changed.status || u.changed.rate_limits {
+            self.announce_limit(cx);
+        }
+        if u.changed.queue
+            && self.send_now_pending
+            && let Some(rt) = self.runtime.clone()
+            && let Some(last) = rt.queued().last()
+        {
+            self.send_now_pending = false;
+            let id = last.id;
+            if let Err(e) = rt.send_queued_now(id) {
+                self.hub
+                    .update(cx, |h, cx| h.report_error("no se pudo enviar ahora", e, cx));
+            }
+        }
+        if u.changed.messages {
+            self.send_now_pending = false;
         }
         if u.changed.status && u.status == ThreadStatus::Done {
             self.refresh_branch(cx);
@@ -598,9 +773,37 @@ impl ChatView {
             if rev != self.synced_rev || force {
                 self.synced_rev = rev;
                 let cache = &mut self.cache;
+                let options = self.hub.read(cx).limit_options(rt.id()).cloned();
+                let scheduled = self.limit_scheduled;
+                let mut no_limit = false;
                 let (rows, meta) = rt.with_state(|st| {
+                    let mut rows = build_rows(st, cache);
+                    match &st.limit {
+                        Some(hit) => {
+                            // The card replaces the error text of the turn that hit the limit.
+                            rows.retain(|r| r.key != RowKey::Error);
+                            let alts = options
+                                .as_ref()
+                                .filter(|o| o.detected_ms == hit.detected_ms)
+                                .map(|o| o.alternatives.as_slice());
+                            let can_wait = st
+                                .messages
+                                .iter()
+                                .rev()
+                                .any(|m| m.role == chat_core::Role::User);
+                            let card = limit_card::card(
+                                hit,
+                                chat_core::now_ms(),
+                                alts,
+                                scheduled,
+                                can_wait,
+                            );
+                            rows.push(limit_row(card));
+                        }
+                        None => no_limit = true,
+                    }
                     (
-                        build_rows(st, cache),
+                        rows,
                         Meta {
                             status: st.status,
                             model: st.model.clone(),
@@ -622,7 +825,11 @@ impl ChatView {
                     )
                 });
                 self.meta = meta;
+                if no_limit {
+                    self.limit_scheduled = None;
+                }
                 let record = rt.record();
+                self.near_limit = rt.with_state(|st| limit_card::near_limit(&st.rate_limits));
                 if self.pending_perm == Some(record.permission) {
                     self.pending_perm = None;
                 }
@@ -724,8 +931,7 @@ impl ChatView {
                 branch: None,
                 path: None,
                 plan: None,
-                placeholder:
-                    "¿Qué quieres construir?  (@ para mencionar archivos, / para comandos)".into(),
+                placeholder: "Escribe lo que quieres hacer…".into(),
                 commands: palette(&spec.agent, &chat_core::AgentInfo::default()),
                 info: chat_core::AgentInfo::default(),
                 can_schedule: false,
@@ -793,6 +999,30 @@ impl ChatView {
             let msg = format!("No se pudo responder al permiso: {e}");
             self.set_notice(msg, cx);
         }
+    }
+
+    /// Sends a message right away: when the agent is busy, it is queued and immediately promoted
+    /// with `send_queued_now` (which interrupts the current turn); otherwise it is a normal send.
+    pub fn send_now(&mut self, text: String, attachments: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime.clone() else {
+            self.send(text, attachments, cx);
+            return;
+        };
+        let busy = rt.with_state(|st| st.status.is_busy());
+        self.notice = None;
+        if self.handle_slash(&text, cx) {
+            return;
+        }
+        if !busy {
+            self.send(text, attachments, cx);
+            return;
+        }
+        self.send_now_pending = true;
+        if let Err(e) = rt.send(text, attachments) {
+            self.send_now_pending = false;
+            self.set_notice(format!("No se pudo enviar: {e}"), cx);
+        }
+        cx.notify();
     }
 
     /// Sends a message to the thread (or creates it first, for a draft).
@@ -946,6 +1176,11 @@ impl ChatView {
     fn on_composer(&mut self, ev: ComposerEvent, cx: &mut Context<Self>) {
         match ev {
             ComposerEvent::Send { text, attachments } => self.send(text, attachments, cx),
+            ComposerEvent::SendNow { text, attachments } => self.send_now(text, attachments, cx),
+            ComposerEvent::OpenImage(path) => {
+                self.pending_image = Some(path);
+                cx.notify();
+            }
             ComposerEvent::Schedule { text, at_ms } => {
                 if let Some(thread) = self.thread_id() {
                     self.hub.update(cx, |h, cx| {
@@ -1074,10 +1309,26 @@ impl ChatView {
                     self.set_notice(msg, cx);
                 }
             }
+            ComposerEvent::UseAsDefault(start) => {
+                self.hub.update(cx, |h, cx| h.set_default_start(start, cx));
+            }
+            ComposerEvent::NewLike => {
+                if let Some(thread) = self.thread_id() {
+                    self.hub
+                        .update(cx, |h, cx| h.emit_event(ChatEvent::NewLike { thread }, cx));
+                }
+            }
         }
+        self.note_start_used(cx);
     }
 
     // ----- title ---------------------------------------------------------------------------
+
+    /// Opens the in-place title editor of the thread header (the host can call it from the tab's
+    /// "Renombrar" action). No-op for a draft.
+    pub fn begin_rename_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_rename(window, cx);
+    }
 
     fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rec) = &self.record else { return };
@@ -1156,7 +1407,7 @@ impl ChatView {
             )
     }
 
-    fn header(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
@@ -1213,7 +1464,7 @@ impl ChatView {
             (agent_mark(&r.agent), model_label(model.as_deref()))
         });
         let cost = self.cost_label(cx);
-        let menu = rec.is_some().then(|| self.thread_menu(cx));
+        let menu = rec.is_some().then(|| self.thread_menu(window, cx));
         let narrow = self.viewport_w < 640.0;
         let inner = div()
             .h(px(52.0))
@@ -1315,6 +1566,98 @@ impl ChatView {
     }
 
     /// The "1 programado · 14:30" chip over the composer, when this thread has pending messages.
+    /// The discreet chip above the composer when a window is close to its limit.
+    fn near_limit_chip(&self) -> Option<AnyElement> {
+        let text = self.near_limit.clone()?;
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .pb(px(6.0))
+                .child(
+                    ui_kit::Chip::new("chat-near-limit", &self.theme, text)
+                        .icon(Icon::Alert)
+                        .compact(true),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// A usage limit of this thread is new: the host is asked which agents can take over. Once per
+    /// limit (the key is its detection time).
+    fn announce_limit(&mut self, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        let Some(hit) = rt.with_state(|st| st.limit.clone()) else {
+            return;
+        };
+        if self.limit_asked == Some(hit.detected_ms) {
+            return;
+        }
+        self.limit_asked = Some(hit.detected_ms);
+        let thread = rt.id();
+        self.hub.update(cx, |h, cx| {
+            h.emit_event(ChatEvent::LimitReached { thread, hit }, cx)
+        });
+    }
+
+    /// "Continuar con ..." on the limit card: the handoff to that agent (the same path as a switch).
+    pub(crate) fn choose_limit_option(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        let alt = self
+            .hub
+            .read(cx)
+            .limit_options(rt.id())
+            .and_then(|o| o.alternatives.get(ix).cloned());
+        let Some(alt) = alt else {
+            return;
+        };
+        match rt.switch_agent_or_model(alt.agent, alt.model) {
+            Ok(()) => {
+                self.dirty = true;
+                cx.notify();
+            }
+            Err(e) => self.set_notice(format!("No se pudo cambiar de agente: {e}"), cx),
+        }
+    }
+
+    /// "Esperar al reinicio" on the limit card: the last message is scheduled for the reset.
+    pub(crate) fn wait_for_limit_reset(&mut self, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        let (at, prompt) = rt.with_state(|st| {
+            (
+                st.limit.as_ref().and_then(|h| h.resets_at_ms),
+                st.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == chat_core::Role::User)
+                    .map(|m| m.plain_text()),
+            )
+        });
+        let (Some(at), Some(prompt)) = (at, prompt.filter(|p| !p.trim().is_empty())) else {
+            return;
+        };
+        let thread = rt.id();
+        self.limit_scheduled = Some(at);
+        self.hub.update(cx, |h, cx| {
+            h.emit_event(
+                ChatEvent::Schedule {
+                    thread,
+                    text: prompt,
+                    at_ms: at,
+                },
+                cx,
+            )
+        });
+        self.dirty = true;
+        cx.notify();
+    }
+
     fn scheduled_chip(&self) -> Option<AnyElement> {
         if self.scheduled.is_empty() {
             return None;
@@ -1372,12 +1715,270 @@ impl ChatView {
         )
     }
 
-    fn render_thread(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    // ----- message queue -------------------------------------------------------------------
+
+    /// Sends a queued message right now, interrupting the current turn.
+    pub fn queue_send_now(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        if let Err(e) = rt.send_queued_now(id) {
+            self.hub
+                .update(cx, |h, cx| h.report_error("no se pudo enviar ahora", e, cx));
+        }
+    }
+
+    /// Returns a queued message to the composer and removes it from the queue.
+    pub fn queue_edit(&mut self, id: i64, text: String, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        if let Err(e) = rt.remove_queued(id) {
+            self.hub.update(cx, |h, cx| {
+                h.report_error("no se pudo editar la cola", e, cx)
+            });
+            return;
+        }
+        self.composer.update(cx, |c, cx| c.set_text(&text, cx));
+        cx.notify();
+    }
+
+    /// Drops a queued message.
+    pub fn queue_remove(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        if let Err(e) = rt.remove_queued(id) {
+            self.hub.update(cx, |h, cx| {
+                h.report_error("no se pudo quitar de la cola", e, cx)
+            });
+        }
+    }
+
+    /// Resumes automatic delivery after a failed or interrupted turn.
+    pub fn queue_resume(&mut self, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        if let Err(e) = rt.resume_queue() {
+            self.hub.update(cx, |h, cx| {
+                h.report_error("no se pudo reanudar la cola", e, cx)
+            });
+        }
+    }
+
+    /// The queue card: "En cola [N] Se envía cuando el agente termine", one row per message with
+    /// send-now / edit / remove, and a "Reanudar" button while the queue is paused. The actions
+    /// show on hover; the message text is always painted and shortens with an ellipsis.
+    pub(crate) fn queue_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let rt = self.runtime.as_ref()?;
+        let queued = rt.queued();
+        if queued.is_empty() {
+            return None;
+        }
+        let paused = rt.queue_paused();
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let count = queued.len();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if self.queue_open {
+            for q in &queued {
+                let id = q.id;
+                let text = q.text.clone();
+                let single = q.text.lines().next().unwrap_or_default().to_string();
+                let more = q.text.lines().count() > 1;
+                let hovered = self.queue_hover == Some(id) || self.queue_demo_hover == Some(id);
+                let actions = div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        IconButton::new(format!("queue-now-{id}"), &t, Icon::Send)
+                            .size(24.0)
+                            .icon_size(13.0)
+                            .passthrough(true)
+                            .tooltip("Enviar ahora (interrumpe el turno)")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.queue_send_now(id, cx)
+                            })),
+                    )
+                    .child(
+                        IconButton::new(format!("queue-edit-{id}"), &t, Icon::Edit)
+                            .size(24.0)
+                            .icon_size(13.0)
+                            .passthrough(true)
+                            .tooltip("Editar: lo devuelve al compositor")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let text = text.clone();
+                                this.queue_edit(id, text, cx)
+                            })),
+                    )
+                    .child(
+                        IconButton::new(format!("queue-x-{id}"), &t, Icon::Trash)
+                            .size(24.0)
+                            .icon_size(13.0)
+                            .passthrough(true)
+                            .tooltip("Quitar de la cola")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.queue_remove(id, cx)
+                            })),
+                    );
+                let actions = if hovered {
+                    actions.into_any_element()
+                } else {
+                    actions.opacity(0.0).invisible().into_any_element()
+                };
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("queue-row-{id}")))
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(Radius::CONTROL))
+                        .when(hovered, |d| d.bg(c.surface_2))
+                        .on_hover(cx.listener(move |this, inside, _, cx| {
+                            let next = if *inside { Some(id) } else { None };
+                            if this.queue_hover != next {
+                                this.queue_hover = next;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .debug_selector(move || format!("queue-text-{id}"))
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_size(px(ty.ui_size_sm))
+                                .text_color(c.text)
+                                .child(SharedString::from(if more {
+                                    format!("{single} …")
+                                } else {
+                                    single
+                                })),
+                        )
+                        .child(actions)
+                        .into_any_element(),
+                );
+            }
+        }
+        let toggle = if self.queue_open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+        Some(
+            div()
+                .id("chat-queue")
+                .debug_selector(|| "chat-queue".to_string())
+                .w_full()
+                .mb(px(6.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(Radius::MD))
+                .bg(c.surface_1)
+                .border_1()
+                .border_color(c.outline_soft)
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .font_family(ty.ui_family)
+                .child(
+                    div()
+                        .id("chat-queue-head")
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(2.0))
+                        .py(px(2.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.queue_open = !this.queue_open;
+                            cx.notify();
+                        }))
+                        .child(div().flex_none().child(icon(toggle, 12.0, c.muted)))
+                        .child(
+                            div()
+                                .debug_selector(|| "queue-label".to_string())
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_size(px(ty.ui_size_sm))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text)
+                                .child("En cola"),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .rounded(px(Radius::PILL))
+                                .bg(c.surface_3)
+                                .text_size(px(ty.ui_size_xs))
+                                .text_color(c.muted)
+                                .child(SharedString::from(count.to_string())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_size(px(ty.ui_size_sm))
+                                .text_color(c.muted)
+                                .child(if paused {
+                                    "En pausa · el turno falló o se interrumpió"
+                                } else {
+                                    "Se envía cuando el agente termine"
+                                }),
+                        )
+                        .children(paused.then(|| {
+                            Button::tonal("queue-resume", &t, "Reanudar")
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.queue_resume(cx)
+                                    }),
+                                )
+                                .into_any_element()
+                        })),
+                )
+                .children(rows),
+        )
+        .map(|d| d.into_any_element())
+    }
+
+    /// Demos / screenshots: show the action buttons of queue row `id` as if hovered (no input).
+    pub fn debug_hover_queue(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+        self.queue_demo_hover = id;
+        cx.notify();
+    }
+
+    /// Demos / screenshots: hover the first queued message (the actions show, the text stays).
+    pub fn debug_hover_first_queue(&mut self, cx: &mut Context<Self>) {
+        self.queue_demo_hover = self
+            .runtime
+            .as_ref()
+            .and_then(|rt| rt.queued().first().map(|q| q.id));
+        cx.notify();
+    }
+
+    fn render_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ty = self.theme.typography;
         self.sync(cx);
         let t = self.theme;
         let c = t.colors;
-        let header = self.header(cx);
+        let header = self.header(window, cx);
         let deleg = self.delegation_block(cx);
         let body: AnyElement = if self.rows.is_empty() {
             div()
@@ -1388,6 +1989,31 @@ impl ChatView {
                 .text_size(px(ty.ui_size_md))
                 .text_color(c.muted)
                 .child("Escribe un mensaje para empezar.")
+                .into_any_element()
+        } else if self.static_rows {
+            // The tail of the conversation (the last reply and its footer) fits without a scroll
+            // surface, so `PrintWindow` captures it.
+            let start = self.rows.len().saturating_sub(3);
+            let rows: Vec<AnyElement> = (start..self.rows.len())
+                .map(|ix| self.render_static_row(ix, cx))
+                .collect();
+            div()
+                .w(px(self.viewport_w))
+                .h_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .justify_end()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("static-rows")
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
                 .into_any_element()
         } else {
             list(
@@ -1400,17 +2026,22 @@ impl ChatView {
         let composer = div().w_full().flex_none().pt(px(8.0)).pb(px(14.0)).child(
             self.column(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_col()
                     .children(deleg)
                     .children(self.notice_line(cx))
                     .children(self.toast_line())
+                    .children(self.queue_card(cx))
                     .children(self.scheduled_chip())
+                    .children(self.near_limit_chip())
                     .child(self.composer.clone()),
             ),
         );
         div()
-            .size_full()
+            .w(px(self.viewport_w.max(1.0)))
+            .h_full()
             .min_w_0()
             .flex()
             .flex_col()
@@ -1434,7 +2065,487 @@ impl ChatView {
                     }),
             )
             .child(composer)
+            .children(self.viewer_overlay(cx))
             .into_any_element()
+    }
+
+    // ----- export --------------------------------------------------------------------------
+
+    fn export_text(&self, format: crate::hub::ExportFormat) -> Option<String> {
+        let rt = self.runtime.as_ref()?;
+        Some(match format {
+            crate::hub::ExportFormat::Markdown => rt.export_markdown(),
+            crate::hub::ExportFormat::Handoff => rt.export_handoff_pack(),
+            crate::hub::ExportFormat::Json => rt.export_json(),
+        })
+    }
+
+    /// "Copiar como Markdown" / "Copiar para otro agente" / JSON to the clipboard.
+    pub fn export_copy(&mut self, format: crate::hub::ExportFormat, cx: &mut Context<Self>) {
+        let Some(text) = self.export_text(format) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.show_toast("Copiado".into(), false, cx);
+    }
+
+    /// "Guardar como Markdown…" / "Guardar como JSON…": system save dialog, written off-thread.
+    pub fn export_save(&mut self, format: crate::hub::ExportFormat, cx: &mut Context<Self>) {
+        let Some(text) = self.export_text(format) else {
+            return;
+        };
+        let dir = {
+            let cwd = self.cwd();
+            if cwd.as_os_str().is_empty() {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            } else {
+                cwd
+            }
+        };
+        let name = match format {
+            crate::hub::ExportFormat::Markdown | crate::hub::ExportFormat::Handoff => {
+                "conversacion.md"
+            }
+            crate::hub::ExportFormat::Json => "conversacion.json",
+        };
+        let rx = cx.prompt_for_new_path(&dir, Some(name));
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let Some(path) = picked else { return };
+            let write = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(path, text) })
+                .await;
+            let _ = this.update(cx, |this, cx| match write {
+                Ok(()) => this.show_toast("Guardado".into(), false, cx),
+                Err(e) => this
+                    .hub
+                    .update(cx, |h, cx| h.report_error("no se pudo guardar", e, cx)),
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the thread's export menu (demos / tests).
+    pub fn debug_open_export(&mut self, cx: &mut Context<Self>) {
+        self.menu = Some(crate::copy_ui::CopyMenu::Export);
+        cx.notify();
+    }
+
+    // ----- images --------------------------------------------------------------------------
+
+    /// Every image of this thread that the viewer can walk with ←/→: the composer attachments,
+    /// the attachments of the sent messages and local paths used as images in Markdown.
+    pub(crate) fn thread_images(&self, cx: &App) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        let cwd = self.cwd();
+        let mut push = |p: PathBuf| {
+            if p.exists() && crate::composer::is_image_path(&p) && !out.contains(&p) {
+                out.push(p);
+            }
+        };
+        for p in self.composer.read(cx).attachments() {
+            push(p.clone());
+        }
+        if let Some(rt) = &self.runtime {
+            let st = rt.snapshot();
+            for m in &st.messages {
+                for p in &m.attachments {
+                    push(p.clone());
+                }
+                let text = m.plain_text();
+                if text.contains("![") {
+                    let parsed = crate::md::parse_markdown(&text);
+                    for p in crate::md::local_images(&parsed, &cwd) {
+                        push(p);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Opens the image viewer on `path` (the first image of the thread when it is not one of them).
+    pub fn open_image(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_image_at(path, window, cx);
+    }
+
+    fn open_image_at(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let mut images = self.thread_images(cx);
+        let index = images.iter().position(|p| p == &path);
+        let index = match index {
+            Some(ix) => ix,
+            None => {
+                images.insert(0, path);
+                0
+            }
+        };
+        let bounds = window.bounds();
+        let scale = window.scale_factor();
+        // Decode for the chat zone (not the whole window: the sidebar is not painted by the
+        // overlay) and leave room for the viewer's top bar.
+        let area = (
+            self.viewport_w.max(240.0),
+            (f32::from(bounds.size.height) - 220.0).max(160.0),
+        );
+        let limit = crate::viewer::DecodeLimit::new(area.0, area.1, scale);
+        self.viewer = Some(crate::viewer::Viewer::new(images, index, limit, area));
+        window.focus(&self.viewer_focus);
+        self.spawn_viewer_decode(cx);
+        cx.notify();
+    }
+
+    fn spawn_viewer_decode(&mut self, cx: &mut Context<Self>) {
+        let Some(v) = &self.viewer else { return };
+        let Some(path) = v.current().cloned() else {
+            return;
+        };
+        let (limit, area) = (v.limit, v.area);
+        let decode_path = path.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::viewer::load_view_image(&decode_path, limit) });
+        self.viewer_task = Some(cx.spawn(async move |this, cx| {
+            let decoded = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(v) = &mut this.viewer
+                    && v.current() == Some(&path)
+                    && let Some((image, size)) = decoded
+                {
+                    v.image_size = (size.0 as f32, size.1 as f32);
+                    v.fit = crate::viewer::fit_zoom(v.image_size, area);
+                    v.zoom = 1.0;
+                    v.image = Some(image);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Closes the viewer and releases its decoded bitmap.
+    pub fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.viewer_task = None;
+        if let Some(mut v) = self.viewer.take()
+            && let Some(image) = v.image.take()
+        {
+            let _ = window.drop_image(image);
+        }
+        cx.notify();
+    }
+
+    fn viewer_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(v) = &mut self.viewer else { return };
+        let changed = if forward { v.next() } else { v.prev() };
+        if !changed {
+            return;
+        }
+        if let Some(image) = v.image.take() {
+            let _ = window.drop_image(image);
+        }
+        self.spawn_viewer_decode(cx);
+        cx.notify();
+    }
+
+    fn viewer_mouse_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.viewer {
+            v.dragging = Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+            cx.notify();
+        }
+    }
+
+    fn viewer_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.viewer
+            && let Some((lx, ly)) = v.dragging
+            && ev.pressed_button == Some(MouseButton::Left)
+        {
+            let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
+            v.pan.0 += x - lx;
+            v.pan.1 += y - ly;
+            v.dragging = Some((x, y));
+            cx.notify();
+        }
+    }
+
+    fn viewer_mouse_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.viewer
+            && v.dragging.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    fn viewer_scroll(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let dy = match ev.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+        };
+        if let Some(v) = &mut self.viewer {
+            v.zoom_by(dy);
+            cx.notify();
+        }
+    }
+
+    fn viewer_copy_path(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self
+            .viewer
+            .as_ref()
+            .and_then(crate::viewer::Viewer::current)
+            && let Some(text) = path.to_str()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        }
+    }
+
+    fn viewer_reveal(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self
+            .viewer
+            .as_ref()
+            .and_then(crate::viewer::Viewer::current)
+            && let Some(text) = path.to_str()
+        {
+            self.hub.update(cx, |h, cx| {
+                h.emit_event(
+                    ChatEvent::RevealPath {
+                        path: text.to_string(),
+                    },
+                    cx,
+                )
+            });
+        }
+    }
+
+    fn viewer_open_external(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self
+            .viewer
+            .as_ref()
+            .and_then(crate::viewer::Viewer::current)
+            && let Some(text) = path.to_str()
+        {
+            self.hub.update(cx, |h, cx| {
+                h.emit_event(
+                    ChatEvent::OpenExternally {
+                        path: text.to_string(),
+                    },
+                    cx,
+                )
+            });
+        }
+    }
+
+    /// Opens the viewer at `index` of the thread's images (demos and tests, no pointer needed).
+    pub fn debug_open_viewer(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let images = self.thread_images(cx);
+        if images.is_empty() {
+            return;
+        }
+        let path = images[index.min(images.len() - 1)].clone();
+        self.open_image_at(path, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn viewer_is_open(&self) -> bool {
+        self.viewer.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn viewer_has_image(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|v| v.image.is_some())
+    }
+
+    /// Size of the decoded viewer bitmap (physical pixels), for the memory test.
+    #[cfg(test)]
+    pub(crate) fn viewer_image_px(&self) -> Option<(f32, f32)> {
+        self.viewer.as_ref().and_then(|v| {
+            v.image.as_ref().map(|i| {
+                let s = i.size(0);
+                (s.width.0 as f32, s.height.0 as f32)
+            })
+        })
+    }
+
+    fn viewer_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let v = self.viewer.as_ref()?;
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let (dw, dh) = v.display_size();
+        let pan = v.pan;
+        let name = v
+            .current()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Imagen".into());
+        let counter = format!("{} / {}", v.index + 1, v.len());
+        let image_el: AnyElement = match &v.image {
+            Some(image) => img(image.clone())
+                .w(px(dw))
+                .h(px(dh))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            None => div()
+                .size(px(48.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Spinner::new(c.muted))
+                .into_any_element(),
+        };
+        let bar_button = |id: &'static str, label: &'static str| Button::ghost(id, &t, label);
+        Some(
+            div()
+                .id("image-viewer")
+                .debug_selector(|| "image-viewer".to_string())
+                .absolute()
+                .size_full()
+                .occlude()
+                .bg(c.scrim)
+                .track_focus(&self.viewer_focus)
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => this.close_viewer(window, cx),
+                        "left" => this.viewer_step(false, window, cx),
+                        "right" => this.viewer_step(true, window, cx),
+                        _ => {}
+                    }
+                }))
+                .on_mouse_move(
+                    cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.viewer_mouse_move(ev, cx)),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| this.viewer_mouse_up(cx)),
+                )
+                .on_scroll_wheel(
+                    cx.listener(|this, ev: &ScrollWheelEvent, _, cx| this.viewer_scroll(ev, cx)),
+                )
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.close_viewer(window, cx)),
+                )
+                .child(
+                    div()
+                        .id("viewer-surface")
+                        .w_full()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .font_family(ty.ui_family)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                this.viewer_mouse_down(ev, cx)
+                            }),
+                        )
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_none()
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .bg(c.surface_1)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(ty.ui_size_sm))
+                                .text_color(c.text)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(SharedString::from(name)),
+                                )
+                                .child(div().text_color(c.muted).child(SharedString::from(counter)))
+                                .child(
+                                    IconButton::new("viewer-prev", &t, Icon::ChevronRight)
+                                        .rotate(ui_kit::Rotation::Deg180)
+                                        .size(28.0)
+                                        .tooltip("Anterior (←)")
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.viewer_step(false, window, cx)
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    IconButton::new("viewer-next", &t, Icon::ChevronRight)
+                                        .size(28.0)
+                                        .tooltip("Siguiente (→)")
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.viewer_step(true, window, cx)
+                                            },
+                                        )),
+                                )
+                                .child(bar_button("viewer-fit", "Ajustar").on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        if let Some(v) = &mut this.viewer {
+                                            v.fit_to_window();
+                                            cx.notify();
+                                        }
+                                    },
+                                )))
+                                .child(bar_button("viewer-100", "100 %").on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        if let Some(v) = &mut this.viewer {
+                                            v.actual_size();
+                                            cx.notify();
+                                        }
+                                    },
+                                )))
+                                .child(bar_button("viewer-copy", "Copiar ruta").on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.viewer_copy_path(cx)
+                                    }),
+                                ))
+                                .child(
+                                    bar_button("viewer-reveal", "Mostrar en el explorador")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.viewer_reveal(cx)
+                                        })),
+                                )
+                                .child(bar_button("viewer-open", "Abrir con la app").on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.viewer_open_external(cx)
+                                    }),
+                                ))
+                                .child(
+                                    IconButton::new("viewer-close", &t, Icon::Close)
+                                        .size(28.0)
+                                        .tooltip("Cerrar (Esc)")
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.close_viewer(window, cx)
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .w_full()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .bg(c.bg)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(pan.0))
+                                        .top(px(pan.1))
+                                        .size_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(image_el),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn project_pill(&self, spec: &DraftSpec, cx: &mut Context<Self>) -> AnyElement {
@@ -1462,45 +2573,36 @@ impl ChatView {
             }));
         let projects = self.hub.read(cx).projects();
         let current = spec.project.clone();
-        let mut rows: Vec<AnyElement> = projects
+        let mut items: Vec<MenuItem> = projects
             .iter()
             .enumerate()
             .map(|(i, p)| {
                 let path = p.clone();
                 let selected = current.as_deref() == Some(p.as_path());
-                menu_row(
-                    ("project", i),
-                    &t,
-                    Some(icon(Icon::Folder, 16.0, c.muted).into_any_element()),
-                    project_name(p),
-                    Some(p.display().to_string().into()),
-                    selected,
-                    true,
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_project(Some(path.clone()), cx)
-                    }),
-                )
-                .into_any_element()
+                let this = this.clone();
+                MenuItem::action(format!("project-{i}"), project_name(p))
+                    .icon(Icon::Folder)
+                    .checked(selected)
+                    .on_select(move |_, cx| {
+                        this.update(cx, |v, cx| v.set_project(Some(path.clone()), cx))
+                    })
             })
             .collect();
-        rows.push(
-            menu_row(
-                "project-pick",
-                &t,
-                Some(icon(Icon::FolderOpen, 16.0, c.muted).into_any_element()),
-                "Elegir carpeta…",
-                None,
-                false,
-                true,
-                cx.listener(|this, _: &ClickEvent, _, cx| this.pick_project(cx)),
-            )
-            .into_any_element(),
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::action("project-pick", "Elegir carpeta…")
+                .icon(Icon::FolderOpen)
+                .on_select({
+                    let this = this.clone();
+                    move |_, cx| this.update(cx, |v, cx| v.pick_project(cx))
+                }),
         );
-        Popover::new("draft-project-pop", &t)
+        Menu::new("draft-project-pop", &t)
             .open(self.project_menu_open)
-            .placement(Placement::BottomStart)
-            .width(340.0)
-            .padding(6.0)
+            .side(ui_kit::Side::Bottom)
+            .align(ui_kit::Align::Start)
+            .min_width(280.0)
+            .items(items)
             .on_dismiss(move |_, cx| {
                 this.update(cx, |v, cx| {
                     v.project_menu_open = false;
@@ -1508,7 +2610,6 @@ impl ChatView {
                 })
             })
             .trigger(pill)
-            .children(rows)
             .into_any_element()
     }
 
@@ -1557,6 +2658,44 @@ impl ChatView {
         };
         let (spec, creating, error) = (spec.clone(), *creating, error.clone());
         let project = self.project_pill(&spec, cx);
+        let name = spec.project.as_deref().map(project_name);
+        let hour = chrono::Local::now().hour();
+        let title = match &name {
+            Some(n) => format!("{} · {n}", welcome::greeting(hour)),
+            None => welcome::greeting(hour).to_string(),
+        };
+        let subtitle = match &name {
+            Some(n) => format!("Pregunta, revisa o construye algo en {n}"),
+            None => "Elige un proyecto para empezar un hilo".to_string(),
+        };
+        let has_previous = spec
+            .project
+            .as_deref()
+            .is_some_and(|p| self.hub.read(cx).threads().iter().any(|r| r.cwd() == p));
+        let suggestions = welcome::suggestions(spec.project.is_some(), has_previous);
+        let chips = (!suggestions.is_empty()).then(|| {
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .justify_center()
+                .gap(px(6.0))
+                .children(
+                    suggestions
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (label, prompt))| {
+                            let composer = self.composer.clone();
+                            ui_kit::Chip::new(format!("welcome-suggest-{i}"), &t, label).on_click(
+                                move |_, window, cx| {
+                                    composer.update(cx, |c, cx| c.set_text(prompt, cx));
+                                    composer.read(cx).focus(window, cx);
+                                },
+                            )
+                        }),
+                )
+        });
         let worktree = Pill::new("draft-worktree", &t)
             .icon(Icon::GitBranch)
             .label("Worktree")
@@ -1573,10 +2712,13 @@ impl ChatView {
             .flex()
             .flex_col()
             .items_center()
-            .justify_center()
+            // Anchored at a fixed share of the height, not centered: centering moved the
+            // title up whenever the composer grew (it grows downward from its top edge).
+            .justify_start()
             .px(px(24.0))
             .gap(px(22.0))
             .font_family(ty.ui_family)
+            .child(div().flex_none().h(relative(WELCOME_TOP_SHARE)))
             .child(Logo::new(t.mode).size(64.0))
             .child(
                 // one line: a narrow column cuts it with an ellipsis, never between the words
@@ -1590,11 +2732,25 @@ impl ChatView {
                     .text_size(px(30.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c.text)
-                    .child("¿Qué construimos?"),
+                    .debug_selector(|| "welcome-title".to_string())
+                    .child(SharedString::from(title)),
             )
             .child(
                 div()
                     .w_full()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_center()
+                    .text_size(px(ty.ui_size_md))
+                    .text_color(c.muted)
+                    .child(SharedString::from(subtitle)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .max_w(px(760.0))
                     .flex()
                     .flex_col()
@@ -1611,6 +2767,15 @@ impl ChatView {
                     .children(self.notice_line(cx))
                     .children(self.toast_line())
                     .child(self.composer.clone())
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .text_size(px(ty.ui_size_sm))
+                            .text_color(c.muted)
+                            .child("@ para mencionar archivos · / para comandos"),
+                    )
+                    .children(chips)
                     .children(error.map(|e| {
                         div()
                             .px(px(8.0))
@@ -1638,8 +2803,12 @@ impl ChatView {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_w = f32::from(window.viewport_size().width);
+        if let Some(path) = self.pending_image.take() {
+            self.open_image_at(path, window, cx);
+        }
         self.prune_selections(window, cx);
         self.viewport_w = self.measured.width().unwrap_or(self.window_w);
+        self.laid_out_w.set(self.viewport_w);
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
@@ -1672,7 +2841,7 @@ impl Render for ChatView {
                 )
                 .into_any_element(),
             ViewMode::Draft { .. } => self.render_draft(cx),
-            ViewMode::Thread => self.render_thread(cx),
+            ViewMode::Thread => self.render_thread(window, cx),
         };
         div()
             .size_full()
@@ -1683,6 +2852,7 @@ impl Render for ChatView {
             .text_color(c.text)
             .line_height(relative(1.4))
             .child(self.measured.probe())
+            .child(self.resize_probe())
             .child(content)
     }
 }

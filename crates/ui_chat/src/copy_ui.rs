@@ -13,8 +13,8 @@ use gpui::{
 };
 use theme::Radius;
 use ui_kit::{
-    Button, Gap, Icon, IconButton, MenuItem, Placement, Popover, Segments, SelectableText,
-    SelectionGroup, icon,
+    Button, ContextMenu, Gap, Icon, IconButton, MenuItem, Segments, SelectableText, SelectionGroup,
+    icon,
 };
 
 use crate::chat_view::ChatView;
@@ -22,9 +22,8 @@ use crate::copy::{
     CopyKind, CopySettings, conversation_markdown, copied_label, markdown_to_plain, prepare,
     quote_markdown,
 };
-use crate::hub::ChatEvent;
+use crate::hub::{ChatEvent, ExportFormat, PathAction};
 use crate::rows::{ChatRow, RowKey, RowKind};
-use crate::widgets::menu_row;
 
 /// How long a message's action bar outlives the pointer leaving its row (and its bar): long
 /// enough to cross a gap or overshoot, short enough to feel immediate. The timer only runs while
@@ -48,11 +47,12 @@ pub(crate) struct Toast {
     pub hidden: bool,
 }
 
-/// Which popover menu is open besides the composer's.
+/// Which `⋯` menu a demo asked to open (the menu opens when its button is painted).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CopyMenu {
     Message(RowKey),
-    Thread,
+    /// The thread menu (it carries the export formats).
+    Export,
 }
 
 impl ChatView {
@@ -75,12 +75,22 @@ impl ChatView {
         g.on_copy(move |text, _, cx| {
             this.update(cx, |v, cx| v.copy_out(text, kind, cx)).ok();
         });
-        // Paths in messages and outputs (`selachi-file:src/a.rs:12`) open in the viewer; web
-        // links open in the browser.
+        // Paths in messages and outputs (`selachi-file:<absolute path>`) act on the file; web
+        // links open in the browser. Shift+click reveals in the explorer, Ctrl+click opens in
+        // the external editor.
         let this = cx.entity().downgrade();
-        g.on_link(move |url, _, cx| {
+        g.on_link(move |url, window, cx| {
             if let Some((path, line)) = crate::tint::parse_file_url(url) {
-                this.update(cx, |v, cx| v.open_file(path, line, cx)).ok();
+                let m = window.modifiers();
+                let action = if m.shift {
+                    PathAction::Reveal
+                } else if m.control {
+                    PathAction::OpenInEditor
+                } else {
+                    PathAction::Open
+                };
+                this.update(cx, |v, cx| v.open_path(path, line, action, cx))
+                    .ok();
             } else if crate::md::is_openable(url) {
                 cx.open_url(url);
             }
@@ -89,18 +99,38 @@ impl ChatView {
         g
     }
 
-    /// A file path of the conversation was clicked: the host opens it (with `line` when known).
-    pub(crate) fn open_file(&mut self, path: String, line: Option<u32>, cx: &mut Context<Self>) {
-        let Some(thread) = self.thread_id() else {
-            return;
-        };
-        let ev = crate::hub::OpenFile {
-            thread,
-            path,
-            line,
-            cwd: self.cwd(),
+    /// A file path of the conversation was clicked: the host opens, reveals or hands it to the
+    /// external editor (with `line` when known). `path` is absolute.
+    pub(crate) fn open_path(
+        &mut self,
+        path: String,
+        line: Option<u32>,
+        action: PathAction,
+        cx: &mut Context<Self>,
+    ) {
+        let ev = match action {
+            PathAction::Open => ChatEvent::OpenPath { path, line },
+            PathAction::Reveal => ChatEvent::RevealPath { path },
+            PathAction::OpenInEditor => ChatEvent::OpenInEditor { path, line },
         };
         self.hub.update(cx, |_, cx| cx.emit(ev));
+    }
+
+    /// "Enviar a nota" / "Guardar como nota": the host creates a note under the thread's project.
+    pub(crate) fn send_to_note(&mut self, text: String, cx: &mut Context<Self>) {
+        let root = self.cwd();
+        self.hub
+            .update(cx, |_, cx| cx.emit(ChatEvent::SendToNote { text, root }));
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// "Enviar a la terminal": the host types it in the active terminal.
+    pub(crate) fn send_to_terminal(&mut self, text: String, cx: &mut Context<Self>) {
+        self.hub
+            .update(cx, |_, cx| cx.emit(ChatEvent::SendToTerminal { text }));
+        self.menu = None;
+        cx.notify();
     }
 
     /// Drops the selection groups of rows the list did not ask for since the last frame (they
@@ -346,6 +376,7 @@ impl ChatView {
     fn bar_visible(&self, key: &RowKey, window: &Window, cx: &App) -> bool {
         self.hover_row.as_ref() == Some(key)
             || self.menu == Some(CopyMenu::Message(key.clone()))
+            || self.msg_menus.get(key).is_some_and(|m| m.handle.is_open())
             || self
                 .selections
                 .get(&(key.clone(), 0))
@@ -362,7 +393,7 @@ impl ChatView {
         &mut self,
         row: &ChatRow,
         id: usize,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !matches!(row.kind, RowKind::Text { .. } | RowKind::User { .. }) {
@@ -382,79 +413,35 @@ impl ChatView {
         let zone_key = key.clone();
         let t = self.theme;
         let c = t.colors;
-        let settings = self.settings(cx);
-        let open = self.menu == Some(CopyMenu::Message(key.clone()));
-        let this = cx.entity();
+        let is_reply = matches!(row.kind, RowKind::Text { .. });
+        let note_text = is_reply
+            .then(|| self.row_text(&key).map(|(t, _)| t))
+            .flatten();
         let k_copy = key.clone();
-        let k_plain = key.clone();
-        let k_md = key.clone();
-        let k_open = key;
-        let menu_row_id = |name: &'static str| (name, id);
-        let menu = Popover::new(format!("msg-pop-{id}"), &t)
-            .open(open)
-            .placement(Placement::BottomEnd)
-            .width(260.0)
-            .padding(6.0)
-            .on_dismiss({
-                move |_, cx| {
-                    this.update(cx, |v, cx| {
-                        v.menu = None;
-                        cx.notify();
-                    })
-                }
-            })
-            .trigger(
-                IconButton::new(format!("msg-more-{id}"), &t, Icon::Dots)
-                    .size(24.0)
-                    .tooltip("Más opciones")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let me = CopyMenu::Message(k_open.clone());
-                        this.menu = if this.menu.as_ref() == Some(&me) {
-                            None
-                        } else {
-                            Some(me)
-                        };
-                        cx.notify();
-                    })),
-            )
-            .child(menu_row(
-                menu_row_id("msg-plain"),
-                &t,
-                None,
-                "Copiar como texto plano",
-                None,
-                false,
-                true,
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.copy_message(&k_plain, CopyMode::Plain, cx)
-                }),
-            ))
-            .child(menu_row(
-                menu_row_id("msg-md"),
-                &t,
-                None,
-                "Copiar como Markdown",
-                None,
-                false,
-                true,
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.copy_message(&k_md, CopyMode::Markdown, cx)
-                }),
-            ))
-            .child(menu_row(
-                menu_row_id("msg-redact"),
-                &t,
-                None,
-                "Ocultar secretos al copiar",
-                Some(
-                    "En el texto del chat; las salidas de comandos tienen su propio ajuste".into(),
+        let more = self.msg_menus.entry(key.clone()).or_default().clone();
+        // A demo asked for this row's `⋯` menu (`debug_select`): open it once the button is placed.
+        if self.menu == Some(CopyMenu::Message(key.clone())) {
+            if more.is_placed() {
+                self.menu = None;
+                more.open(window);
+            } else {
+                cx.notify();
+            }
+        }
+        let items = self.message_actions(&key, is_reply, cx);
+        let more_click = more.clone();
+        let menu = ContextMenu::new(format!("msg-more-ctx-{id}"), &t)
+            .handle(&more.handle)
+            .items(items)
+            .target(
+                more.wrap(
+                    IconButton::new(format!("msg-more-{id}"), &t, Icon::Dots)
+                        .size(24.0)
+                        .passthrough(true)
+                        .tooltip("Más opciones")
+                        .on_click(move |_, window, _| more_click.toggle(window)),
                 ),
-                settings.redact_text,
-                true,
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.toggle_redaction(CopyKind::Text, cx)
-                }),
-            ));
+            );
         Some(
             div()
                 .id(("msg-bar", id))
@@ -491,75 +478,120 @@ impl ChatView {
                             this.copy_message(&k_copy, CopyMode::Markdown, cx)
                         })),
                 )
+                .when_some(note_text, |d, text| {
+                    d.child(
+                        Button::ghost(format!("msg-note-{id}"), &t, "Nota")
+                            .icon(Icon::Note)
+                            .tooltip("Guardar esta respuesta como nota")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let text = text.clone();
+                                this.send_to_note(text, cx)
+                            })),
+                    )
+                })
                 .child(menu)
                 .into_any_element(),
         )
     }
 
-    /// `⋯` of the thread header: "Copiar conversación" and the redaction toggles.
-    pub(crate) fn thread_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// `⋯` of the thread header: "Copiar conversación", the export formats and the redaction
+    /// toggles, in one context menu (no nested section: the menu has no submenus yet).
+    pub(crate) fn thread_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme;
         let settings = self.settings(cx);
-        let open = self.menu == Some(CopyMenu::Thread);
         let this = cx.entity();
-        Popover::new("thread-pop", &t)
-            .open(open)
-            .placement(Placement::BottomEnd)
-            .width(280.0)
-            .padding(6.0)
-            .on_dismiss(move |_, cx| {
-                this.update(cx, |v, cx| {
-                    v.menu = None;
-                    cx.notify();
-                })
-            })
-            .trigger(
-                IconButton::new("thread-more", &t, Icon::Dots)
-                    .size(28.0)
-                    .tooltip("Más opciones")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.menu = if this.menu == Some(CopyMenu::Thread) {
-                            None
+        let more = self.thread_more.clone();
+        // A demo asked for the thread menu (`debug_open_export`): open it once the button is placed.
+        if self.menu == Some(CopyMenu::Export) {
+            if more.is_placed() {
+                self.menu = None;
+                more.open(window);
+            } else {
+                cx.notify();
+            }
+        }
+        let act = |id: &'static str, label: &'static str, icon: Icon| {
+            MenuItem::action(id, label).icon(icon)
+        };
+        let export = |id: &'static str, label: &'static str, format: ExportFormat, save: bool| {
+            let this = this.clone();
+            act(id, label, if save { Icon::Download } else { Icon::Copy }).on_select(
+                move |_, cx| {
+                    this.update(cx, |v, cx| {
+                        if save {
+                            v.export_save(format, cx)
                         } else {
-                            Some(CopyMenu::Thread)
-                        };
-                        cx.notify();
-                    })),
+                            v.export_copy(format, cx)
+                        }
+                    })
+                },
             )
-            .child(menu_row(
-                "thread-copy",
-                &t,
-                None,
-                "Copiar conversación",
-                Some("Markdown, con un encabezado por rol".into()),
+        };
+        let items = vec![
+            act("thread-copy", "Copiar conversación", Icon::Copy).on_select({
+                let this = this.clone();
+                move |_, cx| this.update(cx, |v, cx| v.copy_conversation(cx))
+            }),
+            MenuItem::separator(),
+            MenuItem::label("Exportar"),
+            export(
+                "thread-export-copy-md",
+                "Copiar como Markdown",
+                ExportFormat::Markdown,
                 false,
+            ),
+            export(
+                "thread-export-copy-handoff",
+                "Copiar para otro agente",
+                ExportFormat::Handoff,
+                false,
+            ),
+            export(
+                "thread-export-save-md",
+                "Guardar como Markdown…",
+                ExportFormat::Markdown,
                 true,
-                cx.listener(|this, _: &ClickEvent, _, cx| this.copy_conversation(cx)),
-            ))
-            .child(menu_row(
-                "thread-redact-text",
-                &t,
-                None,
-                "Ocultar secretos en el texto",
-                None,
-                settings.redact_text,
+            ),
+            export(
+                "thread-export-save-json",
+                "Guardar como JSON…",
+                ExportFormat::Json,
                 true,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.toggle_redaction(CopyKind::Text, cx)
+            ),
+            MenuItem::separator(),
+            MenuItem::action("thread-redact-text", "Ocultar secretos en el texto")
+                .checked(settings.redact_text)
+                .on_select({
+                    let this = this.clone();
+                    move |_, cx| this.update(cx, |v, cx| v.toggle_redaction(CopyKind::Text, cx))
                 }),
-            ))
-            .child(menu_row(
+            MenuItem::action(
                 "thread-redact-cmd",
-                &t,
-                None,
                 "Ocultar secretos en salidas de comandos",
-                None,
-                settings.redact_commands,
-                true,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.toggle_redaction(CopyKind::Command, cx)
-                }),
-            ))
+            )
+            .checked(settings.redact_commands)
+            .on_select({
+                let this = this.clone();
+                move |_, cx| this.update(cx, |v, cx| v.toggle_redaction(CopyKind::Command, cx))
+            }),
+        ];
+        let click = more.clone();
+        ContextMenu::new("thread-ctx", &t)
+            .handle(&more.handle)
+            .items(items)
+            .target(
+                more.wrap(
+                    IconButton::new("thread-more", &t, Icon::Dots)
+                        .size(28.0)
+                        .passthrough(true)
+                        .tooltip("Más opciones")
+                        .on_click(move |_, window, _| click.toggle(window)),
+                ),
+            )
             .into_any_element()
     }
 
@@ -643,9 +675,62 @@ impl ChatView {
             .filter(|t| !t.trim().is_empty())
     }
 
+    /// The actions of a whole message (the `⋯` of its bar and the right click without a
+    /// selection): the copy modes, "save as note" for a reply, and the redaction switch.
+    pub(crate) fn message_actions(
+        &self,
+        key: &RowKey,
+        is_reply: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<MenuItem> {
+        let this = cx.entity();
+        let settings = self.settings(cx);
+        let copy_item = |id: &'static str, label: &'static str, mode: CopyMode| {
+            let (this, k) = (this.clone(), key.clone());
+            MenuItem::action(id, label)
+                .icon(Icon::Copy)
+                .on_select(move |_, cx| this.update(cx, |v, cx| v.copy_message(&k, mode, cx)))
+        };
+        let mut items = vec![
+            copy_item(
+                "msg-ctx-copy-message",
+                "Copiar como Markdown",
+                CopyMode::Markdown,
+            ),
+            copy_item(
+                "msg-ctx-copy-plain",
+                "Copiar como texto plano",
+                CopyMode::Plain,
+            ),
+        ];
+        if is_reply {
+            let text = self.row_text(key).map(|(t, _)| t).unwrap_or_default();
+            let this = this.clone();
+            items.push(
+                MenuItem::action("msg-ctx-note", "Guardar como nota")
+                    .icon(Icon::Note)
+                    .on_select(move |_, cx| {
+                        let text = text.clone();
+                        this.update(cx, |v, cx| v.send_to_note(text, cx))
+                    }),
+            );
+        }
+        items.push(MenuItem::separator());
+        let this = this.clone();
+        items.push(
+            MenuItem::action("msg-ctx-redact", "Ocultar secretos al copiar")
+                .checked(settings.redact_text)
+                .on_select(move |_, cx| {
+                    this.update(cx, |v, cx| v.toggle_redaction(CopyKind::Text, cx))
+                }),
+        );
+        items
+    }
+
     /// The right-click menu of a message. With a selection: copy it, quote it in this thread's
-    /// composer, ask the agent about it, or send the quote to another open thread. Without one:
-    /// "Copiar mensaje". "Buscar en el proyecto" is left out: the app has no project search yet.
+    /// composer, send it to a note or to the terminal, ask the agent about it, or send the quote
+    /// to another open thread. Without one: "Copiar mensaje" (and "Guardar como nota" on an
+    /// assistant reply). "Buscar en el proyecto" is left out: the app has no project search yet.
     /// Built at render time from the selection of the row (see `render_row`).
     pub(crate) fn message_menu(
         &self,
@@ -654,18 +739,28 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Vec<MenuItem> {
         let this = cx.entity();
+        let is_reply = self
+            .rows
+            .iter()
+            .find(|r| &r.key == key)
+            .is_some_and(|r| matches!(r.kind, RowKind::Text { .. }));
         let Some(sel) = selected else {
-            let k = key.clone();
-            return vec![
-                MenuItem::action("msg-ctx-copy-message", "Copiar mensaje")
-                    .icon(Icon::Copy)
-                    .on_select(move |_, cx| {
-                        this.update(cx, |v, cx| v.copy_message(&k, CopyMode::Markdown, cx))
-                    }),
-            ];
+            return self.message_actions(key, is_reply, cx);
         };
-        let (s_copy, s_cite, s_ask) = (sel.clone(), sel.clone(), sel.clone());
-        let (t_copy, t_cite, t_ask) = (this.clone(), this.clone(), this.clone());
+        let (s_copy, s_cite, s_note, s_term, s_ask) = (
+            sel.clone(),
+            sel.clone(),
+            sel.clone(),
+            sel.clone(),
+            sel.clone(),
+        );
+        let (t_copy, t_cite, t_note, t_term, t_ask) = (
+            this.clone(),
+            this.clone(),
+            this.clone(),
+            this.clone(),
+            this.clone(),
+        );
         let mut items = vec![
             MenuItem::action("msg-ctx-copy", "Copiar")
                 .icon(Icon::Copy)
@@ -675,11 +770,23 @@ impl ChatView {
                     t_copy.update(cx, |v, cx| v.copy_out(s, CopyKind::Text, cx))
                 }),
             MenuItem::separator(),
-            MenuItem::action("msg-ctx-cite", "Citar en la respuesta")
+            MenuItem::action("msg-ctx-cite", "Citar en el mensaje")
                 .icon(Icon::Reply)
                 .on_select(move |window, cx| {
                     let s = s_cite.clone();
                     t_cite.update(cx, |v, cx| v.cite_selection(&s, false, window, cx))
+                }),
+            MenuItem::action("msg-ctx-note", "Enviar a nota")
+                .icon(Icon::Note)
+                .on_select(move |_, cx| {
+                    let s = s_note.clone();
+                    t_note.update(cx, |v, cx| v.send_to_note(s, cx))
+                }),
+            MenuItem::action("msg-ctx-terminal", "Enviar a la terminal")
+                .icon(Icon::Terminal)
+                .on_select(move |_, cx| {
+                    let s = s_term.clone();
+                    t_term.update(cx, |v, cx| v.send_to_terminal(s, cx))
                 }),
             MenuItem::action("msg-ctx-ask", "Preguntar al agente sobre esto")
                 .icon(Icon::Sparkle)
@@ -712,6 +819,64 @@ impl ChatView {
             }
         }
         items
+    }
+
+    /// The small floating bar shown while a message has a selection: the same actions as the
+    /// right-click menu, without having to right-click (`docs/olas/experiencia-diaria.md`).
+    pub(crate) fn selection_bar(
+        &self,
+        key: &RowKey,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let sel = self.selected_text_of(key)?;
+        let t = self.theme;
+        let c = t.colors;
+        let button = |name: &'static str, label: &'static str| Button::ghost(name, &t, label);
+        let (s_copy, s_cite, s_note, s_term) = (sel.clone(), sel.clone(), sel.clone(), sel);
+        Some(
+            div()
+                .id(("sel-bar", id))
+                .debug_selector(move || format!("sel-bar-{id}"))
+                .absolute()
+                .bottom(px(4.0))
+                .right(px(8.0))
+                .p(px(3.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .rounded(px(Radius::SM))
+                .bg(c.surface_2)
+                .border_1()
+                .border_color(c.outline_soft)
+                .occlude()
+                .child(button("sel-copy", "Copiar").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let s = s_copy.clone();
+                        this.copy_out(s, CopyKind::Text, cx);
+                    },
+                )))
+                .child(button("sel-cite", "Citar").on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        let s = s_cite.clone();
+                        this.cite_selection(&s, false, window, cx);
+                    },
+                )))
+                .child(button("sel-note", "Nota").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let s = s_note.clone();
+                        this.send_to_note(s, cx);
+                    },
+                )))
+                .child(button("sel-term", "Terminal").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let s = s_term.clone();
+                        this.send_to_terminal(s, cx);
+                    },
+                )))
+                .into_any_element(),
+        )
     }
 
     /// "Citar en la respuesta" / "Preguntar al agente sobre esto": the selection as a quote in

@@ -8,6 +8,9 @@
 //!   --editor         open the note editor under a line, with some text typed
 //!   --bare           no pre-seeded notes
 //!   --size WxH       window size (default 1280x820)
+//!   --many           40 more added files, so the file list overflows
+//!   --scroll-diff N  scroll the diff down N px after the demo state is set
+//!   --scroll-files N scroll the file list down N px after the demo state is set
 //! ```
 //!
 //! The demo repository has several modified files, an untracked one and a deleted one, and a few
@@ -20,7 +23,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyWindowHandle, App, Application, Bounds, Context, Entity, IntoElement, Render, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, size,
+    WindowBounds, WindowOptions, div, point, prelude::*, px, size,
 };
 use panel_api::TabModel;
 use theme::{Mode, Theme};
@@ -229,7 +232,7 @@ const NOTAS_NEW: &str = "# Notas de sesión\n\nLa sesión caduca a los 15 minuto
 const DEPLOY_OLD: &str = "param([string]$Target = 'staging')\nWrite-Host \"Desplegando a $Target\"\n.\\build.ps1\n.\\push.ps1 -Target $Target\n";
 
 /// A throwaway repository with modified, added and deleted files.
-fn make_demo_repo() -> PathBuf {
+fn make_demo_repo(many: bool) -> PathBuf {
     let root = std::env::temp_dir().join("selachi-review-demo");
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::create_dir_all(&root);
@@ -247,6 +250,20 @@ fn make_demo_repo() -> PathBuf {
     write(&root, "Cargo.toml", CARGO_NEW);
     write(&root, "docs/NOTAS.md", NOTAS_NEW);
     let _ = std::fs::remove_file(root.join("scripts/deploy.ps1"));
+    if many {
+        for i in 0..40 {
+            write(
+                &root,
+                &format!("src/modulo_{i:02}.rs"),
+                "pub fn f() -> u32 {\n    0\n}\n",
+            );
+        }
+        // A long file: its diff is taller than the window (use with --file tabla).
+        let table: String = (0..300)
+            .map(|i| format!("pub const T{i}: u32 = {i};\n"))
+            .collect();
+        write(&root, "src/tabla.rs", &table);
+    }
     root
 }
 
@@ -354,7 +371,14 @@ fn main() {
         .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
         .unwrap_or((1280.0f32, 820.0f32));
     let demo = arg_value(&args, "--repo").is_none();
-    let root = arg_value(&args, "--repo").map_or_else(make_demo_repo, PathBuf::from);
+    let many = flag("--many");
+    let root = arg_value(&args, "--repo").map_or_else(|| make_demo_repo(many), PathBuf::from);
+    let scroll_diff: f32 = arg_value(&args, "--scroll-diff")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let scroll_files: f32 = arg_value(&args, "--scroll-files")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
     let want_file = arg_value(&args, "--file")
         .unwrap_or("src/session.rs")
         .to_owned();
@@ -409,7 +433,8 @@ fn main() {
                 let view = tab.read(cx).view().clone();
                 let want = want_file.clone();
                 cx.spawn(async move |cx| {
-                    cx.background_executor().timer(Duration::from_millis(1800)).await;
+                    // Long enough for the background diff load of a big demo (--many).
+                    cx.background_executor().timer(Duration::from_millis(3500)).await;
                     let _ = cx.update(|cx| {
                         let full = view.read(cx).files().iter().find(|f| f.path.contains(&want)).map(|f| f.path.clone());
                         if let Some(full) = full {
@@ -418,6 +443,13 @@ fn main() {
                         if demo && !bare {
                             seed(&view, cx);
                         }
+                        if scroll_diff > 0.0 {
+                            view.read(cx).diff_scroll().set_offset(point(px(0.0), px(-scroll_diff)));
+                        }
+                        if scroll_files > 0.0 {
+                            view.read(cx).files_scroll().set_offset(point(px(0.0), px(-scroll_files)));
+                        }
+                        view.update(cx, |_, cx| cx.notify());
                         if editor {
                             let at = find_line(view.read(cx), &want, "Malformed,", false).or_else(|| find_line(view.read(cx), &want, "retries", false));
                             if let Some((side, line)) = at {

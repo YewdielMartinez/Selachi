@@ -18,7 +18,10 @@ use gpui::{
     Window, canvas, div, point, prelude::*, px,
 };
 use theme::{Radius, Theme, rgb};
-use ui_kit::{GhostButton, Icon, Pill, Spinner, Tooltip, VirtualList, icon};
+use ui_kit::{
+    ContextMenu, GhostButton, Icon, MenuItem, Pill, RowMenus, ScrollArea, Spinner, TabItem, Tabs,
+    Tooltip, VirtualList, icon,
+};
 
 use super::{GitPanel, Tab, TextFieldEvent};
 use crate::data::{DiffTarget, GitData, revision_to_open};
@@ -26,7 +29,7 @@ use crate::fmt::{plural, relative_time, truncate_end, unix_secs};
 use crate::graph::{self, COLORS, GraphRow, MAX_COLS};
 use crate::model::{CommitState, CompareState, CompareView, Fetch, GitModel};
 use crate::sections::{FileRow, Section};
-use crate::widgets::{alpha, diff_card, empty_state, file_row};
+use crate::widgets::{alpha, diff_card, empty_state, file_row, hover_only};
 
 /// Measured width from which the list and the detail sit side by side.
 pub const SPLIT_FROM_PX: f32 = 620.0;
@@ -195,7 +198,7 @@ fn icon_action(
     let c = theme.colors;
     div()
         .id(id.into())
-        .occlude()
+        .block_mouse_except_scroll()
         .size(px(22.0))
         .flex_none()
         .flex()
@@ -269,19 +272,30 @@ impl GitPanel {
     ) -> AnyElement {
         let theme = self.ctx.theme;
         let this = cx.entity();
-        let pill = |t: Tab, label: &'static str, ic: Icon| {
-            let this = this.clone();
-            Pill::compact(SharedString::from(format!("git-exp-{label}")), &theme)
-                .icon(ic)
-                .label(label)
-                .active(tab == t)
-                .on_click(move |_, _, cx| this.update(cx, |p, cx| p.open_explorer(t, cx)))
-        };
         let back = {
             let this = this.clone();
             GhostButton::new("git-exp-back", &theme, "‹ Cambios")
                 .on_click(move |_, _, cx| this.update(cx, |p, cx| p.close_explorer(cx)))
         };
+        // The three explorers as one tab bar; the index maps back to the `Tab` it opens.
+        const EXPLORER_TABS: [Tab; 3] = [Tab::History, Tab::Branches, Tab::Repos];
+        let selected = EXPLORER_TABS.iter().position(|t| *t == tab).unwrap_or(0);
+        let tabs = Tabs::new(
+            "git-exp-tabs",
+            &theme,
+            [
+                TabItem::new("Historial").icon(Icon::History),
+                TabItem::new("Ramas").icon(Icon::GitBranch),
+                TabItem::new("Repos").icon(Icon::Folder),
+            ],
+        )
+        .compact(true)
+        .selected(selected)
+        .on_change(move |ix, _, cx| {
+            if let Some(&t) = EXPLORER_TABS.get(ix) {
+                this.update(cx, |p, cx| p.open_explorer(t, cx));
+            }
+        });
         let bar = div()
             .flex_none()
             .w_full()
@@ -291,9 +305,7 @@ impl GitPanel {
             .items_center()
             .gap(px(6.0))
             .child(back)
-            .child(pill(Tab::History, "Historial", Icon::History))
-            .child(pill(Tab::Branches, "Ramas", Icon::GitBranch))
-            .child(pill(Tab::Repos, "Repos", Icon::Folder));
+            .child(tabs);
         let body = match tab {
             Tab::Branches => self.branches_view(data, window, cx),
             Tab::Repos => self.repos_view(cx),
@@ -454,20 +466,22 @@ impl GitPanel {
         let model = self.model.clone();
         let more = self.model.clone();
         let t = theme;
+        let menus = self.row_menus.clone();
         let list = VirtualList::new("git-commits", entries.len(), ROW_H, move |range, _, _| {
             range
                 .filter_map(|i| entries.get(i).map(|e| (i, e)))
                 .map(|(i, e)| {
                     let is_sel = selected.as_deref() == Some(e.hash.as_str());
                     let g = graph.get(i).cloned();
-                    commit_row(&t, e, g, cols, is_sel, budget, now, &model)
+                    commit_row(&t, e, g, cols, is_sel, budget, now, &model, &menus)
                 })
                 .collect()
         })
         .theme(&theme)
         .w_full()
         .flex_1()
-        .min_h(px(120.0))
+        .min_h_0()
+        .track_scroll(self.history_scroll.clone())
         .has_more(has_more)
         .loading_more(loading_more)
         .end_label("Fin del historial")
@@ -486,12 +500,12 @@ impl GitPanel {
             );
         };
         let this = cx.entity();
-        let mut col = div()
-            .id("git-commit-detail")
+        let detail_scroll = self.scroll_handle("git-commit-detail");
+        let mut col = ScrollArea::new("git-commit-detail", &theme)
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
+            .track_scroll(detail_scroll)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -642,8 +656,11 @@ impl GitPanel {
     ) -> AnyElement {
         let theme = self.ctx.theme;
         let hash = d.entry.hash.clone();
-        let (h1, h2, h3) = (hash.clone(), hash.clone(), hash);
+        let (h1, h2, h3) = (hash.clone(), hash.clone(), hash.clone());
+        let (h4, h5, h6) = (hash.clone(), hash.clone(), hash);
+        let summary = d.entry.subject.clone();
         let (m2, m3) = (self.model.clone(), self.model.clone());
+        let (m4, m5, m6) = (self.model.clone(), self.model.clone(), self.model.clone());
         let this = this.clone();
         let busy = self.model.read(cx).gate().is_busy();
         div()
@@ -681,6 +698,30 @@ impl GitPanel {
                             p.commit_branch_open = !p.commit_branch_open;
                             cx.notify();
                         })
+                    }),
+            )
+            .child(
+                GhostButton::new("git-commit-explain", &theme, "Explicar")
+                    .icon(Icon::Agents)
+                    .tooltip("Enviar el commit a un agente para que lo explique")
+                    .on_click(move |_, _, cx| {
+                        m4.update(cx, |m, cx| m.explain_commit(&h4, cx));
+                    }),
+            )
+            .child(
+                GhostButton::new("git-commit-agent-review", &theme, "Revisar")
+                    .icon(Icon::Review)
+                    .tooltip("Pedir a un agente que revise este commit")
+                    .on_click(move |_, _, cx| {
+                        m5.update(cx, |m, cx| m.review_commit(&h5, cx));
+                    }),
+            )
+            .child(
+                GhostButton::new("git-commit-mention", &theme, "Mencionar")
+                    .icon(Icon::Send)
+                    .tooltip("Poner el commit en el compositor del chat sin enviarlo")
+                    .on_click(move |_, _, cx| {
+                        m6.update(cx, |m, cx| m.mention_commit(&h6, &summary, cx));
                     }),
             )
             .into_any_element()
@@ -805,18 +846,39 @@ impl GitPanel {
                 },
             )
             .into_any_element();
+            let rowmenu = self.row_menus.get(format!("cf-{hash}-{}", row.text));
+            let mut menu_items = commit_file_menu_items(&self.model, &target, &row.path);
+            menu_items.push(MenuItem::separator());
+            menu_items.extend(self.gitignore_items(&row.path, cx));
+            let open = div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(open)
+                .child(hover_only(
+                    rowmenu.more_button(format!("cf-{hash}-{}", row.text), &theme),
+                    "git-file-row",
+                ))
+                .into_any_element();
+            let ctx_id = SharedString::from(format!("git-cf-ctx-{hash}-{}", row.text));
+            let row_el = file_row(
+                &theme,
+                SharedString::from(format!("cf-{}", row.text)),
+                &row,
+                selected,
+                compact,
+                budget,
+                move |_, _, cx| m1.update(cx, |m, cx| m.toggle_diff(t1.clone(), cx)),
+                Some(open),
+            );
             out.push(
-                file_row(
-                    &theme,
-                    SharedString::from(format!("cf-{}", row.text)),
-                    &row,
-                    selected,
-                    compact,
-                    budget,
-                    move |_, _, cx| m1.update(cx, |m, cx| m.toggle_diff(t1.clone(), cx)),
-                    Some(open),
-                )
-                .into_any_element(),
+                ContextMenu::new(ctx_id, &theme)
+                    .handle(rowmenu.handle())
+                    .fill(true)
+                    .items(menu_items)
+                    .target(row_el)
+                    .into_any_element(),
             );
             if selected && let Some(slot) = &diff {
                 out.push(diff_card(&theme, slot, compact, &self.model));
@@ -961,6 +1023,7 @@ impl GitPanel {
         let t = theme;
         let budget = (((self.width() - 70.0) / 6.6) as usize).clamp(14, 100);
         let sel = selected.clone();
+        let menus = self.row_menus.clone();
         let rows = VirtualList::new("git-branches", shown.len(), ROW_H, move |range, _, _| {
             range
                 .filter_map(|i| shown.get(i))
@@ -972,6 +1035,7 @@ impl GitPanel {
                         budget,
                         now,
                         &model,
+                        &menus,
                     )
                 })
                 .collect()
@@ -979,7 +1043,8 @@ impl GitPanel {
         .theme(&theme)
         .w_full()
         .flex_1()
-        .min_h(px(120.0))
+        .min_h_0()
+        .track_scroll(self.branches_scroll.clone())
         .has_more(false)
         .end_label("");
         col.child(rows).into_any_element()
@@ -1098,12 +1163,12 @@ impl GitPanel {
     fn compare_view(&mut self, c: &CompareView, cx: &mut gpui::Context<Self>) -> AnyElement {
         let theme = self.ctx.theme;
         let col_ = theme.colors;
-        let mut col = div()
-            .id("git-compare")
+        let compare_scroll = self.scroll_handle("git-compare");
+        let mut col = ScrollArea::new("git-compare", &theme)
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
+            .track_scroll(compare_scroll)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1461,9 +1526,12 @@ fn commit_row(
     budget: usize,
     now: i64,
     model: &Entity<GitModel>,
+    menus: &RowMenus,
 ) -> AnyElement {
     let c = theme.colors;
     let hash = e.hash.clone();
+    let menu = menus.get(format!("commit-{}", e.hash));
+    let items = commit_menu_items(model, e);
     let model = model.clone();
     let refs: Vec<AnyElement> = e
         .refs
@@ -1484,8 +1552,13 @@ fn commit_row(
         truncate_end(&e.author, 22),
         relative_time(e.timestamp, now)
     );
-    div()
+    let row = div()
         .id(SharedString::from(format!("commit-{}", e.hash)))
+        .group("git-commit-row")
+        .debug_selector({
+            let sel = format!("git-commit-row-{}", e.hash);
+            move || sel
+        })
         .w_full()
         .h_full()
         .px(px(6.0))
@@ -1533,7 +1606,108 @@ fn commit_row(
                         .child(sub),
                 ),
         )
+        .child(hover_only(
+            menu.more_button(format!("commit-{}", e.hash), theme),
+            "git-commit-row",
+        ));
+    ContextMenu::new(format!("git-commit-ctx-{}", e.hash), theme)
+        .handle(menu.handle())
+        .fill(true)
+        .items(items)
+        .target(row)
         .into_any_element()
+}
+
+/// The right-click / "..." actions of a commit row.
+fn commit_menu_items(model: &Entity<GitModel>, e: &LogEntry) -> Vec<MenuItem> {
+    let action =
+        |id: &'static str, label: &'static str, icon: Icon| MenuItem::action(id, label).icon(icon);
+    let (hash, summary) = (e.hash.clone(), e.subject.clone());
+    let on = |f: fn(&mut GitModel, &str, &str, &mut gpui::Context<GitModel>)| {
+        let (model, hash, summary) = (model.clone(), hash.clone(), summary.clone());
+        move |_: &mut Window, cx: &mut App| {
+            model.update(cx, |m, cx| f(m, &hash, &summary, cx));
+        }
+    };
+    vec![
+        action("git-commit-ctx-open", "Ver el commit", Icon::ArrowUpRight)
+            .on_select(on(|m, h, _, cx| m.select_commit(h, cx))),
+        action("git-commit-ctx-review", "Abrir en revisión", Icon::Review)
+            .on_select(on(|m, h, _, cx| m.open_commit_review(h, cx))),
+        MenuItem::separator(),
+        action(
+            "git-commit-ctx-explain",
+            "Explicar con agente",
+            Icon::Agents,
+        )
+        .on_select(on(|m, h, _, cx| m.explain_commit(h, cx))),
+        action(
+            "git-commit-ctx-agent-review",
+            "Revisar con agente",
+            Icon::Review,
+        )
+        .on_select(on(|m, h, _, cx| m.review_commit(h, cx))),
+        action("git-commit-ctx-mention", "Mencionar en el chat", Icon::Send)
+            .on_select(on(|m, h, s, cx| m.mention_commit(h, s, cx))),
+        MenuItem::separator(),
+        action("git-commit-ctx-copy", "Copiar hash", Icon::Copy).on_select({
+            let hash = hash.clone();
+            move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()))
+        }),
+        action(
+            "git-commit-ctx-checkout",
+            "Ir a este commit",
+            Icon::GitBranch,
+        )
+        .on_select(on(|m, h, _, cx| m.checkout_commit(h, cx))),
+    ]
+}
+
+/// The right-click / "..." actions of a file of a commit (before the .gitignore ones).
+fn commit_file_menu_items(
+    model: &Entity<GitModel>,
+    target: &DiffTarget,
+    path: &std::path::Path,
+) -> Vec<MenuItem> {
+    let (m1, m2) = (model.clone(), model.clone());
+    let (t1, t2) = (target.clone(), target.clone());
+    let text = path.display().to_string();
+    vec![
+        MenuItem::action("git-cf-ctx-diff", "Ver el diff")
+            .icon(Icon::Files)
+            .on_select(move |_, cx| m1.update(cx, |m, cx| m.toggle_diff(t1.clone(), cx))),
+        MenuItem::action("git-cf-ctx-open", "Abrir el archivo en esta versión")
+            .icon(Icon::ArrowUpRight)
+            .on_select(move |_, cx| {
+                let (path, rev) = open_spec(&t2);
+                if let Some(rev) = rev {
+                    m2.update(cx, |m, cx| m.open_file_at(rev, path, None, cx));
+                }
+            }),
+        MenuItem::action("git-cf-ctx-copy", "Copiar ruta")
+            .icon(Icon::Copy)
+            .on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))),
+    ]
+}
+
+/// The right-click / "..." actions of a branch row.
+fn branch_menu_items(model: &Entity<GitModel>, b: &Branch) -> Vec<MenuItem> {
+    let (m1, m2) = (model.clone(), model.clone());
+    let (n1, n2) = (b.name.clone(), b.name.clone());
+    let branch = b.clone();
+    vec![
+        MenuItem::action("git-branch-ctx-open", "Ver la rama")
+            .icon(Icon::ArrowUpRight)
+            .on_select(move |_, cx| m1.update(cx, |m, cx| m.select_branch(&n1, cx))),
+        MenuItem::action("git-branch-ctx-switch", "Cambiar a esta rama")
+            .icon(Icon::GitBranch)
+            .disabled(b.current)
+            .on_select(move |_, cx| m2.update(cx, |m, cx| m.switch_to_branch(&branch, cx))),
+        MenuItem::separator(),
+        MenuItem::action("git-branch-ctx-copy", "Copiar nombre")
+            .icon(Icon::Copy)
+            .on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(n2.clone()))),
+    ]
 }
 
 fn branch_row(
@@ -1543,9 +1717,12 @@ fn branch_row(
     budget: usize,
     now: i64,
     model: &Entity<GitModel>,
+    menus: &RowMenus,
 ) -> AnyElement {
     let c = theme.colors;
     let name = b.name.clone();
+    let menu = menus.get(format!("branch-{}", b.name));
+    let items = branch_menu_items(model, b);
     let model = model.clone();
     let mut badges: Vec<AnyElement> = Vec::new();
     if b.current {
@@ -1594,8 +1771,13 @@ fn branch_row(
         truncate_end(&b.subject, 40),
         relative_time(b.timestamp, now)
     );
-    div()
+    let row = div()
         .id(SharedString::from(format!("branch-{}", b.name)))
+        .group("git-branch-row")
+        .debug_selector({
+            let sel = format!("git-branch-row-{}", b.name);
+            move || sel
+        })
         .w_full()
         .h_full()
         .px(px(6.0))
@@ -1655,6 +1837,15 @@ fn branch_row(
                         .child(sub),
                 ),
         )
+        .child(hover_only(
+            menu.more_button(format!("branch-{}", b.name), theme),
+            "git-branch-row",
+        ));
+    ContextMenu::new(format!("git-branch-ctx-{}", b.name), theme)
+        .handle(menu.handle())
+        .fill(true)
+        .items(items)
+        .target(row)
         .into_any_element()
 }
 

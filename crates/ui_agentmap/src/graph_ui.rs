@@ -18,14 +18,14 @@ use crate::camera::{self, Cam};
 use crate::fmt;
 use crate::organize::{
     Dir, LaneRow, Scope, cleanup_mask, combine_masks, keep_flags, nav_target, node_collapse_id,
-    project_sections, timeline_lanes,
+    project_sections, roots_in_project, timeline_lanes,
 };
 use crate::parts::{
     external_badge, lead_mark, metrics, model_chip, node_status_color, status_dot, status_mark,
 };
 use crate::toolbar::pill_toggle;
 use crate::tree::{
-    BAND_ROWS, GraphLayout, MapNode, NodeKey, graph_layout_of, graph_layout_sections,
+    BAND_ROWS, Forest, GraphLayout, MapNode, NodeKey, graph_layout_of, graph_layout_sections,
 };
 use crate::tree_ui::{group_row, node_element_id, node_id_string};
 use crate::view::{AgentMapView, GraphDrag, Shown};
@@ -36,7 +36,7 @@ pub(crate) const COL_GAP: f32 = 40.0;
 pub(crate) const ROW_GAP: f32 = 10.0;
 const PAD: f32 = 12.0;
 /// Room the graph hint leaves on its right for the zoom readout and «Ajustar».
-const HINT_RIGHT_GAP: f32 = 124.0;
+const HINT_RIGHT_GAP: f32 = 168.0;
 /// Connector thickness.
 const LINE: f32 = 2.0;
 /// Fixed line heights of the two rows of a card (title, chips): gpui would use 1.618 x the font size.
@@ -53,7 +53,11 @@ pub(crate) const TL_ROW: f32 = 30.0;
 /// The graph layout of what the view shows now (filters, order and folds applied).
 pub(crate) fn layout_for(shown: &Shown, scope: Scope) -> GraphLayout {
     let q = shown.query();
-    let roots = scope.roots(&shown.forest);
+    let roots = roots_in_project(
+        &shown.forest,
+        &scope.roots(&shown.forest),
+        q.project.as_ref(),
+    );
     let keep = keep_flags(&shown.forest, &roots, &q);
     let clean = cleanup_mask(&shown.forest, &q);
     let keep = combine_masks(keep, clean);
@@ -132,7 +136,7 @@ fn node_card(
             let s = node_id_string("agentmap-node", &key);
             move || s
         })
-        .occlude()
+        .block_mouse_except_scroll()
         .w(px(w))
         .h(px(h))
         .rounded(px(Radius::SM))
@@ -520,11 +524,16 @@ impl AgentMapView {
             let sel = selected.as_ref() == Some(&n.key);
             let l = live.get(&n.key).map(String::as_str);
             surface = surface.child(
-                div()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .child(node_card(&theme, n, sel, z, now, &this, l)),
+                div().absolute().left(px(x)).top(px(y)).child(
+                    ui_kit::ContextMenu::new(
+                        crate::tree_ui::node_id_string("agentmap-graph-ctx", &n.key),
+                        &theme,
+                    )
+                    .items(crate::tree_ui::node_menu_items(
+                        &forest, p.node, None, &this,
+                    ))
+                    .target(node_card(&theme, n, sel, z, now, &this, l)),
+                ),
             );
         }
 
@@ -596,6 +605,59 @@ impl AgentMapView {
     }
 
     /// One lane per agent, one bar per delegation over time.
+    /// Keys of the timeline: up / down move the selection one bar, PageUp / PageDown a page,
+    /// Home / End the first and the last. The bar moved to is centered, so it stays visible.
+    pub(crate) fn timeline_key(
+        &mut self,
+        key: &str,
+        rows: &[LaneRow],
+        forest: &Forest,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        let bars: Vec<(usize, usize)> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, row)| match row {
+                LaneRow::Bar(b) => Some((ix, b.node)),
+                LaneRow::Lane(_) => None,
+            })
+            .collect();
+        if bars.is_empty() {
+            return false;
+        }
+        let selected = self.model.read(cx).selected().cloned();
+        let cur = selected.as_ref().and_then(|k| {
+            bars.iter()
+                .position(|(_, node)| &forest.nodes[*node].key == k)
+        });
+        let height = f32::from(
+            self.timeline_scroll
+                .0
+                .borrow()
+                .base_handle
+                .bounds()
+                .size
+                .height,
+        );
+        let page = ((height / TL_ROW).floor() as usize).max(1);
+        let go = |this: &mut Self, at: usize, cx: &mut gpui::Context<Self>| {
+            let (row_ix, node) = bars[at];
+            this.timeline_scroll
+                .scroll_to_item(row_ix, gpui::ScrollStrategy::Center);
+            this.select(Some(forest.nodes[node].key.clone()), cx);
+        };
+        match key {
+            "down" => go(self, cur.map_or(0, |c| (c + 1).min(bars.len() - 1)), cx),
+            "up" => go(self, cur.map_or(0, |c| c.saturating_sub(1)), cx),
+            "pagedown" => go(self, cur.map_or(0, |c| (c + page).min(bars.len() - 1)), cx),
+            "pageup" => go(self, cur.map_or(0, |c| c.saturating_sub(page)), cx),
+            "home" => go(self, 0, cx),
+            "end" => go(self, bars.len() - 1, cx),
+            _ => return false,
+        }
+        true
+    }
+
     pub(crate) fn timeline_body(
         &mut self,
         shown: &Shown,
@@ -673,6 +735,7 @@ impl AgentMapView {
 
         let tl_rows = std::sync::Arc::new((tl, rows));
         let rows_for_list = tl_rows.clone();
+        let forest_key = forest.clone();
         let list = VirtualList::new(
             "agentmap-timeline",
             tl_rows.1.len(),
@@ -699,7 +762,7 @@ impl AgentMapView {
                                 let s = node_id_string("agentmap-bar", &node.key);
                                 move || s
                             })
-                            .occlude()
+                            .block_mouse_except_scroll()
                             .w_full()
                             .h(px(TL_ROW - 4.0))
                             .my(px(2.0))
@@ -745,6 +808,11 @@ impl AgentMapView {
                             .when(node.is_external() && width >= 460.0, |d| {
                                 d.child(external_badge(&theme))
                             })
+                            .when_some(
+                                fmt::model_effort(node.model.as_deref(), node.effort.as_deref())
+                                    .filter(|_| width >= 460.0),
+                                |d, m| d.child(model_chip(&theme, m, 130.0)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -780,15 +848,31 @@ impl AgentMapView {
                     .collect()
             },
         )
+        .theme(&theme)
+        // The kit's floating position pill: the list is virtualized, but the user still needs a
+        // hint of where they are while scrolling a long map.
+        .show_position_pill(true)
         .track_scroll(self.timeline_scroll.clone())
         .flex_1();
 
+        let key_rows = tl_rows;
+        let this_key = cx.entity();
         div()
             .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
             .gap(px(4.0))
+            .track_focus(&self.timeline_focus)
+            .key_context("AgentMapTimeline")
+            .on_key_down(move |e, _, cx| {
+                let key = e.keystroke.key.clone();
+                let rows = &key_rows.1;
+                let forest = &forest_key;
+                if this_key.update(cx, |v, cx| v.timeline_key(&key, rows, forest, cx)) {
+                    cx.stop_propagation();
+                }
+            })
             .child(axis)
             .child(list)
             .into_any_element()

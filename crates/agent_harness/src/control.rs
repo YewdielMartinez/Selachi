@@ -26,6 +26,8 @@ pub struct StatusOut {
     pub started_ms: i64,
     pub finished_ms: Option<i64>,
     pub elapsed_secs: i64,
+    /// `finished_ms - started_ms` (so far, while running), in milliseconds.
+    pub duration_ms: i64,
     /// While running: when the timeout will fire.
     pub deadline_ms: i64,
     pub cwd: String,
@@ -38,6 +40,7 @@ pub struct StatusOut {
 impl StatusOut {
     fn of(rec: &RunRecord) -> StatusOut {
         let end = rec.finished_ms.unwrap_or_else(chat_core::now_ms);
+        let duration_ms = (end - rec.started_ms).max(0);
         StatusOut {
             run_id: rec.run_id.clone(),
             status: rec.status,
@@ -50,7 +53,8 @@ impl StatusOut {
             depth: rec.depth,
             started_ms: rec.started_ms,
             finished_ms: rec.finished_ms,
-            elapsed_secs: ((end - rec.started_ms) / 1000).max(0),
+            elapsed_secs: duration_ms / 1000,
+            duration_ms,
             deadline_ms: rec.deadline_ms,
             cwd: store::paths::clean_display(&rec.cwd.to_string_lossy()),
             worktree_path: rec
@@ -68,12 +72,17 @@ impl StatusOut {
     }
 
     pub fn to_text(&self) -> String {
+        let model = self
+            .model
+            .as_deref()
+            .map(|m| format!(" · {m}"))
+            .unwrap_or_default();
         format!(
-            "run {} · {} · {} · {} s{}{}\n  {}\n",
+            "run {} · {} · {}{model} · {}{}{}\n  {}\n",
             self.run_id,
             self.status.as_str(),
             self.agent,
-            self.elapsed_secs,
+            crate::output::human_duration(self.duration_ms),
             self.worktree_path
                 .as_ref()
                 .map(|w| format!(" · worktree {w}"))
@@ -98,47 +107,15 @@ pub enum CancelOutcome {
 
 /// Is the process that was running `rec` still the same one?
 fn runner_alive(rec: &RunRecord) -> bool {
-    let Some(started) = proc_svc::start_time_of(rec.runner_pid) else {
-        return false;
-    };
-    let Some(expected) = rec.runner_start_ms else {
-        return true;
-    };
-    let actual = started
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    (actual - expected).abs() < 2_000
+    proc_svc::process_alive(rec.runner_pid, rec.runner_start_ms)
 }
 
 impl Harness {
-    /// The record of `run_id`. A run that says `running` but whose runner is gone is reconciled to
-    /// `error` (and saved), so a crash never leaves a run "running" forever.
+    /// The record of `run_id`. A run that says `running` but whose runner is gone, or whose
+    /// deadline passed long ago, is reconciled to [`RunStatus::Interrupted`] (and saved), so a
+    /// crash never leaves a run "running" forever.
     pub fn record(&self, run_id: &str) -> Result<RunRecord, String> {
-        let mut rec = self.registry.load(run_id)?;
-        if rec.status == RunStatus::Running && !runner_alive(&rec) {
-            let reason = "the process that was running it ended without reporting a result (crashed or was killed)".to_string();
-            rec.status = RunStatus::Error;
-            rec.finished_ms = Some(chat_core::now_ms());
-            rec.result = Some(RunResult {
-                run_id: Some(rec.run_id.clone()),
-                summary: reason.clone(),
-                reason: Some(reason),
-                agent: Some(rec.agent.clone()),
-                permission: Some(rec.permission.clone()),
-                thread_id: Some(rec.thread_id),
-                worktree_path: rec
-                    .worktree_path
-                    .as_ref()
-                    .map(|p| store::paths::clean_display(&p.to_string_lossy())),
-                ..RunResult::empty(RunStatus::Error)
-            });
-            if let Err(e) = self.registry.save(&rec) {
-                log::warn!("agent_harness: cannot save the reconciled record of run {run_id}: {e}");
-            }
-            self.registry.clear_cancel(run_id);
-        }
-        Ok(rec)
+        self.registry.load_reconciled(run_id, chat_core::now_ms())
     }
 
     pub fn status(&self, run_id: &str) -> Result<StatusOut, String> {
@@ -157,8 +134,11 @@ impl Harness {
     }
 
     /// Stop a run started by another `selachi-agent` process.
+    ///
+    /// Reads the raw record on purpose: an explicit cancel of a *live* runner must still stop it
+    /// even when its deadline passed (automatic reconciliation never kills; see [`Self::record`]).
     pub fn cancel(&self, run_id: &str) -> Result<CancelOutcome, String> {
-        let rec = self.record(run_id)?;
+        let rec = self.registry.load(run_id)?;
         if rec.status.is_final() {
             return Ok(CancelOutcome::AlreadyFinished { status: rec.status });
         }
@@ -168,7 +148,7 @@ impl Harness {
         let end = Instant::now() + CANCEL_GRACE;
         while Instant::now() < end {
             std::thread::sleep(Duration::from_millis(100));
-            let now = self.record(run_id)?;
+            let now = self.registry.load(run_id)?;
             if now.status.is_final() {
                 return Ok(if now.status == RunStatus::Cancelled {
                     CancelOutcome::Cancelled
@@ -178,7 +158,7 @@ impl Harness {
             }
         }
         // The runner is stuck: end it. Its Job Object (kill on close) takes the agent's tree with it.
-        let mut rec = self.record(run_id)?;
+        let mut rec = self.registry.load(run_id)?;
         if rec.status.is_final() {
             return Ok(CancelOutcome::AlreadyFinished { status: rec.status });
         }

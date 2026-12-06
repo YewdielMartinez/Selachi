@@ -49,6 +49,9 @@ lang-csharp = ["highlight", "dep:tree-sitter-c-sharp"]
 thiserror.workspace = true
 memmap2 = "0.9"
 memchr = "2"
+regex = "1"
+ignore = "0.4"
+globset = "0.4"
 similar = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = { version = "0.9", features = ["preserve_order"] }

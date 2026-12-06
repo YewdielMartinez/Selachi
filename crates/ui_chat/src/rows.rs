@@ -17,6 +17,7 @@ use chat_core::{
 };
 use serde_json::Value;
 
+use crate::limit_card::LimitCard;
 use crate::md::MdBody;
 
 /// Identity of a row, stable while the conversation grows (used for expand state and diffing).
@@ -30,6 +31,8 @@ pub enum RowKey {
     System(u32),
     Working,
     Error,
+    /// The card of a usage limit (replaces the error row of the turn that hit it).
+    Limit,
 }
 
 /// One line of an "Explored" group.
@@ -101,6 +104,10 @@ pub enum RowKind {
     Working,
     Error {
         text: String,
+    },
+    /// A usage limit ended the turn: the card with the agents that can take over.
+    Limit {
+        card: LimitCard,
     },
 }
 
@@ -541,6 +548,13 @@ pub fn build_rows(st: &ThreadState, cache: &mut RowCache) -> Vec<Rc<ChatRow>> {
     out
 }
 
+/// The row of a usage limit card (its fingerprint is the card itself).
+pub(crate) fn limit_row(card: LimitCard) -> Rc<ChatRow> {
+    let mut h = DefaultHasher::new();
+    card.hash(&mut h);
+    ChatRow::new(RowKey::Limit, h.finish(), RowKind::Limit { card })
+}
+
 /// What the list has to be told after the rows changed: replace `old` items by `new_len`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Splice {
@@ -631,6 +645,7 @@ mod tests {
                 RowKind::Footer { .. } => "footer",
                 RowKind::Working => "working",
                 RowKind::Error { .. } => "error",
+                RowKind::Limit { .. } => "limit",
             })
             .collect()
     }

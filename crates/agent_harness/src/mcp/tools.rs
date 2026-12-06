@@ -274,8 +274,13 @@ fn run_agent(h: &Harness, args: &Value, state: &CallState) -> ToolOutput {
         approvals,
         allowed_commands: Vec::new(),
         background: args.get("async").and_then(Value::as_bool).unwrap_or(false),
+        continue_from: get("continue_from").filter(|c| !c.trim().is_empty()),
+        cancel_previous: args
+            .get("cancel_previous")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
-    if spec.agent.is_none() && spec.profile.is_none() {
+    if spec.agent.is_none() && spec.profile.is_none() && spec.continue_from.is_none() {
         return ToolOutput::error(
             "invalid arguments for run_agent: `agent` is required unless `profile` is given (see list_profiles)",
         );
@@ -290,7 +295,9 @@ fn run_agent(h: &Harness, args: &Value, state: &CallState) -> ToolOutput {
                 "async": true,
                 "agent": spec.agent,
                 "profile": spec.profile,
+                "model": spec.model,
                 "permission": spec.permission,
+                "continued_from": spec.continue_from,
             }),
         ),
         Err(e) => ToolOutput::error(e),

@@ -169,6 +169,8 @@ pub struct MapPrefs {
     pub filter: StatusFilter,
     /// Every session at once instead of the selected orchestrator.
     pub all_sessions: bool,
+    /// Every project at once instead of only the project of the active tab.
+    pub all_projects: bool,
     pub placement: Placement,
     /// Collapsed nodes (`n:<node id>`) and groups (`g:<grouping>:<group>`).
     pub collapsed: BTreeSet<String>,
@@ -184,6 +186,7 @@ impl Default for MapPrefs {
             sort: SortBy::Start,
             filter: StatusFilter::All,
             all_sessions: false,
+            all_projects: false,
             placement: Placement::Dock,
             collapsed: BTreeSet::new(),
             cleanup_grace_min: Some(2),
@@ -240,6 +243,7 @@ impl MapPrefs {
             "sort": self.sort.word(),
             "filter": self.filter.word(),
             "all_sessions": self.all_sessions,
+            "all_projects": self.all_projects,
             "placement": self.placement.word(),
             "cleanup_grace": self.cleanup_grace_min,
             "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
@@ -267,6 +271,10 @@ impl MapPrefs {
             .unwrap_or_default();
         p.all_sessions = v
             .get("all_sessions")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        p.all_projects = v
+            .get("all_projects")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         p.placement = match word("placement") {
@@ -349,6 +357,7 @@ mod tests {
             sort: SortBy::Duration,
             filter: StatusFilter::Failed,
             all_sessions: true,
+            all_projects: true,
             placement: Placement::Tab,
             ..MapPrefs::default()
         };
@@ -357,6 +366,14 @@ mod tests {
         p.cleanup_grace_min = Some(10);
         let back = MapPrefs::from_json(&p.to_json());
         assert_eq!(back, p);
+        assert!(
+            back.all_projects,
+            "«Todos los proyectos» survives a restart"
+        );
+        assert!(
+            !MapPrefs::default().all_projects,
+            "«Este proyecto» is the default"
+        );
 
         // `None` = never auto-clean round-trips as an explicit null.
         p.cleanup_grace_min = None;

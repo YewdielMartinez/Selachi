@@ -25,9 +25,70 @@ use crate::terminal_view::{TerminalEvent, TerminalView};
 const OUTPUT_CAP: usize = 64 * 1024;
 /// Output budget of the agent prompt.
 const PROMPT_OUTPUT_CAP: usize = 16 * 1024;
+/// Output budget of "Enviar al chat", and its line cap (the tail is kept: errors live there).
+const CHAT_OUTPUT_CAP: usize = 16 * 1024;
+const CHAT_OUTPUT_LINES: usize = 200;
 /// Height of the bar with only pills, and with the action button.
 const BAR_H: f32 = 28.0;
 const BAR_H_WITH_ACTION: f32 = 44.0;
+
+/// What a click on a hovered link does: Ctrl opens the viewer, Shift reveals it in the Explorer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkGesture {
+    Open,
+    Reveal,
+}
+
+/// The gesture the modifiers ask for, if any. Ctrl wins when both are held (opening the file at
+/// its position is the more specific action).
+pub(crate) fn link_gesture(ctrl: bool, shift: bool) -> Option<LinkGesture> {
+    if ctrl {
+        Some(LinkGesture::Open)
+    } else if shift {
+        Some(LinkGesture::Reveal)
+    } else {
+        None
+    }
+}
+
+/// `output` capped to `max_lines` (keeping the tail, where errors usually are) and `max_bytes`,
+/// with a marker when something was cut.
+pub(crate) fn chat_excerpt(output: &str, max_lines: usize, max_bytes: usize) -> String {
+    let text = output.trim_end();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut trimmed = false;
+    let mut kept = lines.as_slice();
+    if lines.len() > max_lines {
+        kept = &lines[lines.len() - max_lines..];
+        trimmed = true;
+    }
+    let mut out = kept.join("\n");
+    if out.len() > max_bytes {
+        let mut start = out.len() - max_bytes;
+        while !out.is_char_boundary(start) {
+            start += 1;
+        }
+        out = out[start..].to_string();
+        trimmed = true;
+    }
+    if trimmed {
+        format!("… (salida recortada) …\n{out}")
+    } else {
+        out
+    }
+}
+
+/// The text "Enviar al chat" hands over for a block: its command and its trimmed output.
+pub(crate) fn block_chat_text(command: Option<&str>, output: &str) -> String {
+    let command = command.unwrap_or("").trim();
+    let excerpt = chat_excerpt(output, CHAT_OUTPUT_LINES, CHAT_OUTPUT_CAP);
+    match (command.is_empty(), excerpt.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => excerpt,
+        (false, true) => format!("$ {command}"),
+        (false, false) => format!("$ {command}\n{excerpt}"),
+    }
+}
 
 /// State of the block UI of one terminal. Interior mutability only where `prepaint` writes.
 pub struct BlockUi {
@@ -46,7 +107,8 @@ pub struct BlockUi {
     /// Last pointer position (window coordinates) while it is over the terminal.
     pub mouse: Option<Point<Pixels>>,
     pub ctrl: bool,
-    /// Ctrl-hovered path and the painted row it is on.
+    pub shift: bool,
+    /// Ctrl/Shift-hovered path and the painted row it is on.
     pub link: Option<(usize, LinkHit)>,
     pub links: LinkCache,
 }
@@ -63,6 +125,7 @@ impl Default for BlockUi {
             cell: Cell::new((0.0, 0.0)),
             mouse: None,
             ctrl: false,
+            shift: false,
             link: None,
             links: LinkCache::default(),
         }
@@ -151,12 +214,13 @@ impl TerminalView {
             Some((vis, col, gutter)) => {
                 let ui = &self.block_ui;
                 let rows = ui.rows.borrow();
-                let hover = if ui.ctrl {
+                let held = link_gesture(ui.ctrl, ui.shift).is_some();
+                let hover = if held {
                     None
                 } else {
                     block_layout::hover_target(&rows, &ui.blocks, vis, gutter)
                 };
-                let link = (ui.ctrl && !gutter)
+                let link = (held && !gutter)
                     .then(|| rows.get(vis).and_then(|v| v.term_row))
                     .flatten();
                 drop(rows);
@@ -203,6 +267,7 @@ impl TerminalView {
     pub(crate) fn on_pointer_move(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         self.block_ui.mouse = Some(e.position);
         self.block_ui.ctrl = e.modifiers.control;
+        self.block_ui.shift = e.modifiers.shift;
         self.update_hover(cx);
     }
 
@@ -239,8 +304,9 @@ impl TerminalView {
     }
 
     pub(crate) fn on_modifiers(&mut self, e: &ModifiersChangedEvent, cx: &mut Context<Self>) {
-        if self.block_ui.ctrl != e.modifiers.control {
+        if self.block_ui.ctrl != e.modifiers.control || self.block_ui.shift != e.modifiers.shift {
             self.block_ui.ctrl = e.modifiers.control;
+            self.block_ui.shift = e.modifiers.shift;
             if self.block_ui.mouse.is_some() {
                 self.update_hover(cx);
             } else {
@@ -249,20 +315,24 @@ impl TerminalView {
         }
     }
 
-    /// Handles a left click that is not for the shell: Ctrl+click on a path, a click on a fold
-    /// summary. Returns `true` when it was consumed.
+    /// Handles a left click that is not for the shell: Ctrl+click opens a path, Shift+click
+    /// reveals it in the Explorer, a click on a fold summary folds. Returns `true` when consumed.
     pub(crate) fn click_special(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
         self.block_ui.mouse = Some(e.position);
         self.block_ui.ctrl = e.modifiers.control;
-        if e.modifiers.control {
+        self.block_ui.shift = e.modifiers.shift;
+        if let Some(gesture) = link_gesture(e.modifiers.control, e.modifiers.shift) {
             self.update_hover(cx);
             if let Some((_, hit)) = self.block_ui.link.clone() {
-                cx.emit(TerminalEvent::OpenPath {
-                    path: hit.path,
-                    line: hit.line,
-                    col: hit.col,
-                    is_dir: hit.is_dir,
-                });
+                match gesture {
+                    LinkGesture::Open => cx.emit(TerminalEvent::OpenPath {
+                        path: hit.path,
+                        line: hit.line,
+                        col: hit.col,
+                        is_dir: hit.is_dir,
+                    }),
+                    LinkGesture::Reveal => cx.emit(TerminalEvent::RevealPath { path: hit.path }),
+                }
                 return true;
             }
             return false;
@@ -318,6 +388,37 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// "Enviar al chat": hands the command and its trimmed, redacted output to the host, which
+    /// puts them in the chat composer as a code block.
+    pub(crate) fn send_block_to_chat(&mut self, id: BlockId, cx: &mut Context<Self>) {
+        let Some(block) = self.block(id).cloned() else {
+            return;
+        };
+        let output = self
+            .session
+            .as_ref()
+            .and_then(|s| s.block_output_text(id, CHAT_OUTPUT_CAP))
+            .unwrap_or_default();
+        let text = block_chat_text(block.command.as_deref(), &output);
+        if text.is_empty() {
+            self.block_ui.note = Some((id, "El bloque no tiene texto".into()));
+            cx.notify();
+            return;
+        }
+        let (clean, hidden) = term_core::redact(&text);
+        cx.emit(TerminalEvent::SendToChat {
+            text: clean,
+            cwd: block.cwd,
+        });
+        let note = if hidden > 0 {
+            format!("Enviado al chat · {}", secrets_hint(hidden))
+        } else {
+            "Enviado al chat".to_string()
+        };
+        self.block_ui.note = Some((id, note.into()));
+        cx.notify();
+    }
+
     /// Re-ejecutar: types the command again at the prompt and presses Enter.
     pub(crate) fn rerun_block(&mut self, id: BlockId, cx: &mut Context<Self>) {
         if let Some(cmd) = self.block(id).and_then(|b| b.command.clone()) {
@@ -336,6 +437,19 @@ impl TerminalView {
             .and_then(|s| s.block_output_text(id, PROMPT_OUTPUT_CAP))
             .unwrap_or_default();
         cx.emit(TerminalEvent::FixWithAgent { block, output });
+    }
+
+    /// Explicar error: the chat gets the command, the trimmed output, cwd, branch and exit code.
+    pub(crate) fn explain_block(&mut self, id: BlockId, cx: &mut Context<Self>) {
+        let Some(block) = self.block(id).cloned() else {
+            return;
+        };
+        let output = self
+            .session
+            .as_ref()
+            .and_then(|s| s.block_output_text(id, PROMPT_OUTPUT_CAP))
+            .unwrap_or_default();
+        cx.emit(TerminalEvent::ExplainError { block, output });
     }
 
     /// Ctrl+Up / Ctrl+Down: scroll to the previous / next block. `false` when there are no
@@ -378,7 +492,7 @@ impl TerminalView {
         let vis = block_layout::anchor_row(&rows, &ui.blocks, id)?;
         drop(rows);
         let (_, ch) = ui.cell.get();
-        let failed = block.state == BlockState::Failed;
+        let failed = block.state == BlockState::Failed || block.exit_code.is_some_and(|c| c != 0);
         let bar_h = if failed { BAR_H_WITH_ACTION } else { BAR_H };
         let row_center = TERM_PAD + ch * vis as f32 + ch / 2.0;
         let top = (row_center - bar_h / 2.0).max(2.0);
@@ -426,6 +540,14 @@ impl TerminalView {
                     .tooltip("Copia la salida sin secretos")
                     .on_click(move |_, _, cx| v.update(cx, |t, cx| t.copy_block(id, cx))),
             );
+            let v = view.clone();
+            bar = bar.child(
+                Pill::compact("block-chat", &theme)
+                    .icon(Icon::Chat)
+                    .label("Enviar al chat")
+                    .tooltip("Envía el comando y su salida recortada (sin secretos) al chat")
+                    .on_click(move |_, _, cx| v.update(cx, |t, cx| t.send_block_to_chat(id, cx))),
+            );
             if block.command.is_some() {
                 let v = view.clone();
                 bar = bar.child(
@@ -437,12 +559,20 @@ impl TerminalView {
             }
         }
         if failed {
-            let v = view;
+            let v = view.clone();
+            bar = bar.child(
+                ActionButton::new("block-explain", &theme, "Explicar error")
+                    .icon(Icon::Search)
+                    .tooltip(
+                        "Abre el chat con el comando, su salida recortada y la rama (sin secretos)",
+                    )
+                    .on_click(move |_, _, cx| v.update(cx, |t, cx| t.explain_block(id, cx))),
+            );
             bar = bar.child(
                 ActionButton::new("block-fix", &theme, "Arreglar con agente")
                     .icon(Icon::Agents)
                     .tooltip("Abre un agente con el comando y su salida (sin secretos)")
-                    .on_click(move |_, _, cx| v.update(cx, |t, cx| t.fix_block(id, cx))),
+                    .on_click(move |_, _, cx| view.update(cx, |t, cx| t.fix_block(id, cx))),
             );
         }
         Some(bar.into_any_element())
@@ -457,5 +587,51 @@ mod tests {
     fn secrets_hint_pluralizes() {
         assert_eq!(secrets_hint(1), "incluye 1 secreto oculto");
         assert_eq!(secrets_hint(3), "incluye 3 secretos ocultos");
+    }
+
+    #[test]
+    fn link_gesture_opens_with_ctrl_and_reveals_with_shift() {
+        assert_eq!(link_gesture(true, false), Some(LinkGesture::Open));
+        assert_eq!(link_gesture(false, true), Some(LinkGesture::Reveal));
+        // Ctrl wins when both are held; no modifier is no gesture.
+        assert_eq!(link_gesture(true, true), Some(LinkGesture::Open));
+        assert_eq!(link_gesture(false, false), None);
+    }
+
+    #[test]
+    fn chat_excerpt_keeps_the_tail_and_caps_lines() {
+        let text: String = (1..=500)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = chat_excerpt(&text, 200, CHAT_OUTPUT_CAP);
+        assert!(out.contains("salida recortada"));
+        assert!(out.ends_with("line 500"));
+        assert!(!out.contains("line 300\nline 301"), "old lines are cut");
+        // 200 kept lines plus the marker line.
+        assert_eq!(out.lines().count(), 201);
+    }
+
+    #[test]
+    fn chat_excerpt_caps_bytes_on_a_char_boundary() {
+        let out = chat_excerpt(&"ñ".repeat(10_000), 200, 100);
+        assert!(out.contains("salida recortada"));
+        assert!(out.len() < 200 && out.len() > 100);
+        // The cut happened between characters (the tail is all `ñ`).
+        let tail = out.rsplit('\n').next().unwrap();
+        assert!(!tail.is_empty() && tail.chars().all(|c| c == 'ñ'));
+        // A short output is returned untouched (no marker).
+        assert_eq!(chat_excerpt("ok", 200, CHAT_OUTPUT_CAP), "ok");
+    }
+
+    #[test]
+    fn block_chat_text_prefixes_the_command() {
+        assert_eq!(
+            block_chat_text(Some("cargo test"), "boom\nline"),
+            "$ cargo test\nboom\nline"
+        );
+        assert_eq!(block_chat_text(None, "only output"), "only output");
+        assert_eq!(block_chat_text(Some("dir"), "  "), "$ dir");
+        assert_eq!(block_chat_text(Some("  "), "  "), "");
     }
 }

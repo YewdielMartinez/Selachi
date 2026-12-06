@@ -20,12 +20,33 @@ pub fn menu_row(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    menu_row_with_trail(
+        id, theme, lead, label, hint, None, selected, enabled, on_click,
+    )
+}
+
+/// Like [`menu_row`], plus an optional trailing element (a discrete tag on the right, before the
+/// check of the selected row).
+pub fn menu_row_with_trail(
+    id: impl Into<ElementId>,
+    theme: &Theme,
+    lead: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    trail: Option<AnyElement>,
+    selected: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let c = theme.colors;
     let ty = theme.typography;
     let hover = c.surface_3;
     let mut row = div()
         .id(id)
         .occlude()
+        // Rows live in scrolled `flex_col` lists with a `max_h`: they must keep their height and
+        // overflow (the list scrolls) instead of shrinking and painting over their neighbours.
+        .flex_none()
         .w_full()
         .min_h(px(32.0))
         .px(px(10.0))
@@ -59,14 +80,21 @@ pub fn menu_row(
                         .child(label.into()),
                 )
                 .when_some(hint, |d, h| {
+                    // One line, cut with an ellipsis: a wrapped hint would grow the row and the
+                    // list would squash every row to make room (see `flex_none` above).
                     d.child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .text_size(px(ty.ui_size_sm))
                             .text_color(c.muted)
                             .child(h),
                     )
                 }),
         )
+        .when_some(trail, |d, t| d.child(t))
         .when(selected, |d| d.child(icon(Icon::Check, 16.0, c.text)));
     if enabled {
         row = row.on_click(move |e, w, cx| on_click(e, w, cx));
@@ -169,4 +197,46 @@ pub fn tool_line(
 /// The bars spinner as an element (accent: it is progress).
 pub fn working_bars(theme: &Theme) -> AnyElement {
     Spinner::new(theme.colors.accent).into_any_element()
+}
+
+/// The "⋯" button of a [`ui_kit::ContextMenu`]: the handle that opens the menu and the bounds of
+/// the button, so a click opens the very same menu the right click does, right under the button.
+#[derive(Clone, Default)]
+pub struct MoreMenu {
+    /// Opens, toggles and closes the menu.
+    pub handle: ui_kit::ContextMenuHandle,
+    bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+}
+
+impl MoreMenu {
+    /// Opens the menu under the button (closes it when open). A no-op before the first paint.
+    pub fn toggle(&self, window: &mut Window) {
+        if let Some(b) = self.bounds.get() {
+            self.handle.toggle_below(b, window);
+        }
+    }
+
+    /// Whether the button has been painted (so `toggle` can place the menu).
+    pub fn is_placed(&self) -> bool {
+        self.bounds.get().is_some()
+    }
+
+    /// Opens the menu under the button when it is closed (demos, screenshots).
+    pub fn open(&self, window: &mut Window) {
+        if let Some(b) = self.bounds.get() {
+            self.handle.open_below(b, window);
+        }
+    }
+
+    /// `button` with an invisible probe over it that reports its bounds.
+    pub fn wrap(&self, button: impl IntoElement) -> Div {
+        let track = self.bounds.clone();
+        div().relative().child(button).child(
+            gpui::canvas(move |b, _, _| track.set(Some(b)), |_, (), _, _| {})
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+        )
+    }
 }

@@ -188,6 +188,43 @@ impl PaletteModel {
         }
     }
 
+    /// Selects the item with `key`, if it is in the current rows. Returns whether it was found.
+    pub fn select_by_key(&mut self, key: &str) -> bool {
+        match self
+            .selectable
+            .iter()
+            .position(|&r| self.row_key(r) == Some(key))
+        {
+            Some(p) => {
+                self.selected = p;
+                self.navigated = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The first selectable row.
+    pub fn select_first(&mut self) {
+        if !self.selectable.is_empty() {
+            self.selected = 0;
+            self.navigated = true;
+        }
+    }
+
+    /// The last selectable row.
+    pub fn select_last(&mut self) {
+        if !self.selectable.is_empty() {
+            self.selected = self.selectable.len() - 1;
+            self.navigated = true;
+        }
+    }
+
+    /// Position of the selection among the selectable rows.
+    pub fn selected_index(&self) -> usize {
+        self.selected
+    }
+
     /// Moves the selection by `delta` items, wrapping around.
     pub fn move_selection(&mut self, delta: isize) {
         let n = self.selectable.len() as isize;

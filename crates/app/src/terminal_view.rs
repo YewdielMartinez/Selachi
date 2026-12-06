@@ -35,6 +35,8 @@ pub enum TerminalEvent {
     CommandStarted,
     /// A command block finished, with its exit code when the shell reported one.
     CommandFinished(Option<i32>),
+    /// The context menu asks for the history of this project ("Mis comandos recientes").
+    RecentCommands,
     /// The finished block itself (command, duration, exit code), for notifications.
     BlockFinished(Block),
     /// Ctrl+click on a path of the output that exists on disk.
@@ -44,8 +46,19 @@ pub enum TerminalEvent {
         col: Option<u32>,
         is_dir: bool,
     },
+    /// Shift+click on a path of the output that exists on disk: reveal it in the Explorer.
+    RevealPath { path: PathBuf },
     /// "Arreglar con agente" on a failed block: the block and its output (not redacted yet).
     FixWithAgent { block: Block, output: String },
+    /// "Explicar error" on a failed block: the chat gets the redacted command and output.
+    ExplainError { block: Block, output: String },
+    /// "Enviar al chat" on the selection: the text and the directory it came from. The host puts
+    /// it in the chat composer as a code block.
+    SendToChat { text: String, cwd: Option<PathBuf> },
+    /// "Enviar a nota" on the selection: the text and the directory it came from.
+    SendToNote { text: String, cwd: Option<PathBuf> },
+    /// "Explicar con agente" on the selection: the text and the directory it came from.
+    ExplainWithAgent { text: String, cwd: Option<PathBuf> },
 }
 
 /// The process job a terminal's shell is born in (`proc_svc` owner of its tab): the shell and every
@@ -333,6 +346,8 @@ pub struct TerminalView {
     pending: Option<SessionConfig>,
     /// Text sent to a tab before its shell exists; written as soon as it starts.
     queued: Vec<u8>,
+    /// Who the queued command belongs to, if the app submitted it (see `send_text_as`).
+    queued_origin: Option<term_core::CommandOrigin>,
     /// The shell is being created on a background thread (see [`TerminalView::start_session`]).
     starting: bool,
     /// The view was shut down: a shell that finishes starting afterwards is dropped.
@@ -510,6 +525,7 @@ impl TerminalView {
             marked: None,
             pending: None,
             queued: Vec::new(),
+            queued_origin: None,
             starting: false,
             closed: false,
             _start: None,
@@ -639,6 +655,11 @@ impl TerminalView {
                     crate::mem::uptime_label()
                 );
                 view.session = Some(session);
+                if let Some(origin) = view.queued_origin.take()
+                    && let Some(session) = &view.session
+                {
+                    session.mark_next_command(origin);
+                }
                 // One repaint per batch: Wakeup is coalesced by term_core until the next snapshot.
                 view._pump = Some(cx.spawn(async move |this, cx| {
                     while let Some(event) = rx.next().await {
@@ -803,6 +824,26 @@ impl TerminalView {
         self.send(bytes, cx);
     }
 
+    /// Like [`TerminalView::send_text`], for a command the app submits itself (`enter`): the
+    /// block it starts is recorded in the history as `origin`'s. Without Enter the user submits
+    /// it, so it stays the user's.
+    pub fn send_text_as(
+        &mut self,
+        text: &str,
+        enter: bool,
+        origin: term_core::CommandOrigin,
+        cx: &mut Context<Self>,
+    ) {
+        if enter {
+            if self.session.is_none() && (self.pending.is_some() || self.starting) {
+                self.queued_origin = Some(origin);
+            } else if let Some(session) = &self.session {
+                session.mark_next_command(origin);
+            }
+        }
+        self.send_text(text, enter, cx);
+    }
+
     /// Bytes typed before the shell started (tests).
     #[cfg(test)]
     pub(crate) fn queued_input(&self) -> &[u8] {
@@ -881,6 +922,30 @@ impl TerminalView {
     /// The selected text, if any.
     pub(crate) fn selection_text(&self) -> Option<String> {
         self.session.as_ref().and_then(Session::selection_text)
+    }
+
+    /// "Enviar al chat": the host puts the selection in the composer as a code block.
+    pub(crate) fn send_selection_to_chat(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selection_text() {
+            let cwd = self.cwd.clone();
+            cx.emit(TerminalEvent::SendToChat { text, cwd });
+        }
+    }
+
+    /// "Enviar a nota": the host adds the selection to the notes.
+    pub(crate) fn send_selection_to_note(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selection_text() {
+            let cwd = self.cwd.clone();
+            cx.emit(TerminalEvent::SendToNote { text, cwd });
+        }
+    }
+
+    /// "Explicar con agente": the host opens an agent chat with the selection.
+    pub(crate) fn explain_selection_with_agent(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selection_text() {
+            let cwd = self.cwd.clone();
+            cx.emit(TerminalEvent::ExplainWithAgent { text, cwd });
+        }
     }
 
     /// Drops the selection (typing, a click elsewhere).
@@ -1179,22 +1244,50 @@ impl TerminalView {
 }
 
 impl TerminalView {
-    /// The right-click menu: Copiar (only with a selection), Pegar, Seleccionar todo, Limpiar.
+    /// The right-click menu: Copiar/Pegar, send the selection to the chat or a note, explain it
+    /// with an agent, Seleccionar todo, Limpiar.
     fn context_items(&self, cx: &mut Context<Self>) -> Vec<ui_kit::MenuItem> {
-        use ui_kit::MenuItem;
+        use ui_kit::{Icon, MenuItem};
         let view = cx.entity();
         let copy = view.clone();
         let paste = view.clone();
+        let chat = view.clone();
+        let note = view.clone();
+        let explain = view.clone();
+        let recent = view.clone();
         let all = view.clone();
         let clear = view;
+        let selected = self.has_selection && self.selection_text().is_some();
         vec![
             MenuItem::action("term-copy", "Copiar")
+                .icon(Icon::Copy)
                 .shortcut("Ctrl+Shift+C")
-                .disabled(!self.has_selection || self.selection_text().is_none())
+                .disabled(!selected)
                 .on_select(move |_, cx| copy.update(cx, |t, cx| t.copy(cx))),
             MenuItem::action("term-paste", "Pegar")
                 .shortcut("Ctrl+Shift+V")
                 .on_select(move |_, cx| paste.update(cx, |t, cx| t.paste(cx))),
+            MenuItem::separator(),
+            MenuItem::action("term-send-chat", "Enviar al chat")
+                .icon(Icon::Chat)
+                .disabled(!selected)
+                .on_select(move |_, cx| chat.update(cx, |t, cx| t.send_selection_to_chat(cx))),
+            MenuItem::action("term-send-note", "Enviar a nota")
+                .icon(Icon::Note)
+                .disabled(!selected)
+                .on_select(move |_, cx| note.update(cx, |t, cx| t.send_selection_to_note(cx))),
+            MenuItem::action("term-explain-agent", "Explicar con agente")
+                .icon(Icon::Agents)
+                .disabled(!selected)
+                .on_select(move |_, cx| {
+                    explain.update(cx, |t, cx| t.explain_selection_with_agent(cx))
+                }),
+            MenuItem::separator(),
+            MenuItem::action("term-recent", "Mis comandos recientes de este proyecto")
+                .icon(Icon::History)
+                .on_select(move |_, cx| {
+                    recent.update(cx, |_, cx| cx.emit(TerminalEvent::RecentCommands))
+                }),
             MenuItem::separator(),
             MenuItem::action("term-select-all", "Seleccionar todo")
                 .on_select(move |_, cx| all.update(cx, |t, cx| t.select_all(cx))),

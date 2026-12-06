@@ -1,7 +1,7 @@
 //! The first-run wizard in a window, for screenshots and manual testing.
 //!
 //! ```text
-//! cargo run -p ui_onboarding --example onboarding_demo --release -- [dark|light|oled] [--step 1..6]
+//! cargo run -p ui_onboarding --example onboarding_demo --release -- [dark|light|oled] [--step 1..7]
 //!     [--size WxH] [--fake] [--slow] [--reduced-motion]
 //! ```
 //!

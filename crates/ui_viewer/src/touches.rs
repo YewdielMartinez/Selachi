@@ -14,7 +14,7 @@ use gpui::{
 };
 use panel_api::{TabEvent, TabIcon, TabModel};
 use theme::{Radius, Theme};
-use ui_kit::{Icon, Spinner, VirtualList, icon};
+use ui_kit::{ContextMenu, Icon, MenuItem, RowMenus, Spinner, VirtualList, icon};
 use viewer_svc::GitBase;
 
 use crate::event::ViewerEvent;
@@ -215,6 +215,8 @@ pub struct AgentTouchesView {
     root: Option<PathBuf>,
     entries: Vec<FileEntry>,
     task: Option<Task<()>>,
+    /// The context menu of each row (right click and its "..." button).
+    row_menus: RowMenus,
 }
 
 impl EventEmitter<ViewerEvent> for AgentTouchesView {}
@@ -236,6 +238,7 @@ impl AgentTouchesView {
             root,
             entries,
             task: None,
+            row_menus: RowMenus::new(),
         };
         v.start_stats(cx);
         v
@@ -369,11 +372,18 @@ impl AgentTouchesView {
         };
         let tools = e.tools.join(" + ");
         let this = this.clone();
-        div()
+        let menu = self.row_menus.get(format!("touch-{}", e.path.display()));
+        let items = self.row_menu_items(ix, e, &this);
+        let row = div()
             .id(SharedString::from(format!(
                 "touch-row-{}",
                 e.path.display()
             )))
+            .debug_selector({
+                let sel = format!("touch-row-{}", e.path.display());
+                move || sel
+            })
+            .group("touch-row")
             .w_full()
             .h(px(ROW_H - 4.0))
             .my(px(2.0))
@@ -430,8 +440,42 @@ impl AgentTouchesView {
                     .justify_end()
                     .child(stat),
             )
-            .on_click(move |_, _, cx| this.update(cx, |v, cx| v.open(ix, cx)))
+            .child(
+                div()
+                    .flex_none()
+                    .opacity(0.0)
+                    .group_hover("touch-row", |s| s.opacity(1.0))
+                    .child(menu.more_button(format!("touch-{}", e.path.display()), &theme)),
+            )
+            .on_click(move |_, _, cx| this.update(cx, |v, cx| v.open(ix, cx)));
+        ContextMenu::new(format!("touch-ctx-{}", e.path.display()), &theme)
+            .handle(menu.handle())
+            .fill(true)
+            .items(items)
+            .target(row)
             .into_any_element()
+    }
+
+    /// The right-click / "..." actions of a touched file: its diff, the shell actions of the
+    /// explorer and the path.
+    fn row_menu_items(&self, ix: usize, e: &FileEntry, this: &Entity<Self>) -> Vec<MenuItem> {
+        let diff = {
+            let this = this.clone();
+            MenuItem::action("touch-ctx-diff", "Ver el diff")
+                .icon(Icon::Review)
+                .on_select(move |_, cx| this.update(cx, |v, cx| v.open(ix, cx)))
+        };
+        let text = e.path.display().to_string();
+        let copy = MenuItem::action("touch-ctx-copy", "Copiar ruta")
+            .icon(Icon::Copy)
+            .on_select(move |_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
+            });
+        let mut items = vec![diff, MenuItem::separator()];
+        items.extend(crate::open_with::file_menu_items(&e.path, self.theme, this));
+        items.push(MenuItem::separator());
+        items.push(copy);
+        items
     }
 }
 

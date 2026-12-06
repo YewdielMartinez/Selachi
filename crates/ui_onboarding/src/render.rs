@@ -6,7 +6,9 @@ use gpui::{
     ParentElement, Render, SharedString, Styled, Window, div, prelude::*, px,
 };
 use theme::Radius;
-use ui_kit::{ActionButton, ActionSize, FocusNext, FocusPrev, GhostButton, Icon, Logo, icon};
+use ui_kit::{
+    ActionButton, ActionSize, FocusNext, FocusPrev, GhostButton, Icon, Logo, ScrollArea, icon,
+};
 
 use crate::flow::Step;
 use crate::view::OnboardingView;
@@ -177,25 +179,24 @@ impl Render for OnboardingView {
         let (w, h) = (f32::from(size.width), f32::from(size.height));
         let xs = w < XS_BELOW;
         let step = self.flow.step();
-        let column = if step == Step::Appearance {
+        let column = if matches!(step, Step::Appearance | Step::Panels) {
             WIDE_COLUMN_WIDTH
         } else {
             COLUMN_WIDTH
         };
 
         let body = self.step_body(window, cx, xs);
-        let body_scroll = div()
-            .id("onboarding-scroll")
+        let body_scroll = ScrollArea::new("onboarding-scroll", &t)
             .w_full()
             .flex()
             .flex_col()
             .items_center()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .track_scroll(self.scroll.clone())
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(column))
+                    .w(px(column))
+                    .max_w_full()
+                    .min_w_0()
                     .px(px(if xs { 4.0 } else { 16.0 }))
                     .pt(px(if xs { 4.0 } else { 20.0 }))
                     .pb(px(16.0))

@@ -10,10 +10,12 @@
 mod action;
 mod checkpoint;
 mod commits;
+mod conflict;
 mod draft;
 mod error;
 mod exec;
 mod gh;
+pub mod gitignore;
 mod history;
 mod pathutil;
 mod repo;
@@ -27,6 +29,10 @@ pub use checkpoint::{
     Checkpoint, CheckpointChange, DeltaKind, RestoreMode, RestorePlan, RestoreReport,
 };
 pub use commits::{parse_log, Commit};
+pub use conflict::{
+    operation_state, parse_conflicts, resolve, resolve_text, Choice, ConflictBlock,
+    ConflictOperation, OperationState,
+};
 pub use draft::{
     cap_and_redact, detect_language, draft_prompt, split_message, DraftInput, DraftKind, Lang,
     MAX_DIFF_BYTES, RECENT_SUBJECTS,
@@ -38,6 +44,7 @@ pub use gh::{
     CheckConclusion, CheckStatus, CheckTotals, GhClient, Mergeable, NewPr, PrInfo, PrState,
     ReviewDecision, MAX_LOG_BYTES,
 };
+pub use gitignore::GitignoreMode;
 pub use history::{
     check_rev, parse_log_entries, parse_name_status, parse_numstat_z, parse_refs, Branch,
     CommitDetail, CommitFile, CommitFileStatus, CompareMode, Comparison, LogEntry, LogQuery,

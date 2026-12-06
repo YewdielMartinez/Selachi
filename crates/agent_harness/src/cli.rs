@@ -6,6 +6,8 @@
 //!                      [--worktree] [--timeout 15m] [--budget-tokens N] [--approvals ask|allowlist|auto]
 //!                      [--json] "<prompt>"   ("-" = stdin)
 //! selachi-agent run    --profile <name> [--agent A] [options] "<prompt>"
+//! selachi-agent continue <run_id> [--agent A] [--model M] [--prompt "<extra>"] [run options]
+//!                      [--cancel-previous] [--json]   (a new run that takes over a finished one)
 //! selachi-agent profiles list|show|dry-run|init|import-claude ...   (see [`crate::profiles::cli`])
 //! selachi-agent team list|show|dry-run|run|init|status|result|cancel ...   (see [`crate::teams::cli`])
 //! selachi-agent status <run_id> [--json]
@@ -30,7 +32,7 @@ use crate::control::CancelOutcome;
 use crate::output::RunStatus;
 use crate::policy::Permission;
 use crate::profiles::cli::{self as profiles_cli, ProfilesCmd};
-use crate::run::{Harness, RunRequest};
+use crate::run::{ContinueRequest, Harness, RunRequest};
 use crate::teams::cli::{self as teams_cli, TeamCmd};
 
 pub const USAGE: &str = "\
@@ -40,6 +42,8 @@ USAGE
   selachi-agent list   [--json] [--models [--refresh]]   (--models: the models and efforts each agent itself reports, cached 24 h; --refresh asks them again)
   selachi-agent run    <agent> [options] \"<prompt>\"        (use - to read the prompt from stdin)
   selachi-agent run    --profile <name> [options] \"<prompt>\"  (agent, model, limits and instructions from a profile)
+  selachi-agent continue <run_id> [--agent <a>] [--model <m>] [--prompt \"<extra>\"] [run options] [--cancel-previous]
+                            (a new run that takes over a finished one: same limits/permission/cwd unless given)
   selachi-agent profiles list    [--cwd <dir>] [--json]
   selachi-agent profiles show    <name> [--cwd <dir>] [--json]
   selachi-agent profiles dry-run <name> \"<prompt>\" [run options]   (prints the exact final prompt and the effective limits; runs nothing)
@@ -80,6 +84,8 @@ RUN OPTIONS
                             git push/commit/reset --hard, rm -rf outside the project, credential files... are
                             always denied
   --json                    machine-readable result
+  --prompt \"<extra>\"        (continue) instruction appended to the handoff; - reads it from stdin
+  --cancel-previous         (continue) stop the previous run first when it is still in flight
 
 ENVIRONMENT
   SELACHI_PARENT_PERMISSION   permission of the calling session (read-only | ask | accept-edits | full)
@@ -103,6 +109,7 @@ pub enum Command {
         refresh: bool,
     },
     Run(RunArgs),
+    Continue(ContinueArgs),
     Profiles(ProfilesCmd),
     Team(TeamCmd),
     Status {
@@ -160,6 +167,37 @@ pub struct RunArgs {
     pub announce_run_id: bool,
 }
 
+/// Arguments of `continue`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContinueArgs {
+    /// The run to take over from.
+    pub run_id: String,
+    /// `None` = the previous run's agent.
+    pub agent: Option<String>,
+    /// `None` = the previous run's profile.
+    pub profile: Option<String>,
+    /// `None` = the previous run's model.
+    pub model: Option<String>,
+    /// `None` = the previous run's effort.
+    pub effort: Option<String>,
+    /// Extra instruction appended to the handoff (`-` = stdin).
+    pub prompt: String,
+    pub cwd: Option<PathBuf>,
+    /// `None` = the previous run's permission.
+    pub permission: Option<Permission>,
+    /// `Some(true)` only when `--worktree` was given: otherwise continue in the same directory.
+    pub worktree: Option<bool>,
+    pub timeout: Option<Duration>,
+    pub budget_tokens: Option<u64>,
+    pub approvals: Option<ApprovalMode>,
+    pub allowed_commands: Vec<String>,
+    pub wait_for_background: Option<bool>,
+    pub cancel_previous: bool,
+    pub json: bool,
+    /// Hidden: print `SELACHI_RUN_ID=<id>` on stderr as soon as the run exists (used by `mcp`).
+    pub announce_run_id: bool,
+}
+
 /// `90`, `90s`, `15m`, `1h`.
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
@@ -211,6 +249,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "--only",
         "--allow-command",
         "--files",
+        "--prompt",
     ];
     let mut only_positional = false;
     while let Some(a) = it.next() {
@@ -269,6 +308,24 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--allow-command",
         ],
         "status" | "result" | "cancel" => &["--json"],
+        "continue" => &[
+            "--cwd",
+            "--model",
+            "--effort",
+            "--wait-for-background",
+            "--permission",
+            "--worktree",
+            "--timeout",
+            "--budget-tokens",
+            "--approvals",
+            "--json",
+            "--announce-run-id",
+            "--profile",
+            "--agent",
+            "--allow-command",
+            "--prompt",
+            "--cancel-previous",
+        ],
         "diff" => &["--stat"],
         "apply" => &["--dry-run", "--yes", "--json"],
         "mcp" => &[],
@@ -327,6 +384,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 return Err("`run` needs a prompt (use - to read it from stdin)".into());
             }
             Command::Run(build_run_args(&flags, agent, profile, prompt)?)
+        }
+        "continue" => {
+            let run_id = one_id(&positional)?;
+            Command::Continue(build_continue_args(&flags, run_id)?)
         }
         "mcp" => {
             if !positional.is_empty() {
@@ -416,6 +477,68 @@ pub(crate) fn build_run_args(
             .filter(|(f, _)| f == "--allow-command")
             .filter_map(|(_, v)| v.clone())
             .collect(),
+        json: has("--json"),
+        announce_run_id: has("--announce-run-id"),
+    })
+}
+
+/// The options of `continue` over the parsed flags.
+fn build_continue_args(
+    flags: &[(String, Option<String>)],
+    run_id: String,
+) -> Result<ContinueArgs, String> {
+    let has = |n: &str| flags.iter().any(|(f, _)| f == n);
+    let val = |n: &str| {
+        flags
+            .iter()
+            .rev()
+            .find(|(f, _)| f == n)
+            .and_then(|(_, v)| v.clone())
+    };
+    let permission =
+        match val("--permission") {
+            Some(v) => Some(Permission::parse(&v).ok_or_else(|| {
+                format!("unknown permission `{v}` (read-only, ask, accept-edits)")
+            })?),
+            None => None,
+        };
+    Ok(ContinueArgs {
+        run_id,
+        agent: val("--agent"),
+        profile: val("--profile"),
+        model: val("--model"),
+        effort: val("--effort"),
+        prompt: val("--prompt").unwrap_or_default(),
+        cwd: val("--cwd").map(PathBuf::from),
+        permission,
+        worktree: has("--worktree").then_some(true),
+        timeout: val("--timeout").map(|v| parse_duration(&v)).transpose()?,
+        budget_tokens: val("--budget-tokens")
+            .map(|v| {
+                v.replace('_', "")
+                    .parse::<u64>()
+                    .map_err(|_| format!("--budget-tokens `{v}` is not a number"))
+            })
+            .transpose()?,
+        approvals: val("--approvals")
+            .map(|v| {
+                ApprovalMode::parse(&v)
+                    .ok_or_else(|| format!("unknown --approvals `{v}` (ask, allowlist, auto)"))
+            })
+            .transpose()?,
+        allowed_commands: flags
+            .iter()
+            .filter(|(f, _)| f == "--allow-command")
+            .filter_map(|(_, v)| v.clone())
+            .collect(),
+        wait_for_background: val("--wait-for-background")
+            .map(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "1" | "on" => Ok(true),
+                "false" | "no" | "0" | "off" => Ok(false),
+                _ => Err(format!("--wait-for-background `{v}` must be true or false")),
+            })
+            .transpose()?,
+        cancel_previous: has("--cancel-previous"),
         json: has("--json"),
         announce_run_id: has("--announce-run-id"),
     })
@@ -532,6 +655,43 @@ fn execute(cmd: Command) -> Result<i32, String> {
             let result = h.run(req);
             // not println!: when the caller (the MCP server) is gone the run is already saved, and a
             // closed pipe must not turn into a panic
+            let mut out = std::io::stdout();
+            let _ = if a.json {
+                writeln!(out, "{}", result.to_json())
+            } else {
+                write!(out, "{}", result.to_text())
+            };
+            let _ = out.flush();
+            Ok(result.status.exit_code())
+        }
+        Command::Continue(a) => {
+            let h = run_harness(a.announce_run_id)?;
+            warn_config(&h);
+            let extra = if a.prompt.trim() == "-" {
+                let mut s = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut s)
+                    .map_err(|e| format!("cannot read the extra prompt from stdin: {e}"))?;
+                s
+            } else {
+                a.prompt.clone()
+            };
+            let mut c = ContinueRequest::new(a.run_id);
+            c.agent = a.agent;
+            c.profile = a.profile;
+            c.model = a.model;
+            c.effort = a.effort;
+            c.prompt = extra;
+            c.cwd = a.cwd;
+            c.permission = a.permission;
+            c.worktree = a.worktree;
+            c.timeout = a.timeout;
+            c.budget_tokens = a.budget_tokens;
+            c.approvals = a.approvals;
+            c.allowed_commands = (!a.allowed_commands.is_empty()).then_some(a.allowed_commands);
+            c.wait_for_background = a.wait_for_background;
+            c.cancel_previous = a.cancel_previous;
+            let result = h.continue_run(c)?;
             let mut out = std::io::stdout();
             let _ = if a.json {
                 writeln!(out, "{}", result.to_json())
@@ -800,6 +960,42 @@ mod tests {
                 stat: true
             }
         );
+    }
+
+    #[test]
+    fn continue_command_line() {
+        let args: Vec<String> = [
+            "continue",
+            "12",
+            "--agent",
+            "opencode",
+            "--model",
+            "deepseek",
+            "--prompt",
+            "termina los tests",
+            "--permission=accept-edits",
+            "--approvals",
+            "auto",
+            "--cancel-previous",
+            "--json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let Command::Continue(a) = parse(&args).unwrap() else {
+            panic!("not continue")
+        };
+        assert_eq!(a.run_id, "12");
+        assert_eq!(a.agent.as_deref(), Some("opencode"));
+        assert_eq!(a.model.as_deref(), Some("deepseek"));
+        assert_eq!(a.prompt, "termina los tests");
+        assert_eq!(a.permission, Some(Permission::AcceptEdits));
+        assert_eq!(a.approvals, Some(ApprovalMode::Auto));
+        assert!(a.cancel_previous && a.json && a.worktree.is_none());
+        assert!(p("continue").is_err(), "a run id is required");
+        assert!(p("continue 1 2").is_err());
+        // the extra prompt is a `continue` option, not a `run` one
+        assert!(p("run codex --prompt x hola").is_err());
     }
 
     #[test]

@@ -123,6 +123,8 @@ pub struct SidebarModel {
     pub margin: f32,
     /// Delegations nested under their parent tab (unified sidebar only).
     pub lineage: Lineage,
+    /// What each tab's menu depends on.
+    pub tab_menu: HashMap<TabId, crate::menus::TabMenuFacts>,
 }
 
 impl SidebarModel {
@@ -145,6 +147,7 @@ impl SidebarModel {
             tint: None,
             margin: 8.0,
             lineage: Lineage::default(),
+            tab_menu: HashMap::new(),
         }
     }
 }
@@ -181,22 +184,12 @@ pub enum SidebarEvent {
     DropOnSpace(Vec<PathBuf>),
     /// A delegated thread row that has no tab yet: open its thread.
     OpenThread(i64),
-    /// Right click on a tab row: its menu (pin, close, close others / to the right / the project's).
-    TabMenu {
-        id: TabId,
-        at: Point<Pixels>,
-    },
     /// Double click on a preview row: keep it.
     KeepPreview(TabId),
     /// The map icon of a parent row: the subagent map on that tab's session.
     OpenAgentMap(TabId),
-    /// Right click on a delegated row: its menu (Abrir hilo, Ver en el mapa, Cancelar, Archivar
-    /// terminados). `parent` is the tab it is listed under.
-    ChildMenu {
-        thread: i64,
-        parent: TabId,
-        at: Point<Pixels>,
-    },
+    /// An entry of a row menu (right click or its "..."): the shell runs it.
+    Menu(crate::menus::MenuAction),
 }
 
 /// Emits `ev` from `view` (what the row callbacks of [`crate::sidebar`] and
@@ -244,6 +237,8 @@ pub struct SidebarView {
     /// subagent instead of the first five (what only this view cares about: not part of the model).
     kids_folded: HashSet<TabId>,
     kids_all: HashSet<TabId>,
+    /// Context menu state of the rows (handles and "..." bounds).
+    menus: ui_kit::RowMenus,
     usage: Entity<UsageMonitor>,
     focus: FocusHandle,
     _usage_sub: Subscription,
@@ -262,6 +257,7 @@ impl SidebarView {
             header_bounds: Rc::default(),
             kids_folded: HashSet::new(),
             kids_all: HashSet::new(),
+            menus: ui_kit::RowMenus::new(),
             usage,
             focus: cx.focus_handle().tab_index(0).tab_stop(false),
             _usage_sub: usage_sub,
@@ -458,6 +454,8 @@ impl Render for SidebarView {
                 hovered_row: self.hovered_row,
                 hovered_space: self.hovered_space.clone(),
                 usage: self.usage_summary(cx),
+                menus: &self.menus,
+                tab_menu: &m.tab_menu,
             };
             let panel_items: Vec<RailItem> = m.panel_items.clone();
             if opts.collapsed {

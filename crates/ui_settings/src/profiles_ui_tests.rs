@@ -362,3 +362,36 @@ fn the_buttons_and_rows_are_clickable(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     assert!(!e.read_with(vcx, |e, _| e.has_draft()));
 }
+
+#[gpui::test]
+fn right_click_on_a_profile_row_opens_its_menu_and_delete_asks_first(cx: &mut TestAppContext) {
+    let rig = rig();
+    let data = rig.dir.path().to_path_buf();
+    let project = rig.project;
+    let (e, vcx) = testing::open_window(cx, move |_, cx| {
+        let mut ed = ProfilesEditor::new(Theme::dark(), data, cx);
+        ed.set_project(Some(project), cx);
+        ed.reload(cx);
+        ed
+    });
+    vcx.run_until_parked();
+    let row = testing::bounds_of(vcx, "ctx-profile-row-0").expect("the first row is painted");
+    vcx.simulate_mouse_down(
+        row.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        row.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    assert!(testing::bounds_of(vcx, "ctx-profile-row-0-menu-copy-toml").is_some());
+    testing::click_id(vcx, "ctx-profile-row-0-menu-delete");
+    vcx.run_until_parked();
+    e.read_with(vcx, |e, _| {
+        assert!(e.confirm == Some(Confirm::Delete), "asks before deleting");
+    });
+}

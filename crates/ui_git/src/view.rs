@@ -6,20 +6,22 @@
 //! * Regular and at least [`WIDE_FROM_PX`] wide: two columns (changes + commit | history +
 //!   checkpoints).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::SystemTime;
 
-use git_svc::{DeltaKind, DraftKind, GitAction, Worktree};
+use git_svc::{DeltaKind, DraftKind, GitAction, GitignoreMode, Worktree};
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, Entity, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
 };
 use panel_api::{Icon, PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::{Radius, Theme};
 use ui_kit::{
-    ActionSize, Button, EnterMode, GhostButton, ListRow, MeasuredWidth, Pill, Placement, Popover,
-    TextField, TextFieldEvent, Tooltip, VirtualList, WireFill, WireRect, Wireframe, icon,
+    ActionSize, Button, ContextMenu, EnterMode, GhostButton, ListRow, MeasuredWidth, MenuItem,
+    Pill, Placement, Popover, ScrollArea, TabItem, Tabs, TextField, TextFieldEvent, Tooltip,
+    UniformListScrollHandle, VirtualList, WireFill, WireRect, Wireframe, icon,
 };
 
 use crate::cmd::{GitOp, Slot, commit_message};
@@ -29,10 +31,11 @@ use crate::gate::Gate;
 use crate::model::{CheckpointFiles, DraftReady, GitModel, Load, OpFinished};
 use crate::sections::{FileRow, Section, build_sections, total_changes};
 use crate::widgets::{
-    diff_card, empty_state, file_row, gate_card, mini_button, quiet_error_card, section_header,
-    tag, working_target,
+    diff_card, empty_state, file_row, gate_card, gitignore_card, mini_button, quiet_error_card,
+    section_header, tag, working_target,
 };
 
+mod conflicts;
 mod explorer;
 mod repos;
 pub use explorer::SPLIT_FROM_PX;
@@ -228,9 +231,29 @@ pub struct GitPanel {
     wt_open: bool,
     wt_new: bool,
     cp_new: bool,
+    /// "Resolver conflictos": the block whose base is unfolded, the file preview and the
+    /// pending Continue / Abort confirmation.
+    conflict_base: HashSet<usize>,
+    conflict_preview: bool,
+    conflict_confirm: Option<ConflictConfirm>,
     /// The real width of the panel's zone (logical px), measured while painting.
     measure: MeasuredWidth,
+    /// Scroll state of every plain list (Changes, PR, checkpoints, conflicts, explorer...).
+    scrolls: HashMap<&'static str, ScrollHandle>,
+    /// Scroll state of the virtual lists (history, branches, repositories).
+    history_scroll: UniformListScrollHandle,
+    /// The context menu state of every commit / branch row (right click and the "..." button).
+    row_menus: std::rc::Rc<ui_kit::RowMenus>,
+    branches_scroll: UniformListScrollHandle,
+    repos_scroll: UniformListScrollHandle,
     _subs: Vec<Subscription>,
+}
+
+/// A pending "Continuar" / "Abortar" of the conflict view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictConfirm {
+    Continue,
+    Abort,
 }
 
 impl GitPanel {
@@ -388,7 +411,15 @@ impl GitPanel {
             wt_open: false,
             wt_new: false,
             cp_new: false,
+            conflict_base: HashSet::new(),
+            conflict_preview: false,
+            conflict_confirm: None,
             measure: MeasuredWidth::with_breaks(&[SPLIT_FROM_PX, WIDE_FROM_PX]),
+            scrolls: HashMap::new(),
+            history_scroll: UniformListScrollHandle::new(),
+            row_menus: std::rc::Rc::new(ui_kit::RowMenus::new()),
+            branches_scroll: UniformListScrollHandle::new(),
+            repos_scroll: UniformListScrollHandle::new(),
             _subs: subs,
         };
         // A draft that arrived while no panel was open.
@@ -815,6 +846,9 @@ impl GitPanel {
         if let Some(e) = self.model.read(cx).quiet_error() {
             col = col.child(quiet_error_card(&theme, e, &self.model));
         }
+        if let Some(pending) = self.model.read(cx).gitignore_confirm().cloned() {
+            col = col.child(gitignore_card(&theme, &pending, &self.model));
+        }
         col.into_any_element()
     }
 
@@ -828,16 +862,25 @@ impl GitPanel {
         let c = theme.colors;
         let current = self.model.read(cx).root().map(std::path::Path::to_path_buf);
         let this = cx.entity();
+        let wt_scroll = self.scroll_handle("git-wt-scroll");
+        let mut list = ScrollArea::new("git-wt-scroll", &theme)
+            .track_scroll(wt_scroll)
+            .w_full()
+            .max_h(px(380.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        for w in data.worktrees.iter() {
+            let is_current = current.as_deref().is_some_and(|r| same_path(r, &w.path));
+            list = list.child(self.worktree_row(w, is_current, &this));
+        }
         let mut col = div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .font_family(theme.typography.ui_family);
-        for w in data.worktrees.iter() {
-            let is_current = current.as_deref().is_some_and(|r| same_path(r, &w.path));
-            col = col.child(self.worktree_row(w, is_current, &this));
-        }
+            .font_family(theme.typography.ui_family)
+            .child(list);
         let toggle = {
             let this = this.clone();
             move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -921,7 +964,7 @@ impl GitPanel {
         let dirty = w.dirty == Some(true);
         let main = div()
             .id(SharedString::from(format!("git-wt-{key}")))
-            .occlude()
+            .block_mouse_except_scroll()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -1075,46 +1118,83 @@ impl GitPanel {
             for row in rows.iter().take(limit) {
                 // Keyed by path: a row keeps its hover / focus when the list around it changes.
                 let path_key = row.path.display().to_string();
+                let conflict = row.section == Section::Conflicts;
                 let target = working_target(row);
-                let selected = diff.as_ref().is_some_and(|d| d.target == target);
-                let (btn, op) = if row.section == Section::Staged {
-                    (
-                        "−",
-                        GitOp::Unstage {
-                            path: row.path.clone(),
-                            unborn,
-                        },
+                let selected = !conflict && diff.as_ref().is_some_and(|d| d.target == target);
+                let action = if conflict {
+                    None
+                } else {
+                    let (btn, op) = if row.section == Section::Staged {
+                        (
+                            "−",
+                            GitOp::Unstage {
+                                path: row.path.clone(),
+                                unborn,
+                            },
+                        )
+                    } else {
+                        ("+", GitOp::Stage(row.path.clone()))
+                    };
+                    let tip = if row.section == Section::Staged {
+                        "Quitar de staged"
+                    } else {
+                        "Preparar (stage)"
+                    };
+                    Some(
+                        mini_button(
+                            format!("{key}-act-{path_key}"),
+                            &theme,
+                            btn,
+                            tip,
+                            self.act(op),
+                        )
+                        .into_any_element(),
                     )
-                } else {
-                    ("+", GitOp::Stage(row.path.clone()))
                 };
-                let tip = if row.section == Section::Staged {
-                    "Quitar de staged"
-                } else {
-                    "Preparar (stage)"
-                };
-                let action = mini_button(
-                    format!("{key}-act-{path_key}"),
-                    &theme,
-                    btn,
-                    tip,
-                    self.act(op),
-                )
-                .into_any_element();
                 let model = self.model.clone();
                 let t = target.clone();
+                let p = row.path.clone();
+                let rowmenu = self.row_menus.get(format!("file-{key}-{path_key}"));
+                let mut menu_items = self.file_menu_items(row, &target, conflict, unborn, cx);
+                menu_items.push(MenuItem::separator());
+                menu_items.extend(self.gitignore_items(&row.path, cx));
+                let action: Option<AnyElement> = Some(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .children(action)
+                        .child(crate::widgets::hover_only(
+                            rowmenu.more_button(format!("{key}-{path_key}"), &theme),
+                            "git-file-row",
+                        ))
+                        .into_any_element(),
+                );
+                let ctx_id = SharedString::from(format!("git-ctx-{key}-{path_key}"));
+                let row_el = file_row(
+                    &theme,
+                    SharedString::from(format!("{key}-row-{path_key}")),
+                    row,
+                    selected,
+                    compact,
+                    budget,
+                    move |_, _, cx| {
+                        if conflict {
+                            model.update(cx, |m, cx| m.open_conflict(p.clone(), cx));
+                        } else {
+                            model.update(cx, |m, cx| m.toggle_diff(t.clone(), cx));
+                        }
+                    },
+                    action,
+                );
                 out.push(
-                    file_row(
-                        &theme,
-                        SharedString::from(format!("{key}-row-{path_key}")),
-                        row,
-                        selected,
-                        compact,
-                        budget,
-                        move |_, _, cx| model.update(cx, |m, cx| m.toggle_diff(t.clone(), cx)),
-                        Some(action),
-                    )
-                    .into_any_element(),
+                    ContextMenu::new(ctx_id, &theme)
+                        .handle(rowmenu.handle())
+                        .fill(true)
+                        .items(menu_items)
+                        .target(row_el)
+                        .into_any_element(),
                 );
                 if selected && let Some(slot) = &diff {
                     out.push(diff_card(&theme, slot, compact, &self.model));
@@ -1594,18 +1674,123 @@ impl GitPanel {
         out
     }
 
-    fn scroll(&self, id: &'static str, children: Vec<AnyElement>) -> AnyElement {
+    /// The scroll state of the list with `id`, creating it the first time.
+    fn scroll_handle(&mut self, id: &'static str) -> ScrollHandle {
+        self.scrolls.entry(id).or_default().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_scroll(&self, id: &str) -> Option<ScrollHandle> {
+        self.scrolls.get(id).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_list_scroll(&self, id: &str) -> Option<UniformListScrollHandle> {
+        match id {
+            "history" => Some(self.history_scroll.clone()),
+            "branches" => Some(self.branches_scroll.clone()),
+            "repos" => Some(self.repos_scroll.clone()),
+            _ => None,
+        }
+    }
+
+    /// Rows of "Añadir a .gitignore ▸" for a file (or a folder) of this repository. The folder
+    /// entry targets the folder itself, or the parent of a file, and is disabled at the root.
+    fn gitignore_items(&self, path: &Path, cx: &App) -> Vec<MenuItem> {
+        let root = self.model.read(cx).root().map(Path::to_path_buf);
+        gitignore_menu_items(&self.model, root.as_deref(), path)
+    }
+
+    /// The right-click / "..." actions of a file of the Changes list (before the .gitignore ones).
+    fn file_menu_items(
+        &self,
+        row: &FileRow,
+        target: &DiffTarget,
+        conflict: bool,
+        unborn: bool,
+        cx: &App,
+    ) -> Vec<MenuItem> {
+        let model = self.model.clone();
+        let mut items = Vec::new();
+        let path = row.path.clone();
+        if conflict {
+            let m = model.clone();
+            let p = path.clone();
+            items.push(
+                MenuItem::action("git-file-ctx-conflict", "Resolver el conflicto")
+                    .icon(Icon::Alert)
+                    .on_select(move |_, cx| m.update(cx, |m, cx| m.open_conflict(p.clone(), cx))),
+            );
+        } else {
+            let (m, t) = (model.clone(), target.clone());
+            items.push(
+                MenuItem::action("git-file-ctx-diff", "Ver el diff")
+                    .icon(Icon::Files)
+                    .on_select(move |_, cx| m.update(cx, |m, cx| m.toggle_diff(t.clone(), cx))),
+            );
+        }
+        let (m, p) = (model.clone(), path.clone());
+        items.push(
+            MenuItem::action("git-file-ctx-open", "Abrir el archivo")
+                .icon(Icon::ArrowUpRight)
+                .on_select(move |_, cx| m.update(cx, |m, cx| m.open_file(&p, None, cx))),
+        );
+        if !conflict {
+            let staged = row.section == Section::Staged;
+            let op = if staged {
+                GitOp::Unstage { path, unborn }
+            } else {
+                GitOp::Stage(path)
+            };
+            let m = model;
+            items.push(
+                MenuItem::action(
+                    "git-file-ctx-stage",
+                    if staged {
+                        "Quitar de staged"
+                    } else {
+                        "Preparar (stage)"
+                    },
+                )
+                .icon(if staged { Icon::Unstage } else { Icon::Stage })
+                .disabled(self.model.read(cx).is_read_only())
+                .on_select(move |_, cx| m.update(cx, |m, cx| m.request(op.clone(), cx))),
+            );
+        }
+        let text = row.text.to_string();
+        items.push(
+            MenuItem::action("git-file-ctx-copy", "Copiar ruta")
+                .icon(Icon::Copy)
+                .on_select(move |_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
+                }),
+        );
+        items
+    }
+
+    fn scroll(&mut self, id: &'static str, children: Vec<AnyElement>) -> AnyElement {
+        let handle = self.scroll_handle(id);
+        let theme = self.ctx.theme;
         div()
             .id(id)
+            .debug_selector(move || id.to_string())
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .pb(px(8.0))
-            .children(children)
+            .child(
+                ScrollArea::new(id, &theme)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .track_scroll(handle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .pb(px(8.0))
+                    .children(children),
+            )
             .into_any_element()
     }
 
@@ -1622,6 +1807,9 @@ impl GitPanel {
 
     fn body(&mut self, data: &GitData, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.ctx.theme;
+        if self.model.read(cx).conflict().is_some() {
+            return self.conflict_view(window, cx);
+        }
         if let (Some(tab), false) = (self.full, self.layout() == Layout::Tabs) {
             return self.explorer_full(tab, data, window, cx);
         }
@@ -1634,21 +1822,23 @@ impl GitPanel {
                     self.tab
                 };
                 let this = cx.entity();
-                let tabs = div().flex().flex_row().flex_wrap().gap(px(4.0)).children(
-                    Tab::ALL
-                        .into_iter()
-                        .filter(|t| *t != Tab::Pr || pr_on)
-                        .map(|t| {
-                            let this = this.clone();
-                            Pill::compact(
-                                SharedString::from(format!("git-tab-{}", t.label())),
-                                &theme,
-                            )
-                            .label(t.label())
-                            .active(tab == t)
-                            .on_click(move |_, _, cx| this.update(cx, |p, cx| p.select_tab(t, cx)))
-                        }),
-                );
+                let shown: Vec<Tab> = Tab::ALL
+                    .into_iter()
+                    .filter(|t| *t != Tab::Pr || pr_on)
+                    .collect();
+                let selected = shown.iter().position(|t| *t == tab).unwrap_or(0);
+                let tabs = Tabs::new(
+                    "git-tabs",
+                    &theme,
+                    shown.iter().map(|t| TabItem::new(t.label())),
+                )
+                .compact(true)
+                .selected(selected)
+                .on_change(move |ix, _, cx| {
+                    if let Some(&t) = shown.get(ix) {
+                        this.update(cx, |p, cx| p.select_tab(t, cx));
+                    }
+                });
                 let content = match tab {
                     Tab::Changes => {
                         let rows = self.changes_block(data, cx);
@@ -1747,6 +1937,71 @@ impl GitPanel {
             }
         }
     }
+}
+
+/// The "Añadir a .gitignore ▸" rows for `path` (a file or a folder of `root`). Public so the demo
+/// (and a host that offers the same action elsewhere) can render exactly the panel's menu.
+pub fn gitignore_menu_items(
+    model: &Entity<GitModel>,
+    root: Option<&Path>,
+    path: &Path,
+) -> Vec<MenuItem> {
+    let folder = if path.is_dir() {
+        Some(path.to_path_buf())
+    } else {
+        path.parent().map(Path::to_path_buf)
+    }
+    .filter(|f| root.is_none_or(|r| !crate::data::same_path(f, r)));
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned);
+
+    let mut items = vec![MenuItem::label("Añadir a .gitignore ▸")];
+    let m = model.clone();
+    let file = path.to_path_buf();
+    items.push(
+        MenuItem::action("git-ignore-file", "Este archivo")
+            .icon(Icon::Files)
+            .on_select(move |_, cx| {
+                let file = file.clone();
+                m.update(cx, |m, cx| {
+                    m.request_add_to_gitignore(file, GitignoreMode::File, cx)
+                });
+            }),
+    );
+    let m = model.clone();
+    let folder_enabled = folder.is_some();
+    items.push(
+        MenuItem::action("git-ignore-folder", "Esta carpeta")
+            .icon(Icon::Folder)
+            .disabled(!folder_enabled)
+            .on_select(move |_, cx| {
+                let Some(dir) = folder.clone() else { return };
+                m.update(cx, |m, cx| {
+                    m.request_add_to_gitignore(dir, GitignoreMode::Folder, cx)
+                });
+            }),
+    );
+    let m = model.clone();
+    let file = path.to_path_buf();
+    let label = ext.as_deref().map_or_else(
+        || "Todos los de esta extensión".to_string(),
+        |e| format!("Todos los *.{e}"),
+    );
+    items.push(
+        MenuItem::action("git-ignore-ext", label)
+            .icon(Icon::Files)
+            .disabled(ext.is_none())
+            .on_select(move |_, cx| {
+                let file = file.clone();
+                m.update(cx, |m, cx| {
+                    m.request_add_to_gitignore(file, GitignoreMode::Extension, cx)
+                });
+            }),
+    );
+    items
 }
 
 fn section_key(s: Section) -> &'static str {

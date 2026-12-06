@@ -334,3 +334,53 @@ fn ctx(class: WidthClass, root: &Path) -> PanelCtx {
         theme: Theme::dark(),
     }
 }
+
+#[gpui::test]
+fn many_repositories_scroll_in_the_repos_view(cx: &mut TestAppContext) {
+    use gpui::{ScrollStrategy, px, size};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut roots = Vec::new();
+    for i in 0..16 {
+        let dir = tmp.path().join(format!("r{i:02}"));
+        make_repo(&dir);
+        roots.push(dir);
+    }
+    let model = cx.new(|_| GitModel::new());
+    let (m, first) = (model.clone(), roots[0].clone());
+    let c = PanelCtx {
+        zone: PanelZone::Right,
+        width_class: WidthClass::Regular,
+        cwd: Some(first.clone()),
+        project_root: Some(first.clone()),
+        theme: Theme::dark(),
+    };
+    let (panel, vcx) = cx.add_window_view(move |_, cx| {
+        m.update(cx, |m, cx| m.set_root(Some(first), cx));
+        GitPanel::new(c, m, cx)
+    });
+    let vcx: &mut VisualTestContext = vcx;
+    vcx.simulate_resize(size(px(360.0), px(300.0)));
+    model.update(vcx, |m, cx| {
+        m.request_repos_view(RepoSources::new(roots.clone(), vec![]), 30, cx)
+    });
+    vcx.run_until_parked();
+    panel.update(vcx, |p, cx| p.open_explorer(Tab::Repos, cx));
+    vcx.run_until_parked();
+    let handle = panel
+        .read_with(vcx, |p, _| p.test_list_scroll("repos"))
+        .expect("the repository list has a handle");
+    let base = handle.0.borrow().base_handle.clone();
+    assert!(
+        base.max_offset().height > px(0.0),
+        "the repository list is taller than its box"
+    );
+    // "Keyboard selection" of a row further down: the list scrolls to it.
+    handle.scroll_to_item(12, ScrollStrategy::Top);
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(
+        base.offset().y != px(0.0),
+        "scrolling to a row moved the list"
+    );
+}

@@ -47,6 +47,7 @@ impl OnboardingView {
             Step::Agents => self.agents_step(cx, xs),
             Step::Projects => self.projects_step(cx, xs),
             Step::Appearance => self.appearance_step(cx, xs),
+            Step::Panels => self.panels_step(cx, xs),
             Step::Terminal => self.terminal_step(cx, xs),
             Step::Done => self.done_step(cx, xs),
         }
@@ -738,6 +739,75 @@ impl OnboardingView {
             );
         }
         list
+    }
+
+    // ---- Paneles ----------------------------------------------------------------------------
+
+    fn panels_step(&self, cx: &mut Context<Self>, xs: bool) -> AnyElement {
+        use store::config::{PANEL_CATALOG, PanelPreset};
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let d = &self.draft;
+        let preset = PanelPreset::detect(&d.panels);
+        let preset_ctl = SegmentedControl::new(
+            "panel-preset",
+            &t,
+            [
+                Segment::new("Mínimo"),
+                Segment::new("Desarrollo"),
+                Segment::new("Todo"),
+            ],
+        )
+        .track(c.surface_2)
+        .selected(preset.map_or(1, |p| {
+            PanelPreset::ALL.iter().position(|x| *x == p).unwrap_or(0)
+        }))
+        .on_change(cb(cx, |this, ix: usize, _, cx| {
+            if let Some(p) = PanelPreset::ALL.get(ix) {
+                this.draft.panels = p.panels();
+                cx.notify();
+            }
+        }));
+
+        let mut list = group(&t);
+        for spec in PANEL_CATALOG.iter().filter(|p| !p.core) {
+            let id = spec.id;
+            let check = Checkbox::new(format!("panel-check-{id}"), &t)
+                .checked(d.panels.enabled(id))
+                .on_change(cb(cx, move |this, on: bool, _, cx| {
+                    this.draft.panels.set_enabled(id, on);
+                    cx.notify();
+                }));
+            list = list.child(setting_row(
+                &t,
+                xs,
+                spec.title,
+                Some(spec.description.into()),
+                check,
+            ));
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(title_block(
+                &t,
+                xs,
+                "Elige tus paneles",
+                "Solo se cargan los complementos que uses: menos memoria y CPU. El terminal, los archivos, el chat y los ajustes son núcleo y siempre están.",
+            ))
+            .child(preset_ctl)
+            .child(list)
+            .child(
+                div()
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child("Puedes cambiarlo luego en Ajustes › Complementos."),
+            )
+            .into_any_element()
     }
 
     fn terminal_step(&self, cx: &mut Context<Self>, xs: bool) -> AnyElement {

@@ -16,22 +16,22 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::core::{BOOL, HRESULT};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND, LPARAM};
 use windows::Win32::System::Console::{
-    AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleProcessList,
-    SetConsoleCtrlHandler, CTRL_BREAK_EVENT,
+    AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleProcessList,
+    SetConsoleCtrlHandler,
 };
 use windows::Win32::System::Threading::{
-    TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
+use windows::core::{BOOL, HRESULT};
 
-use crate::error::{win32, Error, RefuseReason, Result};
+use crate::error::{Error, RefuseReason, Result, win32};
 use crate::job::JobGroup;
-use crate::snapshot::{snapshot_with, ProcInfo, SnapshotOptions};
+use crate::snapshot::{ProcInfo, SnapshotOptions, snapshot_with};
 use crate::sys::{self, OwnedHandle};
 
 /// Image names that are never terminated (lower case, no `.exe`).

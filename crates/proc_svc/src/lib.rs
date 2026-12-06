@@ -29,27 +29,28 @@ mod sys;
 mod tracker;
 
 pub use actions::{
-    check_safe, collect_tree, console_break, terminate_job, terminate_job_with, terminate_tree,
-    terminate_tree_with, SafetyPolicy, TerminateOptions, TerminateOutcome,
+    SafetyPolicy, TerminateOptions, TerminateOutcome, check_safe, collect_tree, console_break,
+    terminate_job, terminate_job_with, terminate_tree, terminate_tree_with,
 };
-pub use cpu::{logical_cores, CpuSampler};
+pub use cpu::{CpuSampler, logical_cores};
 pub use cwd::cwd_of;
 pub use error::{Error, RefuseReason, Result};
 pub use external::{
+    ExternalAgentProc, KNOWN_AGENTS, LooseAgentProc, MAX_EXTRA_AGENTS, ParsedAgentArgs,
     extra_agent_stems, find_external_agents, find_external_agents_cfg, find_external_agents_with,
-    match_agent_exe, parse_agent_cli_args, ExternalAgentProc, ParsedAgentArgs, KNOWN_AGENTS,
-    MAX_EXTRA_AGENTS,
+    find_loose_agents, match_agent_exe, parse_agent_cli_args, parse_log_redirect,
 };
-pub use job::{resume_process, JobEvent, JobGroup, JobOptions};
+pub use job::{JobEvent, JobGroup, JobOptions, resume_process};
 pub use ports::{
-    dev_port_rank, listening_ports, pids_on_port, ports_by_pid, PortInfo, PortState, Proto,
-    DEV_PORTS,
+    DEV_PORTS, PortInfo, PortState, Proto, dev_port_rank, listening_ports, pids_on_port,
+    ports_by_pid,
 };
-pub use runtime::{classify, Runtime, RuntimeKind};
+pub use runtime::{Runtime, RuntimeKind, classify};
 pub use snapshot::{
-    snapshot, snapshot_with, start_time_of, try_snapshot, ProcInfo, SnapshotOptions,
+    ProcInfo, RUN_DEADLINE_MARGIN_MS, SnapshotOptions, interrupted_reason, process_alive, snapshot,
+    snapshot_with, start_time_of, try_snapshot,
 };
 pub use tracker::{
-    heuristic_from, Attribution, DetachedOwner, OwnerId, OwnerMeta, OwnerReport, ProcState,
-    TrackedProc, Tracker, TrackingMode, UntrackedProc, TREE_POLL_INTERVAL,
+    Attribution, DetachedOwner, OwnerId, OwnerMeta, OwnerReport, ProcState, TREE_POLL_INTERVAL,
+    TrackedProc, Tracker, TrackingMode, UntrackedProc, heuristic_from,
 };

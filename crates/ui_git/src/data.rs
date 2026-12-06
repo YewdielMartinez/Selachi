@@ -12,7 +12,9 @@ use git_svc::{
 };
 
 use crate::cmd::{GitOp, run_git};
-use crate::diffview::{DiffPreview, parse_unified, preview_of, preview_untracked};
+use crate::diffview::{
+    DiffPreview, mark_secret_lines, parse_unified, preview_of, preview_untracked,
+};
 use crate::fmt::{first_line, plural, slashes};
 use crate::gate::{Outcome, Review, build_review};
 use crate::sections::{Counts, Section, parse_numstat};
@@ -223,6 +225,22 @@ pub fn revision_to_open(target: &DiffTarget) -> Option<String> {
     }
 }
 
+/// Marks the lines of an untracked text file that a rule matches (small files only).
+fn mark_untracked_secrets(preview: &mut DiffPreview, abs: &Path) {
+    const MAX: u64 = 1_000_000;
+    if std::fs::metadata(abs).is_err() || std::fs::metadata(abs).is_ok_and(|m| m.len() > MAX) {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(abs) else {
+        return;
+    };
+    let lines: std::collections::HashSet<usize> = secrets_core::scan_text(&text, &preview.path)
+        .into_iter()
+        .map(|f| f.line)
+        .collect();
+    mark_secret_lines(preview, &lines);
+}
+
 /// Loads the preview of `target`.
 pub fn load_diff(repo: &Repo, target: &DiffTarget) -> Result<DiffPreview, String> {
     let rel = target.path();
@@ -239,12 +257,23 @@ pub fn load_diff(repo: &Repo, target: &DiffTarget) -> Result<DiffPreview, String
         DiffTarget::Working {
             section: Section::Untracked | Section::Conflicts,
             ..
-        } => preview_untracked(&repo.root, rel),
+        } => {
+            let mut preview = preview_untracked(&repo.root, rel)?;
+            mark_untracked_secrets(&mut preview, &abs);
+            Ok(preview)
+        }
         DiffTarget::Working { section, .. } => {
             let raw = repo
                 .diff(Some(rel), *section == Section::Staged)
                 .map_err(err)?;
-            Ok(from_text(raw))
+            let mut preview = from_text(raw.clone());
+            let allow = secrets_core::Allowlist::load(&repo.root);
+            let lines: std::collections::HashSet<usize> = secrets_core::scan_diff(&raw, &allow)
+                .into_iter()
+                .map(|f| f.line)
+                .collect();
+            mark_secret_lines(&mut preview, &lines);
+            Ok(preview)
         }
         DiffTarget::Checkpoint { id, .. } => {
             let raw = repo.diff_since_checkpoint(id).map_err(err)?;
@@ -332,7 +361,15 @@ pub fn preflight(repo: &Repo, op: &GitOp) -> Result<Review, String> {
         }
         _ => (git_svc::Preflight::default(), None),
     };
-    Ok(build_review(op, &pf, plan.as_ref(), &status))
+    let mut review = build_review(op, &pf, plan.as_ref(), &status);
+    // Before a commit, look for secrets in the staged hunks only (docs/ECOSISTEMA.md 5.13).
+    if matches!(
+        op,
+        GitOp::Action(GitAction::Commit { .. }) | GitOp::CommitAndPush { .. }
+    ) {
+        review.apply_secrets(secrets_core::scan_staged(&repo.root).unwrap_or_default());
+    }
+    Ok(review)
 }
 
 // ---------------------------------------------------------------------------------------------

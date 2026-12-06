@@ -575,3 +575,101 @@ fn ports_carry_the_selachi_project_of_their_process() {
         .expect("dotnet port");
     assert_eq!(zombie.project, None, "outside any project");
 }
+
+/// Opens the panel over `all_sections` data with a fresh sample, at the widest width.
+async fn open_full_panel(
+    cx: &mut TestAppContext,
+) -> (gpui::Entity<ProcsModel>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        cx.text_system().add_fonts(theme::fonts::embedded()).ok();
+    });
+    let src = FakeSource::new();
+    all_sections(&src);
+    src.data.lock().unwrap().procs.push(info(
+        601,
+        600,
+        "npm.exe",
+        "npm run dev -- --host 0.0.0.0",
+        9_400,
+        45,
+    ));
+    let model = cx.new(|_| ProcsModel::new(src.clone()));
+    let (_panel, vcx) = {
+        let model = model.clone();
+        ui_kit::testing::open_window(cx, move |_, cx| {
+            ProcsPanel::new(ctx(WidthClass::Regular), model, cx)
+        })
+    };
+    vcx.run_until_parked();
+    model.update(vcx, |m, cx| m.refresh(cx));
+    vcx.run_until_parked();
+    (model, vcx)
+}
+
+fn right_click(vcx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+    vcx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+    vcx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+}
+
+/// Right click on a process row opens its menu; "Detener" asks for the preview (kills nothing).
+#[gpui::test]
+async fn a_process_row_opens_its_menu_with_right_click(cx: &mut TestAppContext) {
+    let _motion = ui_kit::motion::testing::reduced_motion_override(true);
+    let (model, vcx) = open_full_panel(cx).await;
+    let row = ui_kit::testing::bounds_of(vcx, "ctx-row-601").expect("the npm row is painted");
+    right_click(vcx, row.center());
+    assert!(
+        ui_kit::testing::bounds_of(vcx, "ctx-row-601-menu-copy-pid").is_some(),
+        "the row menu is open"
+    );
+    ui_kit::testing::click_id(vcx, "ctx-row-601-menu-stop");
+    vcx.run_until_parked();
+    model.read_with(vcx, |m, _| {
+        assert!(
+            matches!(m.dialog(), Dialog::Confirm(_)),
+            "stopping from the menu shows the preview first: {:?}",
+            m.dialog()
+        );
+    });
+}
+
+/// A header opens a fold / unfold menu with right click.
+#[gpui::test]
+async fn a_section_header_menu_folds_it(cx: &mut TestAppContext) {
+    let _motion = ui_kit::motion::testing::reduced_motion_override(true);
+    let (_model, vcx) = open_full_panel(cx).await;
+    assert!(ui_kit::testing::bounds_of(vcx, "ctx-row-601").is_some());
+    let header = ui_kit::testing::bounds_of(vcx, "ctx-sec-terminals").expect("section header");
+    right_click(vcx, header.center());
+    assert!(
+        ui_kit::testing::bounds_of(vcx, "ctx-sec-terminals-menu-fold").is_some(),
+        "the header menu is open"
+    );
+    ui_kit::testing::click_id(vcx, "ctx-sec-terminals-menu-fold");
+    vcx.run_until_parked();
+    ui_kit::motion::testing::settle(vcx);
+    let frame = ui_kit::layout_audit::measure(vcx, 480.0, 900.0);
+    let painted: Vec<&str> = frame.texts.iter().map(|t| t.text.as_str()).collect();
+    assert!(
+        painted
+            .iter()
+            .any(|t| t.contains("Lanzados desde tus terminales")),
+        "the header stays"
+    );
+    assert!(
+        !painted.iter().any(|t| t.contains("npm run dev")),
+        "the section is folded: {painted:?}"
+    );
+}
+
+/// At rest the list of rows asks for no frames (the reflow is idle).
+#[gpui::test]
+async fn the_process_list_is_idle_at_rest(cx: &mut TestAppContext) {
+    let _motion = ui_kit::motion::testing::reduced_motion_override(false);
+    let _clock = ui_kit::motion::testing::freeze_clock();
+    let (_model, vcx) = open_full_panel(cx).await;
+    ui_kit::motion::testing::settle(vcx);
+    ui_kit::motion::testing::assert_idle(vcx);
+}

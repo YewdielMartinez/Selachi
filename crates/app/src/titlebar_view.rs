@@ -6,12 +6,14 @@
 //! [`TitleBarModel`] the shell pushes when something it shows changed; what the user does leaves
 //! as a [`TitleBarEvent`].
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AnyView, Context, Entity, EventEmitter, IntoElement, MouseButton, Pixels, Point,
-    Render, ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
+    AnyElement, AnyView, Bounds, Context, Entity, EventEmitter, IntoElement, MouseButton, Pixels,
+    Point, Render, ScrollHandle, SharedString, Subscription, Window, canvas, div, prelude::*, px,
 };
 use panel_api::{TabId, TabInfo};
 use theme::{Radius, Theme};
@@ -90,6 +92,11 @@ pub enum TitleBarEvent {
     ToggleLayout,
     DismissLayout,
     Rail(RailAction),
+    /// The «Paneles» button: the picker opens anchored to it. `anchor` is the button's bounds
+    /// (window coordinates) when it has been measured.
+    Panels {
+        anchor: Option<Bounds<Pixels>>,
+    },
     ToggleDrawer,
     /// A menu opened or closed (the zen bar stays while one is open).
     MenusChanged,
@@ -119,10 +126,12 @@ pub struct TitleBarView {
     tabs_menu_open: bool,
     tab_scroll: ScrollHandle,
     /// Scroll the strip to the active tab on the next paint (set when a tab opens or is selected).
-    scroll_active: bool,
+    scroll_active: Rc<Cell<bool>>,
     /// The search box of the "all tabs" list, created the first time the list opens.
     search: Option<Entity<TextField>>,
     _search_sub: Option<Subscription>,
+    /// Bounds of the «Paneles» button, so it opens its picker anchored to it.
+    panels_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl EventEmitter<TitleBarEvent> for TitleBarView {}
@@ -134,10 +143,16 @@ impl TitleBarView {
             menu_open: false,
             tabs_menu_open: false,
             tab_scroll: ScrollHandle::new(),
-            scroll_active: false,
+            scroll_active: Rc::new(Cell::new(false)),
             search: None,
             _search_sub: None,
+            panels_bounds: Rc::new(Cell::new(None)),
         }
+    }
+
+    /// The «Paneles» button's bounds in the last frame (the picker's anchor).
+    pub fn panels_button_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.panels_bounds.get()
     }
 
     pub fn set_model(&mut self, model: TitleBarModel, cx: &mut Context<Self>) {
@@ -179,7 +194,7 @@ impl TitleBarView {
 
     /// The strip scrolls to the active tab the next time it paints.
     pub fn reveal_active(&mut self, cx: &mut Context<Self>) {
-        self.scroll_active = true;
+        self.scroll_active.set(true);
         cx.notify();
     }
 
@@ -558,10 +573,41 @@ impl TitleBarView {
             .child(popover)
     }
 
+    /// An invisible probe laid over the active pill: when the strip was asked to reveal it, it
+    /// scrolls just enough to bring the pill into view (the strip is one reflow list, so
+    /// `scroll_to_item` has no child to aim at).
+    fn active_probe(&self, handle: &ScrollHandle) -> AnyElement {
+        let (flag, handle) = (self.scroll_active.clone(), handle.clone());
+        canvas(
+            move |b, window, _| {
+                if flag.replace(false) {
+                    let view = handle.bounds();
+                    let o = handle.offset();
+                    let dx = if b.left() < view.left() {
+                        view.left() - b.left()
+                    } else if b.right() > view.right() {
+                        view.right() - b.right()
+                    } else {
+                        px(0.0)
+                    };
+                    if dx != px(0.0) {
+                        handle.set_offset(gpui::point(o.x + dx, o.y));
+                        window.refresh();
+                    }
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
+    }
+
     /// The tab pills in a horizontally scrolling strip (never narrower than [`TAB_MIN_W`] each),
     /// with arrows that appear when the tabs overflow. With more than one project the tabs are
     /// grouped: a chip per project (name and count) that folds its tabs away; pinned tabs lead
-    /// their group and a preview tab is in italics.
+    /// their group and a preview tab is in italics. Tabs opening, closing or moving glide
+    /// (`ReflowList`).
     fn tab_strip(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let m = &self.model;
         let theme = m.theme;
@@ -572,8 +618,8 @@ impl TitleBarView {
         let pinned = |id: TabId| m.flags.get(&id).is_some_and(|f| f.pinned);
         let groups = tab_state::strip_groups(&m.infos, pinned);
         let grouped = tab_state::strip_is_grouped(&groups, m.group_by_project);
-        let mut kids: Vec<AnyElement> = Vec::new();
-        let mut active_ix = None;
+        // Keyed items: the strip glides when a tab opens, closes or moves (reflow).
+        let mut kids: Vec<(SharedString, AnyElement)> = Vec::new();
         for g in &groups {
             let key = g.key();
             let folded = grouped && !g.headless && m.folded.contains(&key);
@@ -581,7 +627,8 @@ impl TitleBarView {
                 let (toggle, menu) = (me.clone(), me.clone());
                 let (tk, root) = (key.clone(), g.root.clone());
                 let has_active = g.tabs.iter().any(|t| Some(m.infos[*t].id) == active);
-                kids.push(
+                kids.push((
+                    SharedString::from(format!("g:{}", key.to_string_lossy())),
                     div()
                         .flex_none()
                         .on_mouse_down(MouseButton::Right, move |e, _, cx| {
@@ -602,7 +649,7 @@ impl TitleBarView {
                             },
                         ))
                         .into_any_element(),
-                );
+                ));
             }
             for &ti in &g.tabs {
                 let info = &m.infos[ti];
@@ -610,15 +657,16 @@ impl TitleBarView {
                 if folded && Some(id) != active {
                     continue;
                 }
-                if Some(id) == active {
-                    active_ix = Some(kids.len());
-                }
                 let flags = m.flags.get(&id).copied().unwrap_or_default();
                 let (s1, s2, s3, s4) = (me.clone(), me.clone(), me.clone(), me.clone());
-                kids.push(
+                let measure = (Some(id) == active).then(|| self.active_probe(&handle));
+                kids.push((
+                    SharedString::from(format!("t{}", id.as_u64())),
                     div()
                         .flex_none()
+                        .relative()
                         .min_w(px(TAB_MIN_W))
+                        .children(measure)
                         .on_mouse_down(MouseButton::Right, move |e, _, cx| {
                             cx.stop_propagation();
                             let at = e.position;
@@ -644,13 +692,8 @@ impl TitleBarView {
                             move |_, _, cx| s3.update(cx, |_, cx| cx.emit(TitleBarEvent::Pin(id))),
                         ))
                         .into_any_element(),
-                );
+                ));
             }
-        }
-        if std::mem::take(&mut self.scroll_active)
-            && let Some(ix) = active_ix
-        {
-            handle.scroll_to_item(ix);
         }
         let max = f32::from(handle.max_offset().width);
         let offset = f32::from(handle.offset().x);
@@ -664,7 +707,13 @@ impl TitleBarView {
             .gap(px(4.0))
             .overflow_x_scroll()
             .track_scroll(&handle)
-            .children(kids);
+            .child(
+                ui_kit::motion::ReflowList::new("tab-strip-reflow")
+                    .horizontal()
+                    .gap(px(4.0))
+                    .flex_none_items()
+                    .items(kids),
+            );
         // The chevron-right icon, turned half a circle for "previous".
         let arrow = |id: &'static str, left: bool, enabled: bool| {
             let h = handle.clone();
@@ -780,18 +829,38 @@ impl TitleBarView {
                 } => {
                     let v = me.clone();
                     let action = action.clone();
-                    group = group.child(
-                        div().h_full().flex().flex_col().justify_center().child(
-                            IconButton::new(SharedString::from(format!("tb-{id}")), &m.theme, *ic)
-                                .size(28.0)
-                                .active(*active)
-                                .emphasize_on_hover(true)
-                                .tooltip(title.clone())
-                                .on_click(move |_, _, cx| {
+                    // The picker button reports its bounds so its popover opens anchored to it
+                    // (the others toggle a panel and use the plain `Rail` event).
+                    let is_panels = matches!(action, RailAction::Panels);
+                    let bounds = self.panels_bounds.clone();
+                    let read = bounds.clone();
+                    let set = bounds.clone();
+                    let button =
+                        IconButton::new(SharedString::from(format!("tb-{id}")), &m.theme, *ic)
+                            .size(28.0)
+                            .active(*active)
+                            .emphasize_on_hover(true)
+                            .tooltip(title.clone())
+                            .on_click(move |_, _, cx| {
+                                if is_panels {
+                                    let anchor = read.get();
+                                    v.update(cx, |_, cx| cx.emit(TitleBarEvent::Panels { anchor }));
+                                } else {
                                     let a = action.clone();
                                     v.update(cx, |_, cx| cx.emit(TitleBarEvent::Rail(a)));
-                                }),
-                        ),
+                                }
+                            });
+                    group = group.child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .when(is_panels, |d| d.debug_selector(|| "tb-panels".to_string()))
+                            .child(button)
+                            .child(
+                                canvas(move |b, _, _| set.set(Some(b)), |_, (), _, _| {})
+                                    .absolute()
+                                    .inset_0(),
+                            ),
                     );
                 }
             }

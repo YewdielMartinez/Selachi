@@ -11,11 +11,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    HighlightStyle, Hsla, MouseButton, MouseDownEvent, ScrollHandle, SharedString, StyledText,
-    Subscription, Task, Window, div, prelude::*, px,
+    HighlightStyle, Hsla, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, ScrollHandle,
+    SharedString, StyledText, Subscription, Task, Window, div, prelude::*, px,
 };
 use theme::{Radius, Theme};
-use ui_kit::{ActionButton, Button, GhostButton, Icon, IconButton, SectionLabel, Spinner, icon};
+use ui_kit::{
+    ActionButton, Button, ContextMenu, EmptyState, GhostButton, Icon, IconButton, MenuItem,
+    RowMenus, ScrollArea, SectionLabel, Spinner, icon,
+};
 use viewer_svc::{DiffLine, LineKind};
 
 use crate::diff::{DiffRow, FileBody, FileDiff, FileStatus, ReviewSource, anchor_of, load_source};
@@ -78,7 +81,13 @@ pub struct ReviewView {
     notes: NoteSet,
     editor: Option<Editor>,
     focus: FocusHandle,
+    /// The diff pane (its scroll position also drives PageUp / PageDown / Home / End).
     scroll: ScrollHandle,
+    /// The file list pane and its own scroll position.
+    files_focus: FocusHandle,
+    files_scroll: ScrollHandle,
+    /// The context menu of each file row (right click and its "..." button).
+    file_menus: RowMenus,
     /// `None` = decide from the width of the view's own zone.
     files_open: Option<bool>,
     measured: ui_kit::MeasuredWidth,
@@ -153,6 +162,9 @@ impl ReviewView {
             editor: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            files_focus: cx.focus_handle(),
+            files_scroll: ScrollHandle::new(),
+            file_menus: RowMenus::new(),
             files_open: None,
             measured: ui_kit::MeasuredWidth::new(COMPACT_BELOW_PX),
             shown_rows: ROW_PAGE,
@@ -177,6 +189,22 @@ impl ReviewView {
     /// The loaded files (empty while loading).
     pub fn files(&self) -> &[FileDiff] {
         &self.files
+    }
+
+    /// Scroll position of the diff pane (a host can read it or `set_offset` it, e.g. to show a line).
+    pub fn diff_scroll(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+
+    /// Scroll position of the file list pane.
+    pub fn files_scroll(&self) -> &ScrollHandle {
+        &self.files_scroll
+    }
+
+    /// The focus handle of the file list pane (tests).
+    #[cfg(test)]
+    pub(crate) fn files_focus_handle(&self) -> FocusHandle {
+        self.files_focus.clone()
     }
 
     pub fn is_loading(&self) -> bool {
@@ -295,6 +323,50 @@ impl ReviewView {
         }
     }
 
+    /// Keyboard scrolling of the pane that has the focus (the file list or the diff): PageUp /
+    /// PageDown move a page, Home / End go to the ends. Up / Down pick the previous / next file
+    /// while the file list has the focus. Home / End are left to the note editor while it is open.
+    fn pane_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.modifiers != Modifiers::none() {
+            return;
+        }
+        let in_files = self.files_focus.is_focused(window);
+        let key = ev.keystroke.key.as_str();
+        if in_files && matches!(key, "up" | "down") {
+            let next = if key == "up" {
+                self.selected.saturating_sub(1)
+            } else {
+                self.selected + 1
+            };
+            self.select(next, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !in_files
+            && self.editor.is_some()
+            && matches!(
+                key,
+                "home" | "end" | "up" | "down" | "left" | "right" | "space"
+            )
+        {
+            return;
+        }
+        let handle = if in_files {
+            &self.files_scroll
+        } else {
+            &self.scroll
+        };
+        if ui_kit::scroll_by_key(
+            handle,
+            key,
+            ev.keystroke.modifiers,
+            ui_kit::ScrollAxis::Vertical,
+        ) {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     /// The host delivered the message: `Draft` -> `Sent` for those notes.
     pub fn mark_sent(&mut self, ids: &[NoteId], cx: &mut Context<Self>) {
         if self.notes.mark_sent(ids) > 0 {
@@ -396,7 +468,6 @@ impl ReviewView {
         // `Enter` adds a line, `Ctrl+Enter` saves (the editor of a note is a small document).
         let field = cx.new(|cx| {
             ui_kit::TextArea::area(theme, cx)
-                .bare()
                 .lines(3, 12)
                 .enter_mode(ui_kit::EnterMode::Newline)
                 .placeholder("Escribe tu nota para el agente...")
@@ -635,6 +706,7 @@ impl ReviewView {
                     .child(
                         div()
                             .flex_none()
+                            .whitespace_nowrap()
                             .text_size(px(ty.ui_size_lg))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(c.text)
@@ -678,6 +750,33 @@ impl ReviewView {
             .child(row)
             .when(compact, |d| d.child(make_chips()))
             .into_any_element()
+    }
+
+    /// The right-click / "..." actions of a file of the list.
+    fn file_menu_items(&self, i: usize, path: &str, cx: &mut Context<Self>) -> Vec<MenuItem> {
+        let this = cx.entity();
+        let (name, dir) = self
+            .files
+            .get(i)
+            .map(|f| (f.name().to_owned(), f.dir().to_owned()))
+            .unwrap_or_default();
+        let show = MenuItem::action("review-ctx-show", "Mostrar este archivo")
+            .icon(Icon::Files)
+            .on_select(move |_, cx| this.update(cx, |v, cx| v.select(i, cx)));
+        let copy = |id: &'static str, label: &'static str, text: String| {
+            MenuItem::action(id, label)
+                .icon(Icon::Copy)
+                .on_select(move |_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
+                })
+        };
+        let _ = dir;
+        vec![
+            show,
+            MenuItem::separator(),
+            copy("review-ctx-copy-path", "Copiar ruta", path.to_owned()),
+            copy("review-ctx-copy-name", "Copiar nombre", name),
+        ]
     }
 
     fn file_list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -731,95 +830,114 @@ impl ReviewView {
                     .child("grande")
                     .into_any_element(),
             };
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("review-file-{}", f.path)))
-                    .occlude()
-                    .w_full()
-                    .h(px(48.0))
-                    .px(px(10.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .rounded(px(Radius::PILL))
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(c.surface_3))
-                    .when(!selected, |d| d.hover(move |s| s.bg(c.surface_2)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select(i, cx)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(Radius::CHIP))
-                            .bg(mark_bg)
-                            .text_size(px(ty.ui_size_xs))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(mark_fg)
-                            .child(f.status.mark()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
+            let menu = self.file_menus.get(format!("review-file-{}", f.path));
+            let menu_items = self.file_menu_items(i, &f.path, cx);
+            let row = div()
+                .id(SharedString::from(format!("review-file-{}", f.path)))
+                .debug_selector({
+                    let sel = format!("review-file-{}", f.path);
+                    move || sel
+                })
+                .group("review-file-row")
+                .w_full()
+                .h(px(48.0))
+                .px(px(10.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .rounded(px(Radius::PILL))
+                .cursor_pointer()
+                .when(selected, |d| d.bg(c.surface_3))
+                .when(!selected, |d| d.hover(move |s| s.bg(c.surface_2)))
+                .on_click(cx.listener(move |this, _, _, cx| this.select(i, cx)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(Radius::CHIP))
+                        .bg(mark_bg)
+                        .text_size(px(ty.ui_size_xs))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(mark_fg)
+                        .child(f.status.mark()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_size(px(ty.ui_size_md))
+                                .text_color(c.text)
+                                .child(SharedString::from(f.name().to_owned())),
+                        )
+                        .when(!f.dir().is_empty(), |d| {
+                            d.child(
                                 div()
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()
-                                    .text_size(px(ty.ui_size_md))
-                                    .text_color(c.text)
-                                    .child(SharedString::from(f.name().to_owned())),
+                                    .text_size(px(ty.ui_size_sm))
+                                    .text_color(c.muted)
+                                    .child(SharedString::from(f.dir().to_owned())),
                             )
-                            .when(!f.dir().is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .text_size(px(ty.ui_size_sm))
-                                        .text_color(c.muted)
-                                        .child(SharedString::from(f.dir().to_owned())),
-                                )
-                            }),
+                        }),
+                )
+                .child(stats)
+                .when(notes > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .min_w(px(18.0))
+                            .h(px(18.0))
+                            .px(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(9.0))
+                            .bg(tint(&theme, Tone::Warning, 0.24))
+                            .text_size(px(ty.ui_size_xs))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ink(&theme, Tone::Warning))
+                            .child(SharedString::from(notes.to_string())),
                     )
-                    .child(stats)
-                    .when(notes > 0, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .min_w(px(18.0))
-                                .h(px(18.0))
-                                .px(px(5.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(9.0))
-                                .bg(tint(&theme, Tone::Warning, 0.24))
-                                .text_size(px(ty.ui_size_xs))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ink(&theme, Tone::Warning))
-                                .child(SharedString::from(notes.to_string())),
-                        )
-                    }),
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .opacity(0.0)
+                        .group_hover("review-file-row", |s| s.opacity(1.0))
+                        .child(menu.more_button(format!("review-file-{}", f.path), &theme)),
+                );
+            list = list.child(
+                ContextMenu::new(format!("review-file-ctx-{}", f.path), &theme)
+                    .handle(menu.handle())
+                    .fill(true)
+                    .items(menu_items)
+                    .target(row),
             );
         }
+        // The rows must not occlude: an occluding row in front of the list hides the wheel from it.
         div()
             .flex_none()
             .w(px(272.0))
-            .h_full()
             .flex()
             .flex_col()
             .bg(c.surface_1)
             .rounded(px(Radius::SM))
             .m(px(8.0))
             .mr(px(0.0))
+            .track_focus(&self.files_focus)
             .child(
                 div()
                     .px(px(16.0))
@@ -828,11 +946,10 @@ impl ReviewView {
                     .child(SectionLabel::new(&theme, "Archivos")),
             )
             .child(
-                div()
-                    .id("review-files")
+                ScrollArea::new("review-files", &theme)
+                    .track_scroll(self.files_scroll.clone())
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .child(list),
             )
             .into_any_element()
@@ -1050,6 +1167,7 @@ impl ReviewView {
             .child(
                 IconButton::new(format!("review-edit-{ix}"), &theme, Icon::Edit)
                     .size(28.0)
+                    .passthrough(true)
                     .tooltip("Editar nota")
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.edit_note(id, window, cx)),
@@ -1058,6 +1176,7 @@ impl ReviewView {
             .child(
                 IconButton::new(format!("review-del-{ix}"), &theme, Icon::Trash)
                     .size(28.0)
+                    .passthrough(true)
                     .tooltip("Eliminar nota")
                     .on_click(cx.listener(move |this, _, _, cx| this.delete_note(id, cx))),
             );
@@ -1123,7 +1242,7 @@ impl ReviewView {
             .into_any_element()
     }
 
-    fn editor_card(&self, ed: &Editor, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn editor_card(&self, ed: &Editor, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let c = theme.colors;
         let ty = theme.typography;
@@ -1137,7 +1256,6 @@ impl ReviewView {
         } else {
             format!("Nota en {range}")
         };
-        let focused = ed.field.read(cx).focus_handle(cx).is_focused(window);
         div()
             .w_full()
             .rounded(px(Radius::SM))
@@ -1148,17 +1266,8 @@ impl ReviewView {
             .gap(px(10.0))
             .font_family(ty.ui_family)
             .child(div().text_size(px(ty.ui_size_sm)).font_weight(FontWeight::MEDIUM).text_color(c.muted).child(SharedString::from(title)))
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(Radius::PILL))
-                    .bg(c.surface_1)
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .border_1()
-                    .border_color(if focused { c.accent.into() } else { gpui::transparent_black() })
-                    .child(ed.field.clone()),
-            )
+            // The field draws its own box and focus ring.
+            .child(ed.field.clone())
             .child(
                 div()
                     .flex()
@@ -1189,7 +1298,7 @@ impl ReviewView {
             .into_any_element()
     }
 
-    fn diff_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn diff_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let c = theme.colors;
         let Some(file) = self.files.get(self.selected) else {
@@ -1282,7 +1391,7 @@ impl ReviewView {
             if editor_under == Some(ix)
                 && let Some(ed) = &self.editor
             {
-                rows = rows.child(self.indented(digits, self.editor_card(ed, window, cx)));
+                rows = rows.child(self.indented(digits, self.editor_card(ed, cx)));
             }
         }
         if shown < file.rows.len() {
@@ -1305,57 +1414,51 @@ impl ReviewView {
             );
         }
 
-        div()
-            .id("review-diff")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .py(px(4.0))
-            .bg(c.surface_0)
+        // One scroll for the whole file: its header and its rows (ScrollArea owns the wheel and the bar).
+        let header = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(10.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(theme.typography.ui_size_md))
+            .text_color(c.muted)
+            .child(ui_kit::file_icon(
+                ui_kit::FileIcon::for_path(std::path::Path::new(&file.path)),
+                16.0,
+                c.muted,
+            ))
+            .child(
+                div()
+                    .text_color(c.text)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(SharedString::from(file.path.clone())),
+            )
+            .child(SharedString::from(format!(
+                "+{} \u{2212}{}",
+                file.added, file.removed
+            )));
+        ScrollArea::new("review-diff", &theme)
+            .track_scroll(self.scroll.clone())
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .w_full()
-                    .px(px(16.0))
-                    .py(px(10.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_size(px(theme.typography.ui_size_md))
-                    .text_color(c.muted)
-                    .child(ui_kit::file_icon(
-                        ui_kit::FileIcon::for_path(std::path::Path::new(&file.path)),
-                        16.0,
-                        c.muted,
-                    ))
-                    .child(
-                        div()
-                            .text_color(c.text)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(SharedString::from(file.path.clone())),
-                    )
-                    .child(SharedString::from(format!(
-                        "+{} \u{2212}{}",
-                        file.added, file.removed
-                    ))),
+                    .py(px(4.0))
+                    .bg(c.surface_0)
+                    .child(header)
+                    .child(rows),
             )
-            .child(rows)
             .into_any_element()
     }
 
     fn message(&self, glyph: Icon, text: impl Into<SharedString>) -> AnyElement {
-        let c = self.theme.colors;
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(10.0))
-            .text_size(px(self.theme.typography.ui_size_md))
-            .text_color(c.muted)
-            .child(icon(glyph, 24.0, c.outline))
-            .child(text.into())
+        EmptyState::new(&self.theme, text)
+            .icon(glyph)
+            .fill(true)
             .into_any_element()
     }
 }
@@ -1384,19 +1487,31 @@ impl Render for ReviewView {
                 self.message(Icon::Check, "No hay cambios que revisar")
             }
             Load::Ready => {
-                let diff = self.diff_body(window, cx);
-                let mut row = div().size_full().flex().flex_row();
+                let diff = self.diff_body(cx);
+                let mut row = div().flex_1().min_h_0().flex().flex_row();
                 if files_open {
                     row = row.child(self.file_list(cx));
                 }
-                row.child(div().flex_1().min_w_0().h_full().child(diff))
-                    .into_any_element()
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .child(diff),
+                )
+                .into_any_element()
             }
         };
 
         div()
             .key_context("ReviewView")
             .track_focus(&self.focus)
+            .on_key_down(
+                cx.listener(|this, ev: &KeyDownEvent, window, cx| this.pane_key(ev, window, cx)),
+            )
             .relative()
             .size_full()
             .min_h_0()
@@ -1409,6 +1524,6 @@ impl Render for ReviewView {
             .text_color(c.text)
             .child(self.measured.probe())
             .child(self.header(cx, compact))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
     }
 }

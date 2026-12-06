@@ -833,4 +833,77 @@ icon_style = \"neon\""
         p.toggle_pin("x");
         assert_eq!(p.pinned, ["y"]);
     }
+
+    #[test]
+    fn panels_disabled_round_trips_and_keeps_core_panels() {
+        // The template ships them all on.
+        let base = Config::parse(TEMPLATE).unwrap().config;
+        assert!(base.panel_enabled(panel_ids::GIT));
+        assert!(base.panels.disabled.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, TEMPLATE).unwrap();
+        let mut cfg = Config::load_from(&path).unwrap().config;
+        cfg.panels.set_enabled(panel_ids::GIT, false);
+        cfg.panels.set_enabled(panel_ids::PROCS, false);
+        // An attempt to switch off the core is ignored.
+        cfg.panels.set_enabled(panel_ids::FILES, false);
+        cfg.panels.set_enabled(panel_ids::CHAT, false);
+        cfg.save_to(&path).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("disabled = ["), "{text}");
+        let back = Config::load_from(&path).unwrap().config;
+        assert_eq!(back, cfg);
+        assert!(!back.panel_enabled(panel_ids::GIT));
+        assert!(!back.panel_enabled(panel_ids::PROCS));
+        assert!(back.panel_enabled(panel_ids::FILES));
+        assert!(
+            back.panel_enabled("threads"),
+            "the chat thread list is core"
+        );
+        assert!(back.panel_enabled(panel_ids::SETTINGS));
+
+        // Unknown ids are preserved but have no effect; the known list is canonical.
+        let parsed = Config::parse("[panels]\ndisabled = [\"git\", \"future-panel\", \"FILES\"]")
+            .unwrap()
+            .config;
+        assert!(!parsed.panel_enabled(panel_ids::GIT));
+        assert!(
+            parsed.panel_enabled(panel_ids::FILES),
+            "core ids are ignored"
+        );
+        assert!(parsed.panel_enabled("future-panel"));
+        assert_eq!(parsed.panels.normalized(), vec!["future-panel", "git"]);
+    }
+
+    #[test]
+    fn disabled_panel_drops_the_right_panel_and_titlebar_button_but_not_others() {
+        let mut cfg = Config::parse(
+            "[layout.overrides]\nright_panel = \"git\"\n[layout.overrides.titlebar]\npanel_buttons = [\"git\", \"layout\", \"unknown-plugin\"]\n",
+        )
+        .unwrap()
+        .config;
+        cfg.panels.set_enabled(panel_ids::GIT, false);
+        let layout = cfg.global_layout();
+        assert_eq!(layout.right_panel, None, "falls back to Ninguno");
+        let buttons: Vec<&str> = layout
+            .titlebar
+            .panel_buttons
+            .iter()
+            .map(|p| p.as_str())
+            .collect();
+        assert_eq!(buttons, ["layout", "unknown-plugin"]);
+
+        cfg.panels.set_enabled(panel_ids::LAYOUT, false);
+        let layout = cfg.layout_for(std::path::Path::new("C:/x"));
+        let buttons: Vec<&str> = layout
+            .titlebar
+            .panel_buttons
+            .iter()
+            .map(|p| p.as_str())
+            .collect();
+        assert_eq!(buttons, ["unknown-plugin"], "unknown ids are left alone");
+    }
 }

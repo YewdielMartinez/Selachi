@@ -15,6 +15,8 @@ pub mod id {
     pub const TAB_NEW_TERMINAL: &str = "tab.new_terminal";
     pub const CHAT_NEW: &str = "chat.new";
     pub const TAB_CLOSE: &str = "tab.close";
+    /// «Renombrar pestaña»: the in-place title editor of the active tab (also F2, menu R).
+    pub const TAB_RENAME: &str = "tab.rename";
     pub const TAB_NEXT: &str = "tab.next";
     pub const TAB_PREV: &str = "tab.prev";
     pub const TAB_ORDER_NEXT: &str = "tab.order_next";
@@ -44,6 +46,10 @@ pub mod id {
     pub const SCHEDULE_TERMINAL: &str = "schedule.terminal";
     /// «Mensajes programados».
     pub const SCHEDULE_LIST: &str = "schedule.list";
+    /// «Historial de comandos…»: the searchable shell history overlay.
+    pub const HISTORY_OPEN: &str = "history.open";
+    /// «Mis comandos recientes de este proyecto»: the same overlay, opened on the project.
+    pub const TERMINAL_RECENT: &str = "terminal.recent_commands";
     /// «Git: ver historial»: the git panel opens its history browser.
     pub const GIT_HISTORY: &str = "git.history";
     /// «Git: repositorios»: the git panel opens its list of repositories.
@@ -52,6 +58,10 @@ pub mod id {
     pub const PORT_FREE: &str = "port.free";
     /// «Entorno: revisar .env»: opens the environment panel (envkit).
     pub const ENV_REVIEW: &str = "env.review";
+    /// «API: ejecutar petición»: runs the request under the active viewer's line.
+    pub const HTTP_RUN: &str = "http.run";
+    /// «Buscar en el proyecto»: opens the search panel (Ctrl+Shift+F).
+    pub const SEARCH_PROJECT: &str = "search.project";
     pub const PANEL_PREFIX: &str = "panel.";
     /// «Archivo activo: …»: the file of the active viewer tab, opened through the shell.
     pub const FILE_PREFIX: &str = "file.";
@@ -84,6 +94,9 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(id::TAB_CLOSE, "Cerrar pestaña")
             .icon(Icon::Close)
             .keywords("terminal"),
+        ActionEntry::new(id::TAB_RENAME, "Renombrar pestaña")
+            .icon(Icon::Edit)
+            .keywords("título nombre terminal chat hilo proyecto f2"),
         ActionEntry::new(id::TAB_NEXT, "Pestaña usada antes")
             .icon(Icon::ChevronRight)
             .keywords("reciente mru alternar anterior"),
@@ -122,6 +135,15 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(ui_notes::ACTION_QUICK, "Nota rápida…")
             .icon(Icon::Note)
             .keywords("nota notas apuntar capturar"),
+        ActionEntry::new(id::HISTORY_OPEN, "Historial de comandos…")
+            .icon(Icon::History)
+            .keywords("comando comandos historial buscar shell ejecutar insertar fallidos"),
+        ActionEntry::new(
+            id::TERMINAL_RECENT,
+            "Mis comandos recientes de este proyecto",
+        )
+        .icon(Icon::History)
+        .keywords("mis comandos recientes proyecto historial terminal tecleados mios"),
         ActionEntry::new(id::GIT_HISTORY, "Git: ver historial")
             .icon(Icon::History)
             .keywords("git historial commits log archivos diff cambios autor fecha"),
@@ -136,9 +158,18 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(id::ENV_REVIEW, "Entorno: revisar .env")
             .icon(Icon::Lock)
             .keywords("env dotenv variables secretos gitignore claves terminal"),
+        ActionEntry::new(
+            id::HTTP_RUN,
+            "API: ejecutar petición bajo el cursor / del archivo activo",
+        )
+        .icon(Icon::Play)
+        .keywords("http rest api petición request ejecutar endpoint curl"),
         ActionEntry::new(id::ATTENTION_NEXT, "Siguiente en atención")
             .icon(Icon::Attention)
             .keywords("cola espera aprobación"),
+        ActionEntry::new(id::SEARCH_PROJECT, "Buscar en el proyecto")
+            .icon(Icon::Search)
+            .keywords("buscar búsqueda texto grep encontrar proyecto archivos coincidencias"),
         ActionEntry::new(id::SETTINGS_OPEN, "Ajustes")
             .icon(Icon::Settings)
             .keywords("configuración opciones preferencias"),
@@ -171,12 +202,51 @@ pub fn base_actions() -> Vec<ActionEntry> {
 
 /// The palette's actions: the host's, one per right-panel provider, each with the shortcut it
 /// has **now** (`overrides` is `[keybindings]`; an unbound or clashing action shows none).
+/// The panel whose command an action belongs to, if any. A disabled panel's action is hidden from
+/// the palette (its provider is not registered either).
+fn action_panel(action: &str) -> Option<&'static str> {
+    use store::config::panel_ids as p;
+    Some(match action {
+        id::LAYOUT_TOGGLE => p::LAYOUT,
+        id::REVIEW_OPEN => p::REVIEW,
+        id::GIT_HISTORY | id::GIT_REPOS => p::GIT,
+        id::PORT_FREE => p::PROCS,
+        id::ENV_REVIEW => p::ENV,
+        id::ATTENTION_NEXT => p::ATTENTION,
+        id::AGENTMAP_OPEN | id::AGENTMAP_CLEANUP => p::AGENTMAP,
+        id::SETTINGS_OPEN => p::SETTINGS,
+        ui_notes::ACTION_QUICK => p::NOTES,
+        _ => return None,
+    })
+}
+
+/// Panels that already have an action of their own ("Git: ver historial", "Nota rápida…", the
+/// map's action...). The generic «Panel: …» entries leave them out: two ways to the same panel
+/// would only add noise.
+fn panels_with_own_action() -> std::collections::HashSet<&'static str> {
+    base_actions()
+        .iter()
+        .filter_map(|e| action_panel(&e.id))
+        .collect()
+}
+
+/// [`palette_actions`] with every panel on (tests and hosts with no `[panels]`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn palette_actions(
+    overrides: &std::collections::BTreeMap<String, String>,
+    cx: &gpui::App,
+) -> Vec<ActionEntry> {
+    palette_actions_for(&store::config::Panels::all_enabled(), overrides, cx)
+}
+
+pub fn palette_actions_for(
+    panels: &store::config::Panels,
     overrides: &std::collections::BTreeMap<String, String>,
     cx: &gpui::App,
 ) -> Vec<ActionEntry> {
     let mut actions: Vec<ActionEntry> = base_actions()
         .into_iter()
+        .filter(|e| action_panel(&e.id).is_none_or(|id| panels.enabled(id)))
         .map(|mut e| {
             e.shortcut = crate::keybindings::shortcut_label(overrides, &e.id).map(Into::into);
             e
@@ -204,17 +274,25 @@ pub fn palette_actions(
         );
     }
     if let Some(reg) = cx.try_global::<panel_api::PanelRegistry>() {
-        for p in reg.for_zone(panel_api::PanelZone::Right) {
-            // The map has its own action (it also picks the session to show).
-            if p.id().as_str() == ui_agentmap::PANEL_ID {
+        let own_action = panels_with_own_action();
+        // Every registered panel (whatever zone it allows: the palette hides nothing the user
+        // could open), except the ones that already have a command above.
+        for p in reg.all() {
+            let id = p.id();
+            if own_action.contains(id.as_str()) {
                 continue;
             }
             actions.push(
                 ActionEntry::new(
-                    format!("{}{}", id::PANEL_PREFIX, p.id().as_str()),
+                    format!("{}{}", id::PANEL_PREFIX, id.as_str()),
                     format!("Panel: {}", p.title()),
                 )
-                .icon(p.icon()),
+                .icon(p.icon())
+                .keywords(format!(
+                    "panel paneles abrir mostrar ventana {} {}",
+                    id.as_str(),
+                    p.title().to_lowercase()
+                )),
             );
         }
     }
@@ -299,11 +377,139 @@ mod tests {
         assert_eq!(with_dash_c(&not_git, Path::new(r"C:\repo"), None), not_git);
     }
 
+    #[gpui::test]
+    fn a_disabled_panel_hides_its_commands(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let overrides = std::collections::BTreeMap::new();
+            let minimal = store::config::Panels::minimal();
+            let ids: Vec<String> = palette_actions_for(&minimal, &overrides, cx)
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect();
+            for hidden in [
+                id::GIT_HISTORY,
+                id::GIT_REPOS,
+                id::PORT_FREE,
+                id::ENV_REVIEW,
+                id::ATTENTION_NEXT,
+                id::AGENTMAP_OPEN,
+                id::AGENTMAP_CLEANUP,
+                id::LAYOUT_TOGGLE,
+                id::REVIEW_OPEN,
+                ui_notes::ACTION_QUICK,
+            ] {
+                assert!(!ids.iter().any(|i| i == hidden), "{hidden} is hidden");
+            }
+            assert!(ids.iter().any(|i| i == id::TAB_NEW), "core actions stay");
+
+            let all = store::config::Panels::all_enabled();
+            let ids: Vec<String> = palette_actions_for(&all, &overrides, cx)
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect();
+            for shown in [id::GIT_HISTORY, id::PORT_FREE, id::LAYOUT_TOGGLE] {
+                assert!(ids.iter().any(|i| i == shown), "{shown} is listed");
+            }
+        });
+    }
+
     #[test]
     fn actions_have_unique_ids() {
         let a = base_actions();
         for (i, x) in a.iter().enumerate() {
             assert!(a.iter().skip(i + 1).all(|y| y.id != x.id), "{}", x.id);
         }
+    }
+
+    #[gpui::test]
+    fn palette_lists_panels_even_outside_the_right_zone(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        use panel_api::{PanelCtx, PanelId, PanelProvider, PanelZone};
+        use ui_kit::Icon;
+
+        struct Body;
+        impl gpui::Render for Body {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+
+        /// The brief's case: a panel that may live in the sidebar or the main area, never on the
+        /// right. It still has to be listed (and openable) from the palette.
+        struct SideMain;
+        impl PanelProvider for SideMain {
+            fn id(&self) -> PanelId {
+                PanelId::new("side-main")
+            }
+            fn title(&self) -> gpui::SharedString {
+                "Solo lateral".into()
+            }
+            fn icon(&self) -> Icon {
+                Icon::Note
+            }
+            fn allowed_zones(&self) -> &'static [PanelZone] {
+                &[PanelZone::Sidebar, PanelZone::Main]
+            }
+            fn build(
+                &self,
+                _: PanelCtx,
+                _: &mut gpui::Window,
+                cx: &mut gpui::App,
+            ) -> gpui::AnyView {
+                cx.new(|_| Body).into()
+            }
+        }
+
+        /// A panel with its own command (the map): the generic entry must not duplicate it.
+        struct OwnAction;
+        impl PanelProvider for OwnAction {
+            fn id(&self) -> PanelId {
+                PanelId::new(ui_agentmap::PANEL_ID)
+            }
+            fn title(&self) -> gpui::SharedString {
+                "Mapa".into()
+            }
+            fn icon(&self) -> Icon {
+                ui_agentmap::MAP_ICON
+            }
+            fn allowed_zones(&self) -> &'static [PanelZone] {
+                &[PanelZone::Sidebar, PanelZone::Main]
+            }
+            fn build(
+                &self,
+                _: PanelCtx,
+                _: &mut gpui::Window,
+                cx: &mut gpui::App,
+            ) -> gpui::AnyView {
+                cx.new(|_| Body).into()
+            }
+        }
+
+        cx.update(|cx| {
+            let mut registry = panel_api::PanelRegistry::default();
+            registry.register(SideMain);
+            registry.register(OwnAction);
+            cx.set_global(registry);
+            let ids: Vec<String> = palette_actions_for(
+                &store::config::Panels::all_enabled(),
+                &Default::default(),
+                cx,
+            )
+            .into_iter()
+            .map(|a| a.id.to_string())
+            .collect();
+            assert!(
+                ids.iter().any(|i| i == "panel.side-main"),
+                "a Sidebar/Main-only panel is listed: {ids:?}"
+            );
+            assert!(
+                !ids.iter().any(|i| i == "panel.agentmap"),
+                "the map keeps only its own action"
+            );
+        });
     }
 }

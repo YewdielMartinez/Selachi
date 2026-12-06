@@ -59,6 +59,10 @@ pub struct Spec {
     /// `--allow-command` globs (approved on their own with `approvals = allowlist`).
     pub allowed_commands: Vec<String>,
     pub background: bool,
+    /// Run id of a finished run to continue (EX1-B); the agent/model and limits default to it.
+    pub continue_from: Option<String>,
+    /// If the run named by `continue_from` is still in flight, stop it first.
+    pub cancel_previous: bool,
 }
 
 pub enum Started {
@@ -82,7 +86,17 @@ pub fn agent_exe() -> Result<PathBuf, String> {
 /// Command-line arguments of the child. `--flag=value` forms and `--` keep a hostile value
 /// (an agent name starting with `--`) from being read as a flag.
 pub fn child_args(spec: &Spec) -> Vec<String> {
-    let mut a: Vec<String> = vec!["run".into(), "--json".into(), "--announce-run-id".into()];
+    let continuing = spec.continue_from.is_some();
+    let mut a: Vec<String> = Vec::new();
+    match &spec.continue_from {
+        Some(prev) => {
+            a.push("continue".into());
+            a.push(prev.clone());
+        }
+        None => a.push("run".into()),
+    }
+    a.push("--json".into());
+    a.push("--announce-run-id".into());
     a.push(format!("--cwd={}", spec.cwd.display()));
     if let Some(p) = &spec.permission {
         a.push(format!("--permission={p}"));
@@ -114,20 +128,32 @@ pub fn child_args(spec: &Spec) -> Vec<String> {
     for c in &spec.allowed_commands {
         a.push(format!("--allow-command={c}"));
     }
+    if continuing && spec.cancel_previous {
+        a.push("--cancel-previous".into());
+    }
     match &spec.agent {
-        // with a profile the agent is a flag too, so the prompt marker is the only positional
-        Some(agent) if spec.profile.is_some() => {
+        // with a profile or a continuation the agent is a flag too: the prompt marker / run id is
+        // the only positional
+        Some(agent) if spec.profile.is_some() || continuing => {
             a.push(format!("--agent={agent}"));
-            a.push("--".into());
+            if !continuing {
+                a.push("--".into());
+            }
         }
         Some(agent) => {
             a.push("--".into());
             a.push(agent.clone());
         }
+        None if continuing => {}
         None => a.push("--".into()),
     }
-    // The prompt travels on stdin: no command-line length limit, no quoting problems.
-    a.push("-".into());
+    // The prompt travels on stdin: no command-line length limit, no quoting problems. A
+    // continuation reads its extra instruction from `--prompt -`.
+    if continuing {
+        a.push("--prompt=-".into());
+    } else {
+        a.push("-".into());
+    }
     a
 }
 
@@ -300,6 +326,8 @@ mod tests {
             approvals: None,
             allowed_commands: Vec::new(),
             background: false,
+            continue_from: None,
+            cancel_previous: false,
         };
         let a = child_args(&spec);
         let dd = a.iter().position(|x| x == "--").unwrap();
@@ -338,6 +366,8 @@ mod tests {
             approvals: None,
             allowed_commands: Vec::new(),
             background: false,
+            continue_from: None,
+            cancel_previous: false,
         };
         let a = child_args(&spec);
         assert!(a.contains(&"--profile=--force".to_string()));
@@ -354,5 +384,34 @@ mod tests {
         assert!(with_agent.contains(&"--agent=codex".to_string()));
         let dd = with_agent.iter().position(|x| x == "--").unwrap();
         assert_eq!(&with_agent[dd + 1..], ["-"]);
+    }
+
+    #[test]
+    fn child_args_continue_uses_the_continue_subcommand() {
+        let spec = Spec {
+            agent: Some("opencode".into()),
+            profile: None,
+            prompt: "sigue".into(),
+            cwd: PathBuf::from("C:/p"),
+            model: None,
+            effort: None,
+            wait_for_background: None,
+            permission: None,
+            worktree: false,
+            timeout_s: None,
+            budget_tokens: None,
+            approvals: None,
+            allowed_commands: Vec::new(),
+            background: false,
+            continue_from: Some("42".into()),
+            cancel_previous: true,
+        };
+        let a = child_args(&spec);
+        assert_eq!(&a[..2], ["continue", "42"]);
+        assert!(a.contains(&"--agent=opencode".to_string()));
+        assert!(a.contains(&"--prompt=-".to_string()));
+        assert!(a.contains(&"--cancel-previous".to_string()));
+        assert!(!a.iter().any(|x| x == "--"), "no positional agent marker");
+        assert_eq!(a.last().unwrap(), "--prompt=-");
     }
 }

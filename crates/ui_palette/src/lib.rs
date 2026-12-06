@@ -1,9 +1,11 @@
 //! Selachi command palette (PLAN A1, `Ctrl+K`).
 //!
-//! A centered overlay card with a search field and results grouped by section. Everything the
-//! user can do "in two keys": run an action, jump to a tab, open a project, re-run a command from
-//! the history, launch a project task, fill and insert a snippet, run a git action, switch the
-//! layout preset.
+//! A centered overlay card with a search field and results grouped by section, drawn with
+//! `mk_ui::CommandPalette` (the card, field, grouped list, scroll, morph and keyboard navigation
+//! come from motion-kit; this crate owns the sources, the ranking and the inline parameter form).
+//! Everything the user can do "in two keys": run an action, jump to a tab, open a project, re-run
+//! a command from the history, launch a project task, fill and insert a snippet, run a git action,
+//! switch the layout preset.
 //!
 //! The palette **executes nothing**: it emits a [`PaletteEvent`] and closes; the host (the app
 //! shell) handles it.

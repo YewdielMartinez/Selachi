@@ -10,8 +10,8 @@ use ui_kit::AgentMark;
 use crate::fmt;
 use crate::prefs::{GroupBy, MapPrefs, SortBy, StatusFilter};
 use crate::tree::{
-    Bar, Forest, GraphLayout, MAX_DEPTH, MapNode, NodeKey, NodeStatus, Row, Timeline, Totals,
-    agent_display, timeline_of,
+    Bar, Forest, GraphLayout, MAX_DEPTH, MapNode, NodeKey, NodeStatus, ProjectFilter, Row,
+    Timeline, Totals, agent_display, timeline_of,
 };
 
 /// What the map shows: one orchestrator or all of them.
@@ -32,7 +32,7 @@ impl Scope {
 }
 
 /// The filters in force (status chip, search box, hide old, cleanup).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Query<'a> {
     pub filter: StatusFilter,
     pub text: &'a str,
@@ -47,6 +47,8 @@ pub struct Query<'a> {
     /// The node whose inspector is open: the cleanup never hides it.
     pub selected: Option<&'a NodeKey>,
     pub now_ms: i64,
+    /// Only the agents of this project (`None` = every project).
+    pub project: Option<ProjectFilter>,
 }
 
 impl Query<'_> {
@@ -55,6 +57,7 @@ impl Query<'_> {
         self.filter != StatusFilter::All
             || !self.text.trim().is_empty()
             || self.hide_older_ms.is_some()
+            || self.project.is_some()
     }
 
     /// The cleanup hides `node` (a finished delegation past its grace, or explicitly cleaned) unless
@@ -88,11 +91,17 @@ fn cleanup_relevant(q: &Query<'_>) -> bool {
 
 /// Whether a delegation (a non-root node) passes the filters.
 pub fn node_matches(node: &MapNode, q: &Query<'_>) -> bool {
+    if q.project.as_ref().is_some_and(|p| !p.matches(node)) {
+        return false;
+    }
     let by_status = match q.filter {
         StatusFilter::All => true,
         StatusFilter::Running => node.status.is_active(),
         StatusFilter::Failed => node.status.is_failure(),
-        StatusFilter::Done => matches!(node.status, NodeStatus::Done | NodeStatus::Cancelled),
+        StatusFilter::Done => matches!(
+            node.status,
+            NodeStatus::Done | NodeStatus::Cancelled | NodeStatus::Interrupted
+        ),
         StatusFilter::External => node.is_external(),
     };
     if !by_status {
@@ -282,20 +291,54 @@ impl ListRow {
     }
 }
 
+/// The roots of `scope` whose own project passes `project`.
+pub fn roots_in_project(
+    forest: &Forest,
+    roots: &[usize],
+    project: Option<&ProjectFilter>,
+) -> Vec<usize> {
+    roots
+        .iter()
+        .copied()
+        .filter(|r| project.is_none_or(|p| p.matches(&forest.nodes[*r])))
+        .collect()
+}
+
 /// Every delegation (non-root node) under the scope.
 pub fn scope_nodes(forest: &Forest, scope: Scope) -> Vec<usize> {
+    scope_nodes_in(forest, scope, None)
+}
+
+/// [`scope_nodes`] restricted to the agents of `project` (roots of other projects and their
+/// subtrees are left out).
+pub fn scope_nodes_in(
+    forest: &Forest,
+    scope: Scope,
+    project: Option<&ProjectFilter>,
+) -> Vec<usize> {
     let mut out = Vec::new();
-    for r in scope.roots(forest) {
-        out.extend(forest.subtree(r).into_iter().filter(|n| *n != r));
+    for r in roots_in_project(forest, &scope.roots(forest), project) {
+        out.extend(
+            forest
+                .subtree(r)
+                .into_iter()
+                .filter(|n| *n != r)
+                .filter(|n| project.is_none_or(|p| p.matches(&forest.nodes[*n]))),
+        );
     }
     out
 }
 
 /// Totals over the scope (the header's summary).
 pub fn scope_totals(forest: &Forest, scope: Scope) -> Totals {
+    scope_totals_in(forest, scope, None)
+}
+
+/// [`scope_totals`] restricted to the agents of `project`.
+pub fn scope_totals_in(forest: &Forest, scope: Scope, project: Option<&ProjectFilter>) -> Totals {
     let mut t = Totals::default();
-    for r in scope.roots(forest) {
-        let x = forest.totals(r);
+    for r in roots_in_project(forest, &scope.roots(forest), project) {
+        let x = forest.totals_in(r, project);
         t.runs += x.runs;
         t.external += x.external;
         t.running += x.running;
@@ -310,8 +353,17 @@ pub fn scope_totals(forest: &Forest, scope: Scope) -> Totals {
 
 /// How many delegations each chip would show, in [`StatusFilter::ALL`] order.
 pub fn filter_counts(forest: &Forest, scope: Scope) -> [usize; 5] {
+    filter_counts_in(forest, scope, None)
+}
+
+/// [`filter_counts`] restricted to the agents of `project`.
+pub fn filter_counts_in(
+    forest: &Forest,
+    scope: Scope,
+    project: Option<&ProjectFilter>,
+) -> [usize; 5] {
     let mut c = [0usize; 5];
-    for n in scope_nodes(forest, scope) {
+    for n in scope_nodes_in(forest, scope, project) {
         let node = &forest.nodes[n];
         c[0] += 1;
         if node.status.is_active() {
@@ -320,7 +372,10 @@ pub fn filter_counts(forest: &Forest, scope: Scope) -> [usize; 5] {
         if node.status.is_failure() {
             c[2] += 1;
         }
-        if matches!(node.status, NodeStatus::Done | NodeStatus::Cancelled) {
+        if matches!(
+            node.status,
+            NodeStatus::Done | NodeStatus::Cancelled | NodeStatus::Interrupted
+        ) {
             c[3] += 1;
         }
         if node.is_external() {
@@ -330,6 +385,15 @@ pub fn filter_counts(forest: &Forest, scope: Scope) -> [usize; 5] {
     c
 }
 
+/// How many agents live outside `project` (what the empty state offers to reveal).
+pub fn other_project_count(forest: &Forest, project: &ProjectFilter) -> usize {
+    forest
+        .nodes
+        .iter()
+        .filter(|n| !n.is_root() && !project.matches(n))
+        .count()
+}
+
 fn status_bucket(s: NodeStatus) -> (u8, &'static str, &'static str) {
     if s.is_active() {
         (0, "running", "En marcha")
@@ -337,6 +401,8 @@ fn status_bucket(s: NodeStatus) -> (u8, &'static str, &'static str) {
         (1, "failed", "Fallidos")
     } else if s == NodeStatus::Done {
         (2, "done", "Terminados")
+    } else if s == NodeStatus::Interrupted {
+        (3, "interrupted", "Interrumpidas")
     } else {
         (3, "other", "Cancelados")
     }
@@ -535,7 +601,7 @@ fn group_nodes(
 /// With filters active an orchestrator only shows if some delegation under it passes. An empty
 /// result means that nothing matches.
 pub fn list_rows(forest: &Forest, scope: Scope, prefs: &MapPrefs, q: &Query<'_>) -> Vec<ListRow> {
-    let roots = scope.roots(forest);
+    let roots = roots_in_project(forest, &scope.roots(forest), q.project.as_ref());
     let mut out = Vec::new();
     if prefs.group == GroupBy::Parent {
         let keep = keep_flags(forest, &roots, q);
@@ -584,7 +650,7 @@ pub fn list_rows(forest: &Forest, scope: Scope, prefs: &MapPrefs, q: &Query<'_>)
         return out;
     }
     let clean = cleanup_mask(forest, q);
-    let nodes: Vec<usize> = scope_nodes(forest, scope)
+    let nodes: Vec<usize> = scope_nodes_in(forest, scope, q.project.as_ref())
         .into_iter()
         .filter(|n| node_matches(&forest.nodes[*n], q))
         .filter(|n| clean.as_ref().is_none_or(|c| c[*n]))
@@ -657,7 +723,7 @@ pub fn timeline_lanes(
     q: &Query<'_>,
 ) -> (Timeline, Vec<LaneRow>) {
     let clean = cleanup_mask(forest, q);
-    let nodes: Vec<usize> = scope_nodes(forest, scope)
+    let nodes: Vec<usize> = scope_nodes_in(forest, scope, q.project.as_ref())
         .into_iter()
         .filter(|n| node_matches(&forest.nodes[*n], q))
         .filter(|n| clean.as_ref().is_none_or(|c| c[*n]))
@@ -750,6 +816,7 @@ pub fn nav_target(
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+    use std::path::Path;
 
     use agents_driver::{AgentKind, PermissionMode};
     use chat_core::{ThreadId, ThreadLink, ThreadRecord, ThreadStatus};
@@ -785,6 +852,7 @@ mod tests {
             updated_ms: 1_000 * id,
             agent_session_id: None,
             archived: false,
+            pinned: false,
             checkpoint_before_turn: false,
             link: ThreadLink {
                 parent_thread_id: parent.map(ThreadId),
@@ -890,6 +958,7 @@ mod tests {
             cleaned: no_cleaned(),
             selected: None,
             now_ms: 100_000,
+            project: None,
         }
     }
 
@@ -1025,6 +1094,7 @@ mod tests {
             cleaned: no_cleaned(),
             selected: None,
             now_ms: 100_000,
+            project: None,
         };
         let rows = list_rows(&f, root, &prefs, &query);
         // the running one stays whatever its age; 2 ended 30 s ago, 4 65 s ago, 5 59 s ago
@@ -1102,6 +1172,40 @@ mod tests {
         assert!(t.contains(&"Otro orquestador".to_string()), "{t:?}");
         let back = MapPrefs::from_json(&prefs.to_json());
         assert!(back.is_collapsed(&group_collapse_id("project", "c:/p1")));
+    }
+
+    #[test]
+    fn the_project_filter_keeps_only_the_agents_of_the_active_project() {
+        let f = forest();
+        let p1 = ProjectFilter::new(Some(Path::new("C:/p1")));
+        let mut query = q(StatusFilter::All, "");
+        query.project = Some(p1.clone());
+        let rows = list_rows(&f, Scope::All, &MapPrefs::default(), &query);
+        let t = titles(&f, &rows);
+        // the p1 orchestrator and its two p1 delegations; the p2 children and the p3 session are
+        // out even though they hang from the same tree
+        assert!(t.contains(&"Orquestador".to_string()), "{t:?}");
+        assert!(
+            t.contains(&"-Revisa los tests de auth".to_string()),
+            "{t:?}"
+        );
+        assert!(t.contains(&"-Documenta los endpoints".to_string()), "{t:?}");
+        assert!(!t.iter().any(|x| x.contains("lint")), "{t:?}");
+        assert!(!t.iter().any(|x| x.contains("Playwright")), "{t:?}");
+        assert!(!t.iter().any(|x| x.contains("Otro orquestador")), "{t:?}");
+
+        // the chips count what the filter shows
+        assert_eq!(filter_counts_in(&f, Scope::All, Some(&p1)), [2, 1, 0, 1, 0]);
+        // and the empty state can offer the agents of the other projects
+        assert_eq!(other_project_count(&f, &p1), 3);
+        // «Todos los proyectos» counts everything again
+        assert_eq!(filter_counts_in(&f, Scope::All, None), [5, 1, 1, 3, 0]);
+        assert_eq!(other_project_count(&f, &p1), 3);
+
+        // «Sin proyecto» keeps only the agents without a project folder (none in this fixture)
+        let none = ProjectFilter::new(None);
+        assert_eq!(filter_counts_in(&f, Scope::All, Some(&none)), [0; 5]);
+        assert_eq!(other_project_count(&f, &none), 5);
     }
 
     #[test]
@@ -1254,6 +1358,7 @@ mod tests {
             cleaned,
             selected,
             now_ms: 100_000,
+            project: None,
         }
     }
 

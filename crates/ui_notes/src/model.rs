@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{Context, EventEmitter, SharedString, Task};
-use notes_core::{Note, NoteError};
+use notes_core::{Note, NoteError, NoteSource};
 
 /// Where a note lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,6 +39,22 @@ pub enum NotesEvent {
         path: PathBuf,
         root: Option<PathBuf>,
     },
+    /// "Enviar al chat": `text` (a note or a selection) becomes the chat's message or context.
+    SendText { text: String, root: Option<PathBuf> },
+    /// "Enviar a la terminal": the host pastes `text` at the prompt **without** pressing Enter.
+    SendToTerminal { text: String },
+    /// "Asignar a agente": open a chat with `text` and mark the task at `note:line` with the new
+    /// thread's name. The host decides when the thread exists and calls [`NotesModel::assign_task`].
+    AssignTask {
+        note: PathBuf,
+        line: usize,
+        text: String,
+        root: Option<PathBuf>,
+    },
+    /// A task assigned to a thread was clicked: open that chat thread.
+    OpenThread { thread: i64 },
+    /// The palette's "Atajos de Markdown": the notes panel opens its shortcuts sheet.
+    ShowShortcuts,
 }
 
 /// Result of one read of both folders.
@@ -175,6 +191,90 @@ impl NotesModel {
         Ok((path, scope))
     }
 
+    /// Appends `text` to `target` (the project's notes, or Bandeja without a project) with a
+    /// one-line header for `source`. `None`/empty `target` is `inbox.md`.
+    pub fn append(
+        &mut self,
+        target: Option<&str>,
+        text: &str,
+        source: NoteSource,
+        cx: &mut Context<Self>,
+    ) -> Result<(PathBuf, NoteScope), NoteError> {
+        let scope = default_scope(self);
+        self.append_to(scope, target, text, source, cx)
+    }
+
+    /// Like [`NotesModel::append`] but into an explicit scope.
+    pub fn append_to(
+        &mut self,
+        scope: NoteScope,
+        target: Option<&str>,
+        text: &str,
+        source: NoteSource,
+        cx: &mut Context<Self>,
+    ) -> Result<(PathBuf, NoteScope), NoteError> {
+        let dir = self.dir_of(scope).ok_or(NoteError::InvalidName)?;
+        let path = notes_core::append_to_note(&dir, target, text, &source)?;
+        self.reload(cx);
+        Ok((path, scope))
+    }
+
+    /// Marks the task at `note:line` with `(agente: <title>)` and a link to its thread, then
+    /// reloads.
+    pub fn assign_task(
+        &mut self,
+        note: &Path,
+        line: usize,
+        title: &str,
+        thread_id: i64,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, NoteError> {
+        let mut n = notes_core::read(note)?;
+        if !notes_core::assign_with_link(&mut n, line, title, thread_id) {
+            return Ok(false);
+        }
+        notes_core::save(note, &n.body, n.pinned)?;
+        self.reload(cx);
+        Ok(true)
+    }
+
+    /// Marks the task at `note:line` done and reloads. `false` when it was already done or when
+    /// that line is not a task.
+    pub fn complete_task(
+        &mut self,
+        note: &Path,
+        line: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, NoteError> {
+        let mut n = notes_core::read(note)?;
+        let Some(body) = notes_core::set_task_done(&n.body, line, true) else {
+            return Ok(false);
+        };
+        if body == n.body {
+            return Ok(false);
+        }
+        n.body = body;
+        notes_core::save(note, &n.body, n.pinned)?;
+        self.reload(cx);
+        Ok(true)
+    }
+
+    /// Flips the task at `note:line` and reloads.
+    pub fn toggle_task(
+        &mut self,
+        note: &Path,
+        line: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, NoteError> {
+        let mut n = notes_core::read(note)?;
+        if !notes_core::toggle_task(&mut n, line) {
+            return Ok(false);
+        }
+        notes_core::save(note, &n.body, n.pinned)?;
+        self.reload(cx);
+        Ok(true)
+    }
+
     /// Renames the note at `path`. Returns the new path.
     pub fn rename(
         &mut self,
@@ -214,6 +314,15 @@ impl NotesModel {
         }
     }
 
+    /// The first `limit` note titles (the project's first), for the "send to note" picker.
+    pub fn recent_titles(&self, limit: usize) -> Vec<String> {
+        self.entries
+            .iter()
+            .take(limit)
+            .map(|e| e.note.title.clone())
+            .collect()
+    }
+
     /// The note a `[[link]]` names, in any scope (the project's first).
     pub fn find(&self, target: &str) -> Option<&Entry> {
         let mut found: Option<&Entry> = None;
@@ -237,6 +346,58 @@ impl NotesModel {
     pub fn send_to_agent(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let root = self.project_root.clone();
         cx.emit(NotesEvent::SendToAgent { path, root });
+    }
+
+    /// "Enviar al chat": `text` goes to the chat in front (empty text is ignored).
+    pub fn send_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        let text = text.into();
+        if text.trim().is_empty() {
+            return;
+        }
+        cx.emit(NotesEvent::SendText {
+            text,
+            root: self.project_root.clone(),
+        });
+    }
+
+    /// "Enviar a la terminal": the host pastes `text` (empty text is ignored).
+    pub fn send_to_terminal(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        let text = text.into();
+        if text.trim().is_empty() {
+            return;
+        }
+        cx.emit(NotesEvent::SendToTerminal { text });
+    }
+
+    /// Asks the host to open a chat for the task and, once it has a thread, call
+    /// [`NotesModel::assign_task`].
+    pub fn request_assign_task(
+        &mut self,
+        note: PathBuf,
+        line: usize,
+        text: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let text = text.into();
+        if text.trim().is_empty() {
+            return;
+        }
+        cx.emit(NotesEvent::AssignTask {
+            note,
+            line,
+            text,
+            root: self.project_root.clone(),
+        });
+    }
+
+    /// "Atajos de Markdown" from the palette: opens the notes panel's shortcuts sheet.
+    pub fn show_shortcuts(&mut self, cx: &mut Context<Self>) {
+        cx.emit(NotesEvent::ShowShortcuts);
+    }
+
+    /// A task assigned to `thread` was clicked: the host opens its chat.
+    pub fn open_thread(&mut self, thread: i64, cx: &mut Context<Self>) {
+        cx.emit(NotesEvent::OpenThread { thread });
     }
 }
 

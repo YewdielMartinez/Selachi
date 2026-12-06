@@ -45,7 +45,7 @@ use gpui::{
 use panel_api::{
     CloseCheck, PanelCtx, PanelId, PanelRegistry, PanelZone, TabHandle, TabId, TabInfo, WidthClass,
 };
-use store::config::ThemeMode;
+use store::config::{ThemeMode, panel_ids};
 use store::{
     BottomBar, Config, ConfigEvent, ConfigWatcher, Density, LayoutConfig, RailVisibility,
     ResolvedLayout, SidebarSide, Splits, TabsPosition, layout_changed,
@@ -62,6 +62,7 @@ use crate::adapt::{
 use crate::chat_host::{ChatHost, ChatHostEvent};
 use crate::git_monitor::GitMonitor;
 use crate::hint::Hint;
+use crate::history_browser::{HistoryBrowser, HistoryBrowserEvent, ToggleHistory};
 use crate::notify;
 use crate::palette::{self, id as action_id};
 use crate::rail::{RAIL_W as RAIL_WIDTH, RailAction, RailItem};
@@ -83,6 +84,7 @@ mod chrome;
 mod delegation;
 mod demos;
 mod dock;
+mod history;
 mod integrations;
 mod layout;
 mod notes;
@@ -91,7 +93,7 @@ mod profile_parity;
 mod projects;
 mod render;
 mod scheduler;
-mod shortcuts;
+pub(crate) mod shortcuts;
 mod tabmgmt;
 mod tabs;
 mod teams;
@@ -111,6 +113,21 @@ const ZEN_SIDEBAR_W: f32 = 260.0;
 const EDGE_STRIP: f32 = 12.0;
 /// A layout transition is kept this long (the animation lasts 200 ms), then dropped.
 const TRANSITION_KEEP: Duration = Duration::from_millis(260);
+/// Step of a layout transition: the shell redraws this often while the zones animate.
+const ANIM_FRAME: Duration = Duration::from_millis(16);
+
+/// The size of a zone box `elapsed` into a layout transition from `from` to `to`: eased with
+/// `SHEET` over the 200 ms base duration, exact at both ends. Equal sizes give `to` at any time.
+fn transition_size(from: f32, to: f32, elapsed: Duration) -> f32 {
+    if (from - to).abs() <= 0.5 {
+        return to;
+    }
+    let p = (elapsed.as_secs_f32() / BASE.as_secs_f32()).clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return to;
+    }
+    from + (to - from) * SHEET.solve(p).clamp(0.0, 1.0)
+}
 /// `config.toml` is saved this long after the last layout change.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// How long an inline hint stays.
@@ -143,6 +160,8 @@ actions!(
         /// Opens the searchable list of all tabs.
         ShowAllTabs,
         ToggleLayoutPanel,
+        /// Ctrl+Shift+P: the «Paneles» picker (every registered panel).
+        TogglePanelsPanel,
         ConfirmClose,
         CancelClose,
         CancelOverlay,
@@ -241,7 +260,8 @@ struct TabSlot {
 /// A layout change in flight: the zones animate from `from` to the current layout.
 struct Transition {
     from: ResolvedLayout,
-    epoch: u64,
+    /// Time since the change, advanced `ANIM_FRAME` at a time by the shell's frame task.
+    elapsed: Duration,
 }
 
 /// What a pointer drag is resizing.
@@ -318,8 +338,9 @@ struct DrawerState {
 #[derive(Default)]
 struct Anim {
     transition: Option<Transition>,
-    epoch: u64,
-    /// Wakes the shell once after a transition so the animated zones settle into plain boxes.
+    /// Redraws the shell every `ANIM_FRAME` while a transition runs, then ends. The zones are
+    /// plain boxes whose size is computed per frame, so the element tree never changes shape
+    /// (an animation wrapper that appears and disappears re-mounts the zone's content).
     task: Option<Task<()>>,
 }
 
@@ -355,7 +376,6 @@ struct Prompts {
     apply: Option<agentmap::ApplyPrompt>,
     /// The "Nueva pestaña" menu (Terminal / Chat) and its focus (keys `T`, `C`, Enter, Esc).
     new_tab_menu: bool,
-    menu_focus: FocusHandle,
     /// Inline hint above the status bar, and the one-shot timer that dismisses it.
     hint: Option<Hint>,
     hint_task: Option<Task<()>>,
@@ -433,11 +453,15 @@ pub struct AppShell {
     status: Entity<StatusBar>,
     usage: Entity<UsageMonitor>,
     palette: Entity<ui_palette::CommandPalette>,
+    /// The searchable command history overlay (ECOSISTEMA 5.7).
+    history_browser: Entity<HistoryBrowser>,
     right: Option<RightPanel>,
     /// Grammar plugins found at startup (for the doctor).
     grammars: Vec<String>,
     /// Keeps the file tree's git markers in sync with the active tab's repository.
     marks_sub: Option<Subscription>,
+    /// Paths this session added to a `.gitignore`; the tree shows them as "Ya ignorado".
+    ignored_paths: HashSet<PathBuf>,
     /// Owners (process jobs) of tabs that were closed and still have processes.
     closed_owners: Vec<u64>,
     /// The map's sampling of agent CLIs launched outside the harness: runs only while the map is
@@ -449,6 +473,9 @@ pub struct AppShell {
     spaces: SpaceData,
     /// The selected project (where new terminals and chats open), the add menu and the dialog.
     projects: projects::ProjectsState,
+    /// The panels mounted in the Sidebar / Main / Bottom / Right hosts and their split ratios.
+    /// Shell state (not a gpui global), so one window owns its hosts.
+    panel_hosts: layout::PanelHosts,
     /// Ctrl+B: the sidebar shows only icons even when there is room for it.
     sidebar_collapsed: bool,
     modes: Modes,
@@ -655,19 +682,21 @@ impl AppShell {
         // `[agents] usage_week_start` / `show_estimates`.
         usage.update(cx, |u, cx| u.apply_agents_config(&config.agents, cx));
         if let Some(services) = cx.try_global::<Services>().cloned() {
-            let weak = cx.weak_entity();
-            status.update(cx, |s, cx| {
-                s.set_procs(
-                    services.procs.clone(),
-                    move |_, cx| {
-                        weak.update(cx, |shell, cx| {
-                            shell.toggle_right_panel(PanelId::new(ui_procs::PANEL_ID), cx)
-                        })
-                        .ok();
-                    },
-                    cx,
-                );
-            });
+            if let Some(procs) = services.procs() {
+                let weak = cx.weak_entity();
+                status.update(cx, |s, cx| {
+                    s.set_procs(
+                        procs,
+                        move |_, cx| {
+                            weak.update(cx, |shell, cx| {
+                                shell.toggle_right_panel(PanelId::new(ui_procs::PANEL_ID), cx)
+                            })
+                            .ok();
+                        },
+                        cx,
+                    );
+                });
+            }
             let weak = cx.weak_entity();
             status.update(cx, |s, cx| {
                 s.set_on_usage(
@@ -694,7 +723,9 @@ impl AppShell {
             if let Ok(p) = store::paths::state_db_path() {
                 paths.push(("state.db".to_string(), p));
             }
-            services.doctor.update(cx, |d, _| d.set_db_paths(paths));
+            if let Some(doctor) = services.doctor() {
+                doctor.update(cx, |d, _| d.set_db_paths(paths));
+            }
         }
 
         let (watcher, rx) = match watcher {
@@ -773,7 +804,7 @@ impl AppShell {
             restore,
         } = session;
         // The command palette (Ctrl+K): host actions plus one per panel that can live on the right.
-        let actions = palette::palette_actions(&config.keybindings, cx);
+        let actions = palette::palette_actions_for(&config.panels, &config.keybindings, cx);
         let custom: Vec<String> = config
             .layout
             .custom_presets
@@ -788,6 +819,17 @@ impl AppShell {
             window,
             |this, _, ev: &ui_palette::PaletteEvent, window, cx| {
                 this.on_palette(ev.clone(), window, cx);
+            },
+        ));
+        // The searchable history overlay (Ctrl+Alt+R): its own SQLite store, queried off the UI
+        // thread. It opens nothing until the user asks for it.
+        let history_db = cx.try_global::<Services>().and_then(|s| s.history.clone());
+        let history_browser = cx.new(|cx| HistoryBrowser::new(theme, history_db, cx));
+        subs.push(cx.subscribe_in(
+            &history_browser,
+            window,
+            |this, _, ev: &HistoryBrowserEvent, window, cx| {
+                this.on_command_history_event(ev.clone(), window, cx);
             },
         ));
 
@@ -873,15 +915,18 @@ impl AppShell {
             status,
             usage,
             palette,
+            history_browser,
             right: None,
             grammars: Vec::new(),
             marks_sub: None,
+            ignored_paths: HashSet::new(),
             closed_owners: Vec::new(),
             agentmap_feed: crate::agentmap_feed::AgentMapFeed::default(),
             layout_panel: None,
             cfg_save: ConfigSave::default(),
             spaces: SpaceData::default(),
-            projects: projects::ProjectsState::new(selected, cx.focus_handle()),
+            projects: projects::ProjectsState::new(selected),
+            panel_hosts: layout::PanelHosts::default(),
             sidebar_collapsed: false,
             modes: Modes::default(),
             prompts: Prompts {
@@ -890,7 +935,6 @@ impl AppShell {
                 restore: None,
                 apply: None,
                 new_tab_menu: false,
-                menu_focus: cx.focus_handle(),
                 hint: None,
                 hint_task: None,
             },
@@ -965,3 +1009,33 @@ impl AppShell {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod transition_size_tests {
+    use super::*;
+
+    #[test]
+    fn a_zone_starts_at_its_old_size_and_lands_exactly_on_the_new_one() {
+        assert_eq!(transition_size(40.0, 0.0, Duration::ZERO), 40.0);
+        assert_eq!(transition_size(40.0, 0.0, BASE), 0.0);
+        assert_eq!(transition_size(40.0, 0.0, BASE * 3), 0.0);
+        assert_eq!(transition_size(0.0, 56.0, BASE), 56.0);
+    }
+
+    #[test]
+    fn the_size_moves_monotonically_between_the_two_ends() {
+        let steps: Vec<f32> = (0..=20)
+            .map(|i| transition_size(0.0, 300.0, BASE * i / 20))
+            .collect();
+        assert!(steps.windows(2).all(|w| w[1] >= w[0]), "{steps:?}");
+        assert!(steps.iter().all(|s| (0.0..=300.0).contains(s)));
+    }
+
+    #[test]
+    fn equal_sizes_never_animate() {
+        for ms in [0u64, 50, 199, 400] {
+            assert_eq!(transition_size(28.0, 28.0, Duration::from_millis(ms)), 28.0);
+        }
+        assert_eq!(transition_size(28.0, 28.3, Duration::from_millis(10)), 28.3);
+    }
+}

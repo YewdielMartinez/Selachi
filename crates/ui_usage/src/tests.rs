@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use agents_svc::live_limits::{LimitError, LimitProvider};
 use agents_svc::{
     Agent, AgentUsage, Range, RateLimitSnapshot, ReportedCost, Store, TokenCounts, UsageEvent,
 };
@@ -10,8 +11,9 @@ use theme::Theme;
 
 use crate::data::*;
 use crate::fmt::format_when;
+use crate::live::LIVE_INTERVAL;
 use crate::model::UsageModel;
-use crate::model::testing::FakeSource;
+use crate::model::testing::{FakeLive, FakeSource};
 use crate::source::load_from;
 use crate::view::UsagePanel;
 
@@ -1154,4 +1156,114 @@ fn the_card_names_cache_reads_and_a_reported_cost_as_a_figure() {
         ..oc.clone()
     };
     assert_eq!(cache_read_note(&no_cache), None);
+}
+
+// ----- live limits: reads only while the panel is visible ----------------------------------------------------------
+
+fn live_model(cx: &mut TestAppContext) -> (gpui::Entity<UsageModel>, Arc<FakeLive>) {
+    let live = FakeLive::new();
+    let model = cx.new(|_| UsageModel::with_source(FakeSource::new()));
+    model.update(cx, |m, cx| m.set_live_source(live.clone(), cx));
+    (model, live)
+}
+
+#[gpui::test]
+async fn live_limits_are_read_only_while_the_panel_is_visible(cx: &mut TestAppContext) {
+    let (model, live) = live_model(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3_600));
+    cx.run_until_parked();
+    assert_eq!(live.calls(), 0, "hidden: no read and no timer");
+
+    model.update(cx, |m, cx| m.set_visible(true, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        live.calls(),
+        3,
+        "opening the panel reads each provider once"
+    );
+
+    cx.executor()
+        .advance_clock(LIVE_INTERVAL + std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        live.calls(),
+        6,
+        "then every five minutes while it stays open"
+    );
+
+    model.update(cx, |m, cx| m.set_visible(false, cx));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3_600));
+    cx.run_until_parked();
+    assert_eq!(live.calls(), 6, "closed again: no further reads");
+    assert!(model.read_with(cx, |m, _| m.live().contains_key(&LimitProvider::Claude)));
+}
+
+#[gpui::test]
+async fn failures_back_off_and_a_good_read_resets_the_pace(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let (model, live) = live_model(cx);
+    live.set_error(Some(LimitError::RateLimited));
+    model.update(cx, |m, cx| m.set_visible(true, cx));
+    cx.run_until_parked();
+    assert_eq!(live.calls(), 3);
+
+    cx.executor()
+        .advance_clock(LIVE_INTERVAL + Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        live.calls(),
+        3,
+        "after a 429 the next round waits 10 minutes"
+    );
+
+    cx.executor().advance_clock(LIVE_INTERVAL);
+    cx.run_until_parked();
+    assert_eq!(live.calls(), 6, "at 10 minutes: second round, fails again");
+
+    live.set_error(None);
+    cx.executor().advance_clock(Duration::from_secs(20 * 60));
+    cx.run_until_parked();
+    assert_eq!(live.calls(), 9, "the 20-minute pause ends with a good read");
+
+    cx.executor()
+        .advance_clock(LIVE_INTERVAL + Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        live.calls(),
+        12,
+        "after a good read the pace is five minutes again"
+    );
+    model.read_with(cx, |m, _| {
+        assert!(
+            m.live()
+                .values()
+                .all(|e| e.error.is_none() && e.last_good.is_some())
+        );
+    });
+}
+
+#[gpui::test]
+async fn a_switched_off_provider_is_never_asked_and_refresh_reads_now(cx: &mut TestAppContext) {
+    let (model, live) = live_model(cx);
+    model.update(cx, |m, cx| {
+        m.set_live_enabled(LimitProvider::OpenCodeGo, false, cx);
+        m.set_visible(true, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(live.calls(), 2, "Claude and Codex only");
+    assert!(model.read_with(cx, |m, _| !m.live_enabled(LimitProvider::OpenCodeGo)));
+
+    model.update(cx, |m, cx| m.refresh_live(cx));
+    cx.run_until_parked();
+    assert_eq!(live.calls(), 4, "the button reads at once");
+}
+
+#[gpui::test]
+async fn without_a_live_source_the_panel_never_reads_anything(cx: &mut TestAppContext) {
+    let (model, _src) = new_model(cx);
+    model.update(cx, |m, cx| m.set_visible(true, cx));
+    cx.run_until_parked();
+    assert!(model.read_with(cx, |m, _| !m.has_live_source() && m.live_requests() == 0));
 }

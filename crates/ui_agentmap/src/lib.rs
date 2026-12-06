@@ -57,7 +57,7 @@ pub use events::AgentMapEvent;
 pub use events_log::{LogBatch, LogEvent, LogReader, parse_line};
 pub use inspector::{
     Available, EXTERNAL_EXPLANATION, RETRY_AGENTS, available, decision_label, external_facts,
-    limit_rows, permission_label,
+    external_facts_with_meta, limit_rows, permission_label,
 };
 pub use model::{
     ACTIVITY_DEBOUNCE, AgentMapModel, CHAT_DEBOUNCE, InspectorTab, MapChanged, NodeDetail,
@@ -65,8 +65,9 @@ pub use model::{
 };
 pub use organize::{
     Dir, GroupHeader, LaneRow, ListRow, Query, Scope, cleanup_mask, combine_masks, filter_counts,
-    group_collapse_id, keep_flags, list_rows, nav_target, node_collapse_id, node_matches,
-    project_groups, project_sections, scope_nodes, scope_totals, timeline_lanes,
+    filter_counts_in, group_collapse_id, keep_flags, list_rows, nav_target, node_collapse_id,
+    node_matches, other_project_count, project_groups, project_sections, roots_in_project,
+    scope_nodes, scope_nodes_in, scope_totals, scope_totals_in, timeline_lanes,
 };
 pub use prefs::{
     CLEANUP_GRACE_CHOICES, GroupBy, HIDE_OLDER_CHOICES, MAX_COLLAPSED, MapPrefs, MapSession,
@@ -82,10 +83,11 @@ pub use title::{
     task_title,
 };
 pub use tree::{
-    Bar, ExternalProc, Forest, ForestInput, GraphLayout, MAX_EXTERNAL_PER_SESSION, MapNode,
-    NodeKey, NodeKind, NodeStatus, Placed, Row, Timeline, Totals, agent_display, agent_id,
-    build_forest, derive_status, graph_layout, graph_layout_of, graph_layout_sections,
-    resolve_project, timeline, timeline_of, visible_rows,
+    Bar, ExternalMeta, ExternalProc, Forest, ForestInput, GraphLayout, MAX_EXTERNAL_PER_SESSION,
+    MapNode, NodeKey, NodeKind, NodeStatus, Placed, ProjectFilter, Row, Timeline, Totals,
+    agent_display, agent_id, build_forest, derive_status, graph_layout, graph_layout_of,
+    graph_layout_sections, node_project, project_key, project_label, resolve_project, timeline,
+    timeline_of, visible_rows,
 };
 pub use view::{
     AgentMapPanelProvider, AgentMapView, INSPECTOR_WIDTH, MAP_ICON, MapMode, PANEL_ID, SPLIT_FROM,

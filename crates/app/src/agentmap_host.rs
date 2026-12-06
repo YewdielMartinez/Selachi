@@ -109,10 +109,41 @@ pub fn retry_plan(rec: &RunRecord, agent: &str, model: Option<&str>) -> RetryPla
     }
 }
 
+/// "Continuar con otro agente" with `agent` (and `model`): a new run that takes over `rec`'s task
+/// in the **same** directory (its worktree when it had one), keeping its permission and limits.
+/// The CLI builds the handoff (last message, files touched, where it stopped) and the new record
+/// points to `rec` as its continuation.
+pub fn continue_plan(rec: &RunRecord, agent: &str, model: Option<&str>) -> RetryPlan {
+    let mut args: Vec<String> = vec![
+        "continue".into(),
+        rec.run_id.clone(),
+        "--agent".into(),
+        agent.to_string(),
+    ];
+    if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+        args.extend(["--model".into(), m.to_string()]);
+    }
+    RetryPlan {
+        args,
+        env: Vec::new(),
+        stdin: String::new(),
+        cwd: rec.cwd.clone(),
+    }
+}
+
 /// Starts the run as its own process (it outlives the window, writes its record in `agent-runs`
 /// and the map hears about it from the folder watcher). Returns before the run ends; a thread waits
 /// for the exit so no zombie is left. Errors are about starting only.
 pub fn spawn_retry(exe: &std::path::Path, plan: &RetryPlan) -> std::io::Result<()> {
+    spawn_plan(exe, plan)
+}
+
+/// Starts a `continue` plan as its own process (same rules as [`spawn_retry`]).
+pub fn spawn_continue(exe: &std::path::Path, plan: &RetryPlan) -> std::io::Result<()> {
+    spawn_plan(exe, plan)
+}
+
+fn spawn_plan(exe: &std::path::Path, plan: &RetryPlan) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::windows::process::CommandExt as _;
     use std::process::{Command, Stdio};
@@ -280,7 +311,28 @@ mod tests {
             effort: None,
             output_format: None,
             context_files: Vec::new(),
+            continued_from: None,
         }
+    }
+
+    #[test]
+    fn continue_runs_in_the_same_folder_with_the_chosen_agent_and_model() {
+        let p = continue_plan(&record(), "opencode", Some("deepseek-chat"));
+        assert_eq!(
+            p.args,
+            [
+                "continue",
+                "12",
+                "--agent",
+                "opencode",
+                "--model",
+                "deepseek-chat"
+            ]
+        );
+        // No new prompt and no new permission: the CLI keeps the previous run's.
+        assert!(p.stdin.is_empty());
+        assert_eq!(p.cwd, std::path::PathBuf::from("C:/work/wt"));
+        assert!(p.env.is_empty());
     }
 
     #[test]

@@ -6,12 +6,14 @@
 //! host's own preview.
 
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 use theme::{Radius, Theme};
 use ui_kit::layout_probe::{self, BoxKind};
-use ui_kit::{Button, GhostButton, Icon, IconButton, Pill, SectionLabel, SegmentedControl};
+use ui_kit::{
+    Button, GhostButton, Icon, IconButton, Pill, ScrollArea, SectionLabel, SegmentedControl,
+};
 
 use crate::events::AgentMapEvent;
 use crate::fmt;
@@ -41,6 +43,8 @@ pub struct Available {
     pub apply: bool,
     pub cancel: bool,
     pub retry: bool,
+    /// Finished run: continue it with another agent (handoff to the new run).
+    pub continue_run: bool,
     pub duplicate: bool,
     /// External node only: stop the external process subtree (running only, behind inline confirm).
     pub stop_external: bool,
@@ -74,6 +78,10 @@ pub fn available(node: &MapNode) -> Available {
             && !applied,
         cancel: is_thread && node.status.is_active(),
         retry: is_thread && !node.is_root() && !node.status.is_active() && !node.agent.is_empty(),
+        continue_run: is_thread
+            && !node.is_root()
+            && !node.status.is_active()
+            && !node.agent.is_empty(),
         duplicate: is_thread && !node.is_root() && !node.agent.is_empty(),
         stop_external: false,
         open_in_processes: false,
@@ -84,6 +92,15 @@ pub fn available(node: &MapNode) -> Available {
 /// `(label, value)` summary rows for an external (non-harness) node in the inspector.
 /// Returns an empty vec for non-external nodes.
 pub fn external_facts(node: &MapNode, now_ms: i64) -> Vec<(String, String)> {
+    external_facts_with_meta(node, &crate::tree::ExternalMeta::default(), now_ms)
+}
+
+/// [`external_facts`] plus what the host learned from `opencode.db` (last step, parent session).
+pub fn external_facts_with_meta(
+    node: &MapNode,
+    meta: &crate::tree::ExternalMeta,
+    now_ms: i64,
+) -> Vec<(String, String)> {
     let Some(ext) = node.external() else {
         return Vec::new();
     };
@@ -94,8 +111,16 @@ pub fn external_facts(node: &MapNode, now_ms: i64) -> Vec<(String, String)> {
     if let Some(m) = fmt::model_effort(ext.model.as_deref(), ext.effort.as_deref()) {
         rows.push(("Modelo".to_string(), m));
     }
-    rows.push(("PID".to_string(), ext.pid.to_string()));
+    if ext.pid > 0 {
+        rows.push(("PID".to_string(), ext.pid.to_string()));
+    }
     rows.push(("Estado".to_string(), ext.status_label()));
+    if let Some(start) = node.started_ms {
+        rows.push(("Inicio".to_string(), store::format_when(start, now_ms)));
+    }
+    if let Some(end) = node.finished_ms {
+        rows.push(("Fin".to_string(), store::format_when(end, now_ms)));
+    }
     if let Some(ms) = node.duration_ms(now_ms) {
         rows.push(("Duración".to_string(), fmt::duration_ms(ms)));
     }
@@ -107,6 +132,19 @@ pub fn external_facts(node: &MapNode, now_ms: i64) -> Vec<(String, String)> {
     }
     if let Some(cwd) = &ext.cwd {
         rows.push(("Carpeta".to_string(), cwd.display().to_string()));
+    }
+    if let Some(step) = meta.last_step.as_deref().filter(|s| !s.trim().is_empty()) {
+        rows.push(("Último paso".to_string(), step.to_string()));
+    }
+    if let Some(parent) = meta
+        .parent_title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        rows.push(("Sesión padre".to_string(), parent.to_string()));
+    }
+    if let Some(log) = &meta.log_path {
+        rows.push(("Log".to_string(), log.display().to_string()));
     }
     rows
 }
@@ -325,11 +363,9 @@ fn fact_cell(
 pub(crate) fn mono_block(theme: &Theme, id: &'static str, text: &str, max_h: f32) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
-    div()
-        .id(id)
+    ScrollArea::new(id, theme)
         .w_full()
         .max_h(px(max_h))
-        .overflow_y_scroll()
         .px(px(10.0))
         .py(px(8.0))
         .rounded(px(Radius::CONTROL))
@@ -337,7 +373,8 @@ pub(crate) fn mono_block(theme: &Theme, id: &'static str, text: &str, max_h: f32
         .font_family(ty.mono_family)
         .text_size(px(ty.ui_size_sm))
         .text_color(c.text)
-        .child(SharedString::from(text.to_string()))
+        .fade_edges(true)
+        .child(div().w_full().child(SharedString::from(text.to_string())))
         .into_any_element()
 }
 
@@ -458,7 +495,12 @@ impl AgentMapView {
     }
 
     /// A scrolling column that fills the tab area (`Resumen`, `Prompt`).
-    pub(crate) fn scroll_tab(&self, id: &'static str, body: Vec<AnyElement>) -> AnyElement {
+    pub(crate) fn scroll_tab(
+        &self,
+        id: &'static str,
+        body: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let column = div()
             .flex_none()
             .when_some(self.inspector_width(), |d, w| d.w(px(w)))
@@ -470,22 +512,45 @@ impl AgentMapView {
             .children(body);
         // The scrolling box is itself a flex column (its content is a flex item that stretches to
         // its width): a block box with a flex column inside it took the width of its widest line
-        // here, and the values ran out of the panel.
+        // here, and the values ran out of the panel. `ScrollArea` paints the kit's overlay bar and
+        // the edge fades, and its viewport keeps the bounded height of this column.
+        let focus = self.inspector_focus.clone();
+        let this_key = cx.entity();
+        let focus_down = focus.clone();
         div()
             .id(id)
+            .debug_selector(move || id.to_string())
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .overflow_y_scroll()
-            .track_scroll(&self.inspector_scroll)
-            .child(layout_probe::mark(
-                column,
-                BoxKind::Region,
-                "agentmap-flow",
-                false,
-            ))
+            .track_focus(&focus)
+            .key_context("AgentMapInspector")
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, _| {
+                window.focus(&focus_down);
+            })
+            .on_key_down(move |e, _, cx| {
+                let key = e.keystroke.key.clone();
+                if this_key.update(cx, |v, _| v.inspector_key(&key)) {
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                ScrollArea::new(id, &self.theme)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .fade_edges(true)
+                    .always_show_scrollbar(true)
+                    .track_scroll(self.inspector_scroll.clone())
+                    .child(layout_probe::mark(
+                        column,
+                        BoxKind::Region,
+                        "agentmap-flow",
+                        false,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -616,7 +681,17 @@ impl AgentMapView {
             facts.push(fact(&t, stack, "Agente", agent_display(&node.agent)));
         }
         if let Some(m) = fmt::model_effort(node.model.as_deref(), node.effort.as_deref()) {
-            facts.push(fact(&t, stack, "Modelo", m));
+            // the whole `provider/model · effort` may not fit: the tooltip has it
+            facts.push(fact_path(&t, stack, "Modelo", m));
+        }
+        if let Some(start) = node.started_ms {
+            facts.push(fact(&t, stack, "Inicio", store::format_when(start, now)));
+        }
+        if let Some(end) = node.finished_ms {
+            facts.push(fact(&t, stack, "Fin", store::format_when(end, now)));
+        }
+        if let Some(ms) = node.duration_ms(now) {
+            facts.push(fact(&t, stack, "Duración", fmt::duration_ms(ms)));
         }
         if let Some(tok) = node.tokens.filter(|n| *n > 0) {
             facts.push(fact(
@@ -788,7 +863,7 @@ impl AgentMapView {
         };
 
         // ---- confirmation strip --------------------------------------------------------------
-        let confirm = self.confirm_strip(&node, &this);
+        let confirm = self.confirm_strip(&node, &this, cx);
 
         // ---- actions -------------------------------------------------------------------------
         let mut actions = div().flex().flex_row().flex_wrap().gap(px(8.0));
@@ -876,6 +951,26 @@ impl AgentMapView {
                 }),
             ));
         }
+        if av.continue_run {
+            let k = node.key.clone();
+            let agent = node.agent.clone();
+            let model = node.model.clone();
+            actions = actions.child(button(
+                &this,
+                &t,
+                "agentmap-act-continue",
+                "Continuar con otro",
+                false,
+                Box::new(move |v, cx| {
+                    v.pending = Some(Pending::Continue {
+                        key: k.clone(),
+                        agent: agent.clone(),
+                        model: model.clone(),
+                    });
+                    cx.notify();
+                }),
+            ));
+        }
         if av.duplicate
             && let Some(id) = run_id
         {
@@ -901,7 +996,7 @@ impl AgentMapView {
                 rows.push(approvals);
                 // The actions stay pinned under the scrolling facts: a long summary must not push
                 // the last of them (`Duplicar como perfil`) past the bottom of the panel.
-                let scroll = self.scroll_tab("agentmap-inspector-summary", rows);
+                let scroll = self.scroll_tab("agentmap-inspector-summary", rows, cx);
                 div()
                     .flex_1()
                     .min_h(px(0.0))
@@ -917,7 +1012,7 @@ impl AgentMapView {
                     )
                     .into_any_element()
             }
-            InspectorTab::Prompt => self.scroll_tab("agentmap-inspector-prompt", vec![prompt]),
+            InspectorTab::Prompt => self.scroll_tab("agentmap-inspector-prompt", vec![prompt], cx),
             InspectorTab::Activity => self.activity_panel(&key, &node, cx),
         };
         self.inspector_shell(
@@ -994,6 +1089,12 @@ impl AgentMapView {
         let stack = self.facts_stacked();
         let c = t.colors;
         let ty = t.typography;
+        let meta = self
+            .model
+            .read(cx)
+            .external_meta(&node.key)
+            .cloned()
+            .unwrap_or_default();
 
         let title = div()
             .flex()
@@ -1045,7 +1146,7 @@ impl AgentMapView {
                     .child(external_badge(&t)),
             );
 
-        let confirm = self.confirm_strip(node, this);
+        let confirm = self.confirm_strip(node, this, cx);
 
         let notice = div()
             .p(px(10.0))
@@ -1058,7 +1159,7 @@ impl AgentMapView {
         let facts = section(
             &t,
             "Resumen",
-            external_facts(node, now)
+            external_facts_with_meta(node, &meta, now)
                 .into_iter()
                 .map(|(l, v)| fact(&t, stack, &l, v))
                 .collect(),
@@ -1115,6 +1216,21 @@ impl AgentMapView {
                 Box::new(move |v, cx| v.emit_action(AgentMapEvent::CopyCommand(cmd.clone()), cx)),
             ));
         }
+        if let Some(log) = meta
+            .log_path
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
+        {
+            actions = actions.child(button(
+                this,
+                &t,
+                "agentmap-act-open-log",
+                "Abrir log",
+                true,
+                Box::new(move |v, cx| v.emit_action(AgentMapEvent::OpenLog(log.clone()), cx)),
+            ));
+        }
 
         let tabs = self.tab_bar(tab, true, this);
         let body: AnyElement = match tab {
@@ -1127,6 +1243,7 @@ impl AgentMapView {
                     command,
                     actions.into_any_element(),
                 ],
+                cx,
             ),
         };
         self.inspector_shell(top, title.into_any_element(), confirm, tabs, body)
@@ -1137,6 +1254,7 @@ impl AgentMapView {
         &self,
         node: &MapNode,
         this: &Entity<AgentMapView>,
+        cx: &App,
     ) -> Option<AnyElement> {
         let t = self.theme;
         let c = t.colors;
@@ -1275,6 +1393,140 @@ impl AgentMapView {
                         .child(back)
                         .into_any_element(),
                 ]))
+            }
+            Pending::Continue { key, agent, model } if *key == node.key => {
+                let id = node.run_id()?;
+                let node_agent = node.agent.clone();
+                let node_model = node.model.clone();
+                let mut picks = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                for (aid, label) in RETRY_AGENTS {
+                    let this = this.clone();
+                    let k = key.clone();
+                    let same = aid == node_agent;
+                    let kept = same.then(|| node_model.clone()).flatten();
+                    picks = picks.child(
+                        Pill::new(format!("agentmap-continue-pick-{aid}"), &t)
+                            .brand(ui_kit::AgentMark::from_name(aid).path())
+                            .label(label)
+                            .active(aid == agent)
+                            .on_click(move |_, _, cx| {
+                                this.update(cx, |v, cx| {
+                                    v.pending = Some(Pending::Continue {
+                                        key: k.clone(),
+                                        agent: aid.to_string(),
+                                        model: kept.clone(),
+                                    });
+                                    cx.notify();
+                                })
+                            }),
+                    );
+                }
+                let choices = self.model.read(cx).model_choices(agent).to_vec();
+                let mut model_body: Vec<AnyElement> = Vec::new();
+                if !choices.is_empty() {
+                    let mut row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                    let this_default = this.clone();
+                    let k_default = key.clone();
+                    let agent_default = agent.clone();
+                    row = row.child(
+                        Pill::new("agentmap-continue-model-default", &t)
+                            .label("Predeterminado")
+                            .active(model.is_none())
+                            .on_click(move |_, _, cx| {
+                                let (this, k, chosen_agent) = (
+                                    this_default.clone(),
+                                    k_default.clone(),
+                                    agent_default.clone(),
+                                );
+                                this.update(cx, |v, cx| {
+                                    v.pending = Some(Pending::Continue {
+                                        key: k.clone(),
+                                        agent: chosen_agent.clone(),
+                                        model: None,
+                                    });
+                                    cx.notify();
+                                })
+                            }),
+                    );
+                    for (mid, label) in choices.into_iter().take(12) {
+                        let this = this.clone();
+                        let k = key.clone();
+                        let chosen_agent = agent.clone();
+                        let selected = model.as_deref() == Some(mid.as_str());
+                        let clicked = mid.clone();
+                        row = row.child(
+                            Pill::new(format!("agentmap-continue-model-{mid}"), &t)
+                                .label(label)
+                                .active(selected)
+                                .on_click(move |_, _, cx| {
+                                    let (this, k, chosen_agent, clicked) = (
+                                        this.clone(),
+                                        k.clone(),
+                                        chosen_agent.clone(),
+                                        clicked.clone(),
+                                    );
+                                    this.update(cx, |v, cx| {
+                                        v.pending = Some(Pending::Continue {
+                                            key: k.clone(),
+                                            agent: chosen_agent.clone(),
+                                            model: Some(clicked.clone()),
+                                        });
+                                        cx.notify();
+                                    })
+                                }),
+                        );
+                    }
+                    model_body.push(text("Modelo del agente nuevo:"));
+                    model_body.push(row.into_any_element());
+                }
+                let chosen = agent.clone();
+                let chosen_model = model.clone();
+                let back = button(
+                    this,
+                    &t,
+                    "agentmap-confirm-continue-back",
+                    "Volver",
+                    true,
+                    Box::new(|v, cx| {
+                        v.pending = None;
+                        cx.notify();
+                    }),
+                );
+                let go = button(
+                    this,
+                    &t,
+                    "agentmap-confirm-continue",
+                    "Continuar",
+                    false,
+                    Box::new(move |v, cx| {
+                        v.pending = None;
+                        v.emit_action(
+                            AgentMapEvent::Continue {
+                                run_id: id.clone(),
+                                agent: chosen.clone(),
+                                model: chosen_model.clone(),
+                            },
+                            cx,
+                        );
+                    }),
+                );
+                let mut body = vec![
+                    text(
+                        "Continuar con el traspaso: el agente nuevo recibe la tarea, el último mensaje y en qué se quedó, sin repetir lo hecho.",
+                    ),
+                    picks.into_any_element(),
+                ];
+                body.extend(model_body);
+                body.push(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(go)
+                        .child(back)
+                        .into_any_element(),
+                );
+                Some(strip(body))
             }
             Pending::StopExternal { key, pid } if *key == node.key => {
                 let pid = *pid;

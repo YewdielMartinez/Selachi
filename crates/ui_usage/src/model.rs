@@ -1,22 +1,30 @@
 //! `UsageModel`: the panel's data, refreshed **on demand**.
 //!
-//! * No timers. The host (which already scans the agents' logs every 60 s while its window is
+//! * No timers for the snapshot. The host (which already scans the agents' logs every 60 s while its window is
 //!   focused) calls [`UsageModel::notify_scanned`] after each scan; that is the only periodic
 //!   trigger. Changing the range, the active session or the project root also refreshes.
 //! * Hidden = no queries. A refresh requested while no view is painted only marks the model dirty;
 //!   the first paint afterwards runs it.
 //! * Queries run on gpui's background executor, one at a time; a request that arrives meanwhile is
 //!   coalesced into a single follow-up query. Dropping the model (or hiding it) cancels the task.
+//!
+//! Live limits (see [`crate::live`]): while the panel is visible the model asks each enabled
+//! provider once when it opens, then every [`LIVE_INTERVAL`](crate::live::LIVE_INTERVAL), with a
+//! backoff after failures. Hidden, the loop task is dropped: no timer, no request.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agents_svc::Store;
+use agents_svc::live_limits::{LimitError, LimitProvider, ProviderLimits};
 use chrono::Weekday;
 use gpui::{Context, SharedString, Task};
 
 use crate::data::{UsageQuery, UsageRange, UsageSnapshot};
-use crate::source::{StoreSource, UsageSource};
+use crate::live::{LiveEntry, counts_as_failure, live_delay};
+use crate::source::{LiveLimitSource, StoreSource, UsageSource};
 
 pub struct UsageModel {
     source: Option<Arc<dyn UsageSource>>,
@@ -37,6 +45,17 @@ pub struct UsageModel {
     in_flight: bool,
     task: Option<Task<()>>,
     queries: usize,
+    /// Reads the providers' live limits. `None` = no live reads (tests, or the host did not wire it).
+    live_source: Option<Arc<dyn LiveLimitSource>>,
+    /// Providers whose live read is on (`[agents.live_limits]`).
+    live_enabled: HashSet<LimitProvider>,
+    live: HashMap<LimitProvider, LiveEntry>,
+    /// The live loop. Dropping it cancels the timer and any wait.
+    live_task: Option<Task<()>>,
+    /// Consecutive rounds with a failure worth backing off.
+    live_failures: u32,
+    /// Provider reads started (diagnostics and tests).
+    live_requests: usize,
 }
 
 impl Default for UsageModel {
@@ -63,6 +82,12 @@ impl UsageModel {
             in_flight: false,
             task: None,
             queries: 0,
+            live_source: None,
+            live_enabled: LimitProvider::ALL.into_iter().collect(),
+            live: HashMap::new(),
+            live_task: None,
+            live_failures: 0,
+            live_requests: 0,
         }
     }
 
@@ -172,13 +197,137 @@ impl UsageModel {
             if self.dirty || self.snapshot.is_none() {
                 self.request(cx);
             }
+            // Opening the panel reads the live limits right away.
+            self.restart_live(cx);
         } else {
             self.task = None;
+            self.live_task = None;
             if self.in_flight {
                 self.in_flight = false;
                 self.dirty = true;
             }
         }
+    }
+
+    // ----- live limits -------------------------------------------------------------------------
+
+    /// Wires the live reader (the app passes [`crate::OnlineLimits`]). Reads start if visible.
+    pub fn set_live_source(&mut self, source: Arc<dyn LiveLimitSource>, cx: &mut Context<Self>) {
+        self.live_source = Some(source);
+        self.restart_live(cx);
+    }
+
+    /// `[agents.live_limits] <provider>`: turns one provider's live read on or off. Turning it off
+    /// stops its requests at once; the card then shows the database numbers.
+    pub fn set_live_enabled(&mut self, provider: LimitProvider, on: bool, cx: &mut Context<Self>) {
+        let changed = if on {
+            self.live_enabled.insert(provider)
+        } else {
+            self.live_enabled.remove(&provider)
+        };
+        if changed {
+            self.restart_live(cx);
+            cx.notify();
+        }
+    }
+
+    /// The "Actualizar" button: reads now and restarts the 5-minute cycle.
+    pub fn refresh_live(&mut self, cx: &mut Context<Self>) {
+        self.restart_live(cx);
+    }
+
+    /// (Re)starts the live loop: one round now, then one every [`live_delay`]. Only while visible
+    /// and with a source and at least one provider enabled; otherwise it just stops.
+    fn restart_live(&mut self, cx: &mut Context<Self>) {
+        self.live_task = None;
+        if !self.visible {
+            return;
+        }
+        let Some(source) = self.live_source.clone() else {
+            return;
+        };
+        let providers: Vec<LimitProvider> = LimitProvider::ALL
+            .into_iter()
+            .filter(|p| self.live_enabled.contains(p))
+            .collect();
+        if providers.is_empty() {
+            return;
+        }
+        self.live_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let (source, providers) = (source.clone(), providers.clone());
+                let results = cx
+                    .background_executor()
+                    .spawn(async move {
+                        providers
+                            .into_iter()
+                            .map(|p| (p, source.fetch(p)))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let Ok(delay) = this.update(cx, |m, cx| m.apply_live(results, cx)) else {
+                    break;
+                };
+                cx.background_executor().timer(delay).await;
+            }
+        }));
+    }
+
+    fn apply_live(
+        &mut self,
+        results: Vec<(LimitProvider, Result<ProviderLimits, LimitError>)>,
+        cx: &mut Context<Self>,
+    ) -> Duration {
+        let mut failed = false;
+        let mut fresh = false;
+        for (provider, result) in results {
+            self.live_requests += 1;
+            let entry = self.live.entry(provider).or_default();
+            match result {
+                Ok(limits) => {
+                    entry.last_good = Some(limits);
+                    entry.error = None;
+                    fresh = true;
+                }
+                Err(error) => {
+                    failed |= counts_as_failure(&error);
+                    entry.error = Some(error);
+                }
+            }
+        }
+        self.live_failures = if failed {
+            self.live_failures.saturating_add(1)
+        } else {
+            0
+        };
+        if fresh {
+            // New rows in the database: the fallback numbers and the history follow.
+            self.request(cx);
+        }
+        cx.notify();
+        live_delay(self.live_failures)
+    }
+
+    pub fn has_live_source(&self) -> bool {
+        self.live_source.is_some()
+    }
+
+    pub fn live_enabled(&self, provider: LimitProvider) -> bool {
+        self.live_enabled.contains(&provider)
+    }
+
+    pub fn live_enabled_set(&self) -> &HashSet<LimitProvider> {
+        &self.live_enabled
+    }
+
+    /// The latest live read and error per provider.
+    pub fn live(&self) -> &HashMap<LimitProvider, LiveEntry> {
+        &self.live
+    }
+
+    /// How many provider reads have finished (diagnostics and tests).
+    pub fn live_requests(&self) -> usize {
+        self.live_requests
     }
 
     /// Heartbeat from every paint of a view: a painted panel is a visible panel. Never notifies.
@@ -325,6 +474,49 @@ pub(crate) mod testing {
             Ok(UsageSnapshot {
                 query: query.clone(),
                 ..UsageSnapshot::default()
+            })
+        }
+    }
+
+    /// Counts provider reads and answers with a canned result per provider (no network).
+    pub struct FakeLive {
+        pub calls: AtomicUsize,
+        pub fail: std::sync::Mutex<Option<LimitError>>,
+    }
+
+    impl FakeLive {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                fail: std::sync::Mutex::new(None),
+            })
+        }
+
+        pub fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        pub fn set_error(&self, error: Option<LimitError>) {
+            *self.fail.lock().unwrap() = error;
+        }
+    }
+
+    impl LiveLimitSource for FakeLive {
+        fn fetch(&self, provider: LimitProvider) -> Result<ProviderLimits, LimitError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(e) = self.fail.lock().unwrap().clone() {
+                return Err(e);
+            }
+            Ok(ProviderLimits {
+                provider,
+                plan: Some("test".into()),
+                windows: vec![agents_svc::live_limits::LiveWindow {
+                    key: "five_hour".into(),
+                    used_percent: 42.0,
+                    resets_at_ms: None,
+                    rate_limited: false,
+                }],
+                fetched_at_ms: crate::data::now_ms(),
             })
         }
     }

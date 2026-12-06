@@ -1,19 +1,19 @@
 //! Spanish number and time formats of the map (decimal comma, short units).
 
-/// `45 s`, `2 min`, `1 h 05`. Negative values read as zero.
+/// `12 s`, `3 min 05 s`, `1 h 02 min`. Negative values read as zero.
 pub fn duration_ms(ms: i64) -> String {
     let secs = (ms.max(0) / 1000) as u64;
     if secs < 60 {
         format!("{secs} s")
     } else if secs < 3600 {
         let (m, s) = (secs / 60, secs % 60);
-        if m < 10 && s != 0 {
-            format!("{m} min {s:02}")
-        } else {
+        if s == 0 {
             format!("{m} min")
+        } else {
+            format!("{m} min {s:02} s")
         }
     } else {
-        format!("{} h {:02}", secs / 3600, secs % 3600 / 60)
+        format!("{} h {:02} min", secs / 3600, secs % 3600 / 60)
     }
 }
 
@@ -133,9 +133,9 @@ mod tests {
     fn durations_read_naturally() {
         assert_eq!(duration_ms(-5), "0 s");
         assert_eq!(duration_ms(45_000), "45 s");
-        assert_eq!(duration_ms(125_000), "2 min 05");
+        assert_eq!(duration_ms(125_000), "2 min 05 s");
         assert_eq!(duration_ms(900_000), "15 min");
-        assert_eq!(duration_ms(3_900_000), "1 h 05");
+        assert_eq!(duration_ms(3_900_000), "1 h 05 min");
     }
 
     #[test]

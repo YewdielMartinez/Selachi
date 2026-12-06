@@ -1,0 +1,20 @@
+[package]
+name = "history_core"
+version = "0.1.0"
+edition = "2024"
+description = "Selachi searchable command history (ECOSISTEMA 5.7 / 8): own SQLite store, redacted capture and the Explicar error prompt (5.8). UI-agnostic."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+secrets_core = { path = "../secrets_core" }
+store = { path = "../store" }
+term_core = { path = "../term_core", features = ["block-events"] }
+thiserror.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

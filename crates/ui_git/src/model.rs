@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use git_svc::{CheckpointChange, DraftKind, Editor, GhClient, NewPr, Repo, WatchHandle};
+use git_svc::{
+    CheckpointChange, DraftKind, Editor, GhClient, GitignoreMode, NewPr, Repo, WatchHandle,
+};
 use gpui::{Context, EventEmitter, Task};
 
 use crate::cmd::GitOp;
@@ -31,8 +33,10 @@ use crate::pr::{
     self, MAX_FAILED_SENT, PrCreate, PrCreated, PrQuery, PrSnapshot, PrSummary, PrTrigger, PrView,
 };
 
+mod conflicts;
 mod explore;
 mod repos;
+pub use conflicts::ConflictState;
 pub use explore::{
     BranchesState, CommitState, CommitView, CompareState, CompareView, Fetch, HistoryEvent,
     HistoryState, MAX_LOADED, PAGE, RefsSig,
@@ -54,6 +58,13 @@ pub enum GitPanelEvent {
     /// Send this markdown (a diff and where it comes from) to an agent. The host should redact
     /// secrets first (backlog A13).
     AskAgent { context_markdown: String },
+    /// Put this commit in the chat composer without sending it (`@<short hash> <subject>`); the
+    /// host may also offer to open it. `root` is the repository the hash belongs to.
+    MentionCommit {
+        hash: String,
+        summary: String,
+        root: PathBuf,
+    },
     /// The user picked another worktree in the switcher: the host may `cd` the terminal.
     WorktreeSelected { path: PathBuf },
     /// "Redactar con agente" (backlog B3): the user asked an agent to draft a commit message or
@@ -169,6 +180,15 @@ pub struct Stats {
     pub watcher_starts: u32,
 }
 
+/// A file that is already tracked: before adding it to `.gitignore` the panel asks whether it
+/// should also be removed from the index (`git rm --cached`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitignoreConfirm {
+    /// Absolute path (or folder) the user asked to ignore.
+    pub path: PathBuf,
+    pub mode: GitignoreMode,
+}
+
 pub struct GitModel {
     host_root: Option<PathBuf>,
     override_root: Option<PathBuf>,
@@ -222,6 +242,10 @@ pub struct GitModel {
     explore: explore::Explore,
     /// The "Repositorios" view (see [`repos`]).
     repos: repos::ReposState,
+    /// The open "Resolver conflictos" view (see [`conflicts`]).
+    conflict: Option<conflicts::ConflictState>,
+    /// "Añadir a .gitignore" waiting for the untrack confirmation.
+    gitignore_confirm: Option<GitignoreConfirm>,
 }
 
 impl Default for GitModel {
@@ -275,6 +299,8 @@ impl GitModel {
             drafts: Vec::new(),
             explore: explore::Explore::default(),
             repos: repos::ReposState::default(),
+            conflict: None,
+            gitignore_confirm: None,
         }
     }
 
@@ -334,6 +360,11 @@ impl GitModel {
     /// Error of a quiet operation (stage, unstage...) that could not be shown on a card.
     pub fn quiet_error(&self) -> Option<&str> {
         self.quiet_error.as_deref()
+    }
+
+    /// A tracked file waiting for "¿dejar de seguirlo también?" before it goes to `.gitignore`.
+    pub fn gitignore_confirm(&self) -> Option<&GitignoreConfirm> {
+        self.gitignore_confirm.as_ref()
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -400,6 +431,8 @@ impl GitModel {
         self.drafting = None;
         self.drafts.clear();
         self.explore = explore::Explore::default();
+        self.conflict = None;
+        self.gitignore_confirm = None;
         self.load = if self.target_dir().is_some() {
             Load::Idle
         } else {
@@ -761,10 +794,162 @@ impl GitModel {
         }
     }
 
+    /// "Commitear igualmente": lifts the secret block of the card after an explicit click, so
+    /// the (still required) "Confirmar" can run the commit.
+    pub fn override_secrets(&mut self, cx: &mut Context<Self>) {
+        if let Gate::Confirm { review, .. } = &mut self.gate
+            && !review.secrets.is_empty()
+            && !review.secret_override
+        {
+            review.secret_override = true;
+            review.sync_secret_block();
+            cx.notify();
+        }
+    }
+
+    /// "Ignorar este": writes the finding to `.selachi/secrets-allow.toml` and removes it from
+    /// the card.
+    pub fn allow_secret(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
+        let finding = match &self.gate {
+            Gate::Confirm { review, .. } => match review.secrets.get(index) {
+                Some(f) => f.clone(),
+                None => return,
+            },
+            _ => return,
+        };
+        if secrets_core::allow_finding(&root, &finding).is_err() {
+            return;
+        }
+        if let Gate::Confirm { review, .. } = &mut self.gate {
+            review.allow_secret_at(index);
+        }
+        cx.notify();
+    }
+
     /// "Cancelar" / dismisses the banner and the quiet error.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.gate.cancel();
         self.quiet_error = None;
+        cx.notify();
+    }
+
+    // ----- .gitignore --------------------------------------------------------------------
+
+    /// Asks to add `path` to the repository's `.gitignore` with `mode`. Tracked paths do not run
+    /// yet: the panel shows the "¿dejar de seguirlo también?" card first
+    /// ([`GitModel::confirm_gitignore`] or [`GitModel::cancel_gitignore`]).
+    pub fn request_add_to_gitignore(
+        &mut self,
+        path: PathBuf,
+        mode: GitignoreMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            self.quiet_error = Some("Solo lectura: esta vista no modifica el repositorio".into());
+            cx.notify();
+            return;
+        }
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
+        let abs = if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        };
+        let target = match mode {
+            GitignoreMode::Folder => git_svc::gitignore::folder_of(&abs).unwrap_or(abs),
+            _ => abs,
+        };
+        if data::same_path(&target, &root) {
+            self.quiet_error = Some("No se puede ignorar la raíz del repositorio".into());
+            cx.notify();
+            return;
+        }
+        self.quiet_error = None;
+        self.gitignore_confirm = None;
+        let epoch = self.epoch;
+        let for_check = (root, target.clone());
+        cx.spawn(async move |this, cx| {
+            let (root, check) = for_check;
+            let tracked = cx
+                .background_executor()
+                .spawn(async move { git_svc::gitignore::is_tracked(&root, &check) })
+                .await;
+            let _ = this.update(cx, |m, cx| {
+                if m.epoch != epoch {
+                    return;
+                }
+                match tracked {
+                    Ok(true) => {
+                        m.gitignore_confirm = Some(GitignoreConfirm { path: target, mode });
+                        cx.notify();
+                    }
+                    Ok(false) => m.run_gitignore(target, mode, false, cx),
+                    Err(e) => {
+                        m.quiet_error = Some(e.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// "Añadir y dejar de seguir" (`untrack = true`) or "Solo añadir" of the confirmation card.
+    pub fn confirm_gitignore(&mut self, untrack: bool, cx: &mut Context<Self>) {
+        let Some(pending) = self.gitignore_confirm.take() else {
+            return;
+        };
+        self.run_gitignore(pending.path, pending.mode, untrack, cx);
+    }
+
+    /// "Cancelar" of the confirmation card.
+    pub fn cancel_gitignore(&mut self, cx: &mut Context<Self>) {
+        if self.gitignore_confirm.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn run_gitignore(
+        &mut self,
+        path: PathBuf,
+        mode: GitignoreMode,
+        untrack: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
+        self.gitignore_confirm = None;
+        let epoch = self.epoch;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    git_svc::gitignore::add(&root, &path, mode)?;
+                    if untrack {
+                        git_svc::gitignore::untrack(&root, &path)?;
+                    }
+                    Ok::<(), git_svc::Error>(())
+                })
+                .await;
+            let _ = this.update(cx, |m, cx| {
+                if m.epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(()) => m.refresh(true, cx),
+                    Err(e) => m.quiet_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

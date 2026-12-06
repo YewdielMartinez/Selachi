@@ -9,14 +9,17 @@ use gpui::{
     prelude::*, px,
 };
 use theme::{Radius, Theme, rgb};
-use ui_kit::{Button, FileIcon, GhostButton, Icon, Spinner, Tooltip, VirtualList, file_icon, icon};
+use ui_kit::{
+    Button, EmptyState, FileIcon, GhostButton, Icon, IconButton, Spinner, VirtualList, file_icon,
+    icon,
+};
 use viewer_svc::{HighlightKind, LineKind};
 
 use crate::data::DiffTarget;
 use crate::diffview::{DiffRow, PreviewLine};
 use crate::fmt::path_label;
 use crate::gate::{Gate, LineKind as ReviewKind, Review};
-use crate::model::{DiffSlot, DiffState, GitModel};
+use crate::model::{DiffSlot, DiffState, GitModel, GitignoreConfirm};
 use crate::sections::FileRow;
 
 /// Height of a diff line.
@@ -115,36 +118,27 @@ pub fn tag(theme: &Theme, text: impl Into<SharedString>) -> gpui::Div {
 
 /// A 22 px quiet square with a pixel icon picked by `glyph` (`+` stage, `−` unstage, `×` close,
 /// `↻` refresh).
+///
+/// Built on [`IconButton`] with `passthrough` so a wheel over it still scrolls the list around it.
 pub fn mini_button(
     id: impl Into<SharedString>,
     theme: &Theme,
     glyph: &'static str,
     tip: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let c = theme.colors;
-    div()
-        .id(id.into())
-        .occlude()
-        .size(px(22.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(Radius::CHIP))
-        .text_size(px(theme.typography.ui_size_lg))
-        .text_color(c.muted)
-        .cursor_pointer()
-        .hover(move |s| s.bg(c.surface_3).text_color(c.text))
-        .tooltip(Tooltip::text(theme, tip))
-        .on_click(move |e, w, cx| on_click(e, w, cx))
-        .child(match glyph {
-            "+" => icon(Icon::Stage, 16.0, c.muted).into_any_element(),
-            "−" => icon(Icon::Unstage, 16.0, c.muted).into_any_element(),
-            "×" => icon(Icon::Close, 10.0, c.muted).into_any_element(),
-            "↻" => icon(Icon::Update, 16.0, c.muted).into_any_element(),
-            other => div().child(other).into_any_element(),
-        })
+) -> IconButton {
+    let (pixel, icon_size) = match glyph {
+        "+" => (Icon::Stage, 16.0),
+        "−" => (Icon::Unstage, 16.0),
+        "×" => (Icon::Close, 10.0),
+        _ => (Icon::Update, 16.0),
+    };
+    IconButton::new(id, theme, pixel)
+        .size(22.0)
+        .icon_size(icon_size)
+        .passthrough(true)
+        .tooltip(tip)
+        .on_click(on_click)
 }
 
 /// Section header: collapse chevron, title, count and an optional action on the right.
@@ -160,7 +154,7 @@ pub fn section_header(
     let c = theme.colors;
     let toggle = div()
         .id(SharedString::from(format!("{id}-toggle")))
-        .occlude()
+        .block_mouse_except_scroll()
         .flex_1()
         .min_w_0()
         .h(px(26.0))
@@ -266,6 +260,18 @@ fn counts_text(theme: &Theme, row: &FileRow) -> Option<AnyElement> {
     }
 }
 
+/// The "..." button of a row that only shows while the pointer is over the row (`group` names the
+/// row's hover group). The menu does not depend on the button, so it stays open when the pointer
+/// leaves.
+pub fn hover_only(button: AnyElement, group: &'static str) -> AnyElement {
+    div()
+        .flex_none()
+        .opacity(0.0)
+        .group_hover(group, |s| s.opacity(1.0))
+        .child(button)
+        .into_any_element()
+}
+
 /// One file of the Changes list. `on_open` toggles its diff; `action` is the `+` / `−` button.
 #[allow(clippy::too_many_arguments)] // every argument is a distinct paint input of one row
 pub fn file_row(
@@ -279,9 +285,11 @@ pub fn file_row(
     action: Option<AnyElement>,
 ) -> gpui::Div {
     let c = theme.colors;
+    let row_selector = id.to_string();
     let main = div()
         .id(id)
-        .occlude()
+        .debug_selector(move || row_selector)
+        .block_mouse_except_scroll()
         .flex_1()
         .min_w_0()
         .h_full()
@@ -300,6 +308,7 @@ pub fn file_row(
         })
         .on_click(move |e, w, cx| on_open(e, w, cx));
     div()
+        .group("git-file-row")
         .w_full()
         .h(px(28.0))
         .flex_none()
@@ -349,6 +358,7 @@ fn diff_line(theme: &Theme, row: &DiffRow) -> AnyElement {
             num,
             text,
             spans,
+            secret,
         }) => {
             let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = spans
                 .iter()
@@ -365,7 +375,24 @@ fn diff_line(theme: &Theme, row: &DiffRow) -> AnyElement {
                 })
                 .collect();
             let tint = diff_tint(theme, *kind);
+            let secret_bg = alpha(
+                c.error,
+                if theme.mode == theme::Mode::Light {
+                    0.18
+                } else {
+                    0.15
+                },
+            );
             base.when_some(tint, |d, t| d.bg(t))
+                .when(*secret, |d| d.bg(secret_bg))
+                .child(
+                    div()
+                        .w(px(16.0))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .when(*secret, |d| d.child(icon(Icon::Alert, 12.0, c.error))),
+                )
                 .child(
                     div()
                         .w(px(38.0))
@@ -678,6 +705,98 @@ pub fn gate_card(
             let mut card = card_shell(theme, review.danger)
                 .child(title(review.title.clone()))
                 .children(review_lines(theme, review));
+            let secrets = review.secrets.clone();
+            if !secrets.is_empty() {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(theme.typography.ui_size_sm))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.error)
+                        .child(icon(Icon::Alert, 16.0, c.error))
+                        .child(format!(
+                            "Posibles secretos en lo preparado ({})",
+                            secrets.len()
+                        )),
+                );
+                for (ix, finding) in secrets.iter().enumerate().take(REVIEW_MAX) {
+                    let (m_ver, m_ign) = (model.clone(), model.clone());
+                    let path = std::path::PathBuf::from(&finding.file);
+                    let line = finding.line;
+                    card = card.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(theme.typography.ui_size_sm))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_family(theme.typography.mono_family)
+                                    .text_size(px(theme.typography.ui_size_xs))
+                                    .text_color(c.text)
+                                    .child(finding.label()),
+                            )
+                            .child(
+                                GhostButton::new(format!("secret-view-{ix}"), theme, "Ver")
+                                    .on_click(move |_, _, cx| {
+                                        m_ver.update(cx, |m, cx| {
+                                            m.open_file(&path, Some(line), cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                GhostButton::new(
+                                    format!("secret-ignore-{ix}"),
+                                    theme,
+                                    "Ignorar este",
+                                )
+                                .on_click(move |_, _, cx| {
+                                    m_ign.update(cx, |m, cx| m.allow_secret(ix, cx));
+                                }),
+                            ),
+                    );
+                }
+                if secrets.len() > REVIEW_MAX {
+                    card = card.child(
+                        div()
+                            .pl(px(22.0))
+                            .text_size(px(theme.typography.ui_size_xs))
+                            .text_color(c.muted)
+                            .child(format!("… y {} más", secrets.len() - REVIEW_MAX)),
+                    );
+                }
+                if review.secret_override {
+                    card = card.child(
+                        div()
+                            .text_size(px(theme.typography.ui_size_sm))
+                            .text_color(c.warning)
+                            .child(format!(
+                                "Se confirmará igualmente con {} detectado(s)",
+                                secrets.len()
+                            )),
+                    );
+                } else {
+                    let m_any = model.clone();
+                    card = card.child(div().flex().flex_row().items_center().gap(px(6.0)).child(
+                        GhostButton::new("secret-anyway", theme, "Commitear igualmente").on_click(
+                            move |_, _, cx| {
+                                m_any.update(cx, |m, cx| m.override_secrets(cx));
+                            },
+                        ),
+                    ));
+                }
+            }
             if let Some(stat) = &review.stat {
                 let lines: Vec<&str> = stat.lines().collect();
                 let shown = lines.iter().take(6).copied().collect::<Vec<_>>().join("\n");
@@ -784,6 +903,63 @@ pub fn gate_card(
     }
 }
 
+/// Confirmation for a path that is already tracked: add the `.gitignore` line and, optionally,
+/// stop tracking it without deleting it from disk.
+pub fn gitignore_card(
+    theme: &Theme,
+    pending: &GitignoreConfirm,
+    model: &Entity<GitModel>,
+) -> AnyElement {
+    let c = theme.colors;
+    let name = pending.path.file_name().map_or_else(
+        || pending.path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let untrack = model.clone();
+    let add = model.clone();
+    let cancel = model.clone();
+    card_shell(theme, false)
+        .child(
+            div()
+                .text_size(px(theme.typography.ui_size_sm))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.text)
+                .child("Ya está en git"),
+        )
+        .child(
+            div()
+                .text_size(px(theme.typography.ui_size_sm))
+                .text_color(c.muted)
+                .child(format!(
+                    "«{name}» ya está en git. ¿Dejar de seguirlo también? El archivo se queda en disco."
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(
+                    Button::tonal("gitignore-untrack", theme, "Añadir y dejar de seguir").on_click(
+                        move |_, _, cx| untrack.update(cx, |m, cx| m.confirm_gitignore(true, cx)),
+                    ),
+                )
+                .child(
+                    Button::tonal("gitignore-add", theme, "Solo añadir").on_click(move |_, _, cx| {
+                        add.update(cx, |m, cx| m.confirm_gitignore(false, cx))
+                    }),
+                )
+                .child(
+                    GhostButton::new("gitignore-cancel", theme, "Cancelar")
+                        .on_click(move |_, _, cx| {
+                            cancel.update(cx, |m, cx| m.cancel_gitignore(cx))
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
 /// Plain error line of a quiet operation.
 pub fn quiet_error_card(theme: &Theme, text: &str, model: &Entity<GitModel>) -> AnyElement {
     let c = theme.colors;
@@ -822,28 +998,8 @@ pub fn quiet_error_card(theme: &Theme, text: &str, model: &Entity<GitModel>) -> 
 
 /// Muted centered message ("Sin cambios", "Esto no es un repositorio").
 pub fn empty_state(theme: &Theme, title: &str, hint: &str) -> AnyElement {
-    let c = theme.colors;
-    div()
-        .w_full()
-        .flex_none()
-        .py(px(20.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(4.0))
-        .child(
-            div()
-                .text_size(px(theme.typography.ui_size_md))
-                .text_color(c.text)
-                .child(title.to_string()),
-        )
-        .child(
-            div()
-                .px(px(12.0))
-                .text_size(px(theme.typography.ui_size_sm))
-                .text_color(c.muted)
-                .child(hint.to_string()),
-        )
+    EmptyState::new(theme, title.to_string())
+        .body(hint.to_string())
         .into_any_element()
 }
 

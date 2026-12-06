@@ -6,10 +6,12 @@
 //!     [--tab changes|history|branches|checkpoints] [--explore history|branches] [--commit N]
 //!     [--commit-file K] [--search TEXT] [--branch NAME] [--compare OTHER|--compare-wt]
 //!     [--diff N] [--review commit|push|pull|restore|remove] [--worktrees] [--terminal-mode]
-//!     [--panel-width PX] [--repos] [--repos-root PATH]
+//!     [--panel-width PX] [--repos] [--repos-root PATH] [--mode conflicts]
 //! ```
 //!
 //! * No flags: opens THIS repository (or `--repo`) **read-only**: every mutation is refused.
+//! * `--mode conflicts`: creates a throwaway repository in `C:\tmp\ex-git-D` with a real merge
+//!   conflict and opens the "Resolver conflictos" view. Combine with `dark`/`light`.
 //! * `--demo`: creates a throwaway repository (commits, a remote with ahead / behind, a worktree,
 //!   staged / unstaged / untracked changes, two checkpoints) and enables writes in it.
 //! * `--allow-write`: enables writes on the repository you pointed at. Think twice.
@@ -42,7 +44,7 @@ use theme::{Mode, Theme};
 use ui_git::{
     DiffTarget, ExecMode, GitModel, GitOp, GitPanel, GitPanelEvent, GitPanelProvider, Tab,
 };
-use ui_kit::{Card, CardTone, Icon, Logo, Pill};
+use ui_kit::{Card, CardTone, Icon, Logo, Menu, Pill};
 
 struct Host {
     theme: Theme,
@@ -50,6 +52,10 @@ struct Host {
     panel: AnyView,
     panel_width: f32,
     events: Vec<String>,
+    /// Demo only: draws the panel's "Añadir a .gitignore" menu without synthetic input.
+    model: Entity<GitModel>,
+    root: PathBuf,
+    showcase_ignore: bool,
 }
 
 impl Render for Host {
@@ -111,8 +117,33 @@ impl Render for Host {
             PanelZone::Main => row.child(panel.flex_1().w_full()),
             _ => row.child(terminal).child(panel.w(px(self.panel_width))),
         };
+        // The context menu is not synthesizable; for screenshots we draw the same rows it builds.
+        let showcase = self.showcase_ignore.then(|| {
+            let path = self.root.join("src/main.rs");
+            let items = ui_git::gitignore_menu_items(&self.model, Some(&self.root), &path);
+            let trigger = div()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(theme::Radius::PILL))
+                .bg(c.surface_2)
+                .text_size(px(t.typography.ui_size_sm))
+                .text_color(c.muted)
+                .child("Clic derecho en src/main.rs");
+            div()
+                .absolute()
+                .left(px(24.0))
+                .top(px(120.0))
+                .child(
+                    Menu::new("showcase-ignore-menu", &t)
+                        .open(true)
+                        .trigger(trigger)
+                        .items(items),
+                )
+                .into_any_element()
+        });
         div()
             .size_full()
+            .relative()
             .bg(c.bg)
             .text_color(c.text)
             .font_family(t.typography.ui_family)
@@ -120,6 +151,7 @@ impl Render for Host {
             .flex_col()
             .child(titlebar)
             .child(body)
+            .when_some(showcase, |d, menu| d.child(menu))
     }
 }
 
@@ -481,7 +513,59 @@ fn make_demo_repo() -> PathBuf {
         "- [ ] revisar el panel de git\n- [ ] probar worktrees\n",
     );
     write(&main, "assets/logo.png", "\u{89}PNG fake binary");
+    // A deliberately fake credential (AWS's published example), staged only so `--review commit`
+    // shows the secret-scanner card in screenshots. Never a real key.
+    write(
+        &main,
+        "notes/credentials.md",
+        "# Credenciales de ejemplo\n\naws_access_key_id = \"AKIAIOSFODNN7EXAMPLE\"\n\nEs el ejemplo público de AWS, no una clave real.\n",
+    );
+    git(&main, &["add", "notes/credentials.md"], None);
     main
+}
+
+/// A repository parked in a real merge conflict for the `--mode conflicts` screenshots.
+fn make_conflict_repo() -> PathBuf {
+    let root = PathBuf::from(r"C:\tmp\ex-git-D");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::create_dir_all(&root);
+    git(&root, &["init", "-q", "-b", "main"], None);
+    write(
+        &root,
+        "src/conflicto.txt",
+        "linea 1\nlinea compartida\nlinea 3\n",
+    );
+    git(&root, &["add", "-A"], None);
+    git(&root, &["commit", "-q", "-m", "base del conflicto"], None);
+    git(&root, &["switch", "-q", "-c", "feature"], None);
+    write(
+        &root,
+        "src/conflicto.txt",
+        "linea 1\ncambio en la rama feature\nlinea 3\n",
+    );
+    git(&root, &["add", "-A"], None);
+    git(
+        &root,
+        &["commit", "-q", "-m", "feature: cambia la línea compartida"],
+        None,
+    );
+    git(&root, &["switch", "-q", "main"], None);
+    write(
+        &root,
+        "src/conflicto.txt",
+        "linea 1\ncambio en main\nlinea 3\n",
+    );
+    git(&root, &["add", "-A"], None);
+    git(
+        &root,
+        &["commit", "-q", "-m", "main: cambia la línea compartida"],
+        None,
+    );
+    // diff3 adds the `|||||||` base section so the demo shows the folded "Base" too.
+    git(&root, &["config", "merge.conflictStyle", "diff3"], None);
+    // Fails on purpose: it leaves the conflict markers `<<<<<<<` / `=======` / `>>>>>>>`.
+    let _ = git(&root, &["merge", "--no-edit", "feature"], None);
+    root
 }
 
 fn main() {
@@ -512,15 +596,35 @@ fn main() {
         } else {
             (900.0, 800.0)
         });
-    let demo = args.iter().any(|a| a == "--demo");
+    let mode_arg = arg_value(&args, "--mode").map(str::to_owned);
+    let conflict_mode =
+        args.iter().any(|a| a == "--mode=conflicts") || mode_arg.as_deref() == Some("conflicts");
+    let ignore_showcase = mode_arg.as_deref() == Some("gitignore");
+    let ignore_confirm = mode_arg.as_deref() == Some("gitignore-confirm");
+    let ignore_long = mode_arg.as_deref() == Some("gitignore-long");
+    let ignore_demo = ignore_showcase || ignore_confirm || ignore_long;
+    let demo = args.iter().any(|a| a == "--demo") || conflict_mode || ignore_demo;
     let allow_write = demo || args.iter().any(|a| a == "--allow-write");
-    let repo_dir: PathBuf = if demo {
+    let repo_dir: PathBuf = if conflict_mode {
+        make_conflict_repo()
+    } else if demo {
         make_demo_repo()
     } else {
         arg_value(&args, "--repo")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
     };
+    if ignore_long {
+        // Enough untracked files for a list that is taller than the panel.
+        for i in 0..90 {
+            write(
+                &repo_dir,
+                &format!("long_file_{i:02}.log"),
+                "x
+",
+            );
+        }
+    }
     let tab = match arg_value(&args, "--tab") {
         Some("history") => Some(Tab::History),
         Some("branches") => Some(Tab::Branches),
@@ -565,6 +669,8 @@ fn main() {
     Application::new()
         .with_assets(ui_kit::Assets)
         .run(move |cx: &mut App| {
+            // Static screenshots: no entrance motion that could be captured mid-flight.
+            ui_kit::motion::set_motion_preference(ui_kit::motion::MotionPreference::Reduce);
             if let Err(e) = cx.text_system().add_fonts(theme::fonts::embedded()) {
                 eprintln!("fonts: {e}");
             }
@@ -608,6 +714,9 @@ fn main() {
                         panel: panel.clone(),
                         panel_width,
                         events: Vec::new(),
+                        model: model.clone(),
+                        root: repo_dir.clone(),
+                        showcase_ignore: ignore_showcase,
                     });
                     let log = host.clone();
                     let agent_model = model.clone();
@@ -660,15 +769,30 @@ Muestra el PR de la rama y sus checks.
                     // Scripted state for screenshots.
                     let panel = panel.downcast::<GitPanel>().ok();
                     let m = model.clone();
+                    let ignore_path = repo_dir.join("config.toml");
                     let repos_projects = vec![repo_dir.clone()];
                     cx.spawn(async move |cx| {
                         cx.background_executor()
                             .timer(Duration::from_millis(3500))
                             .await;
                         let _ = cx.update(|cx| {
+                            if ignore_confirm {
+                                m.update(cx, |m, cx| {
+                                    m.request_add_to_gitignore(
+                                        ignore_path.clone(),
+                                        git_svc::GitignoreMode::File,
+                                        cx,
+                                    )
+                                });
+                            }
                             if repos_view {
                                 let sources = ui_git::RepoSources::new(repos_projects, repos_roots);
                                 m.update(cx, |m, cx| m.request_repos_view(sources, 30, cx));
+                            }
+                            if conflict_mode {
+                                m.update(cx, |m, cx| {
+                                    m.open_conflict(PathBuf::from("src/conflicto.txt"), cx)
+                                });
                             }
                             if let Some(p) = &panel {
                                 p.update(cx, |p, cx| {

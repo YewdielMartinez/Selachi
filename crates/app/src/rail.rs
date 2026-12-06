@@ -5,9 +5,16 @@
 //! nothing on the rail is a placeholder. In XS the same items go into the titlebar's menu.
 //!
 //! Items are plain data ([`RailAction`], not closures): the sidebar, the titlebar and the rail
-//! itself each turn a click into an event for the shell.
+//! itself each turn a click into an event for the shell. A click also reports the button's bounds
+//! (window coordinates) so the «Paneles» picker can open anchored next to its button.
 
-use gpui::{App, IntoElement, SharedString, Window, WindowControlArea, div, prelude::*, px};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{
+    App, Bounds, IntoElement, Pixels, SharedString, Window, WindowControlArea, canvas, div,
+    prelude::*, px,
+};
 use panel_api::PanelId;
 use theme::Theme;
 use ui_kit::{Icon, IconButton, Logo};
@@ -24,6 +31,8 @@ pub enum RailAction {
     Review,
     /// Toggle a right panel.
     Panel(PanelId),
+    /// Open the «Paneles» picker (every registered panel, `Ctrl+Shift+P`).
+    Panels,
 }
 
 /// One rail button (or one row of the XS menu).
@@ -38,11 +47,11 @@ pub struct RailItem {
     pub action: Option<RailAction>,
 }
 
-/// The rail zone. `on_action` receives the click of a button.
+/// The rail zone. `on_action` receives the click of a button and its bounds (for anchored menus).
 pub fn rail(
     theme: &Theme,
     items: Vec<RailItem>,
-    on_action: impl Fn(RailAction, &mut Window, &mut App) + Clone + 'static,
+    on_action: impl Fn(RailAction, Option<Bounds<Pixels>>, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     let buttons = items.into_iter().map(|item| {
         let RailItem {
@@ -57,11 +66,18 @@ pub fn rail(
         let mut b = IconButton::new(id, theme, icon)
             .active(active)
             .tooltip(title);
+        let bounds = Rc::new(Cell::new(None));
         if let Some(a) = action {
             let on_action = on_action.clone();
-            b = b.on_click(move |_, window, cx| on_action(a.clone(), window, cx));
+            let read = bounds.clone();
+            b = b.on_click(move |_, window, cx| on_action(a.clone(), read.get(), window, cx));
         }
-        b
+        let set = bounds;
+        div().relative().flex_none().child(b).child(
+            canvas(move |b, _, _| set.set(Some(b)), |_, (), _, _| {})
+                .absolute()
+                .inset_0(),
+        )
     });
     div()
         .w(px(RAIL_W))

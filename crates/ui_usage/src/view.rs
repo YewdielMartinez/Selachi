@@ -5,24 +5,26 @@
 //! Compact (< 320 px): range pill, headline tokens and the meters only.
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, Entity, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use panel_api::{Icon, PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::{Radius, Theme};
 use ui_kit::{
-    Card, CardTone, DitherMeter, ListRow, Pill, SectionLabel, Segment, SegmentedControl, Tooltip,
-    WireFill, WireRect, Wireframe, agent_icon,
+    Card, CardTone, GhostButton, ListRow, Pill, Progress, ProgressTone, ScrollArea, SectionLabel,
+    Segment, SegmentedControl, StatusPill, StatusTone, Tooltip, WireFill, WireRect, Wireframe,
+    agent_icon, positioner::Side,
 };
 
 use crate::chart::{bar_chart, slot_tone};
 use crate::data::{
-    AGENT_ORDER, AgentTotals, CostKind, LimitState, LimitWindow, UsageRange, UsageSnapshot,
-    agent_mark, agent_name, branch_cost_if, breakdown_tooltip_if, cache_read_note, cost_label_if,
-    forecast_lines, freshness_label, limit_agents, limit_state, local_now, now_ms, reset_label,
+    AGENT_ORDER, AgentTotals, CostKind, UsageRange, UsageSnapshot, agent_mark, agent_name,
+    branch_cost_if, breakdown_tooltip_if, cache_read_note, cost_label_if, forecast_lines,
+    local_now, now_ms,
 };
 use crate::fmt::{compact_tokens, events_label};
+use crate::live::{LimitCard, LimitRow, UsageTone, build_cards};
 use crate::model::UsageModel;
 
 /// Panel id for the registry.
@@ -237,227 +239,262 @@ fn headline(theme: &Theme, snap: &UsageSnapshot, range: UsageRange) -> AnyElemen
 fn agent_card(theme: &Theme, t: &AgentTotals, show_estimates: bool) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
-    div()
-        .id(SharedString::from(format!(
-            "usage-agent-{}",
-            t.agent.as_str()
-        )))
-        .tooltip(Tooltip::text(
-            theme,
-            breakdown_tooltip_if(t, show_estimates),
-        ))
-        .child(
-            card(theme)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(agent_icon(agent_mark(t.agent), 18.0, c.text))
-                        .child(
+    // Bounded hover hint on the right side: the plain `.tooltip()` shrank into a one-word column
+    // near the window edge and covered the limits section.
+    Tooltip::wrap(
+        format!("usage-agent-{}", t.agent.as_str()),
+        theme,
+        breakdown_tooltip_if(t, show_estimates),
+        card(theme)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(agent_icon(agent_mark(t.agent), 18.0, c.text))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(ty.ui_size_md))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(agent_name(t.agent)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(theme.typography.ui_size_xl))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(compact_tokens(t.billable())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_x(px(12.0))
+                    .gap_y(px(2.0))
+                    .child(muted_text(
+                        theme,
+                        ty.ui_size_sm,
+                        format!("tokens facturables · {}", events_label(t.events)),
+                    ))
+                    .children(cache_read_note(t).map(|l| muted_text(theme, ty.ui_size_sm, l)))
+                    .children(cost_label_if(&t.cost, show_estimates).map(|l| {
+                        // A cost the agent reported itself is exact: it reads as a figure,
+                        // not as a muted footnote.
+                        if matches!(t.cost.kind, CostKind::Reported(_)) {
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(ty.ui_size_md))
+                                .w_full()
+                                .text_size(px(ty.ui_size_sm))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(agent_name(t.agent)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(theme.typography.ui_size_xl))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(compact_tokens(t.billable())),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_x(px(12.0))
-                        .gap_y(px(2.0))
-                        .child(muted_text(
-                            theme,
-                            ty.ui_size_sm,
-                            format!("tokens facturables · {}", events_label(t.events)),
-                        ))
-                        .children(cache_read_note(t).map(|l| muted_text(theme, ty.ui_size_sm, l)))
-                        .children(cost_label_if(&t.cost, show_estimates).map(|l| {
-                            // A cost the agent reported itself is exact: it reads as a figure,
-                            // not as a muted footnote.
-                            if matches!(t.cost.kind, CostKind::Reported(_)) {
-                                div()
-                                    .w_full()
-                                    .text_size(px(ty.ui_size_sm))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c.text)
-                                    .child(l)
-                            } else {
-                                muted_text(theme, ty.ui_size_sm, l)
-                            }
-                        })),
-                ),
-        )
-        .into_any_element()
+                                .text_color(c.text)
+                                .child(l)
+                        } else {
+                            muted_text(theme, ty.ui_size_sm, l)
+                        }
+                    })),
+            ),
+    )
+    .side(Side::Right)
+    .max_width(280.0)
+    .into_any_element()
 }
 
 // ---------------------------------------------------------------------------------------------
-// Official limits
+// Limits: one card per provider ("Límites de uso")
 // ---------------------------------------------------------------------------------------------
 
-fn limit_tooltip(state: &LimitState, window: LimitWindow, agent: agents_svc::Agent) -> String {
-    let who = format!("{} · {}", agent_name(agent), window.label());
-    match state {
-        LimitState::Fresh { source, age_ms, .. } => format!(
-            "{who}\nPorcentaje oficial informado por el proveedor\nfuente {source} · {}",
-            crate::fmt::format_age(*age_ms)
-        ),
-        LimitState::Stale { age_ms } => format!(
-            "{who}\nÚltimo dato oficial {} (ya caducó): no se muestra un porcentaje",
-            crate::fmt::format_age(*age_ms)
-        ),
-        LimitState::Missing => {
-            format!("{who}\nSelachi aún no ha recibido datos oficiales de este límite")
-        }
+fn tone_status(tone: UsageTone) -> StatusTone {
+    match tone {
+        UsageTone::Ok => StatusTone::Online,
+        UsageTone::Warn => StatusTone::Busy,
+        UsageTone::Danger => StatusTone::Error,
     }
 }
 
-/// `oficial · hace 2 min` (freshest window) or `sin datos oficiales`.
-fn group_freshness(states: &[LimitState]) -> String {
-    states
-        .iter()
-        .filter_map(|s| match s {
-            LimitState::Fresh { age_ms, .. } => Some(*age_ms),
-            _ => None,
-        })
-        .min()
-        .map_or_else(|| "sin datos oficiales".to_string(), freshness_label)
+fn tone_progress(tone: UsageTone) -> ProgressTone {
+    match tone {
+        UsageTone::Ok => ProgressTone::Success,
+        UsageTone::Warn => ProgressTone::Warning,
+        UsageTone::Danger => ProgressTone::Error,
+    }
 }
 
-fn limit_row(
+/// `pro` → `Pro`; plans that already read well (`Go`) are kept as the provider wrote them.
+fn plan_label(plan: &str) -> String {
+    let mut chars = plan.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// One window: name, `N % usado` chip and the reset on the right; the mk_ui bar underneath.
+fn limit_row_view(
     theme: &Theme,
     id: (&'static str, usize),
-    agent: agents_svc::Agent,
-    window: LimitWindow,
-    state: &LimitState,
+    row: &LimitRow,
     compact: bool,
 ) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
-    let pct = state.percent();
-    let pct_text = pct.map_or_else(|| "—".to_string(), |p| format!("{p:.0} %"));
-    let meter = DitherMeter::new(theme)
-        .segments(if compact { 8 } else { 12 })
-        .value(pct.map(|p| p / 100.0));
-    let detail = match state {
-        LimitState::Fresh {
-            resets_in_ms: Some(ms),
-            ..
-        } => reset_label(*ms),
-        LimitState::Fresh { .. } => String::new(),
-        _ => "sin datos oficiales".to_string(),
-    };
-    div()
-        .id(id)
-        .tooltip(Tooltip::text(theme, limit_tooltip(state, window, agent)))
+    let mut head = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .text_size(px(ty.ui_size_sm))
+        .min_w_0()
         .child(
             div()
                 .flex_none()
-                .w(px(if compact { 34.0 } else { 44.0 }))
+                .whitespace_nowrap()
+                .text_size(px(ty.ui_size_sm))
                 .text_color(c.muted)
-                .child(window.label()),
+                .child(row.label.clone()),
         )
-        .child(meter)
         .child(
+            StatusPill::new(
+                (id.0, id.1 + 1000),
+                theme,
+                tone_status(row.tone),
+                row.chip.clone(),
+            )
+            .pulse(false)
+            .focusable(false),
+        )
+        .child(div().flex_1());
+    if let Some(reset) = row.reset.as_ref().filter(|_| !compact) {
+        head = head.child(
             div()
                 .flex_none()
-                .w(px(36.0))
-                .text_right()
-                .text_size(px(ty.ui_size_md))
-                .text_color(if pct.is_some() { c.text } else { c.muted })
-                .child(pct_text),
+                .whitespace_nowrap()
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.muted)
+                .child(reset.clone()),
+        );
+    }
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(head)
+        .child(
+            Progress::bar_ratio(theme, (row.percent / 100.0) as f32)
+                .tone(tone_progress(row.tone))
+                .height(px(6.0)),
         )
-        .when(!compact, |d| {
-            d.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(c.muted)
-                    .child(detail),
-            )
-        })
         .into_any_element()
 }
 
-fn limits_block(
-    theme: &Theme,
-    snap: &UsageSnapshot,
-    now_ms: i64,
-    compact: bool,
-) -> Option<AnyElement> {
-    let agents = limit_agents(snap);
-    if agents.is_empty() {
-        return None;
-    }
+/// One provider: header (mark, name, plan), freshness, the unofficial note, the error, the rows.
+fn limit_card_view(theme: &Theme, idx: usize, lc: &LimitCard, compact: bool) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
-    let groups = agents.into_iter().enumerate().map(|(gi, agent)| {
-        let states: Vec<LimitState> = LimitWindow::ALL
-            .iter()
-            .map(|w| limit_state(&snap.limits, agent, *w, now_ms))
-            .collect();
-        let freshness = group_freshness(&states);
-        let header = div()
+    let agent = lc.provider.agent();
+    let mut header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(agent_icon(agent_mark(agent), 16.0, c.text))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(ty.ui_size_md))
+                .font_weight(FontWeight::MEDIUM)
+                .child(agent_name(agent)),
+        );
+    if let Some(plan) = &lc.plan {
+        header = header.child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.muted)
+                .child(format!("Plan {}", plan_label(plan))),
+        );
+    }
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(header)
+        .child(muted_text(theme, ty.ui_size_sm, lc.freshness.clone()));
+    if lc.live && lc.unofficial {
+        body = body.child(muted_text(
+            theme,
+            ty.ui_size_sm,
+            "API no oficial, puede cambiar",
+        ));
+    }
+    if let Some(error) = &lc.error {
+        body = body.child(
+            div()
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.error)
+                .child(error.clone()),
+        );
+    }
+    for (i, row) in lc.rows.iter().enumerate() {
+        body = body.child(limit_row_view(
+            theme,
+            ("usage-limit", idx * 16 + i),
+            row,
+            compact,
+        ));
+    }
+    if compact {
+        body.into_any_element()
+    } else {
+        card(theme).child(body).into_any_element()
+    }
+}
+
+/// The "Límites de uso" section with its "Actualizar" button; `None` when there are no cards.
+fn limits_block(
+    theme: &Theme,
+    cards: &[LimitCard],
+    compact: bool,
+    refresh: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Option<AnyElement> {
+    if cards.is_empty() {
+        return None;
+    }
+    let header =
+        div()
             .flex()
             .flex_row()
             .items_center()
+            .justify_between()
             .gap(px(8.0))
-            .child(agent_icon(agent_mark(agent), 16.0, c.text))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(ty.ui_size_md))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(agent_name(agent)),
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(SectionLabel::new(theme, "Límites de uso")),
             )
-            .when(!compact, |d| {
-                d.child(muted_text(theme, ty.ui_size_sm, freshness.clone()))
-            });
-        let rows = LimitWindow::ALL
-            .iter()
-            .zip(&states)
-            .enumerate()
-            .map(|(wi, (w, s))| {
-                limit_row(theme, ("usage-limit", gi * 2 + wi), agent, *w, s, compact)
-            });
-        let body = div()
+            .child(div().flex_none().child(
+                GhostButton::new("usage-live-refresh", theme, "Actualizar").on_click(refresh),
+            ));
+    Some(
+        div()
             .flex()
             .flex_col()
             .gap(px(6.0))
             .child(header)
-            .children(rows);
-        if compact {
-            // Compact: no card chrome, one muted freshness line at the end.
-            body.child(muted_text(theme, ty.ui_size_sm, freshness))
-                .into_any_element()
-        } else {
-            card(theme).child(body).into_any_element()
-        }
-    });
-    Some(
-        section(theme, "Límites oficiales")
-            .children(groups)
+            .children(
+                cards
+                    .iter()
+                    .enumerate()
+                    .map(|(i, lc)| limit_card_view(theme, i, lc, compact)),
+            )
             .into_any_element(),
     )
 }
@@ -664,7 +701,7 @@ impl Render for UsagePanel {
         let compact = self.is_compact();
         let wide = !compact && matches!(self.ctx.zone, PanelZone::Main | PanelZone::Bottom);
         let pad = if compact { 12.0 } else { 16.0 };
-        let (range, snap, error, has_source, show_estimates) = {
+        let (range, snap, error, has_source, show_estimates, live, live_on) = {
             let m = self.model.read(cx);
             (
                 m.range(),
@@ -672,8 +709,11 @@ impl Render for UsagePanel {
                 m.error().cloned(),
                 m.has_source(),
                 m.show_estimates(),
+                m.live().clone(),
+                m.live_enabled_set().clone(),
             )
         };
+        let refresh_model = self.model.clone();
         let model = self.model.clone();
         let view = cx.entity();
 
@@ -729,7 +769,10 @@ impl Render for UsagePanel {
                             .map(|t| agent_card(&theme, t, show_estimates)),
                     );
                 }
-                left.extend(limits_block(&theme, snap, now, compact));
+                let cards = build_cards(&snap.limits, &live, &live_on, now);
+                left.extend(limits_block(&theme, &cards, compact, move |_, _, cx| {
+                    refresh_model.update(cx, |m, cx| m.refresh_live(cx));
+                }));
                 if !compact {
                     // The forecast is always an extrapolation ("estimado").
                     if show_estimates {
@@ -790,11 +833,9 @@ impl Render for UsagePanel {
             .gap(px(12.0))
             .child(header)
             .child(
-                div()
-                    .id("usage-scroll")
+                ScrollArea::new("usage-scroll", &theme)
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .pb(px(pad))
                     .child(body),
             );

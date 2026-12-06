@@ -17,7 +17,8 @@ use alacritty_terminal::tty;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 use crate::block::{
-    Block, BlockEvent, BlockId, BlockTracker, Clock, term_history_cap, truncate_middle,
+    Block, BlockEvent, BlockId, BlockTracker, Clock, CommandOrigin, term_history_cap,
+    truncate_middle,
 };
 use crate::color::{Palette, color_by_table_index};
 use crate::osc::{Mark, OscEvent};
@@ -684,6 +685,13 @@ impl Session {
     /// Needs the shell integration (OSC 133). Cheap: clones a bounded list.
     pub fn blocks(&self) -> Vec<Block> {
         self.shared.tracker().blocks()
+    }
+
+    /// Says who the next command belongs to. Call it right before writing a command the app
+    /// submits itself (with its Enter); the block that starts from it carries `origin`. A
+    /// prompt that arrives before the command starts drops the announcement.
+    pub fn mark_next_command(&self, origin: CommandOrigin) {
+        self.shared.tracker().expect_origin(origin);
     }
 
     /// The block shown at viewport row `viewport_row` (0 = top row of what is on screen, so it

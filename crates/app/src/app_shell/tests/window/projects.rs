@@ -10,6 +10,7 @@ use std::path::Path;
 use store::StateDb;
 use ui_kit::testing;
 
+use crate::app_shell::projects::MenuAction;
 use crate::paths::same_path;
 use crate::projects::{self as proj, Dest, Known};
 use crate::spaces::build_spaces;
@@ -575,9 +576,11 @@ fn the_plus_of_the_header_and_the_palette_open_the_add_menu(cx: &mut TestAppCont
             )
         })
     });
-    assert_eq!(open(vcx), Some(2));
+    // The menu is the kit's: type-ahead moves to «Crear proyecto nuevo…» and Enter picks it.
     testing::press(vcx, "down down up");
     testing::press(vcx, "c");
+    testing::press(vcx, "enter");
+    assert_eq!(open(vcx), None);
     assert_eq!(open(vcx), None);
     assert!(vcx.update(|_, cx| shell.read(cx).projects.create.is_some()));
     // Esc leaves the form without creating anything.
@@ -643,6 +646,7 @@ fn the_menu_of_a_project_offers_new_terminal_chat_and_remove(cx: &mut TestAppCon
         Some(vec![
             "Nueva terminal aquí",
             "Nuevo chat aquí",
+            "Renombrar proyecto",
             "Quitar de la lista"
         ])
     );
@@ -677,6 +681,7 @@ fn the_menu_of_a_project_offers_new_terminal_chat_and_remove(cx: &mut TestAppCon
         })
     });
     testing::press(vcx, "q");
+    testing::press(vcx, "enter");
     vcx.run_until_parked();
     assert!(listed(&shell, vcx).is_empty());
     assert!(a.is_dir(), "the folder is still there");
@@ -737,6 +742,73 @@ fn espacios_lists_each_tab_and_each_project_once(cx: &mut TestAppContext) {
     );
 }
 
+/// Renaming a project changes its visible alias, never the folder.
+#[gpui::test]
+fn renaming_a_project_changes_only_its_visible_name(cx: &mut TestAppContext) {
+    let (_dd, db) = db();
+    let (shell, vcx) = rig_db(cx, Some(db));
+    let tmp = tempfile::tempdir().unwrap();
+    let root = mkdir(tmp.path(), "api-gateway");
+    add_project(&shell, vcx, &root);
+    let at = gpui::point(gpui::px(180.0), gpui::px(120.0));
+
+    // The project menu offers it.
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.open_space_menu(root.clone(), at, true, window, cx)
+        })
+    });
+    let titles: Vec<&'static str> = vcx.update(|_, cx| {
+        shell
+            .read(cx)
+            .projects
+            .menu
+            .as_ref()
+            .expect("menu")
+            .items
+            .iter()
+            .map(|i| i.title)
+            .collect()
+    });
+    assert!(titles.contains(&"Renombrar proyecto"));
+
+    // Rename from the menu; Enter saves the alias.
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.run_menu_action(MenuAction::RenameProject(root.clone()), window, cx)
+        })
+    });
+    assert!(vcx.update(|_, cx| shell.read(cx).rename_editor_is_open(cx)));
+    vcx.update(|_, cx| shell.update(cx, |s, cx| s.rename_editor_set_text("API", cx)));
+    vcx.simulate_keystrokes("enter");
+
+    let known = listed(&shell, vcx);
+    assert_eq!(known.len(), 1);
+    assert_eq!(known[0].label, "API");
+    assert!(root.is_dir(), "the folder is untouched");
+    let visible = |shell: &Entity<AppShell>, vcx: &mut VisualTestContext, root: &Path| {
+        vcx.update(|_, cx| {
+            let known = shell.read(cx).spaces.known.clone();
+            crate::spaces::build_spaces(&[], store::GroupBy::Project, &HashMap::new(), &known)
+                .into_iter()
+                .find(|s| same_path(&s.root, root))
+                .map(|s| s.name)
+        })
+    };
+    assert_eq!(visible(&shell, vcx, &root), Some("API".to_string()));
+
+    // Empty clears the alias: the folder's name is back.
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.begin_rename_project(root.clone(), at, window, cx)
+        })
+    });
+    vcx.update(|_, cx| shell.update(cx, |s, cx| s.rename_editor_set_text("", cx)));
+    vcx.simulate_keystrokes("enter");
+    assert_eq!(listed(&shell, vcx)[0].label, "");
+    assert_eq!(visible(&shell, vcx, &root), Some("api-gateway".to_string()));
+}
+
 /// «Pestañas arriba también» puts the strip back on top, and only then.
 #[gpui::test]
 fn tabs_also_top_is_the_only_way_to_get_the_strip_back(cx: &mut TestAppContext) {
@@ -745,4 +817,48 @@ fn tabs_also_top_is_the_only_way_to_get_the_strip_back(cx: &mut TestAppContext) 
     let a = mkdir(tmp.path(), "a");
     add_cwd_tab(&shell, vcx, &a);
     assert!(vcx.update(|_, cx| shell.read(cx).tab_strip_shown()));
+}
+
+/// A sidebar row has a `ContextMenu`: the right click opens it, and so does the row's "..."
+/// button (shown while the pointer is over the row) with the very same items.
+#[gpui::test]
+fn a_tab_row_opens_its_menu_on_right_click(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig_db(cx, None);
+    let tmp = tempfile::tempdir().unwrap();
+    let id = add_cwd_tab(&shell, vcx, &mkdir(tmp.path(), "a"));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let row = testing::bounds_of(vcx, &format!("urow-{}", id.as_u64())).expect("the tab row");
+    assert!(testing::bounds_of(vcx, "menu-panel").is_none());
+    vcx.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Right,
+        position: row.center(),
+        modifiers: gpui::Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    vcx.run_until_parked();
+    assert!(
+        testing::bounds_of(vcx, "menu-panel").is_some(),
+        "the right click opened the row's menu"
+    );
+}
+
+#[gpui::test]
+fn a_tab_row_opens_the_same_menu_from_its_more_button(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig_db(cx, None);
+    let tmp = tempfile::tempdir().unwrap();
+    let id = add_cwd_tab(&shell, vcx, &mkdir(tmp.path(), "a"));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let row = testing::bounds_of(vcx, &format!("urow-{}", id.as_u64())).expect("the tab row");
+    // The "..." shows while the pointer is over the row.
+    vcx.simulate_mouse_move(row.center(), None, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert!(testing::bounds_of(vcx, "menu-panel").is_none());
+    testing::click_id(vcx, &format!("urow-more-{}", id.as_u64()));
+    assert!(
+        testing::bounds_of(vcx, "menu-panel").is_some(),
+        "the button opened the menu"
+    );
 }

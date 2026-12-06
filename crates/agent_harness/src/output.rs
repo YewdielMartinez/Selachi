@@ -35,6 +35,9 @@ pub enum RunStatus {
     TimedOut,
     /// `--budget-tokens` was exceeded; the agent was interrupted.
     BudgetExceeded,
+    /// The record said `running` but its process was gone or its deadline had long passed (the app
+    /// or `selachi-agent` was closed mid-run). Reconciling marks it, never kills anything.
+    Interrupted,
     /// A policy rule stopped it before it started (no thread was created).
     Refused,
 }
@@ -48,6 +51,7 @@ impl RunStatus {
             RunStatus::Cancelled => "cancelled",
             RunStatus::TimedOut => "timed_out",
             RunStatus::BudgetExceeded => "budget_exceeded",
+            RunStatus::Interrupted => "interrupted",
             RunStatus::Refused => "refused",
         }
     }
@@ -65,6 +69,7 @@ impl RunStatus {
             RunStatus::TimedOut => 4,
             RunStatus::Cancelled => 5,
             RunStatus::BudgetExceeded => 6,
+            RunStatus::Interrupted => 7,
         }
     }
 }
@@ -161,6 +166,19 @@ pub struct RunResult {
     /// profile), so the caller does not retry blindly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_reason: Option<String>,
+    /// Model the run used: the requested one (or the profile's) until the agent reports its own,
+    /// then the one the agent itself reported (`SessionStarted`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Unix milliseconds when the run started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<i64>,
+    /// Unix milliseconds when it finished (`None` while running).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+    /// `finished_ms - started_ms`, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
 }
 
 impl RunResult {
@@ -183,6 +201,10 @@ impl RunResult {
             notes: Vec::new(),
             profile: None,
             permission_reason: None,
+            model: None,
+            started_ms: None,
+            finished_ms: None,
+            duration_ms: None,
         }
     }
 
@@ -213,6 +235,18 @@ impl RunResult {
             ),
             None => writeln!(s, "run {id} · {} · {agent}", self.status.as_str()),
         };
+        if let Some(m) = &self.model {
+            let _ = writeln!(s, "model: {m}");
+        }
+        if let Some(start) = self.started_ms {
+            let _ = writeln!(s, "started: {}", local_time(start));
+        }
+        if let Some(end) = self.finished_ms {
+            let _ = writeln!(s, "finished: {}", local_time(end));
+        }
+        if let Some(ms) = self.duration_ms {
+            let _ = writeln!(s, "duration: {}", human_duration(ms));
+        }
         if let (Some(p), Some(why)) = (&self.permission, &self.permission_reason) {
             let _ = writeln!(s, "permission: {p} ({why})");
         }
@@ -254,6 +288,33 @@ impl RunResult {
             let _ = writeln!(s, "note: {n}");
         }
         s
+    }
+}
+
+/// Local `YYYY-MM-DD HH:MM:SS` of a Unix-millisecond timestamp (`ms` as text when out of range).
+pub fn local_time(ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| ms.to_string())
+}
+
+/// `12 s`, `3 min 05 s`, `1 h 02 min`: the same shape the map shows.
+pub fn human_duration(ms: i64) -> String {
+    let secs = (ms.max(0) / 1000) as u64;
+    if secs < 60 {
+        format!("{secs} s")
+    } else if secs < 3600 {
+        let (m, s) = (secs / 60, secs % 60);
+        if s == 0 {
+            format!("{m} min")
+        } else {
+            format!("{m} min {s:02} s")
+        }
+    } else {
+        format!("{} h {:02} min", secs / 3600, secs % 3600 / 60)
     }
 }
 
@@ -436,8 +497,54 @@ index 0000000..333
             v.get("reason").is_none(),
             "optional fields are omitted when empty"
         );
+        assert!(
+            v.get("model").is_none(),
+            "the model is optional (old records without it)"
+        );
         let back: RunResult = serde_json::from_value(v).unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn model_and_times_are_exported_and_readable() {
+        let mut r = RunResult::empty(RunStatus::Done);
+        r.run_id = Some("7".into());
+        r.agent = Some("opencode".into());
+        r.model = Some("opencode-go/deepseek-v4.1-flash".into());
+        r.started_ms = Some(1_000);
+        r.finished_ms = Some(126_000);
+        r.duration_ms = Some(125_000);
+        let v: serde_json::Value = serde_json::from_str(&r.to_json()).unwrap();
+        assert_eq!(v["model"], "opencode-go/deepseek-v4.1-flash");
+        assert_eq!(v["started_ms"], 1_000);
+        assert_eq!(v["finished_ms"], 126_000);
+        assert_eq!(v["duration_ms"], 125_000);
+        let text = r.to_text();
+        assert!(
+            text.contains("model: opencode-go/deepseek-v4.1-flash"),
+            "{text}"
+        );
+        assert!(text.contains("duration: 2 min 05 s"), "{text}");
+        assert!(text.contains("started: "), "{text}");
+        assert!(text.contains("finished: "), "{text}");
+        // a record written before the fields existed still loads
+        let old: RunResult =
+            serde_json::from_str(r#"{"run_id":"1","status":"done","summary":"","files_changed":[],
+                "diff_stat":{"files":0,"insertions":0,"deletions":0,"text":""},
+                "usage":{"input":0,"output":0,"cache_create":0,"cache_read":0,"total":0,"billable":0},
+                "cost":{"usd":0.0,"exact":false,"source":"none"},"worktree_path":null}"#)
+            .unwrap();
+        assert_eq!(old.model, None);
+        assert_eq!(old.duration_ms, None);
+    }
+
+    #[test]
+    fn human_durations_match_the_map() {
+        assert_eq!(human_duration(-5), "0 s");
+        assert_eq!(human_duration(12_000), "12 s");
+        assert_eq!(human_duration(125_000), "2 min 05 s");
+        assert_eq!(human_duration(900_000), "15 min");
+        assert_eq!(human_duration(3_900_000), "1 h 05 min");
     }
 
     #[test]

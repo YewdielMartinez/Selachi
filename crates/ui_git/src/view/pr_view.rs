@@ -42,7 +42,7 @@ pub fn pr_pill(id: impl Into<SharedString>, theme: &Theme, summary: &PrSummary) 
     let url = summary.url.clone();
     div()
         .id(id.into())
-        .occlude()
+        .block_mouse_except_scroll()
         .h(px(28.0))
         .min_w_0()
         .px(px(10.0))
@@ -587,7 +587,7 @@ impl GitPanel {
         out.push(
             div()
                 .id("git-pr-info")
-                .occlude()
+                .block_mouse_except_scroll()
                 .w_full()
                 .flex_none()
                 .flex()
@@ -734,7 +734,7 @@ impl GitPanel {
         let name = truncate_end(&check.name, if compact { 26 } else { 44 });
         let mut row = div()
             .id(SharedString::from(format!("git-check-{ix}")))
-            .occlude()
+            .block_mouse_except_scroll()
             .w_full()
             .flex_none()
             .h(px(26.0))

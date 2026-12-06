@@ -12,14 +12,14 @@ use std::time::{Duration, SystemTime};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
 use windows::Win32::Foundation::{FILETIME, UNICODE_STRING};
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::{GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION};
 
-use crate::error::{win32, Result};
+use crate::error::{Result, win32};
 use crate::sys::{self, OwnedHandle};
 
 /// `ProcessCommandLineInformation` (Windows 8.1+).
@@ -261,4 +261,74 @@ pub fn start_time_of(pid: u32) -> Option<SystemTime> {
     };
     fill_times(&h, &mut info);
     info.start_time
+}
+
+/// How long after its deadline a run may still say `running` before it is considered abandoned.
+///
+/// The harness interrupts the agent at the deadline and records the final status right after; a
+/// margin this wide leaves room for that bookkeeping without ever leaving a dead run "in flight".
+pub const RUN_DEADLINE_MARGIN_MS: i64 = 60_000;
+
+fn unix_ms(t: SystemTime) -> Option<i64> {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64)
+}
+
+/// Is `pid` still the same process that started at `started_ms`?
+///
+/// `started_ms` is the creation time the caller recorded (Unix milliseconds). It tells a reused pid
+/// from the real process: if the current process with that pid started at another time, it is not
+/// ours. Without it (older records) an existing pid is taken as alive.
+pub fn process_alive(pid: u32, started_ms: Option<i64>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Some(actual) = start_time_of(pid) else {
+        return false;
+    };
+    let Some(expected) = started_ms else {
+        return true;
+    };
+    let Some(actual_ms) = unix_ms(actual) else {
+        return true;
+    };
+    (actual_ms - expected).abs() < 2_000
+}
+
+/// Why a run that still says `running` is actually abandoned, or `None` while it is alive and its
+/// deadline (plus [`RUN_DEADLINE_MARGIN_MS`]) has not passed. Never touches the process.
+pub fn interrupted_reason(
+    pid: u32,
+    started_ms: Option<i64>,
+    deadline_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<String> {
+    if pid != 0 && !process_alive(pid, started_ms) {
+        return Some(
+            "el proceso que la ejecutaba ya no existe (Selachi o selachi-agent se cerró antes de terminar)"
+                .to_string(),
+        );
+    }
+    if let Some(deadline) = deadline_ms {
+        if now_ms > deadline.saturating_add(RUN_DEADLINE_MARGIN_MS) {
+            let secs = (now_ms - deadline) / 1000;
+            return Some(format!(
+                "el plazo de la ejecución terminó hace {} sin que se cerrara; se quedó marcada como «en marcha»",
+                human_secs(secs)
+            ));
+        }
+    }
+    None
+}
+
+fn human_secs(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        format!("{secs} s")
+    } else if secs < 3600 {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{} h", secs / 3600)
+    }
 }

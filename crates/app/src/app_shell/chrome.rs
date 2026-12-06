@@ -18,7 +18,6 @@ pub(super) struct Zones {
     pub rsb_w: f32,
     pub rsb_from: f32,
     pub right_w: f32,
-    pub right_from: f32,
     /// Which zone holds the window controls: the outermost one on the right.
     pub controls_in_sidebar: bool,
     pub controls_in_right: bool,
@@ -134,7 +133,6 @@ impl AppShell {
         Zones {
             left_from: Self::sidebar_zone_w(&from, SidebarSide::Left),
             rsb_from: Self::sidebar_zone_w(&from, SidebarSide::Right),
-            right_from: self.right_zone_w(&from),
             controls_in_center: !controls_in_sidebar && !controls_in_right,
             controls_in_sidebar,
             controls_in_right,
@@ -185,6 +183,14 @@ impl AppShell {
                 active: self.review_active(),
                 action: Some(RailAction::Review),
             },
+            // The panel picker: every registered panel, in its allowed zone.
+            RailItem {
+                id: "rail-panels".into(),
+                icon: ui_kit::Icon::Layers,
+                title: "Paneles (Ctrl+Shift+P)".into(),
+                active: false,
+                action: Some(RailAction::Panels),
+            },
         ];
         if let Some(reg) = cx.try_global::<PanelRegistry>() {
             for p in reg.for_zone(PanelZone::Right) {
@@ -221,9 +227,24 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // No button bounds (the sidebar / titlebar menu rows): the picker opens centered.
+        self.run_rail_action_at(action, None, ui_kit::Side::Bottom, window, cx);
+    }
+
+    /// A rail / titlebar button click, with the bounds of the button so the «Paneles» picker can
+    /// open anchored to it (`side` is where the card goes: right of a rail button, below a bar one).
+    pub(super) fn run_rail_action_at(
+        &mut self,
+        action: RailAction,
+        anchor: Option<Bounds<Pixels>>,
+        side: ui_kit::Side,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             RailAction::Review => self.open_review(window, cx),
             RailAction::Panel(id) => self.toggle_right_panel(id, cx),
+            RailAction::Panels => self.toggle_panels_picker_at(anchor, side, window, cx),
         }
     }
 
@@ -304,8 +325,35 @@ impl AppShell {
             } else {
                 Default::default()
             },
+            tab_menu: self.tab_menu_facts(shared),
             margin: Metrics::of(sl.density).margin,
         }
+    }
+
+    /// What each tab's menu depends on, from the shared snapshot (one pass, no entity reads).
+    fn tab_menu_facts(&self, shared: &Shared) -> HashMap<TabId, crate::menus::TabMenuFacts> {
+        use crate::tab_state::{CloseScope, close_plan};
+        shared
+            .infos
+            .iter()
+            .map(|i| {
+                let id = i.id;
+                let has = |s| !close_plan(&shared.infos, &self.tabstate, id, s).is_empty();
+                let facts = crate::menus::TabMenuFacts {
+                    chat: self
+                        .slot(id)
+                        .is_some_and(|s| s.handle.downcast::<ChatTab>().is_some()),
+                    renamable: self.slot(id).is_some_and(|s| {
+                        s.handle.downcast::<TerminalTab>().is_some()
+                            || s.handle.downcast::<ChatTab>().is_some()
+                    }),
+                    others: has(CloseScope::Others),
+                    right: has(CloseScope::Right),
+                    project: has(CloseScope::Project),
+                };
+                (id, facts)
+            })
+            .collect()
     }
 
     /// The layout of the drawer over the main area (the expanded sidebar of XS / S).
@@ -474,6 +522,17 @@ impl AppShell {
         let l = &self.eff.layout;
         let xs = self.eff.rail_in_menu;
         let mut out = Vec::new();
+        // The «Paneles» picker is always reachable from the bar when there is room; in XS and in
+        // rail layouts it is a rail item instead (see `rail_items`).
+        if !xs {
+            out.push(TitleButton::Panel {
+                id: "panels".into(),
+                icon: ui_kit::Icon::Layers,
+                title: "Paneles (Ctrl+Shift+P)".into(),
+                active: false,
+                action: RailAction::Panels,
+            });
+        }
         for id in &l.titlebar.panel_buttons {
             let id_str = id.as_str();
             if id_str == store::config::panel_ids::LAYOUT {
@@ -531,9 +590,7 @@ impl AppShell {
         match event {
             SidebarEvent::Select(id) => self.select_tab(id, window, cx),
             SidebarEvent::OpenAgentMap(id) => self.open_agentmap_for_tab(id, cx),
-            SidebarEvent::ChildMenu { thread, parent, at } => {
-                self.open_child_menu(thread, parent, at, window, cx)
-            }
+            SidebarEvent::Menu(action) => self.run_menu_action(action, window, cx),
             SidebarEvent::Close(id) => self.request_close(id, window, cx),
             SidebarEvent::NewHere => self.new_tab_here(window, cx),
             SidebarEvent::SelectSpace(root) => self.select_project(root, cx),
@@ -552,7 +609,6 @@ impl AppShell {
             SidebarEvent::ToggleCollapsed => self.toggle_sidebar_collapsed(cx),
             SidebarEvent::ExpandOverlay => self.toggle_overlay(Overlay::Left, cx),
             SidebarEvent::DropOnSpace(paths) => self.drop_on_sidebar(&paths, cx),
-            SidebarEvent::TabMenu { id, at } => self.open_tab_menu(id, at, window, cx),
             SidebarEvent::KeepPreview(id) => self.keep_preview(id, cx),
             SidebarEvent::OpenThread(id) => {
                 self.open_chat_thread(chat_core::ThreadId(id), window, cx)
@@ -573,6 +629,9 @@ impl AppShell {
             TitleBarEvent::ToggleLayout => self.toggle_layout_panel(window, cx),
             TitleBarEvent::DismissLayout => self.close_layout_panel(cx),
             TitleBarEvent::Rail(action) => self.run_rail_action(action, window, cx),
+            TitleBarEvent::Panels { anchor } => {
+                self.toggle_panels_picker_at(anchor, ui_kit::Side::Bottom, window, cx)
+            }
             TitleBarEvent::ToggleDrawer => self.toggle_overlay(Overlay::Left, cx),
             TitleBarEvent::MenusChanged => self.refresh(cx),
             TitleBarEvent::TabMenu { id, at } => self.open_tab_menu(id, at, window, cx),
@@ -590,8 +649,12 @@ impl AppShell {
     // Window-level synchronisation (never from render)
     // ------------------------------------------------------------------------------------
 
-    /// The right panel the layout wants now, with the context it gets.
+    /// The right panel the layout wants now, with the context it gets. `None` while the Right
+    /// host owns the zone (its panels are built by `ensure_zone_hosts`).
     fn wanted_right(&self, cx: &App) -> Option<(PanelId, PanelCtx)> {
+        if self.panel_hosts.has_any(PanelZone::Right) {
+            return None;
+        }
         let id = self.right_id()?;
         let info = self.active_info(cx);
         // The class comes from the zone's real width, not from the window's.
@@ -627,6 +690,7 @@ impl AppShell {
             _ => true,
         };
         right_stale
+            || self.zone_hosts_need_sync(cx)
             || self.want_blur() != self.host.blurred
             || (self.settings_slot().is_some() && self.main_class() != self.host.main_class)
     }
@@ -653,6 +717,7 @@ impl AppShell {
     pub(crate) fn sync_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host.sync_pending = false;
         let mut changed = self.ensure_right_panel(window, cx);
+        changed |= self.ensure_zone_hosts(window, cx);
         changed |= self.sync_settings_ctx(window, cx);
         changed |= self.sync_background(window);
         if changed {
@@ -662,6 +727,9 @@ impl AppShell {
 
     /// Builds (or re-targets) the right panel's view for the active tab. `true` when it changed.
     fn ensure_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.panel_hosts.has_any(PanelZone::Right) {
+            return self.right.take().is_some();
+        }
         let Some((id, ctx)) = self.wanted_right(cx) else {
             return self.right.take().is_some();
         };

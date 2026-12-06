@@ -75,6 +75,7 @@ pub fn default_catalog() -> Vec<KeyAction> {
             "Lista de todas las pestañas (búsqueda)",
             "ctrl+alt+o",
         ),
+        KeyAction::new("tab.rename", "Renombrar pestaña", "f2"),
     ];
     for n in 1..=9 {
         v.push(KeyAction::new(
@@ -85,6 +86,8 @@ pub fn default_catalog() -> Vec<KeyAction> {
     }
     v.extend([
         KeyAction::new("layout.toggle", "Panel de layout", "ctrl+shift+l"),
+        KeyAction::new("panels.toggle", "Selector de paneles", "ctrl+shift+p"),
+        KeyAction::new("search.project", "Buscar en el proyecto", "ctrl+shift+f"),
         KeyAction::new("theme.toggle", "Cambiar tema", "ctrl+shift+t"),
         KeyAction::new("window.fullscreen", "Pantalla completa", "f11"),
         KeyAction::new("settings.open", "Abrir Ajustes", "ctrl+,"),

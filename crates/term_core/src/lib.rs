@@ -28,7 +28,7 @@ mod snapshot;
 mod tint;
 
 pub use agent::{AgentContext, LongCommandPolicy, agent_context, should_notify};
-pub use block::{AbsLine, Block, BlockId, BlockState, MAX_BLOCKS};
+pub use block::{AbsLine, Block, BlockId, BlockState, CommandOrigin, MAX_BLOCKS};
 pub use color::{Palette, Rgb8, indexed_color};
 pub use keys::{KeyInput, encode_key};
 pub use redact::{REDACTED, redact};

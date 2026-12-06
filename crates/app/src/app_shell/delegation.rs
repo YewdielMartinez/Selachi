@@ -142,7 +142,7 @@ impl AppShell {
         let job = cx.background_executor().spawn(async move {
             let now = chat_core::now_ms();
             Registry::new(&dir)
-                .list()
+                .list_reconciled(now)
                 .iter()
                 .filter_map(|r| run_of_record(r, now))
                 .collect::<Vec<_>>()
@@ -166,7 +166,7 @@ impl AppShell {
     // ------------------------------------------------------------------------------------
 
     fn on_approval_event(&mut self, ev: &ApprovalEvent, cx: &mut Context<Self>) {
-        let Some(services) = cx.try_global::<Services>().cloned() else {
+        let Some(attention) = cx.try_global::<Services>().and_then(|s| s.attention()) else {
             return;
         };
         match ev {
@@ -208,7 +208,7 @@ impl AppShell {
                 } else {
                     term_core::redact(&request.tool).0
                 };
-                services.attention.update(cx, |m, cx| {
+                attention.update(cx, |m, cx| {
                     m.upsert(
                         AttentionItem {
                             id: approval_queue::attention_id(id).into(),
@@ -235,9 +235,7 @@ impl AppShell {
                 self.refresh(cx);
             }
             ApprovalEvent::Removed(id) => {
-                services
-                    .attention
-                    .update(cx, |m, cx| m.remove(&approval_queue::attention_id(id), cx));
+                attention.update(cx, |m, cx| m.remove(&approval_queue::attention_id(id), cx));
                 self.refresh(cx);
             }
         }
@@ -276,9 +274,9 @@ impl AppShell {
                     .deleg
                     .approvals
                     .update(cx, |q, cx| q.set_team(&request_id, Some(badge.clone()), cx));
-                if let Some(services) = cx.try_global::<Services>().cloned() {
+                if let Some(attention) = cx.try_global::<Services>().and_then(|s| s.attention()) {
                     let aid = approval_queue::attention_id(&request_id);
-                    services.attention.update(cx, |m, cx| {
+                    attention.update(cx, |m, cx| {
                         if let Some(mut item) = m.get(&aid).cloned() {
                             item.owner_label =
                                 format!("{} · {}", badge.label(), item.owner_label).into();
@@ -407,32 +405,6 @@ impl AppShell {
     // ------------------------------------------------------------------------------------
     // Lineage
     // ------------------------------------------------------------------------------------
-
-    /// The menu of a delegated row (right click): open it, see it on the map, cancel it, archive the
-    /// finished siblings.
-    pub(super) fn open_child_menu(
-        &mut self,
-        thread: i64,
-        parent: TabId,
-        at: gpui::Point<gpui::Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let lineage = self.compute_lineage(cx);
-        let rows = lineage
-            .children
-            .get(&parent)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let running = rows.iter().any(|r| r.thread == thread && r.running);
-        let finished: Vec<i64> = rows
-            .iter()
-            .filter(|r| r.finished)
-            .map(|r| r.thread)
-            .collect();
-        let items = super::projects::child_items(thread, running, finished);
-        self.open_menu(items, Some(at), window, cx);
-    }
 
     /// «Archivar terminados»: the finished delegations leave the lists (the threads are kept, archived).
     pub(super) fn archive_threads(&mut self, ids: &[i64], cx: &mut Context<Self>) {
@@ -623,6 +595,7 @@ mod tests {
             effort: None,
             output_format: None,
             context_files: Vec::new(),
+            continued_from: None,
         }
     }
 
@@ -645,6 +618,7 @@ mod tests {
             updated_ms: 1_000 * id,
             agent_session_id: None,
             archived: false,
+            pinned: false,
             checkpoint_before_turn: false,
             link: chat_core::ThreadLink {
                 parent_thread_id: parent_thread.map(ThreadId),

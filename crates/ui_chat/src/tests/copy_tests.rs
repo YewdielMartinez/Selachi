@@ -669,3 +669,59 @@ fn enviar_a_otro_chat_quotes_into_the_other_composer_and_brings_it_forward(
         events.borrow()
     );
 }
+
+#[gpui::test]
+fn the_more_button_of_the_bar_opens_the_message_menu_and_keeps_the_bar(cx: &mut TestAppContext) {
+    let _r = ui_kit::motion::testing::reduced_motion_override(true);
+    let (_e, view, vcx) = opened(cx);
+    repaint(vcx);
+    let key = row_key(&view, vcx, true);
+    let id = crate::row_view::row_id(&key);
+    let start = on_text(vcx, id);
+    hover_at(vcx, start);
+    let goal = bounds(vcx, &format!("msg-more-{id}")).unwrap().center();
+    hover_at(vcx, goal);
+    vcx.simulate_click(goal, Modifiers::none());
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    let ctx = format!("msg-more-ctx-{id}");
+    for item in [
+        "msg-ctx-copy-message",
+        "msg-ctx-copy-plain",
+        "msg-ctx-note",
+        "msg-ctx-redact",
+    ] {
+        assert!(has_item(vcx, &ctx, item), "{item} is in the ⋯ menu");
+    }
+    // The pointer leaves the row: the menu is open, so the bar (and the menu) stay.
+    hover_at(vcx, AWAY);
+    after(vcx, 400);
+    assert!(bar_shown(&view, vcx, &key), "an open menu keeps its bar");
+    ui_kit::testing::click_id(vcx, &format!("{ctx}-menu-msg-ctx-copy-plain"));
+    assert_eq!(clipboard(vcx), crate::copy::markdown_to_plain(ANSWER));
+}
+
+#[gpui::test]
+fn the_thread_more_button_opens_one_menu_with_copy_export_and_redaction(cx: &mut TestAppContext) {
+    let _r = ui_kit::motion::testing::reduced_motion_override(true);
+    let (_e, _view, vcx) = opened(cx);
+    repaint(vcx);
+    let goal = bounds(vcx, "thread-more")
+        .expect("thread ⋯ is on screen")
+        .center();
+    vcx.simulate_click(goal, Modifiers::none());
+    vcx.run_until_parked();
+    ui_kit::motion::testing::render_frame(vcx);
+    for item in [
+        "thread-copy",
+        "thread-export-copy-md",
+        "thread-export-save-json",
+        "thread-redact-text",
+        "thread-redact-cmd",
+    ] {
+        assert!(
+            has_item(vcx, "thread-ctx", item),
+            "{item} is in the thread menu"
+        );
+    }
+}

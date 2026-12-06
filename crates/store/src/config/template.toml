@@ -73,6 +73,16 @@ claude_statusline_hook = false
 # Experimental: consultar el endpoint OAuth de uso de Anthropic para ver los límites exactos
 # (5 h y semanal). Apagado por defecto: Selachi no hace llamadas de red a tu cuenta si no lo activas.
 oauth_usage_endpoint = false
+
+# Límites en línea del panel de Uso: se consultan solo mientras el panel está abierto (al abrirlo y
+# cada 5 min; con «Actualizar» al momento). Cerrado el panel no hay peticiones. Sin credenciales de
+# un proveedor, no aparece. opencode usa su API documentada; claude y codex usan APIs no oficiales
+# que pueden cambiar. Nunca renuevan tokens: si caducan, el panel lo indica.
+[agents.live_limits]
+opencode = true
+claude = true
+codex = true
+
 # Compactación automática: al terminar un turno, si el contexto del hilo supera `at_percent` % de
 # la ventana, Selachi pide al agente que compacte (Claude Code: /compact). Por defecto: activada, 75 %.
 # Solo Claude Code tiene compactación nativa en este modo; en los demás aparece solo el aviso.
@@ -107,6 +117,13 @@ repo_stale_days = 30
 # (https://github.com/YewdielMartinez/Selachi/releases/latest/download/grammars.toml).
 # Solo se descarga al abrir Ajustes > Plugins.
 index_url = ""
+
+[panels]
+# Paneles opcionales desactivados. Un panel apagado no se carga (menos memoria y CPU): no se
+# registra, no se crea su servicio y desaparecen sus botones, comandos y atajos. Si el diseño
+# apuntaba a él, cae a "Ninguno". Núcleo, siempre activo: terminal, archivos/visor, ajustes y chat.
+# Ejemplo: disabled = ["git", "procs", "usage"]
+disabled = []
 
 [session]
 # Restaurar la sesión al abrir Selachi: pestañas, paneles divididos y la carpeta de cada
@@ -171,6 +188,13 @@ max_context_kb = 200
 redact_copy_commands = true
 # Texto del asistente y del usuario (por defecto no):
 redact_copy_text = false
+# Un chat nuevo empieza con la última configuración usada (agente, modelo, esfuerzo y permiso).
+remember_last = true
+# Configuración fijada como predeterminada («Usar como predeterminada» en el compositor). Manda
+# sobre remember_last. Vacía = no hay ninguna fijada.
+# default = { agent = "claude", model = "claude-opus-5-5", effort = "high", permission = "ask" }
+# Última configuración usada; la escribe la interfaz.
+# last = { agent = "claude", model = "", effort = "", permission = "ask" }
 
 [updates]
 # Buscar actualizaciones (a los 30 s de arrancar y luego cada 24 h, solo por HTTPS contra

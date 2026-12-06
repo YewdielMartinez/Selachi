@@ -2,11 +2,16 @@
 //!
 //! ```text
 //! cargo run -p ui_notes --example notes_demo -- [dark|light] [--width 330] [--open] [--preview]
+//!     [--slash] [--table] [--shortcuts] [--bold] [--assigned]
 //! ```
 //!
-//! Writes its demo project and global folder under the temp dir (never the user's data): a project
-//! `proyecto/.selachi/notes` with a few notes, and a `global` folder with "Bandeja" captures.
-//! `--open` opens the first note in the editor, `--preview` shows its rendered Markdown.
+//! Writes its demo project and global folder under `SELACHI_DATA_DIR` (or `C:\tmp\ex-data-C`),
+//! never the user's data: a project `.selachi/notes` with checklists, and a `global` folder with
+//! "Bandeja" captures.
+//! `--open` opens the first note in the editor, `--preview` shows its rendered Markdown;
+//! `--slash` opens the `/` menu, `--table` inserts an aligned 3×3 table, `--shortcuts` opens the
+//! Markdown shortcuts sheet, `--bold` bolds a word leaving it selected and `--assigned` seeds a
+//! task marked with its agent thread (and its `selachi://thread/<id>` link).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,26 +50,40 @@ fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 /// Invented notes: nothing private.
-fn seed(root: &Path) -> (PathBuf, PathBuf) {
+fn seed(root: &Path, assigned: bool) -> (PathBuf, PathBuf) {
     let _ = fs::remove_dir_all(root);
     let project = root.join("proyecto");
     let global = root.join("global");
     let notes = project.join(".selachi").join("notes");
     fs::create_dir_all(&notes).ok();
     fs::create_dir_all(&global).ok();
+    let release_first = if assigned {
+        "- [ ] Migrar la base de datos (agente: Migrar la base de datos) [#2](selachi://thread/2)"
+    } else {
+        "- [ ] Migrar la base de datos"
+    };
     fs::write(
         notes.join("Plan de release.md"),
-        "---\npinned: true\n---\n# Plan de release\n\n- Migrar la base de datos\n- Revisar [[Ideas]] pendientes\n- Probar el instalador en Windows 11\n",
+        format!(
+            "---\npinned: true\n---\n# Plan de release\n\n{release_first}\n- [x] Revisar [[Ideas]] pendientes\n- [ ] Probar el instalador en Windows 11\n"
+        ),
     )
     .ok();
     fs::write(
         notes.join("Ideas.md"),
-        "# Ideas\n\nPanel de notas con búsqueda instantánea.\n\nEnlaces: [[Plan de release]] y [[Diario]].\n",
+        "# Ideas\n\nPanel de notas con búsqueda instantánea.\n\nEnlaces: [[Plan de release]] y [[Diario]].\n\n- [ ] Enviar una nota al chat\n",
     )
     .ok();
     fs::write(
         notes.join("Bugs del parser.md"),
-        "# Bugs del parser\n\n1. Los acentos se parten en la última línea.\n2. El caret salta al pegar.\n",
+        "# Bugs del parser\n\n1. Los acentos se parten en la última línea.\n2. El caret salta al pegar.\n\n- [ ] Añadir un caso con CRLF\n",
+    )
+    .ok();
+    fs::write(notes.join("Comandos.md"), "Comandos rápidos\n\n").ok();
+    fs::write(notes.join("Presupuesto.md"), "Presupuesto trimestral\n\n").ok();
+    fs::write(
+        notes.join("Formato.md"),
+        "Hoy reviso el editor en Markdown.\n",
     )
     .ok();
     fs::write(
@@ -92,8 +111,16 @@ fn main() {
         .unwrap_or(330.0);
     let open = args.iter().any(|a| a == "--open");
     let preview = args.iter().any(|a| a == "--preview");
-    let root = std::env::temp_dir().join("selachi-notes-demo");
-    let (project, global) = seed(&root);
+    let slash = args.iter().any(|a| a == "--slash");
+    let table = args.iter().any(|a| a == "--table");
+    let shortcuts = args.iter().any(|a| a == "--shortcuts");
+    let bold = args.iter().any(|a| a == "--bold");
+    let assigned = args.iter().any(|a| a == "--assigned");
+    // Disposable data for the screenshots; never the user's notes.
+    let root = std::env::var_os("SELACHI_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\tmp\ex-data-C"));
+    let (project, global) = seed(&root, assigned);
 
     Application::new()
         .with_assets(ui_kit::Assets)
@@ -121,14 +148,36 @@ fn main() {
                         .with_cwd(project.clone())
                         .with_project_root(project.clone());
                     let panel = provider.build(ctx, window, cx);
-                    if (open || preview)
+                    if (open || preview || slash || table || shortcuts || bold)
                         && let Ok(p) = panel.clone().downcast::<NotesPanel>()
                     {
-                        let path = project.join(".selachi/notes/Ideas.md");
+                        let file = if table {
+                            "Presupuesto.md"
+                        } else if slash {
+                            "Comandos.md"
+                        } else if bold {
+                            "Formato.md"
+                        } else {
+                            "Ideas.md"
+                        };
+                        let path = project.join(".selachi/notes").join(file);
                         p.update(cx, |p, cx| {
                             p.open_note(path, NoteScope::Project, window, cx);
                             if preview {
                                 p.set_preview(true, cx);
+                            }
+                            if table {
+                                p.insert_table_now(3, 3, cx);
+                            }
+                            if bold {
+                                // "reviso" in "Hoy reviso el editor…": bytes 4..10.
+                                p.bold_range_now(4..10, cx);
+                            }
+                            if shortcuts {
+                                p.toggle_shortcuts(cx);
+                            }
+                            if slash {
+                                p.type_text("/", cx);
                             }
                         });
                     }

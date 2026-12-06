@@ -27,9 +27,12 @@ use crate::activity_ui::ActivityUi;
 use crate::camera::Cam;
 use crate::events::AgentMapEvent;
 use crate::model::{AgentMapModel, InspectorTab};
-use crate::organize::{ListRow, Query, Scope, group_collapse_id, list_rows, node_collapse_id};
+use crate::organize::{
+    ListRow, Query, Scope, group_collapse_id, list_rows, node_collapse_id, other_project_count,
+    timeline_lanes,
+};
 use crate::prefs::{MapPrefs, MapSession};
-use crate::tree::{Forest, NodeKey};
+use crate::tree::{Forest, NodeKey, ProjectFilter};
 
 /// Id of the provider (what `layout.right_panel` stores).
 pub const PANEL_ID: &str = "agentmap";
@@ -83,8 +86,20 @@ impl MapMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Pending {
     Cancel(NodeKey),
-    Retry { key: NodeKey, agent: String },
-    StopExternal { key: NodeKey, pid: u32 },
+    Retry {
+        key: NodeKey,
+        agent: String,
+    },
+    /// "Continuar con otro agente": pick the new agent (and its model) inline.
+    Continue {
+        key: NodeKey,
+        agent: String,
+        model: Option<String>,
+    },
+    StopExternal {
+        key: NodeKey,
+        pid: u32,
+    },
 }
 
 /// Row layout of the tree for a given width.
@@ -129,6 +144,12 @@ pub(crate) struct Shown {
     pub session: MapSession,
     pub selected: Option<NodeKey>,
     pub now: i64,
+    /// The project in force (`None` = «Todos los proyectos»).
+    pub project: Option<ProjectFilter>,
+    /// Orchestrators of the project in force (for the selector and the «Todas las sesiones» pill).
+    pub roots: usize,
+    /// Agents living outside that project (what the empty state offers to reveal).
+    pub other_projects: usize,
 }
 
 impl Shown {
@@ -142,6 +163,7 @@ impl Shown {
             cleaned: &self.session.cleaned,
             selected: self.selected.as_ref(),
             now_ms: self.now,
+            project: self.project.clone(),
         }
     }
 
@@ -175,6 +197,8 @@ pub struct AgentMapView {
     pub(crate) timeline_scroll: UniformListScrollHandle,
     pub(crate) inspector_scroll: ScrollHandle,
     pub(crate) tree_focus: FocusHandle,
+    pub(crate) timeline_focus: FocusHandle,
+    pub(crate) inspector_focus: FocusHandle,
     pub(crate) graph_focus: FocusHandle,
     /// Camera of the graph, its measured viewport and content size, and the drag in progress.
     pub(crate) cam: Cam,
@@ -252,6 +276,8 @@ impl AgentMapView {
             timeline_scroll: UniformListScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             tree_focus: cx.focus_handle(),
+            timeline_focus: cx.focus_handle(),
+            inspector_focus: cx.focus_handle(),
             graph_focus: cx.focus_handle(),
             cam: Cam::default(),
             g_view: Rc::new(Cell::new((0.0, 0.0))),
@@ -346,6 +372,60 @@ impl AgentMapView {
         self.model.update(cx, |m, cx| m.set_inspector_tab(tab, cx));
     }
 
+    /// Scrolls the active view to its last row. Demos and screenshots use it instead of synthetic
+    /// input; the host can also call it after a jump to an off-screen node.
+    pub fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown(cx);
+        match shown.prefs.mode {
+            MapMode::Tree => {
+                let count = shown.rows().len();
+                if count > 0 {
+                    self.tree_scroll
+                        .scroll_to_item(count - 1, gpui::ScrollStrategy::Bottom);
+                }
+            }
+            MapMode::Timeline => {
+                if let Some(scope) = shown.scope {
+                    let (_, rows) =
+                        timeline_lanes(&shown.forest, scope, &shown.prefs, &shown.query());
+                    if !rows.is_empty() {
+                        self.timeline_scroll
+                            .scroll_to_item(rows.len() - 1, gpui::ScrollStrategy::Bottom);
+                    }
+                }
+            }
+            MapMode::Graph => {}
+        }
+        cx.notify();
+    }
+
+    /// Demos/screenshots: opens the "Continuar con otro" confirmation of the selected node,
+    /// preselecting the first model the host offered for its agent. Never runs anything.
+    pub fn debug_open_continue(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.selected(cx) else {
+            return;
+        };
+        let node = {
+            let m = self.model.read(cx);
+            m.forest().nodes.iter().find(|n| n.key == key).cloned()
+        };
+        let Some(node) = node else {
+            return;
+        };
+        let model = self
+            .model
+            .read(cx)
+            .model_choices(&node.agent)
+            .first()
+            .map(|(id, _)| id.clone());
+        self.pending = Some(Pending::Continue {
+            key,
+            agent: node.agent,
+            model,
+        });
+        cx.notify();
+    }
+
     /// Collapses or expands a node of the tree (remembered).
     pub(crate) fn toggle_node(&mut self, key: &NodeKey, cx: &mut Context<Self>) {
         self.toggle_collapse_id(&node_collapse_id(key), cx);
@@ -416,19 +496,28 @@ impl AgentMapView {
         let m = self.model.read(cx);
         let forest = m.forest().clone();
         let prefs = m.prefs().clone();
+        let project = m.project_filter();
+        let visible = m.visible_roots();
         let scope = if prefs.all_sessions {
-            Some(Scope::All)
+            (!visible.is_empty()).then_some(Scope::All)
         } else {
             m.root_index().map(Scope::Root)
-        };
+        }
+        .filter(|_| !forest.is_empty());
+        let other_projects = project
+            .as_ref()
+            .map_or(0, |p| other_project_count(&forest, p));
         let selected = m.selected().cloned();
         Shown {
             forest,
-            scope: scope.filter(|_| !m.forest().is_empty()),
+            scope,
             prefs,
             session: m.session().clone(),
             selected,
             now: store::now_ms(),
+            project,
+            roots: visible.len(),
+            other_projects,
         }
     }
 
@@ -526,10 +615,12 @@ impl AgentMapView {
     fn message(
         &self,
         icon_kind: Icon,
-        title: &'static str,
-        body: &'static str,
+        title: impl Into<SharedString>,
+        body: impl Into<SharedString>,
         width: Option<f32>,
     ) -> gpui::Div {
+        let title: SharedString = title.into();
+        let body: SharedString = body.into();
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
@@ -558,30 +649,54 @@ impl AgentMapView {
                         .text_size(px(ty.ui_size_sm))
                         .text_color(c.muted)
                         .text_center()
-                        .child(body),
+                        .child(body.clone()),
                 )
             })
     }
 
-    fn empty(&self, loaded: bool) -> AnyElement {
-        let (title, body) = if loaded {
+    fn empty(&self, loaded: bool, shown: &Shown, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let (title, body) = if !loaded {
+            ("Leyendo la sesión…".to_string(), String::new())
+        } else if let Some(project) = &shown.project {
             (
-                "Sin delegaciones todavía",
-                "Cuando un agente delegue trabajo en otro con `selachi agent run` o el servidor MCP, \
-                 el árbol de la sesión aparece aquí.",
+                format!("Sin delegaciones en {}", project.label),
+                "Cambia a «Todos los proyectos» para ver las delegaciones de los demás."
+                    .to_string(),
             )
         } else {
-            ("Leyendo la sesión…", "")
+            (
+                "Sin delegaciones todavía".to_string(),
+                "Cuando un agente delegue trabajo en otro con `selachi agent run` o el servidor MCP, \
+                 el árbol de la sesión aparece aquí."
+                    .to_string(),
+            )
         };
-        div()
+        let mut col = div()
             .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .child(self.message(Icon::Agents, title, body, self.body_width()))
-            .into_any_element()
+            .gap(px(10.0))
+            .child(self.message(Icon::Agents, title, body, self.body_width()));
+        if loaded && shown.project.is_some() && shown.other_projects > 0 {
+            let n = shown.other_projects;
+            let label = format!("Ver todos los proyectos ({n})");
+            let this = cx.entity();
+            col = col.child(
+                ui_kit::Button::tonal("agentmap-show-all-projects", &t, label).on_click(
+                    move |_, _, cx| {
+                        this.update(cx, |v, cx| {
+                            v.model
+                                .update(cx, |m, cx| m.update_prefs(|p| p.all_projects = true, cx));
+                        })
+                    },
+                ),
+            );
+        }
+        col.into_any_element()
     }
 
     /// Nothing matches the filters.
@@ -656,9 +771,19 @@ impl AgentMapView {
                 .scroll_to_item(row_ix, gpui::ScrollStrategy::Center);
             this.select(Some(shown.forest.nodes[n.node].key.clone()), cx);
         };
+        // A page is the rows the list shows at once: moving the selection a page and centering it
+        // on the list keeps the selected node on screen (wheel scrolling does not move it).
+        let page = {
+            let height = f32::from(self.tree_scroll.0.borrow().base_handle.bounds().size.height);
+            // Rows are 36 to 48 px tall depending on the width and the live status line; 36
+            // is the normal slot, so a page never lands on a row that was already visible.
+            ((height / 36.0).floor() as usize).max(1)
+        };
         match key {
             "down" => go(self, cur.map_or(0, |c| (c + 1).min(nodes.len() - 1)), cx),
             "up" => go(self, cur.map_or(0, |c| c.saturating_sub(1)), cx),
+            "pagedown" => go(self, cur.map_or(0, |c| (c + page).min(nodes.len() - 1)), cx),
+            "pageup" => go(self, cur.map_or(0, |c| c.saturating_sub(page)), cx),
             "home" => go(self, 0, cx),
             "end" => go(self, nodes.len() - 1, cx),
             "left" | "right" => {
@@ -678,6 +803,23 @@ impl AgentMapView {
             }
             _ => return false,
         }
+        true
+    }
+
+    /// PageUp / PageDown over the inspector's `ScrollArea`: a page is most of its viewport. The
+    /// scroll handle is the one the area tracks, so the bar and the edge fades follow.
+    pub(crate) fn inspector_key(&mut self, key: &str) -> bool {
+        let page = f32::from(self.inspector_scroll.bounds().size.height) * 0.9;
+        let cur = self.inspector_scroll.offset();
+        let max = self.inspector_scroll.max_offset();
+        let dy = match key {
+            "pagedown" => page,
+            "pageup" => -page,
+            _ => return false,
+        };
+        let y = (f32::from(cur.y) - dy).clamp(-f32::from(max.height), 0.0);
+        self.inspector_scroll
+            .set_offset(gpui::point(cur.x, gpui::px(y)));
         true
     }
 
@@ -732,7 +874,7 @@ impl Render for AgentMapView {
                     self.timeline_body(&shown, scope, selected_key.clone(), main_w, cx)
                 }
             },
-            None => self.empty(loaded),
+            None => self.empty(loaded, &shown, cx),
         };
 
         let inspector = selected.map(|(key, idx)| self.inspector(key, idx, split, cx));
