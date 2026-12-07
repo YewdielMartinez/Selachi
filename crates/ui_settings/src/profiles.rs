@@ -23,6 +23,10 @@
 //! allowed_commands = ["cargo *"]         # optional: shell commands approved on their own (allowlist)
 //! context_files = ["docs/PLAN.md"]       # project-relative; attached to the prompt
 //! output_format = "text"                 # text | json | diff
+//! category = "principal"                 # optional: principal | especializado (list grouping)
+//! write_scope = ["crates/api/**"]        # optional globs relative to the project; empty = no limit
+//! checks = ["cargo check --workspace"]   # optional commands Selachi runs after the task
+//! memory = false                         # optional: attach <project>/.selachi/memory/<slug>.md
 //! instructions = """
 //! Markdown: the system prompt or prefix.
 //! """
@@ -51,6 +55,8 @@ pub fn effort_label(effort: &str) -> &str {
 }
 /// Permissions a profile may ask for (`full` can never be delegated).
 pub const PERMISSIONS: [&str; 3] = ["read-only", "ask", "accept-edits"];
+/// Profile categories (only for grouping; a profile without one is "otros").
+pub const CATEGORIES: [&str; 2] = ["principal", "especializado"];
 /// Output formats.
 pub const OUTPUT_FORMATS: [&str; 3] = ["text", "json", "diff"];
 /// Approval modes, from the most careful to the most permissive (a profile can only lower
@@ -62,6 +68,10 @@ pub const MAX_ALLOWED_COMMANDS: usize = 200;
 pub const MAX_INSTRUCTIONS: usize = 32_000;
 /// Most context files one profile can attach.
 pub const MAX_CONTEXT_FILES: usize = 32;
+/// Most `checks` commands one profile can list.
+pub const MAX_CHECKS: usize = 20;
+/// Longest `checks` command.
+pub const MAX_CHECK_CHARS: usize = 500;
 
 /// Where a profile file lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -105,6 +115,14 @@ pub struct Profile {
     pub output_format: String,
     /// JSON Schema file (relative to the profile file's folder); only with `output_format = "json"`.
     pub output_schema: Option<String>,
+    /// `principal | especializado`; only groups the profile in the lists.
+    pub category: Option<String>,
+    /// Project-relative globs the task may write to; empty = no limit.
+    pub write_scope: Vec<String>,
+    /// Commands Selachi runs after the task (the first failure fails it); empty = none.
+    pub checks: Vec<String>,
+    /// Attach `<project>/.selachi/memory/<slug>.md` as context when it exists.
+    pub memory: bool,
     /// `wait_for_background` as the file says it (`None` = not written: the harness default, true).
     /// Not in the form; kept on round trips.
     pub wait_for_background: Option<bool>,
@@ -132,6 +150,10 @@ impl Default for Profile {
             context_files: Vec::new(),
             output_format: "text".into(),
             output_schema: None,
+            category: None,
+            write_scope: Vec::new(),
+            checks: Vec::new(),
+            memory: false,
             wait_for_background: None,
             agent_preamble: None,
         }
@@ -231,6 +253,18 @@ pub fn to_toml(p: &Profile) -> String {
     if let Some(s) = p.output_schema.as_deref().filter(|s| !s.trim().is_empty()) {
         out.push_str(&format!("output_schema = {}\n", quoted(s.trim())));
     }
+    if let Some(c) = p.category.as_deref().filter(|c| !c.trim().is_empty()) {
+        out.push_str(&format!("category = {}\n", quoted(c.trim())));
+    }
+    if !p.write_scope.is_empty() {
+        out.push_str(&format!("write_scope = {}\n", list(&p.write_scope)));
+    }
+    if !p.checks.is_empty() {
+        out.push_str(&format!("checks = {}\n", list(&p.checks)));
+    }
+    if p.memory {
+        out.push_str("memory = true\n");
+    }
     if let Some(b) = p.wait_for_background {
         out.push_str(&format!("wait_for_background = {b}\n"));
     }
@@ -306,7 +340,7 @@ pub fn parse_duration_text(s: &str) -> Option<u64> {
 }
 
 /// Keys a profile file may have (the harness parses with `deny_unknown_fields`).
-pub const KNOWN_KEYS: [&str; 19] = [
+pub const KNOWN_KEYS: [&str; 23] = [
     "name",
     "description",
     "agent",
@@ -324,6 +358,10 @@ pub const KNOWN_KEYS: [&str; 19] = [
     "context_files",
     "output_format",
     "output_schema",
+    "category",
+    "write_scope",
+    "checks",
+    "memory",
     "wait_for_background",
     "agent_preamble",
 ];
@@ -368,6 +406,12 @@ pub fn from_toml(text: &str) -> Result<Profile, String> {
         context_files: list_field(&t, "context_files")?,
         output_format: str_field(&t, "output_format")?.unwrap_or(d.output_format),
         output_schema: str_field(&t, "output_schema")?.filter(|s| !s.trim().is_empty()),
+        category: str_field(&t, "category")?
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty()),
+        write_scope: list_field(&t, "write_scope")?,
+        checks: list_field(&t, "checks")?,
+        memory: bool_field(&t, "memory")?.unwrap_or(false),
         wait_for_background: bool_field(&t, "wait_for_background")?,
         agent_preamble: bool_field(&t, "agent_preamble")?,
     })
@@ -519,12 +563,57 @@ pub fn scan_dir(dir: &Path, scope: Scope) -> Vec<Entry> {
 
 /// Writes `p` as `<dir>/<slug>.toml` (atomically: temp file + rename). Returns the path.
 pub fn write_profile(dir: &Path, p: &Profile) -> std::io::Result<PathBuf> {
+    write_profile_merging(dir, p, None)
+}
+
+/// Like [`write_profile`], but when `existing` is given the file is rewritten over it with
+/// `toml_edit`: comments and keys a newer version may add survive. A missing or unparsable
+/// `existing` falls back to the plain writer.
+pub fn write_profile_merging(
+    dir: &Path,
+    p: &Profile,
+    existing: Option<&str>,
+) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!("{}.toml", slug(&p.name)));
-    let tmp = dir.join(format!("{}.toml.tmp", slug(&p.name)));
-    std::fs::write(&tmp, to_toml(p))?;
+    let name = format!("{}.toml", slug(&p.name));
+    let path = dir.join(&name);
+    let tmp = dir.join(format!("{name}.tmp"));
+    let text = match existing {
+        Some(t) => to_toml_merged(t, p),
+        None => to_toml(p),
+    };
+    std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)?;
     Ok(path)
+}
+
+/// The text of `p` on top of an existing file: the keys the editor knows are replaced (or removed
+/// when no longer set), and every other line (comments, keys of a newer format) is left untouched.
+pub fn to_toml_merged(existing: &str, p: &Profile) -> String {
+    let Ok(mut doc) = existing.parse::<toml_edit::DocumentMut>() else {
+        return to_toml(p);
+    };
+    let fresh = to_toml(p);
+    let Ok(new_doc) = fresh.parse::<toml_edit::DocumentMut>() else {
+        return fresh;
+    };
+    for (key, item) in new_doc.iter() {
+        doc[key] = item.clone();
+    }
+    for key in KNOWN_KEYS {
+        if !new_doc.contains_key(key) {
+            doc.remove(key);
+        }
+    }
+    doc.to_string()
+}
+
+/// `<project>/.selachi/memory/<slug>.md` (same path as `agent_harness::profiles::memory`).
+pub fn memory_path(project_root: &Path, profile_name: &str) -> PathBuf {
+    project_root
+        .join(".selachi")
+        .join("memory")
+        .join(format!("{}.md", slug(profile_name)))
 }
 
 /// Relative files of the project for the context picker: bounded depth and count, skipping
@@ -643,6 +732,33 @@ pub fn command_pattern_error(c: &str) -> Option<&'static str> {
     None
 }
 
+/// Why a `write_scope` glob cannot be used: it must stay inside the project (relative, no `..`).
+pub fn glob_error(glob: &str) -> Option<&'static str> {
+    let g = glob.trim().replace('\\', "/");
+    if g.is_empty() {
+        return Some("Escribe un patrón de ruta (glob).");
+    }
+    if g.starts_with('/') || g.chars().nth(1) == Some(':') {
+        return Some("Debe ser relativa al proyecto (sin C:\\ ni /).");
+    }
+    if g.split('/').any(|c| c == "..") {
+        return Some("No puede salir de la carpeta del proyecto (..).");
+    }
+    None
+}
+
+/// Why a `checks` command cannot be used (Selachi runs it itself; chains are allowed).
+pub fn check_error(cmd: &str) -> Option<String> {
+    let c = cmd.trim();
+    if c.is_empty() {
+        return Some("Un check no puede estar vacío.".into());
+    }
+    if c.chars().count() > MAX_CHECK_CHARS {
+        return Some(format!("Máximo {MAX_CHECK_CHARS} caracteres por check."));
+    }
+    None
+}
+
 /// Every problem of `p`. `taken` are the names of the other profiles of the same scope.
 pub fn validate(p: &Profile, taken: &[String]) -> Vec<Issue> {
     let mut v = Vec::new();
@@ -707,6 +823,28 @@ pub fn validate(p: &Profile, taken: &[String]) -> Vec<Issue> {
             "output_format",
             "Formato no válido (text, json o diff).",
         ));
+    }
+    let category = p.category.as_deref().map(|c| c.trim().to_ascii_lowercase());
+    if let Some(c) = category.as_deref()
+        && !CATEGORIES.contains(&c)
+    {
+        v.push(issue(
+            "category",
+            "Categoría no válida (principal o especializado).",
+        ));
+    }
+    if let Some((bad, why)) = p
+        .write_scope
+        .iter()
+        .find_map(|g| glob_error(g).map(|w| (g, w)))
+    {
+        v.push(issue("write_scope", format!("«{bad}»: {why}")));
+    }
+    if p.checks.len() > MAX_CHECKS {
+        v.push(issue("checks", format!("Máximo {MAX_CHECKS} checks.")));
+    }
+    if let Some((bad, why)) = p.checks.iter().find_map(|c| check_error(c).map(|w| (c, w))) {
+        v.push(issue("checks", format!("«{bad}»: {why}")));
     }
     if p.instructions.chars().count() > MAX_INSTRUCTIONS {
         v.push(issue(
@@ -1194,6 +1332,10 @@ mod tests {
             context_files: vec!["docs/PLAN.md".into(), "src/a b.rs".into()],
             output_format: "json".into(),
             output_schema: Some("schemas/out.json".into()),
+            category: Some("especializado".into()),
+            write_scope: vec!["crates/api/**".into(), "tests/**".into()],
+            checks: vec!["cargo check --workspace".into()],
+            memory: true,
             wait_for_background: Some(false),
             agent_preamble: Some(false),
         }

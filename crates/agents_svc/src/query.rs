@@ -157,9 +157,10 @@ impl Store {
                     SUM(reported_cost) \
              FROM usage_events \
              WHERE (?1 IS NULL OR ts >= ?1) AND (?2 IS NULL OR ts < ?2) AND (?3 IS NULL OR session_id = ?3) \
+               AND (?4 IS NULL OR agent <> 'claude' OR COALESCE(account,'') = ?4) \
              GROUP BY agent, model ORDER BY agent, model",
         )?;
-        let rows = stmt.query_map(params![b.start_ms, b.end_ms, b.session], |r| {
+        let rows = stmt.query_map(params![b.start_ms, b.end_ms, b.session, self.account_filter], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -237,10 +238,11 @@ impl Store {
              FROM usage_events \
              WHERE (cwd_norm = ?1 OR cwd_norm LIKE ?2 ESCAPE '\\') \
                AND (?3 IS NULL OR ts >= ?3) AND (?4 IS NULL OR ts < ?4) AND (?5 IS NULL OR session_id = ?5) \
+               AND (?6 IS NULL OR agent <> 'claude' OR COALESCE(account,'') = ?6) \
              GROUP BY git_branch, agent, model",
         )?;
         let rows = stmt.query_map(
-            params![prefix, like, b.start_ms, b.end_ms, b.session],
+            params![prefix, like, b.start_ms, b.end_ms, b.session, self.account_filter],
             |r| {
                 Ok((
                     r.get::<_, Option<String>>(0)?,
@@ -312,9 +314,10 @@ impl Store {
             "SELECT agent, model, cost_source, SUM(reported_cost), COUNT(*) FROM usage_events \
              WHERE reported_cost IS NOT NULL \
                AND (?1 IS NULL OR ts >= ?1) AND (?2 IS NULL OR ts < ?2) AND (?3 IS NULL OR session_id = ?3) \
+               AND (?4 IS NULL OR agent <> 'claude' OR COALESCE(account,'') = ?4) \
              GROUP BY agent, model, cost_source ORDER BY agent, model",
         )?;
-        let rows = stmt.query_map(params![b.start_ms, b.end_ms, b.session], |r| {
+        let rows = stmt.query_map(params![b.start_ms, b.end_ms, b.session, self.account_filter], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -356,8 +359,9 @@ impl Store {
         let (inp, out, cc, cr): (i64, i64, i64, i64) = self.conn.query_row(
             "SELECT COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(cache_create),0), \
                     COALESCE(SUM(cache_read),0) FROM usage_events \
-             WHERE ts > ?1 AND ts <= ?2 AND (?3 IS NULL OR agent = ?3)",
-            params![start, now_ms, ag],
+             WHERE ts > ?1 AND ts <= ?2 AND (?3 IS NULL OR agent = ?3) \
+               AND (?4 IS NULL OR agent <> 'claude' OR COALESCE(account,'') = ?4)",
+            params![start, now_ms, ag, self.account_filter],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         let billable = u(inp) + u(out) + u(cc);
@@ -403,9 +407,10 @@ impl Store {
             .prepare_cached(
                 "SELECT ts, used_percent, resets_at, source FROM rate_limit_snapshots \
                  WHERE agent = ?1 AND window = ?2 AND resets_at IS NOT NULL AND ts <= ?3 \
+                   AND (?4 IS NULL OR agent <> 'claude' OR COALESCE(account,'') = ?4) \
                  ORDER BY ts DESC LIMIT 1",
             )?
-            .query_row(params![agent.as_str(), window, now_ms], |r| {
+            .query_row(params![agent.as_str(), window, now_ms, self.account_filter], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .ok();
@@ -419,8 +424,9 @@ impl Store {
         let billable_between = |from: i64, to: i64| -> Result<f64> {
             let n: i64 = self.conn.query_row(
                 "SELECT COALESCE(SUM(input + output + cache_create),0) FROM usage_events \
-                 WHERE agent = ?1 AND ts > ?2 AND ts <= ?3",
-                params![agent.as_str(), from, to],
+                 WHERE agent = ?1 AND ts > ?2 AND ts <= ?3 \
+                   AND (?4 IS NULL OR agent <> 'claude' OR COALESCE(account,'') = ?4)",
+                params![agent.as_str(), from, to, self.account_filter],
                 |r| r.get(0),
             )?;
             Ok(n as f64)
@@ -463,10 +469,12 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT agent, ts, window, used_percent, resets_at, source FROM rate_limit_snapshots r \
              WHERE ts = (SELECT MAX(ts) FROM rate_limit_snapshots \
-                         WHERE agent = r.agent AND window = r.window) \
+                         WHERE agent = r.agent AND window = r.window \
+                           AND (?1 IS NULL OR agent <> 'claude' OR COALESCE(account,'') = ?1)) \
+               AND (?1 IS NULL OR agent <> 'claude' OR COALESCE(account,'') = ?1) \
              ORDER BY ts DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([&self.account_filter], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,

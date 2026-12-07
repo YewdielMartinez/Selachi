@@ -77,8 +77,32 @@ pub fn target_exists(id: &str) -> bool {
     id == BLOCK_PREV || id == BLOCK_NEXT || action_binding(id, "f1").is_some()
 }
 
+/// `Ctrl+Shift+Alt+P`: the live performance HUD. Static (not in the rebindable catalog) like quick
+/// open: it is a developer aid, and the config (`[debug] perf_hud`) / `SELACHI_FPS=1` also decide.
+fn install_perf_hud_action(cx: &mut App) {
+    struct Installed;
+    impl Global for Installed {}
+    if cx.try_global::<Installed>().is_some() {
+        return;
+    }
+    cx.set_global(Installed);
+    cx.bind_keys([KeyBinding::new(
+        "ctrl-shift-alt-p",
+        ui_doctor::TogglePerfHud,
+        None,
+    )]);
+    cx.on_action(|_: &ui_doctor::TogglePerfHud, cx| {
+        ui_doctor::perf::toggle();
+        cx.refresh_windows();
+    });
+}
+
 /// The bindings that are not rebindable (they belong to a focused row, a prompt or a drawer).
 pub fn bind_static(cx: &mut App) {
+    install_perf_hud_action(cx);
+    // Ctrl+P (quick open) is not part of the rebindable catalog: it opens the palette in file
+    // mode and is installed with its own window-level handler.
+    crate::app_shell::quick_open::install(cx);
     cx.bind_keys([
         // A focused sidebar row closes its tab (asks first when it is running).
         KeyBinding::new("delete", sidebar_view::CloseFocusedRow, Some("SidebarRow")),

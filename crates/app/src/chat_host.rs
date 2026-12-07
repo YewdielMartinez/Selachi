@@ -134,8 +134,12 @@ pub fn open_store(hooks: Arc<ProcHooks>) -> chat_core::Result<ChatStore> {
 /// The agents a usage limit can hand over to: each one with a live reading (Claude, Codex, opencode
 /// Go) that `[agents.live_limits]` allows, and whether its CLI is installed. Blocking (HTTP reads
 /// with a 10 s timeout each, PATH probes): call it on a background executor. Nothing here is stored
-/// or logged with a credential.
-pub fn limit_candidates(live: store::config::LiveLimits) -> Vec<chat_core::limit::Candidate> {
+/// or logged with a credential. `claude_dir`: the `CLAUDE_CONFIG_DIR` of the chat that hit the
+/// limit (`None`: the default account), whose Claude limits are the ones read.
+pub fn limit_candidates(
+    live: store::config::LiveLimits,
+    claude_dir: Option<&str>,
+) -> Vec<chat_core::limit::Candidate> {
     use agents_svc::live_limits::{self, LimitProvider};
     use chat_core::limit::{self, Candidate};
     let installed = agents_driver::detect();
@@ -159,7 +163,13 @@ pub fn limit_candidates(live: store::config::LiveLimits) -> Vec<chat_core::limit
                     limited: false,
                 };
             }
-            match live_limits::fetch(provider) {
+            let read = match provider {
+                LimitProvider::Claude => {
+                    live_limits::fetch_claude_account(claude_dir.map(std::path::Path::new))
+                }
+                other => live_limits::fetch(other),
+            };
+            match read {
                 Ok(lim) => Candidate {
                     agent,
                     model: None,

@@ -143,6 +143,7 @@ fn a_run_leaves_an_ordered_redacted_events_log() {
             EventBody::Status { .. } => "status",
             EventBody::Truncated { .. } => "truncated",
             EventBody::FollowUp { .. } => "follow_up",
+            EventBody::LoopDetected { .. } => "loop_detected",
         })
         .collect();
     assert_eq!(kinds.first(), Some(&"status"), "{kinds:?}");

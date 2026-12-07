@@ -272,6 +272,12 @@ impl ChatStore {
         self.inner.shared.db.get_thread(id)
     }
 
+    /// The Claude account folder (`CLAUDE_CONFIG_DIR`) of a thread; `None` = the default account
+    /// (or no such thread).
+    pub fn thread_config_dir(&self, id: ThreadId) -> Option<String> {
+        self.inner.shared.db.thread_config_dir(id).ok().flatten()
+    }
+
     /// Threads matching `filter`, newest first. Open threads report their live status and
     /// metadata.
     pub fn list_threads(&self, filter: &ThreadFilter) -> Result<Vec<ThreadRecord>> {

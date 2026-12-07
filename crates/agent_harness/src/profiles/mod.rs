@@ -33,6 +33,11 @@
 //!                                      # gets one automatic follow-up; if it still is not finished the run is an error
 //! agent_preamble = true                # optional (default true): the built-in rules for agents that need them (agy)
 //! output_schema = "schemas/out.json"   # optional, json only: a JSON Schema, relative to this file's folder
+//! category = "principal"               # optional: principal | especializado (only groups in the UI / list_profiles)
+//! write_scope = ["crates/api/**", "tests/**"]  # optional globs, relative to the project; empty = no limit
+//! checks = ["cargo check -p api", "cargo test -p api"]  # optional commands Selachi runs after the task
+//! memory = true                        # optional: attach <project>/.selachi/memory/<slug>.md and ask for a
+//!                                      # `## Lecciones` section at the end (never written automatically)
 //! ```
 //!
 //! Unknown keys are an error (a typo must not silently drop a restriction).
@@ -45,6 +50,7 @@
 
 pub mod cli;
 pub mod import;
+pub mod memory;
 pub mod prepare;
 pub mod templates;
 
@@ -71,6 +77,14 @@ pub const MAX_PROFILE_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_PROFILES_PER_DIR: usize = 200;
 /// Longest `name`.
 pub const MAX_NAME_CHARS: usize = 64;
+/// Most `checks` entries of one profile.
+pub const MAX_CHECKS: usize = 20;
+/// Longest `checks` entry, in characters.
+pub const MAX_CHECK_CHARS: usize = 500;
+/// Most `write_scope` globs of one profile.
+pub const MAX_WRITE_SCOPE: usize = 200;
+/// The only valid `category` values.
+pub const CATEGORIES: [&str; 2] = ["principal", "especializado"];
 
 /// Where a profile came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +170,15 @@ pub struct ProfileFile {
     /// `false` = do not add the built-in per-agent rules to the prompt (default `true`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_preamble: Option<bool>,
+    /// `principal | especializado`; only used to group profiles in the UI and in `list_profiles`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Globs relative to the project where the profile may write. Empty = no limit.
+    pub write_scope: Vec<String>,
+    /// Commands Selachi runs after the task. Empty = none.
+    pub checks: Vec<String>,
+    /// Attach `<project>/.selachi/memory/<slug>.md` and ask for a `## Lecciones` section.
+    pub memory: bool,
 }
 
 /// A validated profile.
@@ -186,6 +209,14 @@ pub struct Profile {
     pub wait_for_background: bool,
     /// The built-in rules for the agent (`agy`: no background commands, report what changed) are added.
     pub agent_preamble: bool,
+    /// `principal | especializado` (lowercase), `None` when the file says nothing.
+    pub category: Option<String>,
+    /// Globs relative to the project where the profile may write (empty = no limit).
+    pub write_scope: Vec<String>,
+    /// Commands Selachi runs after the task in the worktree (empty = none).
+    pub checks: Vec<String>,
+    /// Attach the profile's memory file and ask the agent for lessons.
+    pub memory: bool,
     pub scope: Scope,
     /// The file it was read from.
     pub path: PathBuf,
@@ -425,6 +456,59 @@ impl ProfileFile {
             }
         }
 
+        let category = match self
+            .category
+            .as_deref()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+        {
+            None => None,
+            Some(c) if CATEGORIES.contains(&c.as_str()) => Some(c),
+            Some(c) => {
+                problems.push(format!(
+                    "`category` = {c:?} must be {} or {}",
+                    CATEGORIES[0], CATEGORIES[1]
+                ));
+                None
+            }
+        };
+        if self.write_scope.len() > MAX_WRITE_SCOPE {
+            problems.push(format!(
+                "`write_scope` has more than {MAX_WRITE_SCOPE} entries"
+            ));
+        }
+        for (i, g) in self.write_scope.iter().enumerate() {
+            let g = g.trim();
+            if g.is_empty() || has_control(g) {
+                problems.push(format!("write_scope[{i}] must be a glob pattern"));
+            } else if g.chars().count() > MAX_CHECK_CHARS {
+                problems.push(format!(
+                    "write_scope[{i}] is longer than {MAX_CHECK_CHARS} characters"
+                ));
+            } else if !relative_and_inside(g) {
+                problems.push(format!(
+                    "write_scope[{i}] = {g:?} must be a relative glob inside the project (no drive, no `..`, no leading separator)"
+                ));
+            }
+        }
+        if self.checks.len() > MAX_CHECKS {
+            problems.push(format!(
+                "`checks` has more than {MAX_CHECKS} commands; keep the verification short"
+            ));
+        }
+        for (i, c) in self.checks.iter().enumerate() {
+            let c = c.trim();
+            if c.is_empty() || has_control(c) {
+                problems.push(format!(
+                    "checks[{i}] must be a shell command (1-{MAX_CHECK_CHARS} characters, no line breaks)"
+                ));
+            } else if c.chars().count() > MAX_CHECK_CHARS {
+                problems.push(format!(
+                    "checks[{i}] is longer than {MAX_CHECK_CHARS} characters"
+                ));
+            }
+        }
+
         if !problems.is_empty() {
             return Err(ProfileError {
                 path: path.to_path_buf(),
@@ -467,6 +551,14 @@ impl ProfileFile {
             output_schema,
             wait_for_background: self.wait_for_background.unwrap_or(true),
             agent_preamble: self.agent_preamble.unwrap_or(true),
+            category,
+            write_scope: self
+                .write_scope
+                .iter()
+                .map(|g| g.trim().to_string())
+                .collect(),
+            checks: self.checks.iter().map(|c| c.trim().to_string()).collect(),
+            memory: self.memory,
             scope,
             path: path.to_path_buf(),
             shadows_global: false,
@@ -538,6 +630,10 @@ impl Profile {
             "output_schema": self.output_schema,
             "wait_for_background": self.wait_for_background,
             "agent_preamble": self.agent_preamble,
+            "category": self.category,
+            "write_scope": self.write_scope,
+            "checks": self.checks,
+            "memory": self.memory,
             "has_instructions": !self.instructions.is_empty(),
             "scope": self.scope.as_str(),
             "path": store::paths::clean_display(&self.path.to_string_lossy()),
@@ -822,6 +918,18 @@ pub fn emit_toml(p: &ProfileFile, header: Option<&str>) -> String {
     if let Some(b) = p.agent_preamble {
         out.push_str(&format!("agent_preamble = {b}\n"));
     }
+    if let Some(c) = &p.category {
+        out.push_str(&format!("category = {}\n", s(c)));
+    }
+    if !p.write_scope.is_empty() {
+        out.push_str(&format!("write_scope = {}\n", list(&p.write_scope)));
+    }
+    if !p.checks.is_empty() {
+        out.push_str(&format!("checks = {}\n", list(&p.checks)));
+    }
+    if p.memory {
+        out.push_str("memory = true\n");
+    }
     let ins = p.instructions.trim_end();
     if !ins.is_empty() {
         let literal_ok = !ins.contains("'''")
@@ -950,6 +1058,78 @@ allow_commands = []
         let back = ProfileFile::parse(&emit_toml(&f, None)).unwrap();
         assert_eq!(back.approvals.as_deref(), Some("auto"));
         assert_eq!(back.allowed_commands, ["cargo *"]);
+    }
+
+    #[test]
+    fn orchestration_keys_parse_validate_and_round_trip() {
+        let p = parse(
+            r#"
+name = "Backend"
+agent = "opencode"
+category = "Especializado"
+write_scope = ["crates/api/**", "tests/**", "Dockerfile*"]
+checks = ["cargo check -p api", "cargo test -p api"]
+memory = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(p.category.as_deref(), Some("especializado"));
+        assert_eq!(p.write_scope, ["crates/api/**", "tests/**", "Dockerfile*"]);
+        assert_eq!(p.checks, ["cargo check -p api", "cargo test -p api"]);
+        assert!(p.memory);
+        let v = p.to_value(false);
+        assert_eq!(v["category"], "especializado");
+        assert_eq!(v["write_scope"][1], "tests/**");
+        assert_eq!(v["checks"][0], "cargo check -p api");
+        assert_eq!(v["memory"], true);
+
+        // a profile that says nothing keeps the old defaults
+        let m = parse("name=\"a\"\nagent=\"codex\"\n").unwrap();
+        assert!(m.category.is_none() && m.write_scope.is_empty() && m.checks.is_empty());
+        assert!(!m.memory);
+
+        // write_scope / checks / category problems are clear
+        let e = parse(
+            "name=\"a\"\nagent=\"codex\"\ncategory=\"otro\"\nwrite_scope=[\"../x\", \"C:/x\", \"\", \"ok/**\"]\n",
+        )
+        .unwrap_err();
+        let all = e.problems.join("\n");
+        assert!(all.contains("must be principal or especializado"), "{all}");
+        assert_eq!(all.matches("must be a relative glob").count(), 2, "{all}");
+        assert!(all.contains("write_scope[2] must be a glob"), "{all}");
+        let long = "x".repeat(MAX_CHECK_CHARS + 1);
+        let e = parse(&format!(
+            "name=\"a\"\nagent=\"codex\"\nchecks=[\"{long}\", \"\"]\n"
+        ))
+        .unwrap_err();
+        assert!(e.problems.iter().any(|p| p.contains("longer than")));
+        assert!(e.problems.iter().any(|p| p.contains("must be a shell")));
+        let many = (0..=MAX_CHECKS)
+            .map(|i| format!("\"cargo test {i}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            parse(&format!("name=\"a\"\nagent=\"codex\"\nchecks=[{many}]\n"))
+                .unwrap_err()
+                .to_string()
+                .contains("more than")
+        );
+
+        // emit -> parse keeps every new key
+        let f = ProfileFile {
+            name: "Q".into(),
+            agent: "codex".into(),
+            category: Some("principal".into()),
+            write_scope: vec!["src/**".into(), "tests/**".into()],
+            checks: vec!["cargo test".into()],
+            memory: true,
+            ..ProfileFile::default()
+        };
+        let back = ProfileFile::parse(&emit_toml(&f, None)).unwrap();
+        assert_eq!(back.category.as_deref(), Some("principal"));
+        assert_eq!(back.write_scope, f.write_scope);
+        assert_eq!(back.checks, f.checks);
+        assert!(back.memory);
     }
 
     #[test]

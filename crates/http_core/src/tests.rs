@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 
 use crate::client::{ClientOptions, HttpError, PreparedRequest, execute};
-use crate::curl::to_curl;
+use crate::curl::{from_curl, to_curl};
 use crate::env::{load_env_file, load_environments};
 use crate::history::{HISTORY_FILE, History, HistoryEntry};
 use crate::parse::{Var, parse, parse as parse_file};
@@ -369,4 +369,236 @@ fn an_empty_file_has_no_requests() {
     let file = parse("   \n\n# only comments\n");
     assert!(file.requests.is_empty());
     assert!(file.globals.is_empty());
+}
+
+#[test]
+fn a_rest_environment_round_trips_through_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("http-client.env.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "$shared": { "api": "http://shared" },
+            "dev": { "token": "old", "drop": "me" },
+            "prod": { "api": "https://prod.example" }
+        }"#,
+    )
+    .unwrap();
+
+    let envs = load_env_file(&path);
+    let dev = envs.active_env().unwrap();
+    crate::env::save_environment(
+        dev,
+        &[
+            Var {
+                name: "token".to_string(),
+                value: "new".to_string(),
+            },
+            Var {
+                name: "extra".to_string(),
+                value: "1".to_string(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let reloaded = load_env_file(&path);
+    let dev = reloaded.list.iter().find(|e| e.name == "dev").unwrap();
+    assert_eq!(dev.get("token"), Some("new"));
+    assert_eq!(dev.get("extra"), Some("1"));
+    assert_eq!(dev.get("drop"), None);
+    assert_eq!(dev.get("api"), Some("http://shared"), "$shared is kept");
+    let prod = reloaded.list.iter().find(|e| e.name == "prod").unwrap();
+    assert_eq!(prod.get("api"), Some("https://prod.example"));
+}
+
+#[test]
+fn a_postman_environment_round_trips_and_keeps_disabled_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dev.postman_environment.json");
+    std::fs::write(
+        &path,
+        r#"{
+          "id": "abc",
+          "name": "Dev",
+          "_postman_variable_scope": "environment",
+          "values": [
+            { "key": "base", "value": "http://dev", "enabled": true },
+            { "key": "off", "value": "keep-me", "enabled": false }
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let env = crate::env::load_postman_env_file(&path).unwrap();
+    assert_eq!(env.name, "Dev");
+    assert_eq!(env.kind, crate::env::EnvKind::Postman);
+    assert_eq!(env.vars.len(), 1, "disabled values are not shown");
+    crate::env::save_environment(
+        &env,
+        &[
+            Var {
+                name: "base".to_string(),
+                value: "http://dev2".to_string(),
+            },
+            Var {
+                name: "token".to_string(),
+                value: "t".to_string(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"_postman_variable_scope\""));
+    assert!(text.contains("\"keep-me\""));
+    let reloaded = crate::env::load_postman_env_file(&path).unwrap();
+    assert_eq!(reloaded.get("base"), Some("http://dev2"));
+    assert_eq!(reloaded.get("token"), Some("t"));
+    assert_eq!(reloaded.get("off"), None);
+}
+
+#[test]
+fn globals_are_rewritten_in_place() {
+    let text = "@base = http://old\n@drop = 1\n\n# @name x\nGET {{base}}/a\n\n### y\nGET {{base}}/b\n";
+    let rewritten = crate::parse::rewrite_globals(
+        text,
+        &[
+            Var {
+                name: "base".to_string(),
+                value: "http://new".to_string(),
+            },
+            Var {
+                name: "token".to_string(),
+                value: "{{$guid}}".to_string(),
+            },
+        ],
+    );
+    assert!(rewritten.starts_with("@base = http://new\n@token = {{$guid}}\n\n"));
+    assert!(!rewritten.contains("@drop"));
+    assert!(rewritten.contains("### y"));
+    let file = parse(&rewritten);
+    assert_eq!(file.globals.len(), 2);
+    assert_eq!(file.requests.len(), 2);
+    assert_eq!(file.requests[0].url, "{{base}}/a");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading a curl command back into a request
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn curl_get_with_a_bare_url() {
+    let request = from_curl("curl https://api.example.com/users?page=2").unwrap();
+    assert_eq!(request.method, "GET");
+    assert_eq!(request.url, "https://api.example.com/users?page=2");
+    assert!(request.headers.is_empty());
+    assert_eq!(request.body, None);
+}
+
+#[test]
+fn curl_post_json_across_lines_keeps_the_body_and_headers() {
+    let text = "curl -X POST 'https://api.example.com/users' \\n  -H 'Content-Type: application/json' \\n  -H \"Authorization: Bearer abc.def\" \\n  -d '{\n    \"name\": \"Ada\",\n    \"age\": 36\n  }'";
+    let request = from_curl(text).unwrap();
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.url, "https://api.example.com/users");
+    assert_eq!(
+        request.headers,
+        vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Authorization".to_string(), "Bearer abc.def".to_string()),
+        ]
+    );
+    assert_eq!(
+        request.body.as_deref(),
+        Some("{\n    \"name\": \"Ada\",\n    \"age\": 36\n  }")
+    );
+}
+
+#[test]
+fn curl_data_defaults_to_post_and_joins_repeated_data() {
+    let request = from_curl("curl -d a=1 -d b=2 https://x/form").unwrap();
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.body.as_deref(), Some("a=1&b=2"));
+}
+
+#[test]
+fn curl_user_becomes_basic_authorization() {
+    let request = from_curl("curl -u 'ada:secret' https://x/me").unwrap();
+    assert_eq!(
+        request.headers,
+        vec![(
+            "Authorization".to_string(),
+            "Basic YWRhOnNlY3JldA==".to_string(),
+        )]
+    );
+}
+
+#[test]
+fn curl_json_flag_sets_the_body_and_the_content_type() {
+    let request = from_curl("curl --json '{\"ok\":true}' https://x/items").unwrap();
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.body.as_deref(), Some("{\"ok\":true}"));
+    assert_eq!(
+        request.headers,
+        vec![("Content-Type".to_string(), "application/json".to_string())]
+    );
+}
+
+#[test]
+fn curl_powershell_continuation_and_quotes() {
+    let text = "curl \"https://x/items\" `\n  -H \"Accept: application/json\" `\n  -H 'X-Trace: 1'";
+    let request = from_curl(text).unwrap();
+    assert_eq!(request.method, "GET");
+    assert_eq!(request.url, "https://x/items");
+    assert_eq!(
+        request.headers,
+        vec![
+            ("Accept".to_string(), "application/json".to_string()),
+            ("X-Trace".to_string(), "1".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn curl_cmd_continuation_and_ignored_flags() {
+    let text = "curl -sL --compressed -k ^\n  -X PUT https://x/thing";
+    let request = from_curl(text).unwrap();
+    assert_eq!(request.method, "PUT");
+    assert_eq!(request.url, "https://x/thing");
+    assert!(request.headers.is_empty());
+}
+
+#[test]
+fn curl_head_and_get_flags() {
+    let head = from_curl("curl -I https://x").unwrap();
+    assert_eq!(head.method, "HEAD");
+    let get = from_curl("curl -G -d q=1 https://x/search").unwrap();
+    assert_eq!(get.method, "GET");
+    assert_eq!(get.body.as_deref(), Some("q=1"));
+}
+
+#[test]
+fn curl_without_a_url_is_not_a_request() {
+    assert!(from_curl("curl -s -L").is_none());
+    assert!(from_curl("wget https://x").is_none());
+    assert!(from_curl("").is_none());
+}
+
+#[test]
+fn a_generated_curl_reads_back_into_the_same_request() {
+    let prepared = PreparedRequest {
+        method: "POST".to_string(),
+        url: "https://x/users".to_string(),
+        headers: vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("X-Quote".to_string(), "it's".to_string()),
+        ],
+        body: Some(br#"{"name":"Ada"}"#.to_vec()),
+    };
+    let request = from_curl(&to_curl(&prepared)).unwrap();
+    assert_eq!(request.method, prepared.method);
+    assert_eq!(request.url, prepared.url);
+    assert_eq!(request.headers, prepared.headers);
+    assert_eq!(request.body.as_deref(), Some(r#"{"name":"Ada"}"#));
 }

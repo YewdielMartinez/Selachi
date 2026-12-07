@@ -384,3 +384,89 @@ fn many_repositories_scroll_in_the_repos_view(cx: &mut TestAppContext) {
         "scrolling to a row moved the list"
     );
 }
+
+// ----- the repository switcher of the project folder ----------------------------------------
+
+/// A folder with two repositories (`api`, `web`) and no repository of its own.
+fn two_repo_folder() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    make_repo(&tmp.path().join("api"));
+    make_repo(&tmp.path().join("web"));
+    tmp
+}
+
+fn root_name(model: &Entity<GitModel>, cx: &mut TestAppContext) -> Option<String> {
+    model.read_with(cx, |m, _| {
+        m.root()
+            .and_then(|r| r.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+    })
+}
+
+#[gpui::test]
+async fn a_folder_with_several_repositories_offers_them_and_follows_the_pick(
+    cx: &mut TestAppContext,
+) {
+    let tmp = two_repo_folder();
+    let model = model_at(cx, tmp.path());
+    model.update(cx, |m, cx| m.set_visible(true, cx));
+    cx.run_until_parked();
+    // Not a repository itself: nothing is picked on its own, both are listed.
+    assert_eq!(
+        model.read_with(cx, |m, _| m.load_state().clone()),
+        crate::model::Load::NotARepo
+    );
+    assert_eq!(model.read_with(cx, |m, _| m.project_repos().len()), 2);
+
+    let web = tmp.path().join("web");
+    model.update(cx, |m, cx| m.pick_repo(web.clone(), cx));
+    cx.run_until_parked();
+    assert_eq!(root_name(&model, cx).as_deref(), Some("web"));
+
+    // The pick survives the host re-sending the same project folder, and comes back after
+    // visiting another project.
+    model.update(cx, |m, cx| m.set_root(Some(tmp.path().to_path_buf()), cx));
+    cx.run_until_parked();
+    assert_eq!(root_name(&model, cx).as_deref(), Some("web"));
+    let other = tempfile::tempdir().unwrap();
+    model.update(cx, |m, cx| m.set_root(Some(other.path().to_path_buf()), cx));
+    cx.run_until_parked();
+    assert_eq!(root_name(&model, cx), None);
+    model.update(cx, |m, cx| m.set_root(Some(tmp.path().to_path_buf()), cx));
+    cx.run_until_parked();
+    assert_eq!(root_name(&model, cx).as_deref(), Some("web"));
+}
+
+#[gpui::test]
+async fn a_folder_with_a_single_repository_opens_it(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    make_repo(&tmp.path().join("only"));
+    let model = model_at(cx, tmp.path());
+    model.update(cx, |m, cx| m.set_visible(true, cx));
+    cx.run_until_parked();
+    assert_eq!(root_name(&model, cx).as_deref(), Some("only"));
+}
+
+#[gpui::test]
+async fn a_repository_lists_its_nested_ones_and_the_host_can_restore_a_pick(
+    cx: &mut TestAppContext,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    make_repo(tmp.path());
+    make_repo(&tmp.path().join("vendor-lib"));
+    let model = model_at(cx, tmp.path());
+    model.update(cx, |m, cx| m.set_visible(true, cx));
+    cx.run_until_parked();
+    // The outer repository is the panel's own; the nested one is offered.
+    assert_eq!(model.read_with(cx, |m, _| m.project_repos().len()), 2);
+    assert_eq!(
+        root_name(&model, cx),
+        tmp.path().file_name().map(|n| n.to_string_lossy().into_owned())
+    );
+    let nested = tmp.path().join("vendor-lib");
+    model.update(cx, |m, cx| {
+        m.remember_repo(tmp.path().to_path_buf(), nested.clone(), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(root_name(&model, cx).as_deref(), Some("vendor-lib"));
+}

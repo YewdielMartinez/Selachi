@@ -177,6 +177,9 @@ pub enum SidebarEvent {
     Settings,
     ToggleUsage,
     Rail(RailAction),
+    /// A panel-icon / rail button, the window bounds of the button and the side the «Paneles»
+    /// picker should grow from: it opens anchored to the button instead of centered.
+    RailAt(RailAction, Bounds<Pixels>, ui_kit::Side),
     /// Ctrl+B: fold / unfold to icons.
     ToggleCollapsed,
     /// The collapsed S column's expand button: the overlay.
@@ -237,11 +240,18 @@ pub struct SidebarView {
     /// subagent instead of the first five (what only this view cares about: not part of the model).
     kids_folded: HashSet<TabId>,
     kids_all: HashSet<TabId>,
+    /// Projects whose «Lanzador» list is folded.
+    launchers_folded: HashSet<PathBuf>,
+    /// What each project's folder suggests (scanned once, in the background) and the ones being
+    /// scanned now. The saved launchers themselves come from the shared [`ui_launcher::Launchers`].
+    suggestions: HashMap<PathBuf, Vec<ui_launcher::Suggestion>>,
+    scanning: HashSet<PathBuf>,
     /// Context menu state of the rows (handles and "..." bounds).
     menus: ui_kit::RowMenus,
     usage: Entity<UsageMonitor>,
     focus: FocusHandle,
     _usage_sub: Subscription,
+    _launchers_sub: Option<Subscription>,
 }
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
@@ -250,6 +260,11 @@ impl SidebarView {
     pub fn new(model: SidebarModel, usage: Entity<UsageMonitor>, cx: &mut Context<Self>) -> Self {
         // The footer meter: repaint this view (not the shell) when the numbers change.
         let usage_sub = cx.observe(&usage, |_, _, cx| cx.notify());
+        // The launchers (saved list and run states) are shared with their panel: repaint on change.
+        let launchers_sub = cx
+            .try_global::<ui_launcher::LaunchersGlobal>()
+            .map(|g| g.0.clone())
+            .map(|m| cx.observe(&m, |_, _, cx| cx.notify()));
         Self {
             model,
             hovered_row: None,
@@ -257,10 +272,45 @@ impl SidebarView {
             header_bounds: Rc::default(),
             kids_folded: HashSet::new(),
             kids_all: HashSet::new(),
+            launchers_folded: HashSet::new(),
+            suggestions: HashMap::new(),
+            scanning: HashSet::new(),
             menus: ui_kit::RowMenus::new(),
             usage,
             focus: cx.focus_handle().tab_index(0).tab_stop(false),
             _usage_sub: usage_sub,
+            _launchers_sub: launchers_sub,
+        }
+    }
+
+    /// The «Lanzador» chip of a project: folds or unfolds its list.
+    pub fn toggle_launchers(&mut self, root: &PathBuf, cx: &mut Context<Self>) {
+        if !self.launchers_folded.remove(root) {
+            self.launchers_folded.insert(root.clone());
+        }
+        cx.notify();
+    }
+
+    /// Scans the folders of `roots` that were not scanned yet (a background thread each; nothing
+    /// runs again once a folder is known).
+    fn scan_suggestions(&mut self, roots: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for root in roots {
+            if self.suggestions.contains_key(&root) || !self.scanning.insert(root.clone()) {
+                continue;
+            }
+            cx.spawn(async move |this, cx| {
+                let key = root.clone();
+                let found = cx
+                    .background_executor()
+                    .spawn(async move { ui_launcher::suggest(&root) })
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    v.scanning.remove(&key);
+                    v.suggestions.insert(key, found);
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 
@@ -335,6 +385,36 @@ impl SidebarView {
             // Nothing focusable inside (or the next stop is elsewhere): keep the container.
             window.focus(&self.focus);
         }
+    }
+
+    /// The «Lanzador» list of each of `roots` that has launchers or suggestions.
+    fn launcher_sections(
+        &self,
+        roots: &[PathBuf],
+        cx: &App,
+    ) -> HashMap<PathBuf, crate::unified_sidebar::LauncherSection> {
+        let show = self.model.layout.sidebar.show_launchers;
+        if !show {
+            return HashMap::new();
+        }
+        let Some(model) = cx.try_global::<ui_launcher::LaunchersGlobal>() else {
+            return HashMap::new();
+        };
+        let model = model.0.read(cx);
+        roots
+            .iter()
+            .filter_map(|root| {
+                let found = self.suggestions.get(root).map_or(&[][..], Vec::as_slice);
+                crate::unified_sidebar::launcher_section(
+                    show,
+                    model.items(),
+                    |id| model.state(id),
+                    root,
+                    found,
+                )
+                .map(|sec| (root.clone(), sec))
+            })
+            .collect()
     }
 
     fn usage_summary(&self, cx: &App) -> Usage {
@@ -422,11 +502,25 @@ impl Render for SidebarView {
         }
 
         let body: AnyElement = if unified {
-            let mut spaces = spaces::build_spaces(&m.infos, l.sidebar.group_by, &m.git, &m.known);
+            // One grouping key per tab: a terminal opened in a project belongs to that project, so
+            // it is listed with the project's chat instead of under a duplicate space for its git
+            // root (which `git rev-parse` may spell with other separators or letter case).
+            let mut candidates: Vec<PathBuf> = m.known.iter().map(|k| k.path.clone()).collect();
+            if let Some(sel) = &m.selected {
+                candidates.push(sel.clone());
+            }
+            for info in &m.infos {
+                if let Some(root) = &info.project_root {
+                    candidates.push(root.clone());
+                }
+            }
+            let regrouped = crate::unified_sidebar::regroup_infos(&m.infos, &candidates);
+            let infos = regrouped.as_deref().unwrap_or(&m.infos);
+            let mut spaces = spaces::build_spaces(infos, l.sidebar.group_by, &m.git, &m.known);
             for sp in &mut spaces {
                 // Pinned tabs lead their project (the rest keep their order).
                 sp.tabs
-                    .sort_by_key(|ix| !m.flags.get(&m.infos[*ix].id).is_some_and(|f| f.pinned));
+                    .sort_by_key(|ix| !m.flags.get(&infos[*ix].id).is_some_and(|f| f.pinned));
                 sp.missing = !sp.root.as_os_str().is_empty()
                     && m.missing
                         .iter()
@@ -434,10 +528,29 @@ impl Render for SidebarView {
             }
             // No project was added by hand: the list explains how (open tabs still show as spaces).
             let known_empty = !m.known.iter().any(|k| k.explicit);
+            let roots: Vec<PathBuf> = spaces
+                .iter()
+                .filter(|sp| !sp.headless && !sp.missing && !sp.root.as_os_str().is_empty())
+                .map(|sp| sp.root.clone())
+                .collect();
+            // «Lanzador» under each space: only when `[sidebar] show_launchers` is on. Off, the
+            // list is never built nor scanned (nothing is painted there anyway).
+            let show_launchers = l.sidebar.show_launchers;
+            let launchers = self.launcher_sections(&roots, cx);
+            if show_launchers {
+                let unscanned: Vec<PathBuf> = roots
+                    .into_iter()
+                    .filter(|r| !self.suggestions.contains_key(r) && !self.scanning.contains(r))
+                    .collect();
+                if !unscanned.is_empty() {
+                    let view = me.clone();
+                    cx.defer(move |cx| view.update(cx, |v, cx| v.scan_suggestions(unscanned, cx)));
+                }
+            }
             let up = UnifiedProps {
                 theme,
                 layout: l,
-                tabs: &m.infos,
+                tabs: infos,
                 flags: &m.flags,
                 active: m.active,
                 view: &me,
@@ -451,6 +564,8 @@ impl Render for SidebarView {
                 lineage: &m.lineage,
                 kids_folded: &self.kids_folded,
                 kids_all: &self.kids_all,
+                launchers: &launchers,
+                launchers_folded: &self.launchers_folded,
                 hovered_row: self.hovered_row,
                 hovered_space: self.hovered_space.clone(),
                 usage: self.usage_summary(cx),

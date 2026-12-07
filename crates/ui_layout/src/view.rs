@@ -73,6 +73,9 @@ pub struct LayoutPanel {
     scroll: ScrollHandle,
     /// Child index of each block in the scroll container.
     block_ix: [usize; BLOCKS],
+    /// The built-in presets, already resolved and normalized: their thumbnails never change, so
+    /// `render` does not rebuild them on every frame (hovering a control repaints the panel).
+    builtins: Vec<(PresetId, String, &'static str, ResolvedLayout)>,
     /// The zone width really measured (the panel is a popover, a tab or a Settings block).
     measured: MeasuredWidth,
     /// Rows stack their control under the label (decided each frame from `measured`).
@@ -94,6 +97,19 @@ pub fn layout_panel(
     on_change: impl Fn(LayoutConfig, &mut Window, &mut App) + 'static,
     cx: &mut App,
 ) -> Entity<LayoutPanel> {
+    let builtins = BuiltinPreset::ALL
+        .iter()
+        .map(|b| {
+            let mut l = ResolvedLayout::builtin(*b);
+            let _ = l.normalize();
+            (
+                PresetId::Builtin(*b),
+                builtin_name(*b).to_string(),
+                builtin_description(*b),
+                l,
+            )
+        })
+        .collect();
     cx.new(|cx| LayoutPanel {
         state: LayoutState::new(initial, cwd),
         theme,
@@ -107,6 +123,7 @@ pub fn layout_panel(
         message: None,
         scroll: ScrollHandle::new(),
         block_ix: [0, 1, 2, 3, 4, 5, 6],
+        builtins,
         measured: MeasuredWidth::new(STACK_BELOW),
         stacked: false,
         embedded: false,
@@ -778,17 +795,11 @@ impl LayoutPanel {
 
     fn presets(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let mut entries: Vec<(PresetId, String, &'static str, ResolvedLayout)> = BuiltinPreset::ALL
+        let mut entries: Vec<(PresetId, String, &'static str, ResolvedLayout)> = self
+            .builtins
             .iter()
-            .map(|b| {
-                let mut l = ResolvedLayout::builtin(*b);
-                let _ = l.normalize();
-                (
-                    PresetId::Builtin(*b),
-                    builtin_name(*b).to_string(),
-                    builtin_description(*b),
-                    l,
-                )
+            .map(|(id, name, description, layout)| {
+                (id.clone(), name.clone(), *description, layout.clone())
             })
             .collect();
         for p in &self.state.config().custom_presets {

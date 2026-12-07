@@ -504,6 +504,55 @@ fn json_output_format_hands_the_schema_to_the_agent() {
 }
 
 #[test]
+fn memory_and_write_scope_reach_the_prompt() {
+    let s = agent_that_answers("done\n\n## Lecciones\n- Usa `cargo fmt` antes de terminar.");
+    let repo = init_repo(s.dir.path(), "proj");
+    project_profile(
+        &repo,
+        "dev.toml",
+        "name = \"Desarrollador principal\"\nagent = \"claude\"\nwrite_scope = [\"src/**\", \"tests/**\"]\nmemory = true\n",
+    );
+    let memory_file = repo
+        .join(".selachi")
+        .join("memory")
+        .join("desarrollador-principal.md");
+    write(
+        &memory_file,
+        "## Lecciones\n- Los tests viven en `tests/`.\n",
+    );
+    let h = s.harness(caller(Permission::AcceptEdits), DelegationConfig::default());
+    let r = h.run(req(&repo, "dev", "add a function"));
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let prompt = s.factory.sent().remove(0);
+    assert!(
+        prompt.contains("Solo puedes modificar archivos que coincidan con: src/**, tests/**"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("## Lecciones"));
+    assert!(prompt.contains("=== CONTEXT FILE: .selachi/memory/desarrollador-principal.md ==="));
+    assert!(prompt.contains("Los tests viven en `tests/`."));
+    // the memory file is one more context file in the registry
+    let rec = h.registry().load(r.run_id.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        rec.context_files,
+        [".selachi/memory/desarrollador-principal.md"]
+    );
+
+    // no memory file: the run still works and nothing is attached
+    let other = init_repo(s.dir.path(), "other");
+    project_profile(
+        &other,
+        "dev.toml",
+        "name = \"Otro\"\nagent = \"claude\"\nmemory = true\n",
+    );
+    let r = h.run(req(&other, "dev", "x"));
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let rec = h.registry().load(r.run_id.as_deref().unwrap()).unwrap();
+    assert!(rec.context_files.is_empty(), "{:?}", rec.context_files);
+    assert!(r.notes.iter().all(|n| !n.contains("memory")));
+}
+
+#[test]
 fn prepare_is_a_dry_run_that_starts_nothing() {
     let s = agent_that_answers("ok");
     let repo = init_repo(s.dir.path(), "proj");

@@ -662,6 +662,7 @@ fn classify_matches_ingested_files_only() {
         codex_sessions: Some("C:/h/.codex/sessions".into()),
         opencode_data: Some("C:/h/.local/share/opencode".into()),
         antigravity_data: Some("C:/h/.gemini".into()),
+        claude_accounts: Vec::new(),
     };
     assert_eq!(
         cfg.classify(Path::new("C:/h/.claude/projects/p/s.jsonl")),

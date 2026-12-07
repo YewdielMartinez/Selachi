@@ -98,6 +98,7 @@ pub struct DoctorPanel {
     model: Entity<DoctorModel>,
     version: SharedString,
     copied: bool,
+    perf_copied: bool,
     _observe: Subscription,
     _release: Subscription,
 }
@@ -113,6 +114,7 @@ impl DoctorPanel {
         // The "Copiado" confirmation lasts until the next sample.
         let observe = cx.observe(&model, |this, _, cx| {
             this.copied = false;
+            this.perf_copied = false;
             cx.notify();
         });
         let for_release = model.clone();
@@ -122,6 +124,7 @@ impl DoctorPanel {
             model,
             version,
             copied: false,
+            perf_copied: false,
             _observe: observe,
             _release: release,
         }
@@ -139,6 +142,11 @@ impl DoctorPanel {
     /// The button shows "Copiado" (until the next sample).
     pub fn is_copied(&self) -> bool {
         self.copied
+    }
+
+    /// The "Copiar informe" button shows its confirmation (until the next sample).
+    pub fn is_perf_copied(&self) -> bool {
+        self.perf_copied
     }
 }
 
@@ -365,6 +373,7 @@ fn tiles(theme: &Theme, h: &Health) -> Vec<AnyElement> {
 
 impl Render for DoctorPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::perf::count_render("DoctorPanel");
         self.model.update(cx, |m, cx| m.touch(cx));
         let theme = self.ctx.theme;
         let c = theme.colors;
@@ -375,6 +384,7 @@ impl Render for DoctorPanel {
         let version = self.version.clone();
         let view = cx.entity();
         let copied = self.copied;
+        let perf_copied = self.perf_copied;
 
         let copy = Button::action(
             "doctor-copy",
@@ -392,6 +402,29 @@ impl Render for DoctorPanel {
             cx.write_to_clipboard(ClipboardItem::new_string(md));
             view.update(cx, |p, cx| {
                 p.copied = true;
+                cx.notify();
+            });
+        });
+
+        let report_model = self.model.clone();
+        let report_view = cx.entity();
+        let perf_report = Button::action(
+            "doctor-perf-copy",
+            &theme,
+            if perf_copied {
+                "Copiado"
+            } else {
+                "Copiar informe"
+            },
+        )
+        .no_icon()
+        .tooltip("Copia fps, percentiles de frame, jank, RAM y vistas en markdown")
+        .on_click(move |_, _, cx| {
+            let stats = report_model.read(cx).frame_stats();
+            let report = crate::perf::report_text(&stats);
+            cx.write_to_clipboard(ClipboardItem::new_string(report));
+            report_view.update(cx, |p, cx| {
+                p.perf_copied = true;
                 cx.notify();
             });
         });
@@ -438,7 +471,7 @@ impl Render for DoctorPanel {
             .px(px(pad))
             .font_family(theme.typography.ui_family)
             .text_color(c.text)
-            .child(div().flex().flex_row().child(copy))
+            .child(div().flex().flex_row().gap(px(8.0)).child(copy).child(perf_report))
             .child(
                 ScrollArea::new("doctor-scroll", &theme)
                     .flex_1()

@@ -179,6 +179,8 @@ pub enum SettingsEvent {
     OpenLayoutPanel,
     /// "Volver a configurar": run the first-start wizard again.
     RerunOnboarding,
+    /// "Iniciar sesión" of a Claude account (Agentes): the host opens a terminal on its folder.
+    LoginClaudeAccount { id: String },
     /// Deep link from the viewer's banner (`ViewerEvent::InstallGrammar`): show Plugins with `id`
     /// highlighted and its install confirmation open. Nothing is installed without a click.
     InstallGrammar { id: String },
@@ -193,6 +195,12 @@ pub enum SettingsEvent {
     InstallUpdate,
     /// "Reiniciar ahora" (Complementos > Paneles): restart to apply a panel change.
     RestartRequested,
+    /// Profiles › memoria › «Abrir»: the host opens the file in the viewer.
+    OpenFile(PathBuf),
+    /// Profiles › «Instalar perfiles…»: the host writes the starter pack (`principales`,
+    /// `especializados`, `todos`) into the global profiles folder, never over an existing file, and
+    /// then calls [`SettingsView::reload_profiles`].
+    InstallProfiles { pack: String },
 }
 
 /// Pending confirmation of a plugin action.
@@ -242,7 +250,7 @@ pub struct SettingsView {
     save_error: Option<String>,
     pub(crate) scroll: ScrollHandle,
     pub(crate) fields: HashMap<String, Entity<TextField>>,
-    field_subs: HashMap<String, Subscription>,
+    pub(crate) field_subs: HashMap<String, Subscription>,
     pub(crate) errors: HashMap<String, String>,
     /// Drop-downs by their stable id (created on first use, re-synced every render).
     pub(crate) selects: HashMap<&'static str, SelectSlot>,
@@ -717,7 +725,9 @@ impl SettingsView {
 
     /// The config-derived text of a plain field (`None` for profile fields).
     pub(crate) fn field_value(&self, key: &str) -> Option<String> {
-        config_field_value(&self.cfg, key)
+        config_field_value(&self.cfg, key).or_else(|| {
+            crate::accounts_ui::account_field_value(&self.cfg.agents.claude_accounts, key)
+        })
     }
 
     /// After an external config change: refresh the fields whose value moved, drop profile fields.
@@ -742,6 +752,17 @@ impl SettingsView {
             {
                 f.update(cx, |f, cx| f.set_text(&v, cx));
             }
+        }
+        let ids = |c: &Config| -> Vec<String> {
+            c.agents
+                .claude_accounts
+                .iter()
+                .map(|a| a.id.clone())
+                .collect()
+        };
+        if ids(before) != ids(&self.cfg) {
+            self.fields.retain(|k, _| !k.starts_with("acct."));
+            self.field_subs.retain(|k, _| !k.starts_with("acct."));
         }
         if before.profiles != self.cfg.profiles {
             self.fields.retain(|k, _| !k.starts_with("profile."));
@@ -782,6 +803,9 @@ impl SettingsView {
                 }
                 TextFieldEvent::Submit if this_key == crate::delegation_ui::EXTRA_AGENT_FIELD => {
                     this.add_extra_agent(cx)
+                }
+                TextFieldEvent::Submit if this_key == crate::accounts_ui::ACCOUNT_ADD_FIELD => {
+                    this.add_claude_account(cx)
                 }
                 _ => {}
             }
@@ -880,6 +904,17 @@ impl SettingsView {
             .unwrap_or_default();
         let theme = self.theme;
         let editor = cx.new(|cx| crate::profiles_ui::ProfilesEditor::new(theme, data_dir, cx));
+        // The editor runs nothing itself: what needs the host goes out as a settings event.
+        self._subs
+            .push(cx.subscribe(&editor, |_, _, ev, cx| match ev {
+                crate::profiles_ui::ProfilesEvent::OpenFile(path) => {
+                    cx.emit(SettingsEvent::OpenFile(path.clone()));
+                }
+                crate::profiles_ui::ProfilesEvent::InstallProfiles(pack) => {
+                    cx.emit(SettingsEvent::InstallProfiles { pack: pack.clone() });
+                }
+                _ => {}
+            }));
         self.profiles = Some(editor.clone());
         editor
     }

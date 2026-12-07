@@ -506,7 +506,7 @@ async fn compare_branches_and_the_working_tree(cx: &mut TestAppContext) {
     });
     assert_eq!((cmp.ahead, cmp.behind), (1, 0));
     assert_eq!(cmp.files.len(), 1);
-    assert_eq!(cmp.commits.len(), 1);
+    assert_eq!(cmp.commits_b.len(), 1);
 
     // A file's diff inline, and the review tab for the whole comparison.
     let t = DiffTarget::compare(
@@ -958,4 +958,61 @@ async fn a_commit_row_opens_its_menu_with_right_click_and_with_the_more_button(
     vcx.run_until_parked();
     ui_kit::motion::testing::render_frame(vcx);
     assert!(bounds_of(vcx, &item("git-commit-ctx-checkout")).is_some());
+}
+
+#[gpui::test]
+async fn marked_commits_compare_to_each_other(cx: &mut TestAppContext) {
+    let dir = temp_repo();
+    let d = dir.path();
+    let first = head(d);
+    commit_empty(d, "second");
+    let second = head(d);
+    let model = visible_model(cx, d);
+    model.update(cx, |m, cx| m.ensure_history(cx));
+    cx.run_until_parked();
+
+    model.update(cx, |m, cx| {
+        m.toggle_marked(&first, cx);
+        m.toggle_marked(&second, cx);
+    });
+    model.read_with(cx, |m, _| {
+        assert_eq!(m.history().marked, vec![first.clone(), second.clone()]);
+    });
+
+    model.update(cx, |m, cx| m.compare_marked(cx));
+    cx.run_until_parked();
+    model.read_with(cx, |m, _| {
+        let c = m.branches().compare.clone().expect("a comparison");
+        let CompareState::Ready(cmp) = c.state else {
+            panic!("not ready: {:?}", c.state);
+        };
+        assert_eq!((cmp.ahead, cmp.behind), (1, 0));
+        assert_eq!(cmp.commits_b.len(), 1);
+        assert!(cmp.commits_a.is_empty());
+        assert!(m.history().marked.is_empty(), "marks are consumed");
+    });
+}
+
+#[gpui::test]
+async fn compare_a_branch_with_the_current_one(cx: &mut TestAppContext) {
+    let dir = temp_repo();
+    let d = dir.path();
+    git(d, &["switch", "-q", "-c", "feature"]);
+    commit_empty(d, "feature work");
+    git(d, &["switch", "-q", "main"]);
+    let model = visible_model(cx, d);
+    model.update(cx, |m, cx| m.ensure_branches(cx));
+    cx.run_until_parked();
+
+    model.update(cx, |m, cx| m.compare_branch_with_current("feature", cx));
+    cx.run_until_parked();
+    model.read_with(cx, |m, _| {
+        let c = m.branches().compare.clone().expect("a comparison");
+        let CompareState::Ready(cmp) = c.state else {
+            panic!("not ready: {:?}", c.state);
+        };
+        assert_eq!(cmp.base, "main");
+        assert_eq!(cmp.target.as_deref(), Some("feature"));
+        assert_eq!(cmp.ahead, 1);
+    });
 }

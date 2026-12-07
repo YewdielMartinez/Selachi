@@ -80,6 +80,15 @@ impl Selected {
     }
 }
 
+/// Where the typed command text of a viewport row starts (see [`Snapshot::command_inputs`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CommandInput {
+    /// Column of the first typed character (`0` on a wrapped continuation line).
+    pub col: usize,
+    /// The row starts the command (its first word is the program), not a wrapped continuation.
+    pub head: bool,
+}
+
 /// A copy of the visible viewport.
 ///
 /// Reuse one instance across frames with [`crate::Session::snapshot_into`]: the row buffers keep
@@ -103,6 +112,9 @@ pub struct Snapshot {
     pub app_cursor: bool,
     /// The text selection (see [`crate::Session::selection_start`]), if any.
     pub selection: Option<Selected>,
+    /// Per viewport row: the typed command on it, for the rows of a command line (the prompt
+    /// and the output are `None`). Known from the shell's OSC 133 marks; empty until one arrives.
+    pub command_inputs: Vec<Option<CommandInput>>,
 }
 
 /// Mixes `x` into the running hash `h` (multiply-rotate; cheap and good enough for cache keys).

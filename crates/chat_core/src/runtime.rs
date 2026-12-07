@@ -118,6 +118,13 @@ enum Cmd {
         effort: Option<String>,
     },
     SetPermission(PermissionMode),
+    /// Move the thread to another Claude account (`config_dir`, `None` = the default one) and
+    /// keep the conversation; `label` is the account's name for the system message.
+    SwitchAccount {
+        config_dir: Option<String>,
+        label: String,
+        share_from_default: bool,
+    },
     /// A request that is not a user message (context, MCP, live mode).
     Control(agents_driver::ControlRequest),
     /// Switch the pill on the running Claude session (`set_permission_mode`), no restart.
@@ -505,6 +512,37 @@ impl ThreadRuntime {
         self.core.dispatch(Cmd::Control(req))
     }
 
+    /// The Claude account folder (`CLAUDE_CONFIG_DIR`) this thread runs on; `None` = the default.
+    pub fn config_dir(&self) -> Option<String> {
+        self.core
+            .shared
+            .db
+            .thread_config_dir(self.core.id)
+            .unwrap_or_default()
+    }
+
+    /// Moves a Claude thread to another account without losing the conversation: the session is
+    /// copied into the new account's folder and resumed there on the next message (the original
+    /// account keeps its copy). `share_from_default` first copies the user's settings into the
+    /// new folder (see `agents_driver::claude_account::share_settings`).
+    pub fn switch_account(
+        &self,
+        config_dir: Option<String>,
+        label: String,
+        share_from_default: bool,
+    ) -> Result<()> {
+        if self.status().is_busy() {
+            return Err(ChatError::Invalid(
+                "cannot change account during a turn".into(),
+            ));
+        }
+        self.core.dispatch(Cmd::SwitchAccount {
+            config_dir,
+            label,
+            share_from_default,
+        })
+    }
+
     /// The permission pill, applied to the running session when the agent can switch modes live
     /// (Claude `set_permission_mode`), else by restarting it on the next message like
     /// [`Self::set_permission_mode`]. `Full` is a launch flag: moving to or from it restarts.
@@ -840,6 +878,11 @@ impl Worker {
                     effort,
                 } => self.on_switch(agent, model, effort),
                 Cmd::SetPermission(mode) => self.on_set_permission(mode),
+                Cmd::SwitchAccount {
+                    config_dir,
+                    label,
+                    share_from_default,
+                } => self.on_switch_account(config_dir, label, share_from_default),
                 Cmd::Control(req) => self.on_control(req),
                 Cmd::LiveMode(mode) => self.on_live_mode(mode),
                 Cmd::DriverExited { gen } => {
@@ -907,6 +950,11 @@ impl Worker {
         cfg.permission_mode = rec.permission;
         cfg.resume_session = rec.agent_session_id.clone();
         cfg.env = crate::delegation_env::delegation_env(rec.id.0, rec.permission, rec.link.depth);
+        if rec.agent == AgentKind::ClaudeCode {
+            // The account is fixed per thread: its sessions live under that folder.
+            let dir = shared.db.thread_config_dir(rec.id).unwrap_or_default();
+            cfg.env.push(agents_driver::proc::claude_config_env(dir.as_deref()));
+        }
         let spawned = shared
             .factory
             .spawn(&rec.agent, &cfg, self.job)
@@ -1171,6 +1219,57 @@ impl Worker {
         // The CLI fixed its permission flags at spawn: restart on the next message (resume).
         self.stop_driver();
         core.always.lock().clear();
+        core.notify_waiters();
+        core.emit(Changed {
+            list: true,
+            status: true,
+            ..Changed::default()
+        });
+    }
+
+    fn on_switch_account(
+        &mut self,
+        config_dir: Option<String>,
+        label: String,
+        share_from_default: bool,
+    ) {
+        use agents_driver::claude_account::{copy_session, default_config_dir, share_settings};
+        let core = self.core.clone();
+        let rec = core.record.lock().clone();
+        let old = core.shared.db.thread_config_dir(core.id).unwrap_or_default();
+        let new = config_dir.filter(|d| !d.trim().is_empty());
+        if rec.agent != AgentKind::ClaudeCode || old == new {
+            return;
+        }
+        let folder = |d: &Option<String>| d.as_deref().map(PathBuf::from).or_else(default_config_dir);
+        let (from, to) = (folder(&old), folder(&new));
+        let mut note = format!("Cuenta de Claude cambiada a «{label}»");
+        if let (Some(from), Some(to)) = (&from, &to) {
+            if share_from_default {
+                if let Some(Err(e)) = default_config_dir().map(|d| share_settings(&d, to)) {
+                    log::warn!("chat_core: sharing settings failed: {e}");
+                }
+            }
+            if let Some(id) = &rec.agent_session_id {
+                match copy_session(from, to, id) {
+                    Ok(true) => {}
+                    Ok(false) => note.push_str("; no se encontró la sesión anterior, empieza de cero"),
+                    Err(e) => {
+                        let msg = format!("No se pudo copiar la sesión a la otra cuenta: {e}");
+                        core.run_state(|st| (st.add_system_message(&msg, now_ms()), ()));
+                        return;
+                    }
+                }
+            }
+        }
+        if let Err(e) = core.shared.db.set_config_dir(core.id, new) {
+            log::warn!("chat_core: persisting account failed: {e}");
+            return;
+        }
+        // The CLI fixed its environment at spawn: restart on the next message (`--resume`).
+        self.stop_driver();
+        core.always.lock().clear();
+        core.run_state(|st| (st.add_system_message(&note, now_ms()), ()));
         core.notify_waiters();
         core.emit(Changed {
             list: true,

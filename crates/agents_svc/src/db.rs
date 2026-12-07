@@ -84,6 +84,12 @@ ALTER TABLE usage_events ADD COLUMN reported_cost REAL;                       --
 ALTER TABLE usage_events ADD COLUMN cost_source   TEXT;                       -- who reported it ('opencode')
 ALTER TABLE usage_events ADD COLUMN provider      TEXT;                       -- model provider id
 "#,
+    // v3: Claude accounts (NULL = the default `~/.claude` account / not account-scoped)
+    r#"
+ALTER TABLE usage_events ADD COLUMN account TEXT;
+ALTER TABLE rate_limit_snapshots ADD COLUMN account TEXT;
+CREATE INDEX idx_usage_account ON usage_events(account, ts);
+"#,
 ];
 
 /// Offsets row for one source file.
@@ -110,6 +116,8 @@ pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) pricing: PricingTable,
     pub(crate) week_start: Weekday,
+    /// Claude account the queries are limited to (see [`Store::set_account_filter`]).
+    pub(crate) account_filter: Option<String>,
 }
 
 impl Store {
@@ -139,6 +147,7 @@ impl Store {
             conn,
             pricing: PricingTable::embedded(),
             week_start: Weekday::Mon,
+            account_filter: None,
         };
         store.migrate()?;
         Ok(store)
@@ -188,6 +197,17 @@ impl Store {
         self.week_start
     }
 
+    /// Limit the queries to one Claude account: `Some("")` is the default `~/.claude` account,
+    /// `Some(id)` an extra one, `None` (the default) every account. Only Claude's rows are
+    /// account-scoped; the other agents always count.
+    pub fn set_account_filter(&mut self, account: Option<String>) {
+        self.account_filter = account;
+    }
+
+    pub fn account_filter(&self) -> Option<&str> {
+        self.account_filter.as_deref()
+    }
+
     pub fn conn(&self) -> &Connection {
         &self.conn
     }
@@ -197,6 +217,12 @@ impl Store {
     /// Insert a usage event, or replace an existing row of the same `msg_key` when the new chunk
     /// has strictly more output tokens (streamed chunks grow monotonically; keep the final one).
     pub fn upsert_usage(&self, e: &UsageEvent) -> Result<UpsertOutcome> {
+        self.upsert_usage_for(e, None)
+    }
+
+    /// [`Store::upsert_usage`] tagging the row with the Claude account (`id`) it came from;
+    /// `None` is the default account.
+    pub fn upsert_usage_for(&self, e: &UsageEvent, account: Option<&str>) -> Result<UpsertOutcome> {
         let existing: Option<i64> = self
             .conn
             .prepare_cached("SELECT output FROM usage_events WHERE msg_key = ?1")?
@@ -209,8 +235,8 @@ impl Store {
                 self.conn
                     .prepare_cached(
                         "INSERT INTO usage_events(agent, session_id, ts, model, input, output, \
-                         cache_create, cache_create_1h, cache_read, cwd, cwd_norm, git_branch, msg_key) \
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                         cache_create, cache_create_1h, cache_read, cwd, cwd_norm, git_branch, msg_key, account) \
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                     )?
                     .execute(params![
                         e.agent.as_str(),
@@ -225,7 +251,8 @@ impl Store {
                         e.cwd,
                         cwd_norm,
                         e.git_branch,
-                        e.msg_key
+                        e.msg_key,
+                        account
                     ])?;
                 Ok(UpsertOutcome::Inserted)
             }
@@ -350,11 +377,16 @@ impl Store {
 
     /// Returns true if a new row was inserted.
     pub fn insert_rate_limit(&self, s: &RateLimitSnapshot) -> Result<bool> {
+        self.insert_rate_limit_for(s, None)
+    }
+
+    /// [`Store::insert_rate_limit`] tagged with the Claude account it was read for.
+    pub fn insert_rate_limit_for(&self, s: &RateLimitSnapshot, account: Option<&str>) -> Result<bool> {
         let n = self
             .conn
             .prepare_cached(
-                "INSERT OR IGNORE INTO rate_limit_snapshots(agent, ts, window, used_percent, resets_at, source) \
-                 VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT OR IGNORE INTO rate_limit_snapshots(agent, ts, window, used_percent, resets_at, source, account) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
             )?
             .execute(params![
                 s.agent.as_str(),
@@ -362,7 +394,8 @@ impl Store {
                 s.window,
                 s.used_percent,
                 s.resets_at_ms,
-                s.source
+                s.source,
+                account
             ])?;
         Ok(n > 0)
     }

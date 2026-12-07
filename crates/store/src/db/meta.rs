@@ -2,8 +2,9 @@
 //! markers. Not a settings store: user preferences live in `config.toml`.
 
 use super::StateDb;
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 use rusqlite::{params, OptionalExtension};
+use std::collections::BTreeMap;
 
 /// `meta` key of the first-run wizard: set once it was finished or skipped.
 pub const ONBOARDING_DONE: &str = "onboarding.done";
@@ -19,6 +20,17 @@ pub const UPDATE_NOTES: &str = "update.pending_notes";
 /// `meta` key: the project that new terminals and chats open in (its folder, display form).
 /// Absent = no project selected (they open in the active tab's folder).
 pub const SELECTED_PROJECT: &str = "projects.selected";
+
+/// `meta` key: the repository the git panel picked per project folder, as a JSON object
+/// `{ "<project folder>": "<repository>" }`.
+pub const GIT_REPO_PICKS: &str = "git.repo_picks";
+
+/// The `GIT_REPO_PICKS` map. A value that is not a JSON object of strings reads as empty: a broken
+/// entry must not stop the app from starting.
+fn parse_repo_picks(raw: Option<&str>) -> BTreeMap<String, String> {
+    raw.and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default()
+}
 
 impl StateDb {
     /// The value stored under `key`, if any.
@@ -51,6 +63,37 @@ impl StateDb {
         let key = key.to_string();
         self.exec_sync(move |conn| {
             conn.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+            Ok(())
+        })
+    }
+
+    /// The repositories picked per project folder, as `(project folder, repository)` in order.
+    pub fn repo_picks(&self) -> Result<Vec<(String, String)>> {
+        let raw = self.meta_get(GIT_REPO_PICKS)?;
+        Ok(parse_repo_picks(raw.as_deref()).into_iter().collect())
+    }
+
+    /// Remembers `repo` as the pick of the project folder `project` (replacing an earlier one).
+    /// Read and write happen in one step, so picks for other folders are kept.
+    pub fn set_repo_pick(&self, project: &str, repo: &str) -> Result<()> {
+        let (project, repo) = (project.to_string(), repo.to_string());
+        self.exec_sync(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![GIT_REPO_PICKS],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut picks = parse_repo_picks(raw.as_deref());
+            picks.insert(project, repo);
+            let json =
+                serde_json::to_string(&picks).map_err(|e| StoreError::Invalid(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![GIT_REPO_PICKS, json],
+            )?;
             Ok(())
         })
     }
@@ -89,6 +132,40 @@ mod tests {
         assert_eq!(
             db.meta_get(super::SELECTED_PROJECT).unwrap().as_deref(),
             Some(r"C:\dev\Tron")
+        );
+    }
+
+    #[test]
+    fn repo_picks_are_saved_per_project_and_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        {
+            let db = crate::StateDb::open(&path).unwrap();
+            assert!(db.repo_picks().unwrap().is_empty());
+            db.set_repo_pick(r"C:\work", r"C:\work\api").unwrap();
+            db.set_repo_pick(r"C:\play", r"C:\play\toy").unwrap();
+            // A new pick for the same folder replaces the old one and keeps the others.
+            db.set_repo_pick(r"C:\work", r"C:\work\web").unwrap();
+        }
+        let db = crate::StateDb::open(&path).unwrap();
+        assert_eq!(
+            db.repo_picks().unwrap(),
+            vec![
+                (r"C:\play".to_string(), r"C:\play\toy".to_string()),
+                (r"C:\work".to_string(), r"C:\work\web".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_broken_repo_picks_value_reads_as_empty_and_is_overwritten() {
+        let (_d, db) = temp_db();
+        db.meta_set(super::GIT_REPO_PICKS, "not json").unwrap();
+        assert!(db.repo_picks().unwrap().is_empty());
+        db.set_repo_pick(r"C:\work", r"C:\work\api").unwrap();
+        assert_eq!(
+            db.repo_picks().unwrap(),
+            vec![(r"C:\work".to_string(), r"C:\work\api".to_string())]
         );
     }
 

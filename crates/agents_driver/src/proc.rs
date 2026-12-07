@@ -30,6 +30,17 @@ pub fn apply_env(cmd: &mut Command, env: &[(String, Option<String>)]) {
     }
 }
 
+/// Name of the variable Claude Code reads its credentials, settings and sessions from.
+pub const CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
+
+/// [`crate::ThreadConfig::env`] entry that points Claude Code at the account folder `dir`. With
+/// no folder (the default account) the variable is removed, so a value inherited from the host
+/// cannot pick an account by accident.
+pub fn claude_config_env(dir: Option<&str>) -> (String, Option<String>) {
+    let dir = dir.map(str::trim).filter(|d| !d.is_empty());
+    (CLAUDE_CONFIG_DIR.into(), dir.map(str::to_string))
+}
+
 #[cfg(windows)]
 const EXTS: &[&str] = &[".exe", ".cmd", ".bat", ".com"];
 #[cfg(not(windows))]
@@ -226,6 +237,20 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_config_env_sets_the_account_folder_or_clears_the_variable() {
+        assert_eq!(
+            claude_config_env(Some(" C:/h/.claude-work ")),
+            ("CLAUDE_CONFIG_DIR".to_string(), Some("C:/h/.claude-work".to_string()))
+        );
+        assert_eq!(claude_config_env(None).1, None);
+        assert_eq!(claude_config_env(Some("  ")).1, None);
+        let mut cmd = Command::new("x");
+        apply_env(&mut cmd, &[claude_config_env(Some("D:/a"))]);
+        let got: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(got[0].1.and_then(|v| v.to_str()), Some("D:/a"));
+    }
 
     #[test]
     fn apply_env_sets_and_removes() {

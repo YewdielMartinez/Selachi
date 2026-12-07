@@ -143,6 +143,7 @@ mod tests {
             state,
             prompt_line: 0,
             command_line: 0,
+            command_col: None,
             output_start: 1,
             output_end: Some(5),
             origin: Default::default(),

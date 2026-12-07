@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -23,6 +23,7 @@ use ui_kit::{
     Button, DitherMeter, EmptyState, Icon, IconButton, RowMenu, RowMenus, SectionLabel,
     StatusGlyph, glass_hover, glass_selected, icon,
 };
+use ui_launcher::{Launcher, LauncherAction, RunState, Suggestion};
 
 use crate::menus::{MenuItem, MenuPick, TabMenuFacts, child_items, space_items, to_mk_items};
 use crate::paths::same_path;
@@ -54,6 +55,10 @@ pub struct UnifiedProps<'a> {
     /// Parent rows whose subagents are folded behind the chip / that list every one of them.
     pub kids_folded: &'a HashSet<TabId>,
     pub kids_all: &'a HashSet<TabId>,
+    /// The «Lanzador» list of each project that has launchers or suggestions (by project root).
+    pub launchers: &'a HashMap<PathBuf, LauncherSection>,
+    /// Projects whose «Lanzador» list is folded.
+    pub launchers_folded: &'a HashSet<PathBuf>,
     /// The tab row under the pointer (state kept by the shell).
     pub hovered_row: Option<TabId>,
     /// The space header under the pointer (by its key, not its position).
@@ -71,6 +76,121 @@ pub struct UnifiedProps<'a> {
     pub menus: &'a RowMenus,
     /// What each tab's menu depends on (computed by the shell).
     pub tab_menu: &'a HashMap<TabId, TabMenuFacts>,
+}
+
+/// What the «Lanzador» list of one project shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherSection {
+    /// The project's saved launchers, in the order they were saved.
+    pub rows: Vec<(Launcher, RunState)>,
+    /// Suggestions of its folder that are not saved yet.
+    pub suggestions: usize,
+}
+
+/// Pure: the saved launchers of `root` with their state, and how many suggestions are left.
+/// `None` when the list is switched off (`[sidebar] show_launchers = false`) or it has neither
+/// launchers nor suggestions (nothing is painted then).
+pub fn launcher_section(
+    show: bool,
+    items: &[Launcher],
+    state: impl Fn(u64) -> RunState,
+    root: &Path,
+    found: &[Suggestion],
+) -> Option<LauncherSection> {
+    if !show {
+        return None;
+    }
+    let rows: Vec<(Launcher, RunState)> = items
+        .iter()
+        .filter(|l| l.belongs_to(root))
+        .map(|l| (l.clone(), state(l.id)))
+        .collect();
+    let suggestions = ui_launcher::unsaved(found, items).len();
+    (!rows.is_empty() || suggestions > 0).then_some(LauncherSection { rows, suggestions })
+}
+
+/// Normalized key of a folder for grouping the sidebar's spaces: `/` and `\` are the same
+/// separator, the `\\?\` verbatim prefix is dropped, trailing separators are ignored and (on
+/// Windows) letters compare case-insensitively. Two spellings of one folder (`C:/repo`,
+/// `C:\repo\`, `\\?\C:\REPO`) share a key; folders that only look alike (`C:\a` vs `C:\ab`) do not.
+pub fn space_key(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    let s = match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    };
+    let joined = s.trim_end_matches(['\\', '/']).replace('/', "\\");
+    PathBuf::from(if cfg!(windows) {
+        joined.to_lowercase()
+    } else {
+        joined
+    })
+}
+
+/// The deepest of `candidates` that is `path` or contains it (by path components).
+fn deepest_containing<'a>(path: &Path, candidates: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    candidates
+        .iter()
+        .filter(|c| crate::paths::is_within(path, c.as_path()))
+        .max_by_key(|c| c.components().count())
+}
+
+/// The project folder a tab is listed under. A chat keeps its own project root (it may run in a
+/// worktree elsewhere); a terminal is matched to the deepest known project that contains its
+/// working directory, so one opened in a project (or a subfolder of it) stays with that project's
+/// chat instead of under its git repository on its own. Falls back to the normalized project root.
+/// Pure: no disk access (`is_within` compares components).
+pub fn project_root_for(
+    chat: bool,
+    cwd: Option<&Path>,
+    project_root: Option<&Path>,
+    candidates: &[PathBuf],
+) -> Option<PathBuf> {
+    if !chat && let Some(project) = cwd.and_then(|c| deepest_containing(c, candidates)) {
+        return Some(space_key(project));
+    }
+    project_root.map(space_key)
+}
+
+/// The project a click on a tab selects (where the next terminal/chat opens). Prefers the deepest
+/// project among `known` and the tab's own root that contains the tab's folder, so selecting a
+/// terminal does not move the destination to its git repository or to a parent project. Returns
+/// that folder as it is written (the store's spelling is preserved).
+pub fn selection_root(
+    cwd: Option<&Path>,
+    project_root: Option<&Path>,
+    known: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut candidates = known.to_vec();
+    if let Some(root) = project_root {
+        candidates.push(root.to_path_buf());
+    }
+    if let Some(project) = cwd.and_then(|c| deepest_containing(c, &candidates)) {
+        return Some(project.clone());
+    }
+    project_root.or(cwd).map(Path::to_path_buf)
+}
+
+/// `infos` with every tab's `project_root` rewritten to the space it belongs to (see
+/// [`project_root_for`]). `None` when nothing changes, so the caller keeps borrowing the original
+/// list. The rows still paint the tab's own title and state; only the grouping key changes.
+pub fn regroup_infos(infos: &[TabInfo], candidates: &[PathBuf]) -> Option<Vec<TabInfo>> {
+    let mut out: Vec<TabInfo> = infos.to_vec();
+    let mut changed = false;
+    for info in &mut out {
+        let chat = matches!(&info.icon, panel_api::TabIcon::Brand(_));
+        let next = project_root_for(
+            chat,
+            info.cwd.as_deref(),
+            info.project_root.as_deref(),
+            candidates,
+        );
+        if next != info.project_root {
+            info.project_root = next;
+            changed = true;
+        }
+    }
+    changed.then_some(out)
 }
 
 /// The compact usage meter of the footer.
@@ -233,9 +353,27 @@ fn panel_icons(p: &UnifiedProps, items: Vec<RailItem>) -> Div {
             .tooltip(title);
         if let Some(a) = action {
             let v = p.view.clone();
-            b = b.on_click(move |_, _, cx| send(&v, cx, SidebarEvent::Rail(a.clone())));
+            // Report the button's bounds so the «Paneles» picker opens anchored under it.
+            let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
+            let read = bounds.clone();
+            b = b.on_click(move |_, _, cx| {
+                let ev = match read.get() {
+                    Some(anchor) => SidebarEvent::RailAt(a.clone(), anchor, ui_kit::Side::Bottom),
+                    None => SidebarEvent::Rail(a.clone()),
+                };
+                send(&v, cx, ev);
+            });
+            let track = bounds;
+            row = row.child(
+                div().relative().flex_none().child(b).child(
+                    canvas(move |b, _, _| track.set(Some(b)), |_, (), _, _| {})
+                        .absolute()
+                        .size_full(),
+                ),
+            );
+        } else {
+            row = row.child(b);
         }
-        row = row.child(b);
     }
     row
 }
@@ -1114,6 +1252,197 @@ pub fn collapse_button(
         )
 }
 
+/// A «Lanzador» row of a project: running dot, name and play / stop + restart.
+fn launcher_row(
+    p: &UnifiedProps,
+    launcher: &Launcher,
+    state: RunState,
+    hover: Hsla,
+) -> impl IntoElement + use<> {
+    let t = p.theme;
+    let c = t.colors;
+    let ty = t.typography;
+    let id = launcher.id;
+    let dot = match state {
+        RunState::Running => Some(c.accent),
+        RunState::Idle => Some(c.outline),
+        RunState::Stopped => None,
+    };
+    let glass = p.glass;
+    let button = move |name: &str, ic: Icon, tip: &'static str| {
+        IconButton::new(SharedString::from(format!("ulnc-{name}-{id}")), t, ic)
+            .glass(glass)
+            .size(20.0)
+            .icon_size(11.0)
+            .tooltip(tip)
+    };
+    let mut row = div()
+        .id(SharedString::from(format!("ulnc-{id}")))
+        .w_full()
+        .h(px(24.0))
+        .my(px(1.0))
+        .pl(px(36.0))
+        .pr(px(6.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(Radius::PILL))
+        .hover(move |s| s.bg(hover))
+        .child(
+            div()
+                .size(px(6.0))
+                .flex_none()
+                .rounded_full()
+                .children(dot.map(|d| div().size_full().rounded_full().bg(d))),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_size(px(ty.ui_size_sm))
+                .text_color(if state == RunState::Stopped {
+                    c.muted
+                } else {
+                    c.text
+                })
+                .child(SharedString::from(launcher.name.clone())),
+        );
+    if state == RunState::Running {
+        let restart = launcher.clone();
+        row = row
+            .child(
+                button("restart", Icon::Update, "Reiniciar").on_click(move |_, _, cx| {
+                    crate::launcher_host::run_action(LauncherAction::Restart(restart.clone()), cx)
+                }),
+            )
+            .child(
+                button("stop", Icon::Stop, "Detener (Ctrl+C)").on_click(move |_, _, cx| {
+                    crate::launcher_host::run_action(LauncherAction::Stop(id), cx)
+                }),
+            );
+    } else {
+        let run = launcher.clone();
+        let tip = if state == RunState::Idle {
+            "Ejecutar de nuevo"
+        } else {
+            "Ejecutar en una pestaña nueva"
+        };
+        row = row.child(button("play", Icon::Play, tip).on_click(move |_, _, cx| {
+            crate::launcher_host::run_action(LauncherAction::Run(run.clone()), cx)
+        }));
+    }
+    row
+}
+
+/// The «Lanzador» list under a project: a foldable chip with the "+", its saved launchers and a
+/// line for the suggestions that are not saved yet.
+fn launcher_block(p: &UnifiedProps, root: &Path, sec: &LauncherSection) -> gpui::AnyElement {
+    let t = p.theme;
+    let c = t.colors;
+    let ty = t.typography;
+    let folded = p.launchers_folded.contains(root);
+    let hover = pill_bg(t, p.glass, false);
+    let key = root.to_string_lossy().into_owned();
+    let running = sec
+        .rows
+        .iter()
+        .filter(|(_, s)| *s == RunState::Running)
+        .count();
+    let label = if running > 0 {
+        format!("Lanzador · {running} en marcha")
+    } else {
+        "Lanzador".to_string()
+    };
+    let (view, root_fold, root_plus) = (p.view.clone(), root.to_path_buf(), root.to_path_buf());
+    let chip = div()
+        .id(SharedString::from(format!("ulnc-chip:{key}")))
+        .occlude()
+        .w_full()
+        .h(px(24.0))
+        .my(px(1.0))
+        .pl(px(36.0))
+        .pr(px(6.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(Radius::PILL))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .on_click(move |_, _, cx| {
+            view.update(cx, |v, cx| v.toggle_launchers(&root_fold, cx));
+        })
+        .tab_stop_row(focus_bg(t, p.glass))
+        .child(icon(
+            if folded {
+                Icon::ChevronRight
+            } else {
+                Icon::ChevronDown
+            },
+            12.0,
+            c.muted,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_size(px(ty.ui_size_xs))
+                .text_color(if running > 0 { c.accent } else { c.muted })
+                .child(SharedString::from(label)),
+        )
+        .child(
+            IconButton::new(SharedString::from(format!("ulnc-add:{key}")), t, Icon::Plus)
+                .glass(p.glass)
+                .size(20.0)
+                .icon_size(11.0)
+                .tooltip("Nuevo lanzador en este proyecto")
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    crate::launcher_host::open_panel(root_plus.clone(), true, cx);
+                }),
+        );
+    let mut block = div().flex().flex_col().child(chip);
+    if !folded {
+        for (l, state) in &sec.rows {
+            block = block.child(launcher_row(p, l, *state, hover));
+        }
+        if sec.suggestions > 0 {
+            let root_open = root.to_path_buf();
+            block = block.child(
+                div()
+                    .id(SharedString::from(format!("ulnc-sug:{key}")))
+                    .w_full()
+                    .h(px(22.0))
+                    .pl(px(52.0))
+                    .pr(px(6.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(Radius::PILL))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .text_size(px(ty.ui_size_xs))
+                    .text_color(c.outline)
+                    .on_click(move |_, _, cx| {
+                        crate::launcher_host::open_panel(root_open.clone(), false, cx)
+                    })
+                    .child(SharedString::from(if sec.suggestions == 1 {
+                        "1 sugerencia".to_string()
+                    } else {
+                        format!("{} sugerencias", sec.suggestions)
+                    })),
+            );
+        }
+    }
+    block.into_any_element()
+}
+
 /// The full sidebar body: scrolling middle plus the pinned footer.
 pub fn unified_content(p: &UnifiedProps, panel_items: Vec<RailItem>) -> Stateful<Div> {
     let t = p.theme;
@@ -1204,6 +1533,13 @@ pub fn unified_content(p: &UnifiedProps, panel_items: Vec<RailItem>) -> Stateful
         block = block.child(space_header(p, s, folded));
         if s.is_open() && !folded {
             block = block.child(rows_of(true));
+        }
+        if l.show_launchers
+            && !(s.is_open() && folded)
+            && !s.missing
+            && let Some(sec) = p.launchers.get(&s.root)
+        {
+            block = block.child(launcher_block(p, &s.root, sec));
         }
         spaces = spaces.child(block);
     }
@@ -1300,9 +1636,29 @@ pub fn unified_collapsed(p: &UnifiedProps, panel_items: Vec<RailItem>) -> Statef
                 .tooltip(title);
             if let Some(a) = action {
                 let v = view.clone();
-                b = b.on_click(move |_, _, cx| send(&v, cx, SidebarEvent::Rail(a.clone())));
+                // The collapsed column is vertical: the picker grows to the right of the button.
+                let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
+                let read = bounds.clone();
+                b = b.on_click(move |_, _, cx| {
+                    let ev = match read.get() {
+                        Some(anchor) => {
+                            SidebarEvent::RailAt(a.clone(), anchor, ui_kit::Side::Right)
+                        }
+                        None => SidebarEvent::Rail(a.clone()),
+                    };
+                    send(&v, cx, ev);
+                });
+                let track = bounds;
+                top = top.child(
+                    div().relative().flex_none().child(b).child(
+                        canvas(move |b, _, _| track.set(Some(b)), |_, (), _, _| {})
+                            .absolute()
+                            .size_full(),
+                    ),
+                );
+            } else {
+                top = top.child(b);
             }
-            top = top.child(b);
         }
     }
     top = top.child(div().h(px(6.0)));
@@ -1338,6 +1694,70 @@ mod tests {
 
     fn id(n: u64) -> TabId {
         gpui::EntityId::from(n)
+    }
+
+    #[test]
+    fn a_project_lists_its_launchers_and_the_suggestions_left() {
+        let root = Path::new("C:/repo");
+        let job = |id: u64, project: Option<&str>| Launcher {
+            id,
+            name: format!("l{id}"),
+            command: format!("npm run s{id}"),
+            project: project.map(PathBuf::from),
+            ..Default::default()
+        };
+        let items = [
+            job(1, Some("c:\\REPO")),
+            job(2, Some("D:/other")),
+            job(3, None),
+        ];
+        let state = |id| {
+            if id == 1 {
+                RunState::Running
+            } else {
+                RunState::Stopped
+            }
+        };
+        let sec = launcher_section(true, &items, state, root, &[]).unwrap();
+        assert_eq!(
+            sec.rows.len(),
+            1,
+            "other projects and globals are not listed here"
+        );
+        assert_eq!(sec.rows[0].1, RunState::Running);
+        assert_eq!(sec.suggestions, 0);
+
+        // The switch is off (`[sidebar] show_launchers = false`): nothing is listed.
+        assert_eq!(launcher_section(false, &items, state, root, &[]), None);
+
+        // Nothing saved and nothing suggested: no list at all.
+        assert_eq!(
+            launcher_section(true, &items, state, Path::new("E:/none"), &[]),
+            None
+        );
+
+        // A suggestion that is already saved does not count; a new one does.
+        let saved = Suggestion {
+            name: "x".into(),
+            command: "npm run s1".into(),
+            cwd: root.to_path_buf(),
+        };
+        let fresh = Suggestion {
+            command: "npm run dev".into(),
+            ..saved.clone()
+        };
+        let sec = launcher_section(true, &items, state, root, &[saved, fresh]).unwrap();
+        assert_eq!(sec.suggestions, 1);
+        let only = launcher_section(true, &[], state, root, &[fresh_for(root)]).unwrap();
+        assert!(only.rows.is_empty() && only.suggestions == 1);
+    }
+
+    fn fresh_for(root: &Path) -> Suggestion {
+        Suggestion {
+            name: "dev".into(),
+            command: "npm run dev".into(),
+            cwd: root.to_path_buf(),
+        }
     }
 
     #[test]
@@ -1413,5 +1833,104 @@ mod tests {
         let s = hover_transition(Some(1), 2, true);
         assert_eq!(s, Some(2));
         assert_eq!(hover_transition(s, 1, false), Some(2));
+    }
+
+    #[test]
+    fn space_keys_unify_spellings_but_never_merge_different_folders() {
+        let key = |p: &str| space_key(Path::new(p));
+        assert_eq!(key(r"C:\repo"), key("C:/repo"));
+        assert_eq!(key(r"C:\repo"), key(r"C:\repo\"));
+        assert_eq!(key(r"C:\repo"), key(r"\\?\C:\repo"));
+        assert_eq!(key(r"\\server\share\x"), key(r"\\server\share\x\"));
+        assert_ne!(key(r"C:\a"), key(r"C:\ab"));
+        assert_ne!(key(r"C:\a\b"), key(r"C:\a"));
+        assert_ne!(key(r"C:\repo"), key(r"C:\other"));
+        if cfg!(windows) {
+            assert_eq!(key(r"C:\repo"), key(r"c:\REPO"));
+            assert_eq!(key(r"C:\repo"), key(r"\\?\C:\REPO"));
+        }
+    }
+
+    fn tab(n: u64, icon: panel_api::TabIcon, cwd: &str, project_root: Option<&str>) -> TabInfo {
+        TabInfo {
+            id: gpui::EntityId::from(n),
+            title: "t".into(),
+            icon,
+            subtitle: None,
+            status: None,
+            last_activity: None,
+            cwd: Some(PathBuf::from(cwd)),
+            project_root: project_root.map(PathBuf::from),
+            tag: None,
+        }
+    }
+
+    #[test]
+    fn a_terminal_opened_in_a_project_joins_its_chat_space() {
+        use panel_api::{Icon, TabIcon};
+        // The chat lives in the project folder; the terminal reports its git root spelled another
+        // way (`git rev-parse` writes forward slashes and may change the drive's case).
+        let infos = [
+            tab(
+                1,
+                TabIcon::Brand("claude".into()),
+                r"C:\Proj",
+                Some(r"C:\Proj"),
+            ),
+            tab(2, TabIcon::Kind(Icon::Terminal), "C:/Proj", Some("c:/Proj")),
+        ];
+        let candidates = vec![PathBuf::from(r"C:\Proj")];
+        let fixed = regroup_infos(&infos, &candidates).expect("the roots are normalized");
+        let spaces =
+            crate::spaces::build_spaces(&fixed, store::GroupBy::Project, &HashMap::new(), &[]);
+        assert_eq!(spaces.len(), 1, "one space, not a duplicate: {spaces:?}");
+        assert_eq!(spaces[0].tabs, vec![0, 1]);
+    }
+
+    #[test]
+    fn a_terminal_in_a_project_subfolder_joins_the_project_too() {
+        use panel_api::{Icon, TabIcon};
+        let infos = [
+            tab(
+                1,
+                TabIcon::Brand("claude".into()),
+                r"C:\proj",
+                Some(r"C:\proj"),
+            ),
+            tab(2, TabIcon::Kind(Icon::Terminal), r"C:\proj\src\app", None),
+        ];
+        let candidates = vec![PathBuf::from(r"C:\proj")];
+        let fixed = regroup_infos(&infos, &candidates).expect("the subfolder is attributed");
+        let spaces =
+            crate::spaces::build_spaces(&fixed, store::GroupBy::Project, &HashMap::new(), &[]);
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0].tabs, vec![0, 1]);
+    }
+
+    #[test]
+    fn distinct_projects_are_not_merged() {
+        use panel_api::{Icon, TabIcon};
+        let infos = [
+            tab(1, TabIcon::Kind(Icon::Terminal), r"C:\a", Some(r"C:\a")),
+            tab(2, TabIcon::Kind(Icon::Terminal), r"C:\b", Some(r"C:\b")),
+        ];
+        let fixed = regroup_infos(&infos, &[]).unwrap_or_else(|| infos.to_vec());
+        let spaces =
+            crate::spaces::build_spaces(&fixed, store::GroupBy::Project, &HashMap::new(), &[]);
+        assert_eq!(spaces.len(), 2);
+    }
+
+    #[test]
+    fn selecting_a_terminal_keeps_its_project_as_the_destination() {
+        let known = vec![PathBuf::from(r"C:\proj")];
+        // The cwd is a subfolder of the project while the git root is the repository above it.
+        assert_eq!(
+            selection_root(
+                Some(Path::new(r"C:\proj\src")),
+                Some(Path::new(r"C:\repo")),
+                &known
+            ),
+            Some(space_key(Path::new(r"C:\proj")))
+        );
     }
 }

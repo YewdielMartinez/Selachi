@@ -23,7 +23,10 @@ use gpui::{
     SharedString, StrikethroughStyle, Style, TextRun, UnderlineStyle, Window, fill, font, outline,
     point, px, relative, size,
 };
-use term_core::{BlockState, CellFlags, CellView, Rgb8, Snapshot, Tint, classify_tint};
+use term_core::{
+    BlockState, CellFlags, CellView, CommandInput, Rgb8, Snapshot, Tint, classify_command_tint,
+    classify_tint,
+};
 use theme::TerminalColors;
 
 use store::config::CursorStyle;
@@ -119,6 +122,10 @@ struct TintColors {
     success: Rgb8,
     muted: Rgb8,
     accent: Rgb8,
+    command: Rgb8,
+    subcommand: Rgb8,
+    flag: Rgb8,
+    string: Rgb8,
 }
 
 impl TintColors {
@@ -128,12 +135,19 @@ impl TintColors {
         let fg = rgb8_of(theme.terminal.foreground);
         let c = theme.colors;
         let mix = |x: theme::Rgba, t: f32| blend(fg, rgba8(x), t);
+        // The typed command: the accent for the program, the info blue for subcommands, and the
+        // terminal's own cyan and green (the colours PSReadLine uses for options and strings).
+        let ansi = |i: usize| blend(fg, rgb8_of(theme.terminal.ansi[i]), 0.85);
         Self {
             error: mix(c.error, 0.85),
             warning: mix(c.warning, 0.85),
             success: mix(c.success, 0.80),
             muted: mix(c.muted, 1.0),
             accent: mix(c.accent, 0.80),
+            command: mix(c.accent, 0.80),
+            subcommand: mix(c.info, 0.80),
+            flag: ansi(6),
+            string: ansi(2),
         }
     }
 
@@ -144,6 +158,10 @@ impl TintColors {
             Tint::Success => self.success,
             Tint::Muted => self.muted,
             Tint::Accent => self.accent,
+            Tint::Command => self.command,
+            Tint::Subcommand => self.subcommand,
+            Tint::Flag => self.flag,
+            Tint::String => self.string,
         }
     }
 }
@@ -395,7 +413,7 @@ impl gpui::Element for TerminalElement {
                     CacheEntry {
                         last_used: 0,
                         row: Rc::new(build_row(
-                            &cells, None, None, default_bg, fonts, font_size, cw, window,
+                            &cells, None, None, None, default_bg, fonts, font_size, cw, window,
                         )),
                     }
                 });
@@ -417,6 +435,12 @@ impl gpui::Element for TerminalElement {
                 Some(c) => snap.row_hash[r] ^ (c as u64 + 1).wrapping_mul(0xA24B_AED4_963E_E407),
                 None => snap.row_hash[r],
             };
+            // A typed command is tinted word by word, so where it starts is part of the key.
+            let input = snap.command_inputs.get(r).copied().flatten();
+            let key = key
+                ^ input.map_or(0, |ci| {
+                    (ci.col as u64 * 2 + u64::from(ci.head) + 1).wrapping_mul(0x5851_F42D_4C95_7F2D)
+                });
             let entry = state.rows.entry(key).or_insert_with(|| {
                 shaped += 1;
                 CacheEntry {
@@ -425,6 +449,7 @@ impl gpui::Element for TerminalElement {
                         row,
                         block_col,
                         tint.as_ref(),
+                        input,
                         default_bg,
                         fonts,
                         font_size,
@@ -477,10 +502,11 @@ impl gpui::Element for TerminalElement {
                 }
             }
         }
-        // Ctrl-hovered path.
-        if let Some((vi, hit)) = &ui.link {
-            let x = origin.x + cw * hit.cols.start as f32;
-            let w = cw * (hit.cols.end - hit.cols.start) as f32;
+        // Ctrl/Shift-hovered path or URL.
+        if let Some((vi, link)) = &ui.link {
+            let cols = link.cols();
+            let x = origin.x + cw * cols.start as f32;
+            let w = cw * (cols.end - cols.start) as f32;
             let y = origin.y + ch * (*vi + 1) as f32 - px(2.0);
             frame.underline = Some(fill(
                 Bounds::new(point(x, y), size(w, px(1.0))),
@@ -600,6 +626,7 @@ fn build_row(
     row: &[CellView],
     block_col: Option<usize>,
     tint: Option<&TintColors>,
+    input: Option<CommandInput>,
     default_bg: Rgb8,
     fonts: &Fonts,
     font_size: Pixels,
@@ -607,7 +634,7 @@ fn build_row(
     window: &mut Window,
 ) -> CachedRow {
     let mut out = CachedRow::default();
-    let tints = tint.and_then(|t| tint_colors_of(row, t));
+    let tints = tint.and_then(|t| tint_colors_of(row, t, input));
 
     // Backgrounds: merge adjacent cells with the same non-default bg into one run.
     let mut run: Option<(usize, usize, Rgb8)> = None; // (start col, end col exclusive, bg)
@@ -679,7 +706,11 @@ fn build_row(
 /// The smart tint of a row: per cell, the colour to use instead of the default foreground.
 /// `None` when nothing in the row is eligible (no uncoloured text), which is the common case of
 /// coloured output and blank rows: then the classifier does not even run.
-fn tint_colors_of(row: &[CellView], colors: &TintColors) -> Option<Vec<Option<Rgb8>>> {
+fn tint_colors_of(
+    row: &[CellView],
+    colors: &TintColors,
+    input: Option<CommandInput>,
+) -> Option<Vec<Option<Rgb8>>> {
     if !row
         .iter()
         .any(|c| c.flags.default_fg && c.ch != ' ' && !c.flags.wide_spacer)
@@ -695,7 +726,14 @@ fn tint_colors_of(row: &[CellView], colors: &TintColors) -> Option<Vec<Option<Rg
         }
     }
     let mut spans = Vec::new();
-    classify_tint(&text, &mut spans);
+    match input {
+        // A typed command: its words only, the prompt before it is left alone.
+        Some(ci) => {
+            let from = starts.get(ci.col).copied().unwrap_or(text.len());
+            classify_command_tint(&text, from, ci.head, &mut spans);
+        }
+        None => classify_tint(&text, &mut spans),
+    }
     let mut any = false;
     let out: Vec<Option<Rgb8>> = row
         .iter()
@@ -793,6 +831,10 @@ mod tint_tests {
             success: Rgb8::new(3, 3, 3),
             muted: Rgb8::new(4, 4, 4),
             accent: Rgb8::new(5, 5, 5),
+            command: Rgb8::new(6, 6, 6),
+            subcommand: Rgb8::new(7, 7, 7),
+            flag: Rgb8::new(8, 8, 8),
+            string: Rgb8::new(9, 9, 9),
         }
     }
 
@@ -819,7 +861,7 @@ mod tint_tests {
     #[test]
     fn uncoloured_error_text_gets_the_error_colour() {
         let cells = row("error: could not compile src/main.rs:4:5", 0..0);
-        let t = tint_colors_of(&cells, &colors()).expect("tinted");
+        let t = tint_colors_of(&cells, &colors(), None).expect("tinted");
         assert_eq!(t[0], Some(colors().error));
         assert_eq!(t[8], Some(colors().error), "the whole message");
         let path = "error: could not compile ".len();
@@ -830,20 +872,20 @@ mod tint_tests {
     fn colours_set_by_the_program_are_never_overridden() {
         // `error:` already red (SGR); the rest of the line is plain.
         let cells = row("error: boom", 0..6);
-        let t = tint_colors_of(&cells, &colors()).expect("tinted");
+        let t = tint_colors_of(&cells, &colors(), None).expect("tinted");
         for (i, c) in t.iter().take(6).enumerate() {
             assert_eq!(*c, None, "cell {i} was coloured by the program");
         }
         assert_eq!(t[7], Some(colors().error), "plain text after it is tinted");
         // a fully coloured row is not even classified
-        assert!(tint_colors_of(&row("error: boom", 0..11), &colors()).is_none());
+        assert!(tint_colors_of(&row("error: boom", 0..11), &colors(), None).is_none());
     }
 
     #[test]
     fn rows_without_anything_to_tint_return_nothing() {
         for text in ["", "      ", "hello world", r"PS C:\Users\me>"] {
             assert!(
-                tint_colors_of(&row(text, 0..0), &colors()).is_none(),
+                tint_colors_of(&row(text, 0..0), &colors(), None).is_none(),
                 "{text:?}"
             );
         }
@@ -865,11 +907,25 @@ mod tint_tests {
                 ..cells[0]
             },
         );
-        let t = tint_colors_of(&cells, &colors()).expect("tinted");
+        let t = tint_colors_of(&cells, &colors(), None).expect("tinted");
         assert_eq!(t.len(), cells.len());
         let e = cells.iter().position(|c| c.ch == 's').expect("s");
         assert_eq!(t[e], Some(colors().accent));
         assert_eq!(t[0], None);
+    }
+
+    #[test]
+    fn a_typed_command_is_tinted_from_its_start_only() {
+        let cells = row("PS> aws ssm --target x", 0..0);
+        let input = Some(CommandInput { col: 4, head: true });
+        let t = tint_colors_of(&cells, &colors(), input).expect("tinted");
+        assert_eq!(t[3], None, "the prompt is left alone");
+        assert_eq!(t[4], Some(colors().command), "program");
+        assert_eq!(t[8], Some(colors().subcommand), "subcommand");
+        assert_eq!(t[15], Some(colors().flag), "option");
+        // Without the command rule the same words are output: no program colour.
+        let out = tint_colors_of(&cells, &colors(), None);
+        assert!(out.is_none_or(|v| v[4] != Some(colors().command)));
     }
 
     /// 20 000 rows of mixed build output: the tint is a one-off cost per changed row (the painter
@@ -908,7 +964,7 @@ mod tint_tests {
         let start = std::time::Instant::now();
         let tinted = rows
             .iter()
-            .filter(|r| tint_colors_of(r, &c).is_some())
+            .filter(|r| tint_colors_of(r, &c, None).is_some())
             .count();
         let per_row = start.elapsed() / rows.len() as u32;
         assert!(tinted > rows.len() / 2, "{tinted} tinted");

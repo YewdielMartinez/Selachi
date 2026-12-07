@@ -28,6 +28,7 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::{Term, TermMode};
 
 use crate::osc::{Mark, OscEvent};
+use crate::snapshot::CommandInput;
 
 /// An absolute scrollback line (see the module docs).
 pub type AbsLine = u64;
@@ -105,6 +106,8 @@ pub struct Block {
     pub prompt_line: AbsLine,
     /// Line where the typed command starts (OSC 133 `B`).
     pub command_line: AbsLine,
+    /// Column where the typed command starts on `command_line` (`None` without a `B` mark).
+    pub command_col: Option<usize>,
     /// First line of the output (first full line after the command was submitted).
     pub output_start: AbsLine,
     /// End of the output, exclusive; `None` while the command runs.
@@ -360,6 +363,55 @@ impl BlockTracker {
 
     // ---- feeding -----------------------------------------------------------------------
 
+    /// The typed command on each viewport row of `term` (see [`CommandInput`]). Empty inside a
+    /// full-screen app.
+    pub(crate) fn fill_command_inputs<L: EventListener>(
+        &self,
+        term: &Term<L>,
+        out: &mut Vec<Option<CommandInput>>,
+    ) {
+        out.clear();
+        let grid = term.grid();
+        let rows = term.screen_lines();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            out.resize(rows, None);
+            return;
+        }
+        let hist = grid.history_size();
+        let cursor = self.abs(hist, i64::from(grid.cursor.point.line.0));
+        out.extend((0..rows).map(|r| {
+            let abs = self.abs_of_viewport_row(hist, grid.display_offset(), r);
+            self.command_input_at(abs, cursor)
+        }));
+    }
+
+    /// The typed command on absolute line `abs`: the prompt in progress (up to the cursor line
+    /// `cursor`) or the command of a block. Without a `B` mark the command is unknown.
+    fn command_input_at(&self, abs: AbsLine, cursor: AbsLine) -> Option<CommandInput> {
+        if let Some((line, col)) = self.pending.as_ref().and_then(|p| p.cmd_start) {
+            if abs == line {
+                return Some(CommandInput { col, head: true });
+            }
+            if line < abs && abs <= cursor {
+                return Some(CommandInput {
+                    col: 0,
+                    head: false,
+                });
+            }
+        }
+        let b = self
+            .blocks
+            .iter()
+            .rev()
+            .find(|b| b.command_line <= abs && abs < b.output_start)?;
+        let col = b.command_col?;
+        let head = abs == b.command_line;
+        Some(CommandInput {
+            col: if head { col } else { 0 },
+            head,
+        })
+    }
+
     fn cursor<L: EventListener>(&mut self, term: &Term<L>) -> (AbsLine, usize) {
         let hist = term.grid().history_size();
         self.observe(hist);
@@ -488,6 +540,7 @@ impl BlockTracker {
             state: BlockState::Running,
             prompt_line: pending.prompt_line,
             command_line,
+            command_col: pending.cmd_start.map(|(_, c)| c),
             output_start: if col == 0 { line } else { line + 1 },
             output_end: None,
             origin: self.expected_origin.take().unwrap_or_default(),

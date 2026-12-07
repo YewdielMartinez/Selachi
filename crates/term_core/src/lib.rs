@@ -40,5 +40,5 @@ pub use shell::{
     PWSH_INTEGRATION, default_shell, install_pwsh_integration, program_exists,
     pwsh_integration_args,
 };
-pub use snapshot::{CellFlags, CellView, Selected, Snapshot};
-pub use tint::{Tint, classify as classify_tint};
+pub use snapshot::{CellFlags, CellView, CommandInput, Selected, Snapshot};
+pub use tint::{Tint, classify as classify_tint, classify_command as classify_command_tint};

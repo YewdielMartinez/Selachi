@@ -39,6 +39,40 @@ pub enum ProfilesEvent {
     Saved(PathBuf),
     /// A profile file was deleted.
     Deleted(PathBuf),
+    /// "Abrir" on the memory file: the host should open it in the viewer (like a tree click).
+    OpenFile(PathBuf),
+    /// "Instalar perfiles…": the host runs `selachi-agent profiles init --pack <pack>`
+    /// (`principales`, `especializados` or `todos`). Nothing is written by the editor itself.
+    InstallProfiles(String),
+}
+
+/// The memory file of the draft and its size, read once when the draft opens or after saving.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MemoryInfo {
+    path: PathBuf,
+    bytes: Option<u64>,
+}
+
+/// The list rows grouped for display: "Principales", "Especializados" and "Otros" (no category),
+/// each sorted by name (case-insensitive). The indices point at `entries`.
+pub(crate) fn group_entries(entries: &[Entry]) -> [(&'static str, Vec<usize>); 3] {
+    let mut groups: [(&'static str, Vec<usize>); 3] = [
+        ("Principales", Vec::new()),
+        ("Especializados", Vec::new()),
+        ("Otros", Vec::new()),
+    ];
+    for (i, e) in entries.iter().enumerate() {
+        let group = match e.profile.as_ref().ok().and_then(|p| p.category.as_deref()) {
+            Some("principal") => 0,
+            Some("especializado") => 1,
+            _ => 2,
+        };
+        groups[group].1.push(i);
+    }
+    for (_, indices) in groups.iter_mut() {
+        indices.sort_by_key(|i| entries[*i].title().to_lowercase());
+    }
+    groups
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +111,10 @@ struct Inputs {
     /// New `allowed_commands` pattern.
     command: Entity<TextField>,
     context: Entity<TextField>,
+    /// One glob per line.
+    write_scope: Entity<TextField>,
+    /// One check command per line.
+    checks: Entity<TextField>,
     task: Entity<TextField>,
     import: Entity<TextField>,
 }
@@ -105,6 +143,10 @@ pub struct ProfilesEditor {
     files: Option<Rc<Vec<String>>>,
     files_for: Option<PathBuf>,
     suggestions: Vec<String>,
+    /// Size of the draft's memory file, read when the draft opens and after saving.
+    memory_info: Option<MemoryInfo>,
+    /// "Instalar perfiles…" panel with its three packs.
+    show_install: bool,
     /// The models each agent itself reported (`models-catalog.json`, read off the UI thread).
     catalog: agents_driver::catalog::Catalog,
     /// The agent whose list is being asked for right now («Actualizar lista»).
@@ -118,6 +160,31 @@ impl EventEmitter<ProfilesEvent> for ProfilesEditor {}
 fn field(theme: Theme, placeholder: &str, cx: &mut Context<ProfilesEditor>) -> Entity<TextField> {
     let placeholder = placeholder.to_string();
     cx.new(|cx| TextField::new(theme, cx).placeholder(placeholder))
+}
+
+fn area(
+    theme: Theme,
+    placeholder: &str,
+    lines: usize,
+    cx: &mut Context<ProfilesEditor>,
+) -> Entity<TextField> {
+    let placeholder = placeholder.to_string();
+    cx.new(|cx| {
+        TextField::area(theme, cx)
+            .lines(lines, 10)
+            .enter_mode(EnterMode::Newline)
+            .placeholder(placeholder)
+    })
+}
+
+/// The non-empty lines of a text area: the list fields (`write_scope`, `checks`) hold one entry
+/// per line, and blank lines are ignored.
+fn lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// The catalog name of a profile's agent (`None` for `acp:<command>`).
@@ -166,11 +233,23 @@ impl ProfilesEditor {
                 cx,
             ),
             context: field(theme, "Buscar un archivo del proyecto…", cx),
+            write_scope: area(
+                theme,
+                "Un glob por línea, p. ej. crates/api/** o tests/**",
+                3,
+                cx,
+            ),
+            checks: area(
+                theme,
+                "Un comando por línea, p. ej. cargo check --workspace",
+                3,
+                cx,
+            ),
             task: cx.new(|cx| TextField::new(theme, cx).with_text(SAMPLE_TASK)),
             import: field(theme, "C:\\ruta\\perfil.toml o .claude\\agents\\x.md", cx),
         };
         let mut subs = Vec::new();
-        let text_inputs: [(&'static str, Entity<TextField>); 8] = [
+        let text_inputs: [(&'static str, Entity<TextField>); 10] = [
             ("name", inputs.name.clone()),
             ("description", inputs.description.clone()),
             ("acp", inputs.acp.clone()),
@@ -178,6 +257,8 @@ impl ProfilesEditor {
             ("timeout", inputs.timeout.clone()),
             ("budget_tokens", inputs.budget.clone()),
             ("instructions", inputs.instructions.clone()),
+            ("write_scope", inputs.write_scope.clone()),
+            ("checks", inputs.checks.clone()),
             ("task", inputs.task.clone()),
         ];
         for (key, f) in text_inputs {
@@ -238,6 +319,8 @@ impl ProfilesEditor {
             files: None,
             files_for: None,
             suggestions: Vec::new(),
+            memory_info: None,
+            show_install: false,
             catalog: agents_driver::catalog::Catalog::default(),
             models_busy: None,
             tasks: Vec::new(),
@@ -283,8 +366,12 @@ impl ProfilesEditor {
             {
                 d.scope = Scope::Global;
             }
+            self.memory_info = None;
             if self.loaded {
                 self.reload(cx);
+            }
+            if self.draft.is_some() {
+                self.refresh_memory(cx);
             }
             cx.notify();
         }
@@ -410,6 +497,41 @@ impl ProfilesEditor {
         }));
     }
 
+    /// Reads the draft's memory file (its size) once, off the UI thread: when the draft opens,
+    /// after saving and when the project or the switch changes. Never per frame.
+    fn refresh_memory(&mut self, cx: &mut Context<Self>) {
+        let target = self.draft.as_ref().and_then(|d| {
+            if !d.profile.memory {
+                return None;
+            }
+            let root = self.project_root.as_ref()?;
+            let typed = self.inputs.name.read(cx).text().trim().to_string();
+            let name = if typed.is_empty() {
+                d.profile.name.trim().to_string()
+            } else {
+                typed
+            };
+            (!name.is_empty()).then(|| profiles::memory_path(root, &name))
+        });
+        self.memory_info = None;
+        let Some(path) = target else {
+            cx.notify();
+            return;
+        };
+        let read = path.clone();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let bytes = cx
+                .background_executor()
+                .spawn(async move { std::fs::metadata(&read).ok().map(|m| m.len()) })
+                .await;
+            this.update(cx, |s, cx| {
+                s.memory_info = Some(MemoryInfo { path, bytes });
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     /// Loads the list the first time the section is shown.
     pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
         if !self.loaded {
@@ -446,6 +568,8 @@ impl ProfilesEditor {
         }
         p.model = Some(text(&self.inputs.model).trim().to_string()).filter(|m| !m.is_empty());
         p.instructions = text(&self.inputs.instructions);
+        p.write_scope = lines(&text(&self.inputs.write_scope));
+        p.checks = lines(&text(&self.inputs.checks));
         let t = text(&self.inputs.timeout);
         p.timeout = if t.trim().is_empty() {
             None
@@ -513,6 +637,8 @@ impl ProfilesEditor {
             i.deny.clone(),
             i.command.clone(),
             i.context.clone(),
+            i.write_scope.clone(),
+            i.checks.clone(),
             i.task.clone(),
             i.import.clone(),
         ]
@@ -544,6 +670,8 @@ impl ProfilesEditor {
             cx,
         );
         set(&self.inputs.instructions, &p.instructions, cx);
+        set(&self.inputs.write_scope, &p.write_scope.join("\n"), cx);
+        set(&self.inputs.checks, &p.checks.join("\n"), cx);
         for f in [
             &self.inputs.allow,
             &self.inputs.deny,
@@ -562,6 +690,7 @@ impl ProfilesEditor {
         self.add_errors.clear();
         self.suggestions.clear();
         self.show_dry_run = false;
+        self.refresh_memory(cx);
         cx.notify();
     }
 
@@ -782,7 +911,11 @@ impl ProfilesEditor {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let path = profiles::write_profile(&dir, &p)?;
+                    // Comments and keys this editor does not know survive the save.
+                    let existing = origin
+                        .as_ref()
+                        .and_then(|old| std::fs::read_to_string(old).ok());
+                    let path = profiles::write_profile_merging(&dir, &p, existing.as_deref())?;
                     // renamed or moved: the old file goes away only after the new one exists
                     if let Some(old) = origin
                         && old != path
@@ -812,6 +945,7 @@ impl ProfilesEditor {
                     origin: Some(path.clone()),
                     dirty: false,
                 });
+                self.refresh_memory(cx);
                 self.reload(cx);
                 cx.emit(ProfilesEvent::Saved(path));
             }
@@ -901,6 +1035,20 @@ impl ProfilesEditor {
             })
             .ok();
         }));
+        cx.notify();
+    }
+
+    /// "Instalar perfiles…": the editor writes nothing itself; the host runs
+    /// `selachi-agent profiles init --pack <pack>` so the starters have a single owner.
+    fn install(&mut self, pack: &str, cx: &mut Context<Self>) {
+        self.show_install = false;
+        let label = match pack {
+            "principales" => "los perfiles principales",
+            "especializados" => "los perfiles especializados",
+            _ => "todos los perfiles",
+        };
+        self.notice = Some((format!("Instalando {label}…"), false));
+        cx.emit(ProfilesEvent::InstallProfiles(pack.to_string()));
         cx.notify();
     }
 
@@ -1142,116 +1290,26 @@ impl ProfilesEditor {
                 .into_any_element(),
             );
         }
-        let selected_path = self.draft.as_ref().and_then(|d| d.origin.clone());
-        for (i, e) in self.entries.iter().enumerate() {
-            let sel = selected_path.as_ref() == Some(&e.path);
-            let (title, desc, mark) = match &e.profile {
-                Ok(p) => (
-                    e.title(),
-                    p.description.clone(),
-                    Some(AgentMark::from_name(p.agent.trim_start_matches("acp:"))),
-                ),
-                Err(msg) => (e.title(), format!("Archivo con errores: {msg}"), None),
-            };
-            let invalid = e.profile.is_err();
-            let badge = status_pill(&t, e.scope.label(), PillTone::Neutral);
-            let menu_items = {
-                let view = cx.entity();
-                let (v1, v2, v4) = (view.clone(), view.clone(), view);
-                let profile = e.profile.clone().ok();
-                let (dup, toml) = (profile.clone(), profile.clone());
-                vec![
-                    MenuItem::action("edit", "Editar")
-                        .icon(Icon::Edit)
-                        .on_select(move |_, cx| v1.update(cx, |s, cx| s.select_entry(i, cx))),
-                    MenuItem::action("duplicate", "Duplicar")
-                        .icon(Icon::Copy)
-                        .disabled(dup.is_none())
-                        .on_select(move |_, cx| {
-                            if let Some(p) = dup.clone() {
-                                v2.update(cx, |s, cx| s.start_new(Some(p), cx));
-                            }
-                        }),
-                    MenuItem::action("copy-toml", "Copiar TOML")
-                        .icon(Icon::Copy)
-                        .disabled(toml.is_none())
-                        .on_select(move |_, cx| {
-                            if let Some(p) = toml.as_ref() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    profiles::to_toml(p),
-                                ));
-                            }
-                        }),
-                    MenuItem::separator(),
-                    MenuItem::action("delete", "Eliminar")
-                        .icon(Icon::Trash)
-                        .danger(true)
-                        .on_select(move |_, cx| {
-                            // Opens the profile and asks, like the trash button of its form.
-                            v4.update(cx, |s, cx| {
-                                s.select_entry(i, cx);
-                                s.confirm = Some(Confirm::Delete);
-                                cx.notify();
-                            });
-                        }),
-                ]
-            };
-            let row_menu = self.row_menus.get(format!("profile-{i}"));
-            rows.push(
-                row_menu.wrap(
-                    format!("ctx-profile-row-{i}"),
-                    &t,
-                    menu_items,
+        if self.loaded && !self.entries.is_empty() {
+            for (title, indices) in group_entries(&self.entries) {
+                if indices.is_empty() {
+                    continue;
+                }
+                rows.push(
                     div()
-                        .id(SharedString::from(format!("profile-row-{i}")))
-                        .min_w_0()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .mx(px(6.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .rounded(px(Radius::PILL))
-                        .cursor_pointer()
-                        .when(sel, |d| d.bg(c.surface_3))
-                        .when(!sel, |d| d.hover(|s| s.bg(c.surface_2)))
-                        .on_click(cx.listener(move |s, _, _, cx| s.select_entry(i, cx)))
-                        .child(match mark {
-                            Some(m) => ui_kit::agent_icon(m, 16.0, c.muted).into_any_element(),
-                            None => icon(Icon::Alert, 16.0, c.error).into_any_element(),
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(ty.ui_size_md))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if invalid { c.error } else { c.text })
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .child(SharedString::from(title)),
-                                )
-                                .when(!desc.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(ty.ui_size_sm))
-                                            .text_color(c.muted)
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
-                                            .child(SharedString::from(desc)),
-                                    )
-                                }),
-                        )
-                        .child(badge),
-                ),
-            );
+                        .px(px(16.0))
+                        .pt(px(8.0))
+                        .pb(px(2.0))
+                        .text_size(px(ty.ui_size_xs))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c.muted)
+                        .child(SharedString::from(format!("{title} ({})", indices.len())))
+                        .into_any_element(),
+                );
+                for i in indices {
+                    rows.push(self.list_row(i, cx));
+                }
+            }
         }
 
         // actions under the list
@@ -1278,8 +1336,66 @@ impl ProfilesEditor {
                 self.btn(cx, "profiles-reload", "Volver a leer", true, |s, cx| {
                     s.reload(cx)
                 }),
-            );
+            )
+            .child(self.btn(
+                cx,
+                "profiles-install",
+                "Instalar perfiles…",
+                true,
+                |s, cx| {
+                    s.show_install = !s.show_install;
+                    cx.notify();
+                },
+            ));
         rows.push(actions.into_any_element());
+
+        if self.show_install {
+            rows.push(
+                plain_row(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(note(
+                            &t,
+                            "Instala los perfiles incluidos en %APPDATA%\\Selachi\\agents. Elige el paquete; los archivos que ya tengas no se sobrescriben.",
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(self.btn(
+                                    cx,
+                                    "profiles-install-principales",
+                                    "Principales",
+                                    false,
+                                    |s, cx| s.install("principales", cx),
+                                ))
+                                .child(self.btn(
+                                    cx,
+                                    "profiles-install-especializados",
+                                    "Especializados",
+                                    false,
+                                    |s, cx| s.install("especializados", cx),
+                                ))
+                                .child(self.btn(
+                                    cx,
+                                    "profiles-install-todos",
+                                    "Todos",
+                                    false,
+                                    |s, cx| s.install("todos", cx),
+                                ))
+                                .child(self.btn(cx, "profiles-install-no", "Cancelar", true, |s, cx| {
+                                    s.show_install = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element(),
+            );
+        }
 
         if let Some(Confirm::Templates(names)) = &self.confirm {
             let dir = profiles::global_dir(&self.data_dir);
@@ -1362,6 +1478,123 @@ impl ProfilesEditor {
         group_with_action(&t, "Perfiles", new_btn, rows).into_any_element()
     }
 
+    /// One row of the profile list (the same row in every category group).
+    fn list_row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let Some(e) = self.entries.get(i).cloned() else {
+            return div().into_any_element();
+        };
+        let selected_path = self.draft.as_ref().and_then(|d| d.origin.clone());
+        let sel = selected_path.as_ref() == Some(&e.path);
+        let (title, desc, mark) = match &e.profile {
+            Ok(p) => (
+                e.title(),
+                p.description.clone(),
+                Some(AgentMark::from_name(p.agent.trim_start_matches("acp:"))),
+            ),
+            Err(msg) => (e.title(), format!("Archivo con errores: {msg}"), None),
+        };
+        let invalid = e.profile.is_err();
+        let badge = status_pill(&t, e.scope.label(), PillTone::Neutral);
+        let menu_items = {
+            let view = cx.entity();
+            let (v1, v2, v4) = (view.clone(), view.clone(), view);
+            let profile = e.profile.ok();
+            let (dup, toml) = (profile.clone(), profile);
+            vec![
+                MenuItem::action("edit", "Editar")
+                    .icon(Icon::Edit)
+                    .on_select(move |_, cx| v1.update(cx, |s, cx| s.select_entry(i, cx))),
+                MenuItem::action("duplicate", "Duplicar")
+                    .icon(Icon::Copy)
+                    .disabled(dup.is_none())
+                    .on_select(move |_, cx| {
+                        if let Some(p) = dup.clone() {
+                            v2.update(cx, |s, cx| s.start_new(Some(p), cx));
+                        }
+                    }),
+                MenuItem::action("copy-toml", "Copiar TOML")
+                    .icon(Icon::Copy)
+                    .disabled(toml.is_none())
+                    .on_select(move |_, cx| {
+                        if let Some(p) = toml.as_ref() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(profiles::to_toml(p)));
+                        }
+                    }),
+                MenuItem::separator(),
+                MenuItem::action("delete", "Eliminar")
+                    .icon(Icon::Trash)
+                    .danger(true)
+                    .on_select(move |_, cx| {
+                        // Opens the profile and asks, like the trash button of its form.
+                        v4.update(cx, |s, cx| {
+                            s.select_entry(i, cx);
+                            s.confirm = Some(Confirm::Delete);
+                            cx.notify();
+                        });
+                    }),
+            ]
+        };
+        let row_menu = self.row_menus.get(format!("profile-{i}"));
+        row_menu
+            .wrap(
+                format!("ctx-profile-row-{i}"),
+                &t,
+                menu_items,
+                div()
+                    .id(SharedString::from(format!("profile-row-{i}")))
+                    .min_w_0()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .mx(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .rounded(px(Radius::PILL))
+                    .cursor_pointer()
+                    .when(sel, |d| d.bg(c.surface_3))
+                    .when(!sel, |d| d.hover(|s| s.bg(c.surface_2)))
+                    .on_click(cx.listener(move |s, _, _, cx| s.select_entry(i, cx)))
+                    .child(match mark {
+                        Some(m) => ui_kit::agent_icon(m, 16.0, c.muted).into_any_element(),
+                        None => icon(Icon::Alert, 16.0, c.error).into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(ty.ui_size_md))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if invalid { c.error } else { c.text })
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(SharedString::from(title)),
+                            )
+                            .when(!desc.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(ty.ui_size_sm))
+                                        .text_color(c.muted)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(SharedString::from(desc)),
+                                )
+                            }),
+                    )
+                    .child(badge),
+            )
+            .into_any_element()
+    }
+
     fn form_groups(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = self.theme;
         let c = t.colors;
@@ -1413,6 +1646,25 @@ impl ProfilesEditor {
             (_, false) => "Global (%APPDATA%\\Selachi\\agents). Abre un proyecto para guardar perfiles versionables.".to_string(),
             (_, true) => "Global: todos tus proyectos. Proyecto: .selachi\\agents, se puede versionar con git.".to_string(),
         };
+
+        let category_sel = self.select(
+            cx,
+            "profile-category",
+            vec![
+                (String::new(), "Sin categoría".to_string(), false),
+                ("principal".to_string(), "Principal".to_string(), false),
+                (
+                    "especializado".to_string(),
+                    "Especializado".to_string(),
+                    false,
+                ),
+            ],
+            d.profile.category.as_deref().unwrap_or(""),
+            |s, v, cx| {
+                let v = Some(v.to_string()).filter(|v| !v.is_empty());
+                s.edit(cx, |d| d.profile.category = v);
+            },
+        );
 
         let agent_value = if d.profile.agent.starts_with("acp") {
             "acp".to_string()
@@ -1650,6 +1902,65 @@ impl ProfilesEditor {
                     this.update(cx, |s, cx| s.edit(cx, |d| d.profile.worktree = on))
                 })
         };
+        let memory_toggle = {
+            let this = cx.entity();
+            ui_kit::Toggle::new("profile-memory", &t)
+                .on(d.profile.memory)
+                .on_change(move |on, _, cx| {
+                    this.update(cx, |s, cx| {
+                        s.edit(cx, |d| d.profile.memory = on);
+                        s.refresh_memory(cx);
+                    })
+                })
+        };
+        // The memory file: its path, its size and "Abrir" (read once when the draft opens, after
+        // saving and when the switch changes; never per frame).
+        let memory_control = {
+            let mut col = div().flex().flex_col().gap(px(6.0)).items_end();
+            match (&self.memory_info, &self.project_root) {
+                (Some(info), Some(root)) if d.profile.memory => {
+                    let rel = info
+                        .path
+                        .strip_prefix(root)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| info.path.display().to_string());
+                    let size = info
+                        .bytes
+                        .map(crate::fmt::bytes)
+                        .unwrap_or_else(|| "aún no existe".to_string());
+                    let mut line = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(ty.ui_size_sm))
+                                .text_color(c.text)
+                                .child(SharedString::from(rel)),
+                        )
+                        .child(note(&t, size));
+                    if info.bytes.is_some() {
+                        line = line.child(self.btn(
+                            cx,
+                            "profile-memory-open",
+                            "Abrir",
+                            true,
+                            |s, cx| {
+                                if let Some(info) = &s.memory_info {
+                                    cx.emit(ProfilesEvent::OpenFile(info.path.clone()));
+                                }
+                            },
+                        ));
+                    }
+                    col = col.child(line);
+                }
+                _ => {
+                    col = col.child(note(&t, "Se lee al abrir el perfil y tras guardar."));
+                }
+            }
+            col
+        };
         let fmt_opts: Vec<(String, String, bool)> =
             [("text", "Texto"), ("json", "JSON"), ("diff", "Diff")]
                 .iter()
@@ -1692,6 +2003,18 @@ impl ProfilesEditor {
                 Some(scope_desc.into()),
                 scope_control,
                 None,
+            )
+            .into_any_element(),
+            row(
+                &t,
+                narrow,
+                "Categoría",
+                Some(
+                    "Solo agrupa el perfil en la lista: Principales, Especializados u Otros."
+                        .into(),
+                ),
+                category_sel,
+                issue("category"),
             )
             .into_any_element(),
             row(&t, narrow, "Agente", None, agent_sel, issue("agent")).into_any_element(),
@@ -1935,6 +2258,51 @@ impl ProfilesEditor {
         )
         .into_any_element();
 
+        // ---- scope, checks and role memory ----
+        let mut scope_rows = vec![
+            row(
+                &t,
+                narrow,
+                "Puede escribir en",
+                Some("Globs relativos al proyecto (p. ej. crates/api/**). Vacío = sin límite.".into()),
+                self.input(&self.inputs.write_scope.clone(), 420.0),
+                issue("write_scope"),
+            )
+            .into_any_element(),
+            row(
+                &t,
+                narrow,
+                "Verificación",
+                Some("Selachi los ejecuta tras la tarea; si uno falla, la tarea falla.".into()),
+                self.input(&self.inputs.checks.clone(), 420.0),
+                issue("checks"),
+            )
+            .into_any_element(),
+            row(
+                &t,
+                narrow,
+                "Memoria del rol",
+                Some("Adjunta .selachi\\memory\\<perfil>.md como contexto y pide al agente cerrar con «## Lecciones». Solo se escribe cuando tú lo pides.".into()),
+                memory_toggle,
+                None,
+            )
+            .into_any_element(),
+        ];
+        if d.profile.memory && has_project {
+            scope_rows.push(
+                row(
+                    &t,
+                    narrow,
+                    "Archivo de memoria",
+                    Some("Se lee al abrir y tras guardar; «Abrir» lo muestra en el visor.".into()),
+                    memory_control,
+                    None,
+                )
+                .into_any_element(),
+            );
+        }
+        let scope_group = group(&t, Some("Alcance y verificación"), scope_rows).into_any_element();
+
         // ---- final prompt + dry run ----
         let files: Vec<ContextFile> = profiles::context_files(&form, self.project_root.as_deref());
         let task = self.inputs.task.read(cx).text().to_string();
@@ -2072,6 +2440,7 @@ impl ProfilesEditor {
             tools,
             approvals,
             context,
+            scope_group,
             preview,
             footer.into_any_element(),
         ]

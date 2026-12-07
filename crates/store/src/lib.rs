@@ -24,7 +24,7 @@ pub mod snippets;
 
 pub use config::{
     layout_changed, wireframe, AgentModelPrefs, AgentProfiles, BottomBar, BuiltinPreset,
-    ChatConfig, Config, ConfigEvent, ConfigLoad, ConfigWatcher, CustomPreset, Delegation, Density,
+    ChatConfig, ClaudeAccount, Config, ConfigEvent, ConfigLoad, ConfigWatcher, CustomPreset, Delegation, Density,
     General, GroupBy, IconStyle, LayoutConfig, LayoutOverrides, PanelId, PanelPreset, PanelSpec,
     Panels, Plugins, PresetId, ProjectLayoutOverride, RailVisibility, ResolvedLayout,
     RetentionConfig, SidebarLayout, SidebarOverrides, SidebarSection, SidebarSide, Splits,

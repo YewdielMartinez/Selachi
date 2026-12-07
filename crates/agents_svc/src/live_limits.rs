@@ -284,7 +284,15 @@ pub fn load_opencode_key(home: &Path) -> Result<Secret, LimitError> {
 
 /// Reads Claude's credential from `home`; an expired token is refused before any request.
 pub fn load_claude_credential(home: &Path, now_ms: i64) -> Result<ClaudeCredential, LimitError> {
-    let doc = read_json(&claude_credentials_path(home))?.ok_or(LimitError::NoCredentials)?;
+    load_claude_credential_in(&home.join(".claude"), now_ms)
+}
+
+/// [`load_claude_credential`] for one config folder (`CLAUDE_CONFIG_DIR`: an account's own login).
+pub fn load_claude_credential_in(
+    config_dir: &Path,
+    now_ms: i64,
+) -> Result<ClaudeCredential, LimitError> {
+    let doc = read_json(&config_dir.join(".credentials.json"))?.ok_or(LimitError::NoCredentials)?;
     let cred = parse_claude_credential(&doc)?;
     if cred.expires_at_ms.is_some_and(|exp| exp <= now_ms) {
         return Err(LimitError::Expired);
@@ -541,13 +549,26 @@ pub fn fetch_opencode_go_in(home: &Path, now_ms: i64) -> Result<ProviderLimits, 
 
 /// Reads Claude's windows now (blocking). `Expired` without a request when the token is old.
 pub fn fetch_claude() -> Result<ProviderLimits, LimitError> {
-    let home = home_dir().ok_or(LimitError::NoCredentials)?;
-    fetch_claude_in(&home, now_ms())
+    fetch_claude_account(None)
+}
+
+/// [`fetch_claude`] for the account whose config folder is `config_dir` (`None`: the default
+/// `~/.claude`).
+pub fn fetch_claude_account(config_dir: Option<&Path>) -> Result<ProviderLimits, LimitError> {
+    match config_dir {
+        Some(dir) => fetch_claude_dir(dir, now_ms()),
+        None => fetch_claude_in(&home_dir().ok_or(LimitError::NoCredentials)?, now_ms()),
+    }
 }
 
 /// [`fetch_claude`] with the home directory and the clock given.
 pub fn fetch_claude_in(home: &Path, now_ms: i64) -> Result<ProviderLimits, LimitError> {
-    let cred = load_claude_credential(home, now_ms)?;
+    fetch_claude_dir(&home.join(".claude"), now_ms)
+}
+
+/// [`fetch_claude`] with the config folder and the clock given.
+pub fn fetch_claude_dir(config_dir: &Path, now_ms: i64) -> Result<ProviderLimits, LimitError> {
+    let cred = load_claude_credential_in(config_dir, now_ms)?;
     let body = get_text(
         CLAUDE_USAGE_URL,
         &[
@@ -614,9 +635,18 @@ pub fn snapshots(limits: &ProviderLimits) -> Vec<RateLimitSnapshot> {
 
 /// Stores one good read. Returns how many rows were new.
 pub fn record(store: &Store, limits: &ProviderLimits) -> anyhow::Result<usize> {
+    record_for(store, limits, None)
+}
+
+/// [`record`] tagged with the Claude account (`id`) the read was made for (`None`: default).
+pub fn record_for(
+    store: &Store,
+    limits: &ProviderLimits,
+    account: Option<&str>,
+) -> anyhow::Result<usize> {
     let mut inserted = 0;
     for s in snapshots(limits) {
-        if store.insert_rate_limit(&s)? {
+        if store.insert_rate_limit_for(&s, account)? {
             inserted += 1;
         }
     }

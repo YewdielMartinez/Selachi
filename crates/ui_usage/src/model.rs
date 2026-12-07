@@ -22,7 +22,7 @@ use agents_svc::live_limits::{LimitError, LimitProvider, ProviderLimits};
 use chrono::Weekday;
 use gpui::{Context, SharedString, Task};
 
-use crate::data::{UsageQuery, UsageRange, UsageSnapshot};
+use crate::data::{UsageAccount, UsageQuery, UsageRange, UsageSnapshot};
 use crate::live::{LiveEntry, counts_as_failure, live_delay};
 use crate::source::{LiveLimitSource, StoreSource, UsageSource};
 
@@ -31,6 +31,12 @@ pub struct UsageModel {
     range: UsageRange,
     session_id: Option<String>,
     project_root: Option<String>,
+    /// Claude accounts the host knows (empty = no accounts: no selector, no filter).
+    accounts: Vec<UsageAccount>,
+    /// Id of the account new chats use (empty = the default one).
+    active_account: String,
+    /// The account the numbers show: `None` = every account.
+    account: Option<String>,
     snapshot: Option<Arc<UsageSnapshot>>,
     error: Option<SharedString>,
     /// First day of the week of the "Semana" range (`[agents] usage_week_start`); `None` until the
@@ -72,6 +78,9 @@ impl UsageModel {
             range: UsageRange::default(),
             session_id: None,
             project_root: None,
+            accounts: Vec::new(),
+            active_account: String::new(),
+            account: None,
             snapshot: None,
             error: None,
             week_start: None,
@@ -175,6 +184,82 @@ impl UsageModel {
         }
     }
 
+    /// The Claude accounts to offer (the default one first) and the one new chats use. The panel
+    /// shows the active account unless the user picked another; with no accounts it shows all
+    /// (there is only one).
+    pub fn set_accounts(
+        &mut self,
+        accounts: Vec<UsageAccount>,
+        active: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.accounts == accounts && self.active_account == active {
+            return;
+        }
+        let picked_gone = self
+            .account
+            .as_ref()
+            .is_some_and(|id| !accounts.iter().any(|a| &a.id == id));
+        let follow_active = self.active_account != active || self.account.is_none();
+        self.accounts = accounts;
+        self.active_account = active;
+        if self.accounts.is_empty() {
+            self.account = None;
+        } else if picked_gone || follow_active {
+            self.account = Some(self.active_account.clone());
+        }
+        self.account_changed(cx);
+    }
+
+    /// Picks the account the numbers show (`None` = every account).
+    pub fn set_account(&mut self, account: Option<String>, cx: &mut Context<Self>) {
+        if self.account != account {
+            self.account = account;
+            self.account_changed(cx);
+        }
+    }
+
+    /// The next account of the selector: each account in turn, then all of them.
+    pub fn cycle_account(&mut self, cx: &mut Context<Self>) {
+        let next = match &self.account {
+            None => self.accounts.first().map(|a| a.id.clone()),
+            Some(cur) => {
+                let at = self.accounts.iter().position(|a| &a.id == cur);
+                at.and_then(|i| self.accounts.get(i + 1)).map(|a| a.id.clone())
+            }
+        };
+        self.set_account(next, cx);
+    }
+
+    fn account_changed(&mut self, cx: &mut Context<Self>) {
+        // Limits belong to an account: the old ones must not show under the new one.
+        self.live.clear();
+        self.live_failures = 0;
+        self.request(cx);
+        self.restart_live(cx);
+        cx.notify();
+    }
+
+    pub fn accounts(&self) -> &[UsageAccount] {
+        &self.accounts
+    }
+
+    /// The account the numbers show (`None` = every account).
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+
+    /// The account whose limits are read live: the picked one, or the active one when showing all.
+    fn live_account(&self) -> (String, Option<PathBuf>) {
+        let id = self.account.as_deref().unwrap_or(&self.active_account);
+        let dir = self
+            .accounts
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.config_dir.clone());
+        (id.to_string(), dir)
+    }
+
     /// Picks a range of the selector.
     pub fn set_range(&mut self, range: UsageRange, cx: &mut Context<Self>) {
         if self.range != range {
@@ -246,6 +331,7 @@ impl UsageModel {
         let Some(source) = self.live_source.clone() else {
             return;
         };
+        let (account, config_dir) = self.live_account();
         let providers: Vec<LimitProvider> = LimitProvider::ALL
             .into_iter()
             .filter(|p| self.live_enabled.contains(p))
@@ -256,12 +342,13 @@ impl UsageModel {
         self.live_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let (source, providers) = (source.clone(), providers.clone());
+                let (account, config_dir) = (account.clone(), config_dir.clone());
                 let results = cx
                     .background_executor()
                     .spawn(async move {
                         providers
                             .into_iter()
-                            .map(|p| (p, source.fetch(p)))
+                            .map(|p| (p, source.fetch_for(p, &account, config_dir.as_deref())))
                             .collect::<Vec<_>>()
                     })
                     .await;
@@ -395,6 +482,7 @@ impl UsageModel {
             range: self.range,
             session_id: self.session_id.clone(),
             project_root: self.project_root.clone(),
+            account: self.account.clone(),
         }
     }
 

@@ -58,6 +58,12 @@ pub fn run(
     prompt: &str,
 ) -> Result<String, String> {
     let mut spec = ThreadSpec::new(root, agent);
+    // A Claude draft runs on the account new chats use.
+    if spec.agent == AgentKind::ClaudeCode {
+        spec.config_dir = store::paths::app_data_dir()
+            .ok()
+            .and_then(|d| agent_harness::account::active_config_dir_in(&d));
+    }
     spec.title = Some("Borrador de git".to_string());
     spec.permission = PermissionMode::ReadOnly;
     spec.use_worktree = false;

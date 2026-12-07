@@ -142,6 +142,7 @@ mod tests {
             state: BlockState::Failed,
             prompt_line: 0,
             command_line: 0,
+            command_col: None,
             output_start: 1,
             output_end: Some(4),
             origin: Default::default(),

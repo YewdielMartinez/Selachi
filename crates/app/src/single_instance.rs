@@ -43,7 +43,20 @@ pub fn user_tag() -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    if tag.is_empty() { "user".into() } else { tag }
+    let tag = if tag.is_empty() { "user".into() } else { tag };
+    // A separate data directory (benchmarks, tests) is a separate Selachi: it must not hand its
+    // folder to the user's running instance and exit.
+    match std::env::var_os(store::paths::DATA_DIR_ENV).filter(|d| !d.is_empty()) {
+        Some(dir) => format!("{tag}_{:08x}", fnv1a(dir.to_string_lossy().as_bytes())),
+        None => tag,
+    }
+}
+
+/// 32-bit FNV-1a: stable across builds (the tag must match between two different exes).
+fn fnv1a(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5, |h: u32, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    })
 }
 
 /// The wire format: one line, `open <path>` or `focus`.
@@ -223,6 +236,13 @@ pub fn listen(tx: UnboundedSender<Request>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fnv1a_is_the_reference_hash() {
+        assert_eq!(fnv1a(b""), 0x811c_9dc5);
+        assert_eq!(fnv1a(b"a"), 0xe40c_292c);
+        assert_ne!(fnv1a(br"C:\bench\a"), fnv1a(br"C:\bench\b"));
+    }
 
     #[test]
     fn the_wire_format_round_trips() {

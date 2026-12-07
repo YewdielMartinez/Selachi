@@ -162,6 +162,15 @@ impl TitleBarView {
         }
     }
 
+    /// The layout popover opened / closed: that is the only field the toggle changes, so the bar
+    /// repaints without the shell rebuilding (and pushing) its whole chrome model.
+    pub fn set_layout_panel(&mut self, panel: Option<AnyView>, cx: &mut Context<Self>) {
+        if self.model.layout_panel != panel {
+            self.model.layout_panel = panel;
+            cx.notify();
+        }
+    }
+
     pub fn menus_open(&self) -> bool {
         self.menu_open || self.tabs_menu_open
     }
@@ -213,6 +222,10 @@ impl TitleBarView {
         let open = m.layout_panel.is_some();
         // BottomEnd: the button sits at the right of the titlebar, so the panel grows leftwards
         // from the button's right edge (clamped to the window); in XS it is a bottom sheet.
+        //
+        // The click is *not* a blind toggle: it asks for the state it just painted (`open`), so if
+        // the popover's outside-click dismiss already closed it on this press, the release cannot
+        // reopen it (the toggle would have seen `is_open() == false`).
         let popover = Popover::new("layout-pop", &m.theme)
             .open(open)
             .placement(Placement::BottomEnd)
@@ -222,22 +235,46 @@ impl TitleBarView {
             .on_dismiss(move |_, cx| {
                 dismiss.update(cx, |_, cx| cx.emit(TitleBarEvent::DismissLayout))
             })
-            .trigger(
-                IconButton::new("layout-btn", &m.theme, Icon::Layout)
-                    .size(28.0)
-                    .active(open)
-                    .emphasize_on_hover(true)
-                    .tooltip("Layout (Ctrl+Shift+L)")
-                    .on_click(move |_, _, cx| {
-                        me.update(cx, |_, cx| cx.emit(TitleBarEvent::ToggleLayout))
-                    }),
-            )
+            .trigger({
+                // While the dialog is open, a press on its trigger closes it. The button's own
+                // click is swallowed by the floating panel's hit testing (it is dead under it), so
+                // an overlay sits on top of it only while open: the second press lands here and
+                // dismisses, instead of doing nothing.
+                let press = me.clone();
+                div()
+                    .relative()
+                    .child(
+                        IconButton::new("layout-btn", &m.theme, Icon::Layout)
+                            .size(28.0)
+                            .active(open)
+                            .emphasize_on_hover(true)
+                            .tooltip("Layout (Ctrl+Shift+L)")
+                            .on_click(move |_, _, cx| {
+                                me.update(cx, |_, cx| {
+                                    cx.emit(if open {
+                                        TitleBarEvent::DismissLayout
+                                    } else {
+                                        TitleBarEvent::ToggleLayout
+                                    })
+                                })
+                            }),
+                    )
+                    .when(open, |d| {
+                        d.child(div().absolute().inset_0().occlude().on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _, cx| {
+                                press.update(cx, |_, cx| cx.emit(TitleBarEvent::DismissLayout))
+                            },
+                        ))
+                    })
+            })
             .children(m.layout_panel.clone());
         div()
             .h_full()
             .flex()
             .flex_col()
             .justify_center()
+            .debug_selector(|| "tb-layout".to_string())
             .child(popover)
     }
 
@@ -273,11 +310,31 @@ impl TitleBarView {
                 .selected(active);
             if let Some(a) = action {
                 let v = me.clone();
+                // The row reports its bounds so the «Paneles» picker opens anchored to it
+                // (the keyboard shortcut still opens it centered).
+                let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
+                let read = bounds.clone();
+                let track = bounds.clone();
+                let is_panels = matches!(a, RailAction::Panels);
                 row = row.on_click(move |_, _, cx| {
-                    v.update(cx, |_, cx| cx.emit(TitleBarEvent::Rail(a.clone())))
+                    let a = a.clone();
+                    v.update(cx, |_, cx| {
+                        if is_panels {
+                            cx.emit(TitleBarEvent::Panels { anchor: read.get() });
+                        } else {
+                            cx.emit(TitleBarEvent::Rail(a));
+                        }
+                    })
                 });
+                let tracked = div().relative().child(row).child(
+                    canvas(move |b, _, _| track.set(Some(b)), |_, (), _, _| {})
+                        .absolute()
+                        .size_full(),
+                );
+                rows = rows.child(tracked);
+            } else {
+                rows = rows.child(row);
             }
-            rows = rows.child(row);
         }
         let popover = Popover::new("rail-menu", &m.theme)
             .open(self.menu_open)
@@ -850,18 +907,22 @@ impl TitleBarView {
                                     v.update(cx, |_, cx| cx.emit(TitleBarEvent::Rail(a)));
                                 }
                             });
-                    group = group.child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .when(is_panels, |d| d.debug_selector(|| "tb-panels".to_string()))
-                            .child(button)
-                            .child(
-                                canvas(move |b, _, _| set.set(Some(b)), |_, (), _, _| {})
-                                    .absolute()
-                                    .inset_0(),
-                            ),
-                    );
+                    let mut slot = div()
+                        .relative()
+                        .flex_none()
+                        .when(is_panels, |d| d.debug_selector(|| "tb-panels".to_string()))
+                        .child(button);
+                    // Only the «Paneles» button reports its bounds: a shared cell written by every
+                    // panel button would end up holding the last one's rect, anchoring the picker
+                    // to the wrong button.
+                    if is_panels {
+                        slot = slot.child(
+                            canvas(move |b, _, _| set.set(Some(b)), |_, (), _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        );
+                    }
+                    group = group.child(slot);
                 }
             }
         }

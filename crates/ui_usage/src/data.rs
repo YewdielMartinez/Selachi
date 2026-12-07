@@ -122,6 +122,18 @@ pub struct UsageQuery {
     pub session_id: Option<String>,
     /// Project root whose branches are listed ("Por rama").
     pub project_root: Option<String>,
+    /// Claude account the numbers are limited to: `None` = every account, `Some("")` = the
+    /// default `~/.claude`, `Some(id)` = one of `[[agents.claude_accounts]]`.
+    pub account: Option<String>,
+}
+
+/// A Claude account the panel can show: the default one (empty id) or one of the config's.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct UsageAccount {
+    pub id: String,
+    pub name: String,
+    /// Its `CLAUDE_CONFIG_DIR`; `None` = the default `~/.claude`.
+    pub config_dir: Option<std::path::PathBuf>,
 }
 
 // ---------------------------------------------------------------------------------------------

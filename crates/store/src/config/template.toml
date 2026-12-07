@@ -73,6 +73,8 @@ claude_statusline_hook = false
 # Experimental: consultar el endpoint OAuth de uso de Anthropic para ver los límites exactos
 # (5 h y semanal). Apagado por defecto: Selachi no hace llamadas de red a tu cuenta si no lo activas.
 oauth_usage_endpoint = false
+# Cuenta que usan los chats nuevos de Claude ("" = la cuenta por defecto, sin CLAUDE_CONFIG_DIR).
+active_claude_account = ""
 
 # Límites en línea del panel de Uso: se consultan solo mientras el panel está abierto (al abrirlo y
 # cada 5 min; con «Actualizar» al momento). Cerrado el panel no hay peticiones. Sin credenciales de
@@ -89,6 +91,13 @@ codex = true
 # [agents.auto_compact.claude]
 # enabled = true
 # at_percent = 75
+
+# Cuentas de Claude Code (Ajustes > Agentes): cada una usa su propia carpeta `CLAUDE_CONFIG_DIR`
+# (credenciales, ajustes y sesiones). La cuenta por defecto (~/.claude) no se lista.
+# [[agents.claude_accounts]]
+# id = "trabajo"
+# name = "Trabajo"
+# config_dir = 'C:\Users\yo\.claude-trabajo'
 
 [git]
 # Pedir confirmación antes de commit, push, pull, publicar y cambiar de rama. En false esas se
@@ -206,6 +215,13 @@ channel = "stable"
 # o "on_exit" (en silencio al cerrar Selachi).
 install = "now"
 
+[sidebar]
+# La barra lateral unificada (preset "espacios_unificados") puede listar los lanzadores de cada
+# proyecto bajo su espacio. Apagado por defecto: la lista ocupa sitio y los lanzadores ya están en
+# el panel «Lanzadores» y en la paleta (Ctrl+K). true = muestra la sección «Lanzador» de cada
+# proyecto con sus ejecutar / reiniciar / detener.
+show_launchers = false
+
 [layout]
 # Organización visual de Selachi (también se cambia en vivo desde el panel de
 # layout, Ctrl+Shift+L, o en Ajustes > Diseño). Preset de partida, uno de:
@@ -278,7 +294,7 @@ preset = "espacios_unificados"
 # "procs", "usage", "attention"...) más "review" (abre la pestaña de revisión) y "layout"
 # (el panel de layout). Descomenta también el encabezado de abajo.
 # [layout.overrides.titlebar]
-# panel_buttons = ["git", "files", "procs", "usage", "review", "attention", "layout"]
+# panel_buttons = ["git", "files", "procs", "launcher", "usage", "review", "attention", "layout"]
 
 # Un layout distinto para un proyecto: se aplica a todo directorio dentro de "path"
 # (sin distinguir mayúsculas; gana la ruta más específica). Mismas claves que
@@ -344,3 +360,10 @@ preview = true
 max_file_tabs = 0
 # La barra de pestañas agrupa por proyecto (grupos plegables con contador) cuando hay más de uno.
 group_by_project = true
+
+[debug]
+# Medidor de rendimiento en vivo (esquina inferior derecha): fps real, p50/p95 del CPU de frame,
+# fotogramas lentos ("jank", > 16,7 ms), RAM privada y, al hacer clic, las 5 vistas con más
+# repintados por segundo. También se enciende con Ctrl+Shift+Alt+P o con la variable de entorno
+# SELACHI_FPS=1. Apagado por defecto y con coste cero cuando está apagado (no se pinta ni se mide).
+perf_hud = false

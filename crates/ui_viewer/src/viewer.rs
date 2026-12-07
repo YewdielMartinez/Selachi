@@ -22,13 +22,16 @@ use gpui::{
 };
 use theme::{Radius, Theme};
 use ui_kit::{
-    GhostButton, Icon, IconButton, Menu, Pill, ScrollArea, ScrollAxis, Segment, SegmentedControl,
-    Spinner, TextField, TextFieldEvent, UniformListScrollHandle, VirtualList, icon,
+    EnterMode, GhostButton, Icon, IconButton, Menu, Pill, ScrollArea, ScrollAxis, Segment,
+    SegmentedControl, Spinner, TextField, TextFieldEvent, UniformListScrollHandle, VirtualList, icon,
 };
-use viewer_svc::{Document, FileKind, GitBase, Hunk, Limits, MdBlock, QueryHit, QueryOutcome};
+use viewer_svc::{
+    Document, Encoding, FileKind, GitBase, Hunk, Limits, MdBlock, QueryHit, QueryOutcome,
+};
 
 use crate::data_tree::DataTree;
 use crate::diff_rows::{self, SplitRow, UnifiedRow};
+use crate::edit::{self, DiskStamp, EditDoc, MAX_EDIT_BYTES};
 use crate::event::ViewerEvent;
 use crate::format::{breadcrumb, display_path, find_repo_root, format_bytes};
 use crate::image_info::image_dimensions;
@@ -56,12 +59,18 @@ actions!(
         PageDown,
         PageUp,
         ScrollTop,
-        ScrollBottom
+        ScrollBottom,
+        SaveEdit,
+        InsertTab,
+        OutdentTab,
+        CloseEdit
     ]
 );
 
 /// Key context of the viewer (its bindings live in [`bind_keys`]).
 pub const CONTEXT: &str = "FileViewer";
+/// Key context of the light editor body (the text area keeps its own `MkTextField` inside it).
+pub const EDIT_CONTEXT: &str = "FileViewerEdit";
 
 /// Installs the viewer's key bindings, the file tree's arrow keys and the kit's (text fields, Tab).
 /// Call once at startup.
@@ -69,6 +78,10 @@ pub fn bind_keys(cx: &mut App) {
     ui_kit::init(cx);
     crate::tree_panel::bind_keys(cx);
     crate::search_panel::bind_keys(cx);
+    // The editor's Tab inserts a tab instead of moving the focus. The text area binds `tab` under
+    // `MkTextField`; this predicate matches only inside our editor and is added later, so it wins
+    // for this one and leaves every other text field alone.
+    let edit_keys = format!("{EDIT_CONTEXT} > {}", ui_kit::text_field::CONTEXT);
     cx.bind_keys([
         KeyBinding::new("ctrl-f", OpenFind, Some(CONTEXT)),
         KeyBinding::new("ctrl-g", OpenGoto, Some(CONTEXT)),
@@ -79,6 +92,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("pageup", PageUp, Some(CONTEXT)),
         KeyBinding::new("ctrl-home", ScrollTop, Some(CONTEXT)),
         KeyBinding::new("ctrl-end", ScrollBottom, Some(CONTEXT)),
+        KeyBinding::new("ctrl-s", SaveEdit, Some(EDIT_CONTEXT)),
+        KeyBinding::new("tab", InsertTab, Some(&edit_keys)),
+        KeyBinding::new("shift-tab", OutdentTab, Some(&edit_keys)),
+        KeyBinding::new("escape", CloseEdit, Some(&edit_keys)),
     ]);
 }
 
@@ -174,6 +191,22 @@ struct MdState {
     highlights: HashMap<usize, Vec<LineSpans>>,
 }
 
+/// What the editor is asking the user before it saves or closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditPrompt {
+    /// Leaving with changes: discard them or keep editing.
+    Discard,
+    /// The file changed on disk while it was open: overwrite or cancel.
+    DiskChanged,
+}
+
+/// The open editing session: the text model and the file's stamp when it was opened.
+struct EditState {
+    doc: EditDoc,
+    stamp: DiskStamp,
+    dirty: bool,
+}
+
 /// The viewer entity.
 pub struct FileViewer {
     theme: Theme,
@@ -205,6 +238,12 @@ pub struct FileViewer {
     find_cancel: Arc<AtomicBool>,
     goto_open: bool,
     goto_field: Entity<TextField>,
+
+    // light editor (text files under 1 MB)
+    editing: bool,
+    edit_field: Entity<TextField>,
+    edit_state: Option<EditState>,
+    edit_prompt: Option<EditPrompt>,
 
     // minimap
     mini: MinimapShared,
@@ -268,6 +307,14 @@ impl FileViewer {
                 .bare()
                 .placeholder("Filtro: .items[] | select(.ok == true)")
         });
+        let edit_field = cx.new(|cx| {
+            TextField::area(theme, cx)
+                .bare()
+                .monospace(true)
+                .font_size(theme.typography.mono_size)
+                .enter_mode(EnterMode::Newline)
+                .lines(1, 40)
+        });
         let subs = vec![
             cx.subscribe(
                 &tree_field,
@@ -314,6 +361,25 @@ impl FileViewer {
                     TextFieldEvent::Changed | TextFieldEvent::Blur | TextFieldEvent::Nav(_) => {}
                 },
             ),
+            cx.subscribe(
+                &edit_field,
+                |this, field, ev: &TextFieldEvent, cx| match ev {
+                    TextFieldEvent::Changed => {
+                        let text = field.read(cx).text().to_owned();
+                        if let Some(state) = &mut this.edit_state {
+                            state.doc.set_text(&text);
+                            state.dirty = state.doc.is_dirty();
+                        }
+                        cx.notify();
+                    }
+                    // Esc: leave, asking first when there are unsaved changes.
+                    TextFieldEvent::Cancel => this.request_close_edit(cx),
+                    TextFieldEvent::Submit
+                    | TextFieldEvent::SubmitReverse
+                    | TextFieldEvent::Blur
+                    | TextFieldEvent::Nav(_) => {}
+                },
+            ),
         ];
         let root = cfg.project_root.clone().or_else(|| find_repo_root(&path));
         let mut v = Self {
@@ -340,6 +406,10 @@ impl FileViewer {
             find_cancel: new_cancel(),
             goto_open: false,
             goto_field,
+            editing: false,
+            edit_field,
+            edit_state: None,
+            edit_prompt: None,
             mini: MinimapShared::default(),
             mini_gen: 0,
             mini_drag: false,
@@ -437,6 +507,7 @@ impl FileViewer {
         self.find_field.update(cx, |f, cx| f.set_theme(theme, cx));
         self.goto_field.update(cx, |f, cx| f.set_theme(theme, cx));
         self.tree_field.update(cx, |f, cx| f.set_theme(theme, cx));
+        self.edit_field.update(cx, |f, cx| f.set_theme(theme, cx));
         cx.notify();
     }
 
@@ -453,6 +524,9 @@ impl FileViewer {
         self.data = DataState::Idle;
         self.md = MdState::default();
         self.find.set_query("");
+        self.editing = false;
+        self.edit_state = None;
+        self.edit_prompt = None;
         self.find_cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -547,7 +621,7 @@ impl FileViewer {
     // ---- body switching ----------------------------------------------------------------------
 
     pub fn set_body(&mut self, body: Body, cx: &mut Context<Self>) {
-        if self.body == body || self.doc.is_none() {
+        if self.editing || self.body == body || self.doc.is_none() {
             return;
         }
         self.body = body;
@@ -600,6 +674,188 @@ impl FileViewer {
             self.image_fit = fit;
             cx.notify();
         }
+    }
+
+    // ---- light editing -----------------------------------------------------------------------
+
+    /// Whether "Editar" is offered: a small UTF-8 text file, not in diff mode.
+    pub fn can_edit(&self) -> bool {
+        matches!(self.load, Load::Ready)
+            && !self.editing
+            && self.body != Body::Diff
+            && self.size <= MAX_EDIT_BYTES
+            && self.kind.is_some_and(|k| k.is_textual())
+            && self
+                .doc
+                .as_ref()
+                .is_some_and(|d| matches!(d.encoding(), Encoding::Utf8 | Encoding::Utf8Bom))
+    }
+
+    /// The editor's dirty flag (the header's "● sin guardar").
+    pub fn is_editing(&self) -> bool {
+        self.editing
+    }
+
+    /// Whether the editor has unsaved changes.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.edit_state.as_ref().is_some_and(|s| s.dirty)
+    }
+
+    /// "Editar": loads the file's text into the editor body and focuses it.
+    fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit() {
+            return;
+        }
+        let line_h = f32::from(window.line_height()).max(14.0);
+        let visible = ((f32::from(window.viewport_size().height) - 140.0) / line_h) as usize;
+        self.begin_edit(visible.max(6), cx);
+        if self.editing {
+            self.edit_field.read(cx).focus(window);
+        }
+    }
+
+    /// Starts the session without a window (also the entry point of the tests).
+    fn begin_edit(&mut self, lines: usize, cx: &mut Context<Self>) {
+        if !self.can_edit() {
+            return;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let Some(kind) = self.kind else {
+            return;
+        };
+        if kind == FileKind::TooLarge {
+            return;
+        }
+        let Ok(stamp) = DiskStamp::capture(&self.path) else {
+            cx.emit(ViewerEvent::Hint {
+                message: "No se pudo leer el archivo para editarlo".into(),
+            });
+            return;
+        };
+        let model = EditDoc::new(doc.raw_bytes(), &doc.to_text());
+        let text = model.text().to_owned();
+        self.edit_field.update(cx, |f, cx| {
+            f.set_text(&text, cx);
+            f.set_lines(1, lines.max(1));
+        });
+        self.edit_state = Some(EditState {
+            doc: model,
+            stamp,
+            dirty: false,
+        });
+        self.edit_prompt = None;
+        self.editing = true;
+        self.find_open = false;
+        self.goto_open = false;
+        cx.notify();
+    }
+
+    /// Leaves the editor without saving (only when there is nothing to lose).
+    fn exit_edit(&mut self, cx: &mut Context<Self>) {
+        self.editing = false;
+        self.edit_state = None;
+        self.edit_prompt = None;
+        cx.notify();
+    }
+
+    /// Esc / "Cancelar": asks before throwing away unsaved changes.
+    fn request_close_edit(&mut self, cx: &mut Context<Self>) {
+        if !self.editing {
+            return;
+        }
+        if self.has_unsaved_changes() {
+            self.edit_prompt = Some(EditPrompt::Discard);
+            cx.notify();
+        } else {
+            self.exit_edit(cx);
+        }
+    }
+
+    /// Back to the viewer's own focus once the editor is gone (its text area is not painted).
+    fn reclaim_focus(&self, window: &mut Window) {
+        if !self.editing {
+            window.focus(&self.focus);
+        }
+    }
+
+    /// Ctrl+S / "Guardar": writes the file and returns to the read-only view.
+    fn save_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &self.edit_state else {
+            return;
+        };
+        if !state.dirty {
+            self.exit_edit(cx);
+            return;
+        }
+        // The file changed on disk since it was opened: ask before overwriting.
+        if let Ok(now) = DiskStamp::capture(&self.path)
+            && now.changed_since(&state.stamp)
+        {
+            self.edit_prompt = Some(EditPrompt::DiskChanged);
+            cx.notify();
+            return;
+        }
+        self.write_edit(cx);
+    }
+
+    /// "Sobrescribir": save even though the file changed on disk.
+    fn overwrite_edit(&mut self, cx: &mut Context<Self>) {
+        self.write_edit(cx);
+    }
+
+    fn write_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &self.edit_state else {
+            return;
+        };
+        let bytes = state.doc.to_bytes();
+        let path = self.path.clone();
+        if let Err(e) = edit::write_atomic(&path, &bytes) {
+            self.edit_prompt = None;
+            cx.emit(ViewerEvent::Hint {
+                message: format!("No se pudo guardar {}: {e}", path.display()),
+            });
+            cx.notify();
+            return;
+        }
+        self.editing = false;
+        self.edit_state = None;
+        self.edit_prompt = None;
+        cx.emit(ViewerEvent::Saved { path });
+        self.reload_after_save(cx);
+    }
+
+    /// Drops the old index / markdown / tree state and reads the file again after a save.
+    fn reload_after_save(&mut self, cx: &mut Context<Self>) {
+        self.diff = DiffState::Idle;
+        self.data = DataState::Idle;
+        self.md = MdState::default();
+        self.query = QueryState::Idle;
+        self.query_task = None;
+        self.diff_task = None;
+        self.md_task = None;
+        self.data_task = None;
+        self.find.set_query("");
+        self.sel.clear();
+        self.scroll = UniformListScrollHandle::new();
+        self.mini_gen += 1;
+        self.begin_load(cx);
+    }
+
+    /// Tab inside the editor: a tab character at the caret / selection.
+    fn insert_tab(&mut self, cx: &mut Context<Self>) {
+        self.edit_field.update(cx, |f, cx| f.insert("\t", cx));
+    }
+
+    /// Shift+Tab: removes the line's leading tab or up to four spaces.
+    fn outdent(&mut self, cx: &mut Context<Self>) {
+        self.edit_field.update(cx, |f, cx| {
+            let range = edit::outdent_range(f.text(), f.caret());
+            if !range.is_empty() {
+                f.replace_range(range, "", cx);
+            }
+        });
     }
 
     // ---- diff --------------------------------------------------------------------------------
@@ -901,7 +1157,7 @@ impl FileViewer {
     }
 
     fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.body != Body::Code {
+        if self.body != Body::Code || self.editing {
             return;
         }
         self.find_open = true;
@@ -912,7 +1168,7 @@ impl FileViewer {
 
     /// Opens the find bar with `query` already searched (used by "find in file" entry points).
     pub fn show_find(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.body != Body::Code {
+        if self.body != Body::Code || self.editing {
             return;
         }
         self.find_open = true;
@@ -923,7 +1179,7 @@ impl FileViewer {
     }
 
     fn open_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.doc.is_none() || !self.kind.is_some_and(|k| k.is_textual()) {
+        if self.editing || self.doc.is_none() || !self.kind.is_some_and(|k| k.is_textual()) {
             return;
         }
         self.goto_open = true;
@@ -1151,8 +1407,15 @@ impl FileViewer {
         if let Some((w, h)) = self.image_dims {
             chips = chips.child(self.chip(format!("{w} x {h}")));
         }
+        if self.editing {
+            let dirty = self.has_unsaved_changes();
+            chips = chips.child(
+                self.chip(if dirty { "● sin guardar" } else { "Editando" })
+                    .text_color(if dirty { theme.colors.accent } else { theme.colors.muted }),
+            );
+        }
         if let (Some(doc), Some(k)) = (&self.doc, self.kind) {
-            if k.is_textual() && self.body != Body::Diff {
+            if k.is_textual() && self.body != Body::Diff && !self.editing {
                 let n = doc.line_count().max(doc.estimated_line_count());
                 let label = if doc.is_indexed() {
                     format!("{n} lineas")
@@ -1187,7 +1450,9 @@ impl FileViewer {
             .items_center()
             .gap(px(6.0))
             .justify_end();
-        if let Some(k) = self.kind {
+        if !self.editing
+            && let Some(k) = self.kind
+        {
             // Over the tree limit the Árbol side is gone: no toggle, the banner says why.
             if source_body(k).is_some() && !self.too_big_for_tree() {
                 let on_source = self.body == source_body(k).unwrap_or(Body::Code);
@@ -1246,20 +1511,56 @@ impl FileViewer {
                 );
             }
         }
-        let t = this.clone();
-        actions = actions.child(
-            GhostButton::new("viewer-editor", &theme, "Abrir en editor").on_click(
-                move |_, _, cx| {
-                    t.update(cx, |v, cx| {
-                        let line = (v.body == Body::Code).then(|| v.top_line() + 1);
-                        cx.emit(ViewerEvent::OpenInEditor {
-                            path: v.path.clone(),
-                            line,
+        if self.editing {
+            let save = this.clone();
+            let cancel = this.clone();
+            actions = actions
+                .child(
+                    GhostButton::new("viewer-edit-save", &theme, "Guardar")
+                        .icon(Icon::Check)
+                        .on_click(move |_, window, cx| {
+                            save.update(cx, |v, cx| {
+                                v.save_edit(cx);
+                                v.reclaim_focus(window);
+                            });
+                        }),
+                )
+                .child(
+                    GhostButton::new("viewer-edit-cancel", &theme, "Cancelar").on_click(
+                        move |_, window, cx| {
+                            cancel.update(cx, |v, cx| {
+                                v.request_close_edit(cx);
+                                v.reclaim_focus(window);
+                            });
+                        },
+                    ),
+                );
+        } else {
+            if self.can_edit() {
+                let t = this.clone();
+                actions = actions.child(
+                    GhostButton::new("viewer-edit", &theme, "Editar").on_click(
+                        move |_, window, cx| {
+                            t.update(cx, |v, cx| v.start_edit(window, cx));
+                        },
+                    ),
+                );
+            }
+            let t = this.clone();
+            actions = actions.child(
+                GhostButton::new("viewer-editor", &theme, "Abrir en editor").on_click(
+                    move |_, _, cx| {
+                        t.update(cx, |v, cx| {
+                            let line = (v.body == Body::Code).then(|| v.top_line() + 1);
+                            cx.emit(ViewerEvent::OpenInEditor {
+                                path: v.path.clone(),
+                                line,
+                            });
                         });
-                    });
-                },
-            ),
-        );
+                    },
+                ),
+            );
+        }
         // "⋯": the file in the browser, its Markdown preview, "Abrir con" and the default app.
         let t = this.clone();
         let toggle = this.clone();
@@ -2084,7 +2385,131 @@ impl FileViewer {
         }
     }
 
+    /// The inline question the editor shows before saving or discarding.
+    fn edit_prompt_bar(&self, this: &Entity<Self>) -> AnyElement {
+        let Some(prompt) = self.edit_prompt else {
+            return div().into_any_element();
+        };
+        let theme = self.theme;
+        let c = theme.colors;
+        let (message, primary) = match prompt {
+            EditPrompt::Discard => ("Hay cambios sin guardar.", "Descartar cambios"),
+            EditPrompt::DiskChanged => ("El archivo cambió en disco.", "Sobrescribir"),
+        };
+        let secondary = match prompt {
+            EditPrompt::Discard => "Seguir editando",
+            EditPrompt::DiskChanged => "Cancelar",
+        };
+        let t1 = this.clone();
+        let t2 = this.clone();
+        div()
+            .flex_none()
+            .mx(px(12.0))
+            .mt(px(8.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(Radius::SM))
+            .bg(c.surface_2)
+            .border_1()
+            .border_color(c.outline_soft)
+            .text_size(px(theme.typography.ui_size_sm))
+            .text_color(c.text)
+            .child(icon(Icon::Alert, 14.0, c.outline))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(SharedString::from(message)),
+            )
+            .child(
+                GhostButton::new("viewer-edit-primary", &theme, primary).on_click(
+                    move |_, window, cx| {
+                        t1.update(cx, |v, cx| {
+                            match prompt {
+                                EditPrompt::Discard => v.exit_edit(cx),
+                                EditPrompt::DiskChanged => v.overwrite_edit(cx),
+                            }
+                            v.reclaim_focus(window);
+                        });
+                    },
+                ),
+            )
+            .child(
+                GhostButton::new("viewer-edit-secondary", &theme, secondary).on_click(
+                    move |_, window, cx| {
+                        t2.update(cx, |v, cx| {
+                            v.edit_prompt = None;
+                            v.edit_field.read(cx).focus(window);
+                            cx.notify();
+                        });
+                    },
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// The editor body: the inline prompt (when any), then the mono text area.
+    fn edit_body(&self, this: &Entity<Self>) -> AnyElement {
+        let theme = self.theme;
+        let c = theme.colors;
+        let t_save = this.clone();
+        let t_tab = this.clone();
+        let t_outdent = this.clone();
+        let t_close = this.clone();
+        div()
+            .key_context(EDIT_CONTEXT)
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .bg(c.surface_0)
+            .on_action(move |_: &SaveEdit, window, cx| {
+                t_save.update(cx, |v, cx| {
+                    v.save_edit(cx);
+                    v.reclaim_focus(window);
+                });
+            })
+            .on_action(move |_: &InsertTab, _, cx| {
+                t_tab.update(cx, |v, cx| v.insert_tab(cx));
+            })
+            .on_action(move |_: &OutdentTab, _, cx| {
+                t_outdent.update(cx, |v, cx| v.outdent(cx));
+            })
+            .on_action(move |_: &CloseEdit, window, cx| {
+                t_close.update(cx, |v, cx| {
+                    v.request_close_edit(cx);
+                    v.reclaim_focus(window);
+                });
+            })
+            .children(
+                self.edit_prompt
+                    .is_some()
+                    .then(|| self.edit_prompt_bar(this)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .overflow_hidden()
+                    .child(self.edit_field.clone()),
+            )
+            .into_any_element()
+    }
+
     fn body_view(&self, this: &Entity<Self>) -> AnyElement {
+        if self.editing {
+            return self.edit_body(this);
+        }
         match self.body {
             Body::Code => self.code_body(this),
             Body::Diff => self.diff_body(),
@@ -2183,7 +2608,7 @@ impl Render for FileViewer {
                         .into_any_element(),
                     None => inner,
                 };
-                let mini = has_minimap(self.body)
+                let mini = (!self.editing && has_minimap(self.body))
                     .then(|| self.minimap_source())
                     .flatten();
                 match mini {
@@ -2276,7 +2701,9 @@ impl Render for FileViewer {
             .children(self.banner(&this))
             .child(div().flex_1().min_h_0().child(body))
             .children(
-                (matches!(self.body, Body::Code | Body::Markdown) && self.sel.has_selection())
+                (matches!(self.body, Body::Code | Body::Markdown)
+                    && self.sel.has_selection()
+                    && !self.editing)
                     .then(|| self.selection_bar(&this)),
             )
             .children(self.bar(&this))
@@ -3001,5 +3428,151 @@ mod tree_tests {
             v.read_with(vcx, |v, _| matches!(v.data, DataState::Idle)),
             "no tree is parsed"
         );
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use std::fs;
+
+    fn open(cx: &mut TestAppContext, path: &Path) -> Entity<FileViewer> {
+        let path = path.to_path_buf();
+        let v = cx.update(|cx| cx.new(|cx| FileViewer::new(path, ViewerConfig::default(), Theme::dark(), cx)));
+        cx.executor().run_until_parked();
+        v
+    }
+
+    fn replace_text(v: &Entity<FileViewer>, cx: &mut TestAppContext, text: &str) {
+        v.update(cx, |v, cx| {
+            v.edit_field.update(cx, |f, cx| {
+                f.select_all(cx);
+                f.insert(text, cx);
+            });
+        });
+        cx.executor().run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn saving_keeps_crlf_and_the_bom(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.env");
+        fs::write(&path, b"\xEF\xBB\xBFA=1\r\nB=2\r\n").unwrap();
+        let v = open(cx, &path);
+        v.update(cx, |v, cx| v.begin_edit(20, cx));
+        assert!(v.read_with(cx, |v, _| v.is_editing()));
+        replace_text(&v, cx, "A=1\r\nB=3\r\n");
+        assert!(v.read_with(cx, |v, _| v.has_unsaved_changes()));
+        v.update(cx, |v, cx| v.save_edit(cx));
+        assert_eq!(fs::read(&path).unwrap(), b"\xEF\xBB\xBFA=1\r\nB=3\r\n");
+        assert!(!v.read_with(cx, |v, _| v.is_editing()));
+    }
+
+    #[gpui::test]
+    async fn leaving_with_changes_asks_first_and_discarding_keeps_the_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "one\n").unwrap();
+        let v = open(cx, &path);
+        v.update(cx, |v, cx| v.begin_edit(20, cx));
+        replace_text(&v, cx, "mine\n");
+        v.update(cx, |v, cx| v.request_close_edit(cx));
+        assert_eq!(
+            v.read_with(cx, |v, _| v.edit_prompt),
+            Some(EditPrompt::Discard)
+        );
+        assert!(v.read_with(cx, |v, _| v.is_editing()), "still editing");
+        v.update(cx, |v, cx| v.exit_edit(cx));
+        assert!(!v.read_with(cx, |v, _| v.is_editing()));
+        assert_eq!(fs::read(&path).unwrap(), b"one\n");
+    }
+
+    #[gpui::test]
+    async fn a_file_changed_on_disk_asks_before_overwriting(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "one\n").unwrap();
+        let v = open(cx, &path);
+        v.update(cx, |v, cx| v.begin_edit(20, cx));
+        fs::write(&path, "changed elsewhere\n").unwrap();
+        replace_text(&v, cx, "mine\n");
+        v.update(cx, |v, cx| v.save_edit(cx));
+        assert_eq!(
+            v.read_with(cx, |v, _| v.edit_prompt),
+            Some(EditPrompt::DiskChanged)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"changed elsewhere\n");
+        v.update(cx, |v, cx| v.overwrite_edit(cx));
+        assert_eq!(fs::read(&path).unwrap(), b"mine\n");
+        assert!(!v.read_with(cx, |v, _| v.is_editing()));
+    }
+
+    #[gpui::test]
+    async fn tab_inserts_a_tab_and_ctrl_s_saves(cx: &mut TestAppContext) {
+        use ui_kit::testing::{press, type_text};
+        cx.update(bind_keys);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "a
+").unwrap();
+        let p = path.clone();
+        let (v, vcx) = ui_kit::testing::open_window(cx, move |_, cx| {
+            FileViewer::new(p, ViewerConfig::default(), Theme::dark(), cx)
+        });
+        vcx.run_until_parked();
+        v.update_in(vcx, |v, window, cx| {
+            v.start_edit(window, cx);
+            window.refresh();
+        });
+        vcx.run_until_parked();
+        assert!(v.read_with(vcx, |v, _| v.is_editing()));
+
+        type_text(vcx, "b");
+        press(vcx, "tab");
+        type_text(vcx, "c");
+        vcx.run_until_parked();
+        assert_eq!(
+            v.read_with(vcx, |v, cx| v.edit_field.read(cx).text().to_owned()),
+            "a
+b	c"
+        );
+
+        press(vcx, "ctrl-s");
+        vcx.run_until_parked();
+        assert_eq!(fs::read(&path).unwrap(), b"a
+b	c");
+        assert!(!v.read_with(vcx, |v, _| v.is_editing()));
+        // The viewer gets the keyboard back: Ctrl+F still opens the find bar.
+        press(vcx, "ctrl-f");
+        assert!(v.read_with(vcx, |v, _| v.find_open));
+        press(vcx, "escape");
+
+        // Esc leaves a clean editor and gives the keyboard back too.
+        v.update_in(vcx, |v, window, cx| {
+            v.start_edit(window, cx);
+            window.refresh();
+        });
+        vcx.run_until_parked();
+        assert!(v.read_with(vcx, |v, _| v.is_editing()));
+        press(vcx, "escape");
+        vcx.run_until_parked();
+        assert!(!v.read_with(vcx, |v, _| v.is_editing()));
+        press(vcx, "ctrl-f");
+        assert!(v.read_with(vcx, |v, _| v.find_open));
+    }
+
+    #[gpui::test]
+    async fn only_small_utf8_text_files_are_editable(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let txt = dir.path().join("a.txt");
+        fs::write(&txt, "hello\n").unwrap();
+        let v = open(cx, &txt);
+        assert!(v.read_with(cx, |v, _| v.can_edit()));
+
+        let bin = dir.path().join("a.bin");
+        fs::write(&bin, [0u8, 1, 2, 255]).unwrap();
+        let v = open(cx, &bin);
+        assert!(!v.read_with(cx, |v, _| v.can_edit()));
     }
 }

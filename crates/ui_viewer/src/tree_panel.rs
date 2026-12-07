@@ -27,8 +27,10 @@ use crate::file_icon::FileGlyph;
 use crate::open_with::file_menu_items;
 use crate::reveal::{relative_path, reveal_in_explorer};
 use crate::tree_model::{
-    FileTree, FilterHit, GitMark, Toggle, dirty_dirs, filter_files, list_dir, normalize_marks,
+    FileTree, FilterHit, GitMark, Toggle, dirty_dirs, filter_files, list_dir_marked,
+    normalize_marks,
 };
+use crate::tree_ops;
 
 /// Panel id for the registry and `layout.right_panel`.
 pub const PANEL_ID: &str = "files";
@@ -61,6 +63,12 @@ actions!(
         TreeFirst,
         /// Cursor to the last row.
         TreeLast,
+        /// Re-list the open folders from disk (the refresh button and F5).
+        TreeRefresh,
+        /// Rename the entry under the cursor in place (F2 and the row menu).
+        TreeRename,
+        /// Delete the entry under the cursor (Supr and the row menu).
+        TreeDelete,
     ]
 );
 
@@ -79,6 +87,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", TreeOpen, c),
         KeyBinding::new("home", TreeFirst, c),
         KeyBinding::new("end", TreeLast, c),
+        KeyBinding::new("f5", TreeRefresh, c),
+        KeyBinding::new("f2", TreeRename, c),
+        KeyBinding::new("delete", TreeDelete, c),
     ]);
 }
 
@@ -244,6 +255,45 @@ enum Mode {
     },
 }
 
+/// The three in-place editors the tree offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineKind {
+    NewFile,
+    NewFolder,
+    Rename,
+}
+
+/// The row being edited: a new entry (drawn after its folder) or the new name of an existing one
+/// (drawn where that row was).
+struct InlineEdit {
+    kind: InlineKind,
+    /// Folder the new entry goes in (also the old entry's folder for a rename).
+    parent: PathBuf,
+    /// The path being renamed.
+    original: Option<PathBuf>,
+    /// Indent of the row (the parent's depth + 1 for a new entry).
+    depth: u16,
+    field: Entity<TextField>,
+    error: Option<String>,
+    _sub: Subscription,
+}
+
+impl InlineEdit {
+    fn is_new(&self) -> bool {
+        self.kind != InlineKind::Rename
+    }
+}
+
+/// "¿Eliminar X?" waiting for the destructive button or a cancel.
+struct DeleteConfirm {
+    path: PathBuf,
+    /// Folders are announced as such; files are always confirmed too (no `trash` crate here).
+    is_dir: bool,
+    /// A folder with entries is announced as removing everything inside it.
+    has_content: bool,
+}
+
+
 /// The tree view entity.
 pub struct FileTreePanel {
     ctx: PanelCtx,
@@ -258,6 +308,9 @@ pub struct FileTreePanel {
     root_is_repo: bool,
     dirty: HashSet<PathBuf>,
     selected: Option<PathBuf>,
+    /// "Mostrar ignorados": list `.gitignore`d entries attenuated instead of hiding them.
+    /// Per panel, not persisted.
+    show_ignored: bool,
     scroll: UniformListScrollHandle,
     hit_scroll: UniformListScrollHandle,
     /// Focus of the tree / hit list (one tab stop); the filter field has its own.
@@ -267,6 +320,10 @@ pub struct FileTreePanel {
     filter_epoch: u64,
     /// A file to bring into view once the folders above it are listed.
     pending_reveal: Option<PathBuf>,
+    /// The inline name editor (new file / new folder / rename), if any.
+    inline_edit: Option<InlineEdit>,
+    /// A delete waiting for its confirmation.
+    delete_confirm: Option<DeleteConfirm>,
     _subs: Vec<Subscription>,
 }
 
@@ -302,6 +359,7 @@ impl FileTreePanel {
             root_is_repo: false,
             dirty: HashSet::new(),
             selected: None,
+            show_ignored: false,
             scroll: UniformListScrollHandle::new(),
             hit_scroll: UniformListScrollHandle::new(),
             row_menus: std::rc::Rc::new(RowMenus::new()),
@@ -310,6 +368,8 @@ impl FileTreePanel {
             mode: Mode::Tree,
             filter_epoch: 0,
             pending_reveal: None,
+            inline_edit: None,
+            delete_confirm: None,
             _subs: vec![sub],
         };
         panel.set_root(
@@ -341,6 +401,8 @@ impl FileTreePanel {
     fn set_root(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
         self.epoch += 1;
         self.mode = Mode::Tree;
+        self.inline_edit = None;
+        self.delete_confirm = None;
         self.tree = root.filter(|r| r.is_dir()).map(FileTree::new);
         self.root_is_repo = self
             .tree
@@ -381,13 +443,340 @@ impl FileTreePanel {
         cx.notify();
     }
 
-    /// Re-lists the open folders from disk, keeping what is expanded.
+    /// Re-lists the open folders from disk, keeping what is expanded, the selection and the
+    /// scroll. Called by the refresh button, F5, the host after a git operation and (debounced)
+    /// when the observed repository's watcher reports a change.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if let Some(t) = &mut self.tree {
             t.invalidate();
         }
         self.epoch += 1;
         self.kick_loads(cx);
+        cx.notify();
+    }
+
+    /// Flips "Mostrar ignorados" and re-lists so the ignored entries appear (attenuated) or
+    /// disappear, keeping the expanded folders, selection and scroll.
+    pub fn toggle_ignored(&mut self, cx: &mut Context<Self>) {
+        self.show_ignored = !self.show_ignored;
+        self.refresh(cx);
+        // An open quick filter must follow the same rule: re-run it over the new set.
+        if matches!(self.mode, Mode::Filter { .. }) {
+            let query = self.filter.read(cx).text().to_owned();
+            self.run_filter(&query, cx);
+        }
+    }
+
+    // ---- create / rename / delete ------------------------------------------------------------
+
+    /// Leaves the quick filter (the inline editor and the tree only exist in tree mode).
+    fn leave_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_epoch += 1;
+        self.filter.update(cx, |field, cx| field.set_text("", cx));
+        self.mode = Mode::Tree;
+    }
+
+    /// Starts the in-place editor for a new file / folder in `base`, or for renaming `path`.
+    fn begin_edit(
+        &mut self,
+        kind: InlineKind,
+        parent: PathBuf,
+        original: Option<PathBuf>,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_filter(cx);
+        self.delete_confirm = None;
+        self.selected = Some(original.clone().unwrap_or_else(|| parent.clone()));
+        // New entries land inside their folder: make sure it is open.
+        if kind != InlineKind::Rename {
+            let mut load = None;
+            if let Some(tree) = &mut self.tree
+                && let Some(index) = tree.find(&parent)
+                && tree
+                    .node(index)
+                    .is_some_and(|node| node.is_dir && !node.expanded)
+                && let Toggle::Load { index, .. } = tree.toggle(index)
+            {
+                load = Some(index);
+            }
+            if let Some(index) = load {
+                self.start_listing(index, cx);
+            }
+        }
+        // Row depth: the renamed row's own depth, or the depth its new sibling will have.
+        let depth = if kind == InlineKind::Rename {
+            original
+                .as_deref()
+                .and_then(|path| {
+                    let tree = self.tree.as_ref()?;
+                    tree.find(path).and_then(|index| tree.node(index))
+                })
+                .map_or(0, |node| node.depth)
+        } else {
+            match &self.tree {
+                Some(tree) if parent == tree.root() => 0,
+                Some(tree) => tree
+                    .find(&parent)
+                    .and_then(|index| tree.node(index))
+                    .map_or(0, |node| node.depth + 1),
+                None => 0,
+            }
+        };
+        let placeholder = match kind {
+            InlineKind::NewFile => "Nombre del archivo",
+            InlineKind::NewFolder => "Nombre de la carpeta",
+            InlineKind::Rename => "Nuevo nombre",
+        };
+        let theme = self.ctx.theme;
+        let field = cx.new(|cx| {
+            let field = TextField::new(theme, cx).bare().placeholder(placeholder);
+            if initial.is_empty() {
+                field
+            } else {
+                field.with_text(initial)
+            }
+        });
+        if kind == InlineKind::Rename {
+            field.update(cx, |field, cx| field.select_all(cx));
+        }
+        let sub = cx.subscribe(&field, |this, _field, event: &TextFieldEvent, cx| match event {
+            TextFieldEvent::Changed => this.validate_edit(cx),
+            TextFieldEvent::Submit => this.commit_edit(cx),
+            TextFieldEvent::Cancel | TextFieldEvent::Blur => this.cancel_edit(cx),
+            TextFieldEvent::SubmitReverse | TextFieldEvent::Nav(_) => {}
+        });
+        self.inline_edit = Some(InlineEdit {
+            kind,
+            parent,
+            original,
+            depth,
+            field: field.clone(),
+            error: None,
+            _sub: sub,
+        });
+        field.update(cx, |field, _| field.focus(window));
+        cx.notify();
+    }
+
+    /// Opens the inline editor for a new file in `base` (the selected folder, or a file's folder).
+    pub fn begin_new_file(
+        &mut self,
+        base: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_edit(InlineKind::NewFile, base, None, "", window, cx);
+    }
+
+    /// Opens the inline editor for a new folder in `base`.
+    pub fn begin_new_folder(
+        &mut self,
+        base: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_edit(InlineKind::NewFolder, base, None, "", window, cx);
+    }
+
+    /// Opens the inline editor to rename `path` in place.
+    pub fn begin_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let initial = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.reveal(&path, cx);
+        self.begin_edit(InlineKind::Rename, parent, Some(path), &initial, window, cx);
+    }
+
+    /// Re-validates what is typed and updates the inline error (empty names are not an error until
+    /// Enter is pressed).
+    fn validate_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.inline_edit.as_mut() else {
+            return;
+        };
+        let text = edit.field.read(cx).text().to_owned();
+        let error = if text.trim().is_empty() {
+            None
+        } else {
+            match edit.kind {
+                InlineKind::Rename => match edit.original.as_deref() {
+                    Some(from) => tree_ops::validate_rename(from, &text).err(),
+                    None => None,
+                },
+                InlineKind::NewFile | InlineKind::NewFolder => {
+                    tree_ops::new_path(&edit.parent, &text).err()
+                }
+            }
+        };
+        let invalid = error.is_some();
+        edit.error = error;
+        edit.field.update(cx, |field, cx| field.set_invalid(invalid, cx));
+        cx.notify();
+    }
+
+    /// Enter: validates once more and runs the operation on the background executor.
+    fn commit_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(mut edit) = self.inline_edit.take() else {
+            return;
+        };
+        let text = edit.field.read(cx).text().to_owned();
+        // `original` is only used by a rename; it is empty for a new entry.
+        let from = edit.original.clone().unwrap_or_default();
+        let target = match edit.kind {
+            InlineKind::Rename => tree_ops::validate_rename(&from, &text),
+            InlineKind::NewFile | InlineKind::NewFolder => {
+                tree_ops::new_path(&edit.parent, &text)
+            }
+        };
+        let target = match target {
+            Ok(target) => target,
+            Err(message) => {
+                edit.error = Some(message);
+                edit.field.update(cx, |field, cx| field.set_invalid(true, cx));
+                self.inline_edit = Some(edit);
+                cx.notify();
+                return;
+            }
+        };
+        if edit.kind == InlineKind::Rename && target == from {
+            // Same name: nothing to do.
+            self.inline_edit = None;
+            cx.notify();
+            return;
+        }
+        let kind = edit.kind;
+        let base = edit.parent.clone();
+        self.inline_edit = None;
+        let task = cx.background_executor().spawn(async move {
+            match kind {
+                InlineKind::NewFile => tree_ops::create_file(&base, &text),
+                InlineKind::NewFolder => tree_ops::create_dir(&base, &text),
+                InlineKind::Rename => tree_ops::rename(&from, &text),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.inline_edit = None;
+                match result {
+                    Ok(path) => {
+                        this.selected = Some(path.clone());
+                        this.refresh(cx);
+                        this.reveal(&path, cx);
+                        if kind == InlineKind::NewFile {
+                            cx.emit(ViewerEvent::OpenFile { path });
+                        }
+                    }
+                    Err(error) => {
+                        let verb = match kind {
+                            InlineKind::NewFile => "crear el archivo",
+                            InlineKind::NewFolder => "crear la carpeta",
+                            InlineKind::Rename => "renombrar",
+                        };
+                        cx.emit(ViewerEvent::Hint {
+                            message: format!("No se pudo {verb}: {error}"),
+                        });
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Esc / blur: abandon the editor without touching the disk.
+    fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        if self.inline_edit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// F2 / the row menu: rename the entry under the cursor.
+    fn rename_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.cursor() else {
+            return;
+        };
+        let Some(path) = self.row_path(row) else {
+            return;
+        };
+        self.begin_rename(path, window, cx);
+    }
+
+    /// Supr / the row menu: ask for confirmation before the permanent delete.
+    fn request_delete(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.leave_filter(cx);
+        let is_dir = path.is_dir();
+        let has_content = is_dir && tree_ops::dir_has_entries(&path);
+        self.selected = Some(path.clone());
+        self.delete_confirm = Some(DeleteConfirm {
+            path,
+            is_dir,
+            has_content,
+        });
+        cx.notify();
+    }
+
+    /// Supr / the row menu on the cursor row.
+    fn delete_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.cursor() else {
+            return;
+        };
+        let Some(path) = self.row_path(row) else {
+            return;
+        };
+        self.request_delete(path, cx);
+    }
+
+    fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        if self.delete_confirm.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The destructive button of the inline confirmation.
+    fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(confirm) = self.delete_confirm.take() else {
+            return;
+        };
+        let path = confirm.path;
+        let parent = path.parent().map(Path::to_path_buf);
+        cx.spawn(async move |this, cx| {
+            let removed = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { tree_ops::remove(&removed) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        let inside = this
+                            .selected
+                            .as_deref()
+                            .is_some_and(|selected| selected == path || selected.starts_with(&path));
+                        if inside {
+                            this.selected = parent.clone();
+                        }
+                        this.refresh(cx);
+                        if let Some(parent) = &parent {
+                            this.reveal(parent, cx);
+                        }
+                    }
+                    Err(error) => cx.emit(ViewerEvent::Hint {
+                        message: format!("No se pudo eliminar: {error}"),
+                    }),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -419,8 +808,8 @@ impl FileTreePanel {
 
     /// Starts a background listing for every open folder that has none.
     fn kick_loads(&mut self, cx: &mut Context<Self>) {
+        let show_ignored = self.show_ignored;
         let Some(tree) = &mut self.tree else { return };
-        let respect = tree.respect_ignore;
         let pending = tree.pending_loads();
         for (index, path) in pending {
             tree.mark_loading(index);
@@ -428,7 +817,7 @@ impl FileTreePanel {
             cx.spawn(async move |this, cx| {
                 let entries = cx
                     .background_executor()
-                    .spawn(async move { list_dir(&path, respect) })
+                    .spawn(async move { list_dir_marked(&path, show_ignored) })
                     .await;
                 this.update(cx, |this, cx| {
                     if this.epoch != epoch {
@@ -466,7 +855,7 @@ impl FileTreePanel {
             cx.notify();
             return;
         };
-        let respect = self.tree.as_ref().is_none_or(|t| t.respect_ignore);
+        let respect = !self.show_ignored;
         let epoch = self.filter_epoch;
         self.mode = Mode::Filter {
             hits: Vec::new(),
@@ -644,6 +1033,9 @@ impl FileTreePanel {
             return;
         };
         let Some(node) = tree.node(idx) else { return };
+        if node.more > 0 {
+            return; // the synthetic "N más" row is not clickable
+        }
         let (is_dir, path) = (node.is_dir, node.path.clone());
         if is_dir {
             self.selected = Some(path);
@@ -662,12 +1054,12 @@ impl FileTreePanel {
         let Some(path) = tree.node(index).map(|n| n.path.clone()) else {
             return;
         };
-        let respect = tree.respect_ignore;
+        let show_ignored = self.show_ignored;
         let epoch = self.epoch;
         cx.spawn(async move |this, cx| {
             let entries = cx
                 .background_executor()
-                .spawn(async move { list_dir(&path, respect) })
+                .spawn(async move { list_dir_marked(&path, show_ignored) })
                 .await;
             this.update(cx, |this, cx| {
                 if this.epoch != epoch {
@@ -708,6 +1100,21 @@ impl FileTreePanel {
         let rel = self.root().and_then(|root| relative_path(root, &path));
         let rel_value = rel.clone();
         let theme = self.ctx.theme;
+        // New entries go inside a folder, or next to a file (its parent).
+        let base = if is_dir {
+            path.clone()
+        } else {
+            path.parent()
+                .map_or_else(|| path.clone(), Path::to_path_buf)
+        };
+        let new_file = this.clone();
+        let new_file_base = base.clone();
+        let new_folder = this.clone();
+        let new_folder_base = base;
+        let rename = this.clone();
+        let rename_path = path.clone();
+        let delete = this.clone();
+        let delete_path = path.clone();
         let mut items = vec![
             MenuItem::action("tree-copy-relative", "Copiar ruta relativa")
                 .icon(Icon::Copy)
@@ -717,7 +1124,7 @@ impl FileTreePanel {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(rel));
                     }
                 }),
-            MenuItem::action("tree-copy-path", "Copiar ruta absoluta")
+            MenuItem::action("tree-copy-path", "Copiar ruta")
                 .icon(Icon::Copy)
                 .on_select(move |_, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(full.clone()));
@@ -836,6 +1243,42 @@ impl FileTreePanel {
             items.push(MenuItem::separator());
             items.extend(file_menu_items(&path, theme, this));
         }
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::action("tree-new-file", "Nuevo archivo")
+                .icon(Icon::Plus)
+                .on_select(move |window, cx| {
+                    let base = new_file_base.clone();
+                    new_file.update(cx, |panel, cx| panel.begin_new_file(base, window, cx));
+                }),
+        );
+        items.push(
+            MenuItem::action("tree-new-folder", "Nueva carpeta")
+                .icon(Icon::FolderPlus)
+                .on_select(move |window, cx| {
+                    let base = new_folder_base.clone();
+                    new_folder.update(cx, |panel, cx| panel.begin_new_folder(base, window, cx));
+                }),
+        );
+        items.push(
+            MenuItem::action("tree-rename", "Renombrar")
+                .icon(Icon::Edit)
+                .shortcut("F2")
+                .on_select(move |window, cx| {
+                    let path = rename_path.clone();
+                    rename.update(cx, |panel, cx| panel.begin_rename(path, window, cx));
+                }),
+        );
+        items.push(
+            MenuItem::action("tree-delete", "Eliminar")
+                .icon(Icon::Trash)
+                .shortcut("Supr")
+                .danger(true)
+                .on_select(move |_, cx| {
+                    let path = delete_path.clone();
+                    delete.update(cx, |panel, cx| panel.request_delete(path, cx));
+                }),
+        );
         items
     }
 
@@ -864,18 +1307,201 @@ impl FileTreePanel {
         }
     }
 
+    /// The row index the new-entry editor occupies (right after its folder, or at the top when the
+    /// folder is not listed yet).
+    fn inline_row_slot(&self) -> Option<usize> {
+        let edit = self.inline_edit.as_ref().filter(|edit| edit.is_new())?;
+        let tree = self.tree.as_ref()?;
+        if edit.parent == tree.root() {
+            return Some(0);
+        }
+        let Some(index) = tree.find(&edit.parent) else {
+            return Some(0);
+        };
+        let Some(at) = tree.rows().iter().position(|&node| node == index) else {
+            return Some(0);
+        };
+        Some(at + 1)
+    }
+
+    /// The in-place name editor drawn as a tree row (folder icon, `TextField` and the inline
+    /// validation message).
+    fn inline_row(
+        &self,
+        edit: &InlineEdit,
+        depth: u16,
+        is_dir: bool,
+        _this: &Entity<Self>,
+    ) -> AnyElement {
+        let theme = self.ctx.theme;
+        let c = theme.colors;
+        let ty = theme.typography;
+        let compact = self.ctx.width_class == WidthClass::Compact;
+        let indent = if compact { 10.0 } else { 14.0 };
+        let glyph = if is_dir {
+            icon(Icon::Folder, 16.0, c.muted).into_any_element()
+        } else {
+            icon(Icon::Files, 16.0, c.muted).into_any_element()
+        };
+        let error = edit.error.clone();
+        div()
+            .w_full()
+            .h(px(ROW_H))
+            .pl(px(4.0 + f32::from(depth) * indent))
+            .pr(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().w(px(12.0)).flex_none())
+            .child(glyph)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.0))
+                    .px(px(6.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(Radius::SM))
+                    .border_1()
+                    .border_color(if error.is_some() {
+                        c.error
+                    } else {
+                        c.outline
+                    })
+                    .bg(c.surface_2)
+                    .child(edit.field.clone()),
+            )
+            .when_some(error, |row, message| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .max_w(px(160.0))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(ty.ui_size_xs))
+                        .text_color(c.error)
+                        .child(SharedString::from(message)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// "¿Eliminar X? No se puede deshacer" with its destructive button and a cancel.
+    fn delete_bar(&self, confirm: &DeleteConfirm, this: &Entity<Self>) -> AnyElement {
+        let theme = self.ctx.theme;
+        let c = theme.colors;
+        let ty = theme.typography;
+        let name = confirm
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| confirm.path.display().to_string());
+        let question = if confirm.is_dir {
+            if confirm.has_content {
+                format!("¿Eliminar la carpeta «{name}» y todo su contenido? No se puede deshacer")
+            } else {
+                format!("¿Eliminar la carpeta «{name}»? No se puede deshacer")
+            }
+        } else {
+            format!("¿Eliminar «{name}»? No se puede deshacer")
+        };
+        let cancel_this = this.clone();
+        let confirm_this = this.clone();
+        div()
+            .flex_none()
+            .mx(px(12.0))
+            .mb(px(6.0))
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .rounded(px(Radius::SM))
+            .border_1()
+            .border_color(c.error)
+            .bg(c.surface_2)
+            .child(
+                div()
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.text)
+                    .child(SharedString::from(question)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        GhostButton::new("tree-delete-cancel", &theme, "Cancelar").on_click(
+                            move |_, _, cx| {
+                                cancel_this.update(cx, |panel, cx| panel.cancel_delete(cx));
+                            },
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("tree-delete-confirm")
+                            .debug_selector(|| "tree-delete-confirm".to_owned())
+                            .h(px(28.0))
+                            .px(px(12.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(Radius::SM))
+                            .bg(c.error)
+                            .text_color(c.surface_0)
+                            .text_size(px(ty.ui_size_sm))
+                            .cursor_pointer()
+                            .hover(move |style| style.opacity(0.9))
+                            .child(icon(Icon::Trash, 14.0, c.surface_0))
+                            .child(SharedString::from("Eliminar"))
+                            .on_click(move |_, _, cx| {
+                                confirm_this.update(cx, |panel, cx| panel.confirm_delete(cx));
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// `ring`: the keyboard cursor is on this row and the tree has keyboard focus.
     fn tree_row(&self, row: usize, ring: bool, this: &Entity<Self>) -> Option<AnyElement> {
         let tree = self.tree.as_ref()?;
         let idx = *tree.rows().get(row)?;
         let node = tree.node(idx)?;
+        if let Some(edit) = self.inline_edit.as_ref()
+            && edit.kind == InlineKind::Rename
+            && edit.original.as_deref() == Some(node.path.as_path())
+        {
+            return Some(self.inline_row(edit, node.depth, node.is_dir, this));
+        }
         let theme = self.ctx.theme;
         let c = theme.colors;
         let compact = self.ctx.width_class == WidthClass::Compact;
         let indent = if compact { 10.0 } else { 14.0 };
+        // The synthetic "… N más" row of a capped listing: muted, not clickable.
+        if node.more > 0 {
+            return Some(
+                div()
+                    .w_full()
+                    .h(px(ROW_H))
+                    .pl(px(4.0 + f32::from(node.depth) * indent))
+                    .pr(px(6.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(theme.typography.ui_size_sm))
+                    .text_color(c.muted)
+                    .opacity(0.8)
+                    .child(SharedString::from(node.name.clone()))
+                    .into_any_element(),
+            );
+        }
         let selected = self.selected.as_deref() == Some(node.path.as_path());
         let mark = self.marks.get(&node.path).copied();
         let dirty_dir = node.is_dir && self.dirty.contains(&node.path);
+        let ignored = node.ignored;
 
         let lead: AnyElement = if node.is_dir {
             let chev = if node.expanded {
@@ -903,9 +1529,13 @@ impl FileTreePanel {
             ui_kit::file_icon(ui_kit::FileIcon::for_name(&node.name), 16.0, g.tint(&theme))
                 .into_any_element()
         };
-        let name_color = match mark {
-            Some(GitMark::Deleted) => c.muted,
-            _ => c.text,
+        let name_color = if ignored {
+            c.muted
+        } else {
+            match mark {
+                Some(GitMark::Deleted) => c.muted,
+                _ => c.text,
+            }
         };
         let path = node.path.clone();
         let is_dir = node.is_dir;
@@ -938,6 +1568,7 @@ impl FileTreePanel {
             .cursor_pointer()
             .when(selected, |d| d.bg(c.surface_3))
             .when(!selected, |d| d.hover(move |s| s.bg(c.surface_2)))
+            .when(ignored, |d| d.opacity(0.55))
             .child(lead)
             .child(glyph)
             .child(
@@ -1130,6 +1761,13 @@ impl Render for FileTreePanel {
             .flatten();
 
         let reveal_active = this.clone();
+        let refresh_now = this.clone();
+        let toggle_ignored = this.clone();
+        let ignored_tip = if self.show_ignored {
+            "Ocultar archivos ignorados"
+        } else {
+            "Mostrar archivos ignorados"
+        };
         let header = div()
             .flex_none()
             .px(px(12.0))
@@ -1168,6 +1806,22 @@ impl Render for FileTreePanel {
                                 reveal_active
                                     .update(cx, |_, cx| cx.emit(ViewerEvent::RevealActive));
                             }),
+                    )
+                    .child(
+                        GhostButton::new("tree-refresh", &theme, "↻")
+                            .icon(Icon::Update)
+                            .tooltip("Actualizar (F5)")
+                            .on_click(move |_, _, cx| {
+                                refresh_now.update(cx, |panel, cx| panel.refresh(cx));
+                            }),
+                    )
+                    .child(
+                        GhostButton::new("tree-toggle-ignored", &theme, "Ignorados")
+                            .icon(Icon::Block)
+                            .tooltip(ignored_tip)
+                            .on_click(move |_, _, cx| {
+                                toggle_ignored.update(cx, |panel, cx| panel.toggle_ignored(cx));
+                            }),
                     ),
             )
             .child(
@@ -1199,8 +1853,7 @@ impl Render for FileTreePanel {
 
         let body: AnyElement = match (&self.tree, &self.mode) {
             (None, _) => self.message("Abre una carpeta de proyecto para ver sus archivos"),
-            (Some(_), Mode::Filter { hits, searching }) => {
-                if hits.is_empty() {
+            (Some(_), Mode::Filter { hits, searching }) => {                if hits.is_empty() {
                     self.message(if *searching {
                         "Buscando..."
                     } else {
@@ -1208,15 +1861,16 @@ impl Render for FileTreePanel {
                     })
                 } else {
                     let n = hits.len();
+                    let list_this = this.clone();
                     VirtualList::new("hit-list", n, ROW_H, move |range, _, cx| {
-                        let me = this.read(cx);
+                        let me = list_this.read(cx);
                         let Mode::Filter { hits, .. } = &me.mode else {
                             return Vec::new();
                         };
                         range
                             .filter_map(|i| {
                                 hits.get(i)
-                                    .map(|h| me.hit_row(h, ring_row == Some(i), &this))
+                                    .map(|h| me.hit_row(h, ring_row == Some(i), &list_this))
                             })
                             .collect()
                     })
@@ -1227,7 +1881,8 @@ impl Render for FileTreePanel {
                 }
             }
             (Some(tree), Mode::Tree) => {
-                if tree.is_empty() {
+                let insert_at = self.inline_row_slot();
+                if tree.is_empty() && insert_at.is_none() {
                     let loaded = tree.node(0).is_some_and(|n| n.loaded);
                     if loaded {
                         self.message("Carpeta vacia")
@@ -1235,11 +1890,23 @@ impl Render for FileTreePanel {
                         div().into_any_element()
                     }
                 } else {
-                    let n = tree.len();
+                    let n = tree.len() + usize::from(insert_at.is_some());
+                    let list_this = this.clone();
                     VirtualList::new("tree-list", n, ROW_H, move |range, _, cx| {
-                        let me = this.read(cx);
+                        let me = list_this.read(cx);
                         range
-                            .filter_map(|i| me.tree_row(i, ring_row == Some(i), &this))
+                            .filter_map(|i| {
+                                if insert_at == Some(i) {
+                                    let edit = me.inline_edit.as_ref()?;
+                                    let is_dir = edit.kind == InlineKind::NewFolder;
+                                    return Some(me.inline_row(edit, edit.depth, is_dir, &list_this));
+                                }
+                                let row = match insert_at {
+                                    Some(at) if i > at => i - 1,
+                                    _ => i,
+                                };
+                                me.tree_row(row, ring_row == Some(row), &list_this)
+                            })
                             .collect()
                     })
                     .track_scroll(self.scroll.clone())
@@ -1270,19 +1937,27 @@ impl Render for FileTreePanel {
             .on_action(cx.listener(|this, _: &TreeOpen, _, cx| this.open_cursor(cx)))
             .on_action(cx.listener(|this, _: &TreeFirst, _, cx| this.cursor_to(false, cx)))
             .on_action(cx.listener(|this, _: &TreeLast, _, cx| this.cursor_to(true, cx)))
+            .on_action(cx.listener(|this, _: &TreeRefresh, _, cx| this.refresh(cx)))
+            .on_action(cx.listener(|this, _: &TreeRename, window, cx| {
+                this.rename_cursor(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TreeDelete, _, cx| this.delete_cursor(cx)))
             .on_action(|_: &FocusNext, window, _| window.focus_next())
             .on_action(|_: &FocusPrev, window, _| window.focus_prev())
             .child(body);
 
-        div()
+        let mut root = div()
             .size_full()
             .min_h_0()
             .flex()
             .flex_col()
             .font_family(ty.ui_family)
             .text_color(c.text)
-            .child(header)
-            .child(list)
+            .child(header);
+        if let Some(confirm) = &self.delete_confirm {
+            root = root.child(self.delete_bar(confirm, &this));
+        }
+        root.child(list)
     }
 }
 
@@ -1834,6 +2509,50 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn toggle_ignored_lists_gitignored_entries_marked(cx: &mut TestAppContext) {
+        let p = tempfile::tempdir().unwrap();
+        fs::create_dir_all(p.path().join("target")).unwrap();
+        fs::write(p.path().join("target/out.exe"), "x").unwrap();
+        fs::write(p.path().join("debug.log"), "x").unwrap();
+        fs::write(p.path().join("main.rs"), "x").unwrap();
+        fs::write(p.path().join(".gitignore"), "target/\n*.log\n").unwrap();
+        let root = p.path().to_path_buf();
+        let panel = cx.update(|cx| cx.new(|cx| FileTreePanel::new(ctx(&root), cx)));
+        cx.executor().run_until_parked();
+        // Off: the ignored entries are not listed.
+        let names = |panel: &Entity<FileTreePanel>, cx: &mut TestAppContext| {
+            panel.read_with(cx, |p, _| {
+                let tree = p.tree.as_ref().unwrap();
+                tree.rows()
+                    .iter()
+                    .filter_map(|&i| tree.node(i))
+                    .map(|n| n.name.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(!names(&panel, cx).contains(&"target".to_string()));
+        // On: they are listed and flagged, while the visible ones are not.
+        panel.update(cx, |p, cx| p.toggle_ignored(cx));
+        cx.executor().run_until_parked();
+        panel.read_with(cx, |p, _| {
+            let tree = p.tree.as_ref().unwrap();
+            let node = |name: &str| {
+                let i = tree
+                    .rows()
+                    .iter()
+                    .copied()
+                    .find(|&i| tree.node(i).is_some_and(|n| n.name == name))
+                    .unwrap();
+                tree.node(i).unwrap()
+            };
+            assert!(node("target").ignored);
+            assert!(node("debug.log").ignored);
+            assert!(!node("main.rs").ignored);
+            assert!(!node(".gitignore").ignored);
+        });
+    }
+
+    #[gpui::test]
     async fn retarget_to_another_root_resets_the_tree(cx: &mut TestAppContext) {
         let a = project();
         let b = tempfile::tempdir().unwrap();
@@ -1848,5 +2567,86 @@ mod tests {
             panel.read_with(cx, |p, _| p.root().map(Path::to_path_buf)),
             Some(b.path().to_path_buf())
         );
+    }
+
+    #[gpui::test]
+    async fn inline_new_file_creates_nested_folders_and_opens_it(cx: &mut TestAppContext) {
+        use ui_kit::testing::{press, type_text};
+        let p = project();
+        let root = p.path().to_path_buf();
+        let (panel, vcx, events) = window_panel(cx, &root);
+        panel.update_in(vcx, |p, window, cx| {
+            p.begin_new_file(root.join("src"), window, cx)
+        });
+        vcx.run_until_parked();
+        type_text(vcx, "sub/dir/a.txt");
+        vcx.run_until_parked();
+        press(vcx, "enter");
+        vcx.run_until_parked();
+        let created = root.join("src/sub/dir/a.txt");
+        assert!(created.is_file(), "the file and its folders exist");
+        assert_eq!(
+            events.borrow().last(),
+            Some(&ViewerEvent::OpenFile {
+                path: created.clone()
+            })
+        );
+        assert_eq!(selected(&panel, vcx), Some(created));
+        assert!(panel.read_with(vcx, |p, _| p.inline_edit.is_none()));
+    }
+
+    #[gpui::test]
+    async fn inline_rename_refuses_to_clobber_and_esc_cancels(cx: &mut TestAppContext) {
+        use ui_kit::testing::{press, type_text};
+        let p = project();
+        let root = p.path().to_path_buf();
+        let (panel, vcx, _events) = window_panel(cx, &root);
+        let readme = root.join("README.md");
+        panel.update_in(vcx, |p, window, cx| {
+            p.begin_rename(readme.clone(), window, cx)
+        });
+        vcx.run_until_parked();
+        type_text(vcx, "src");
+        press(vcx, "enter");
+        vcx.run_until_parked();
+        assert!(readme.exists(), "nothing was overwritten");
+        assert!(
+            panel.read_with(vcx, |p, _| p.inline_edit.as_ref().is_some_and(|e| e.error.is_some())),
+            "the collision is shown inline"
+        );
+        press(vcx, "escape");
+        assert!(panel.read_with(vcx, |p, _| p.inline_edit.is_none()));
+
+        panel.update_in(vcx, |p, window, cx| {
+            p.begin_rename(readme.clone(), window, cx)
+        });
+        vcx.run_until_parked();
+        type_text(vcx, "LEEME.md");
+        press(vcx, "enter");
+        vcx.run_until_parked();
+        let renamed = root.join("LEEME.md");
+        assert!(renamed.is_file());
+        assert!(!readme.exists());
+        assert_eq!(selected(&panel, vcx), Some(renamed));
+    }
+
+    #[gpui::test]
+    async fn delete_asks_first_and_then_removes_the_entry(cx: &mut TestAppContext) {
+        use ui_kit::motion::testing::render_frame;
+        use ui_kit::testing::click_id;
+        let _r = ui_kit::motion::testing::reduced_motion_override(true);
+        let p = project();
+        let root = p.path().to_path_buf();
+        let (panel, vcx, _events) = window_panel(cx, &root);
+        let src = root.join("src");
+        panel.update_in(vcx, |p, _, cx| p.request_delete(src.clone(), cx));
+        vcx.run_until_parked();
+        render_frame(vcx);
+        assert!(src.exists(), "nothing is removed before confirming");
+        assert!(panel.read_with(vcx, |p, _| p.delete_confirm.is_some()));
+        click_id(vcx, "tree-delete-confirm");
+        vcx.run_until_parked();
+        assert!(!src.exists(), "the folder and its content are gone");
+        assert!(panel.read_with(vcx, |p, _| p.delete_confirm.is_none()));
     }
 }

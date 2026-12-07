@@ -116,19 +116,22 @@ pub struct HistoryState {
     pub loading_more: bool,
     pub has_more: bool,
     pub selected: Option<CommitView>,
+    /// Up to two commits marked with Ctrl+clic, for "Comparar seleccionados".
+    pub marked: Vec<String>,
 }
 
 impl Default for HistoryState {
     fn default() -> Self {
         Self {
             query: String::new(),
-            all_refs: false,
+            all_refs: true,
             entries: Arc::new(Vec::new()),
             graph: Arc::new(Vec::new()),
             fetch: Fetch::NotLoaded,
             loading_more: false,
             has_more: true,
             selected: None,
+            marked: Vec::new(),
         }
     }
 }
@@ -155,6 +158,8 @@ pub struct CompareView {
 pub struct BranchesState {
     pub fetch: Fetch,
     pub list: Arc<Vec<Branch>>,
+    /// Tags, for the "Comparar…" reference picker.
+    pub tags: Arc<Vec<git_svc::RefLabel>>,
     /// The row whose actions are shown.
     pub selected: Option<String>,
     pub compare: Option<CompareView>,
@@ -178,6 +183,9 @@ pub(super) struct Explore {
     /// The host asked for the history browser (palette "Git: ver historial"); the panel that
     /// paints it takes the request once.
     pub view_request: bool,
+    /// A comparison was started from outside the branches tab (a commit or branch menu): the
+    /// panel switches to it once.
+    pub compare_request: bool,
 }
 
 impl Explore {
@@ -244,6 +252,11 @@ impl GitModel {
         std::mem::take(&mut self.explore.view_request)
     }
 
+    /// Consumes a pending "a comparison was started": the panel shows the branches tab once.
+    pub fn take_compare_request(&mut self) -> bool {
+        std::mem::take(&mut self.explore.compare_request)
+    }
+
     /// A view of the history is on screen: reads the first page the first time.
     pub fn ensure_history(&mut self, cx: &mut Context<Self>) {
         if self.explore.history.fetch == Fetch::NotLoaded {
@@ -291,6 +304,7 @@ impl GitModel {
             ex.seq += 1;
             ex.history.loading_more = false;
             ex.history.has_more = true;
+            ex.history.marked.clear();
             // A reload keeps showing the old rows until the new first page arrives.
             if ex.history.fetch == Fetch::NotLoaded {
                 ex.history.fetch = Fetch::Loading;
@@ -411,6 +425,48 @@ impl GitModel {
             });
         }));
         cx.notify();
+    }
+
+    /// Ctrl+clic on a commit row: marks it for a comparison (up to two; the oldest mark drops).
+    pub fn toggle_marked(&mut self, hash: &str, cx: &mut Context<Self>) {
+        let marked = &mut self.explore.history.marked;
+        if let Some(i) = marked.iter().position(|h| h == hash) {
+            marked.remove(i);
+        } else {
+            if marked.len() == 2 {
+                marked.remove(0);
+            }
+            marked.push(hash.to_string());
+        }
+        cx.notify();
+    }
+
+    /// Clears the Ctrl+clic marks.
+    pub fn clear_marked(&mut self, cx: &mut Context<Self>) {
+        if !self.explore.history.marked.is_empty() {
+            self.explore.history.marked.clear();
+            cx.notify();
+        }
+    }
+
+    /// "Comparar seleccionados": the two marked commits, first marked as A.
+    pub fn compare_marked(&mut self, cx: &mut Context<Self>) {
+        let (Some(a), Some(b)) = (
+            self.explore.history.marked.first().cloned(),
+            self.explore.history.marked.get(1).cloned(),
+        ) else {
+            return;
+        };
+        self.explore.history.marked.clear();
+        self.compare(&a, Some(&b), CompareMode::MergeBase, cx);
+    }
+
+    /// "Comparar con la actual": the current branch (as A) against `branch` (as B).
+    pub fn compare_branch_with_current(&mut self, branch: &str, cx: &mut Context<Self>) {
+        let Some(current) = self.data.as_ref().and_then(|d| d.status.branch.clone()) else {
+            return;
+        };
+        self.compare(&current, Some(branch), CompareMode::MergeBase, cx);
     }
 
     /// Back to the list.
@@ -692,17 +748,22 @@ impl GitModel {
         }
         let epoch = self.epoch;
         self.explore.branches_task = Some(cx.spawn(async move |this, cx| {
-            let list = cx
+            let read = cx
                 .background_executor()
-                .spawn(async move { repo.branches().map_err(|e| e.to_string()) })
+                .spawn(async move {
+                    let branches = repo.branches().map_err(|e| e.to_string())?;
+                    let tags = repo.tags().unwrap_or_default();
+                    Ok::<_, String>((branches, tags))
+                })
                 .await;
             let _ = this.update(cx, |m, cx| {
                 if epoch != m.epoch {
                     return;
                 }
                 let b = &mut m.explore.branches;
-                match list {
-                    Ok(list) => {
+                match read {
+                    Ok((list, tags)) => {
+                        b.tags = Arc::new(tags);
                         if *b.list != list || b.fetch != Fetch::Ready {
                             b.list = Arc::new(list);
                             b.fetch = Fetch::Ready;
@@ -766,6 +827,7 @@ impl GitModel {
             mode,
             state: CompareState::Loading,
         });
+        ex.compare_request = true;
         let epoch = self.epoch;
         ex.compare_task = Some(cx.spawn(async move |this, cx| {
             let (b, t) = (base.clone(), target.clone());

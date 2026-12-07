@@ -41,7 +41,7 @@ use chat_core::{DriverFactory, JobHandle, SpawnedAgent};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use super::{Library, OutputFormat, Profile, Scope, MAX_CONTEXT_BYTES};
+use super::{memory, Library, OutputFormat, Profile, Scope, MAX_CONTEXT_BYTES};
 use crate::agents::canonical_name;
 use crate::approval_policy::{effective_mode, ApprovalMode};
 use crate::policy::{Caller, DelegationConfig, Permission, Policy, Refusal, RefusalCode};
@@ -308,6 +308,35 @@ pub fn combine(
     }
 }
 
+/// The globs a profile may write to: its `write_scope` (empty = no limit). The real check is done by
+/// the plan executor, which compares the diff against the scope.
+pub fn effective_scope(profile: &Profile) -> &[String] {
+    &profile.write_scope
+}
+
+/// The commands Selachi runs after the task: the profile's `checks` (empty = none).
+pub fn profile_checks(profile: &Profile) -> &[String] {
+    &profile.checks
+}
+
+/// Advisory instruction lines added to the profile block for `write_scope` and `memory`. Pure.
+pub fn instruction_additions(profile: &Profile) -> Vec<String> {
+    let mut out = Vec::new();
+    if !profile.write_scope.is_empty() {
+        out.push(format!(
+            "Solo puedes modificar archivos que coincidan con: {}; si necesitas tocar otro, dilo en tu respuesta en vez de hacerlo.",
+            profile.write_scope.join(", ")
+        ));
+    }
+    if profile.memory {
+        out.push(
+            "Al final, si aprendiste algo útil y duradero del proyecto (convención, trampa, comando), añade una sección `## Lecciones` con viñetas cortas. Si no, omítela."
+                .to_string(),
+        );
+    }
+    out
+}
+
 /// `true` when `child` is `root` or inside it (both already canonical).
 fn inside(root: &Path, child: &Path) -> bool {
     let key = |p: &Path| store::paths::normalize_key(&p.to_string_lossy());
@@ -501,18 +530,31 @@ fn output_block(format: OutputFormat, schema: Option<&str>) -> Option<String> {
 }
 
 /// Assemble the final prompt (not yet redacted). With nothing to add it is the task itself.
+/// `additions` are advisory lines (write scope, lessons request) put after the profile instructions.
 pub fn build_final_prompt(
     profile: &Profile,
     context: &[ContextBlock],
     schema: Option<&str>,
     tool_policy: Option<&str>,
+    additions: &[String],
     task: &str,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if !profile.instructions.is_empty() {
+    let mut instructions = profile.instructions.trim_end().to_string();
+    for a in additions {
+        let a = a.trim();
+        if a.is_empty() {
+            continue;
+        }
+        if !instructions.is_empty() {
+            instructions.push_str("\n\n");
+        }
+        instructions.push_str(a);
+    }
+    if !instructions.is_empty() {
         parts.push(format!(
             "=== SELACHI PROFILE: {} ===\n{}\n=== END SELACHI PROFILE ===",
-            profile.name, profile.instructions
+            profile.name, instructions
         ));
     }
     for c in context {
@@ -690,7 +732,15 @@ impl Harness {
                 None,
             ),
             Some(p) => {
-                let context = collect_context(&cwd, &p.context_files, max_context, &mut notes)
+                // the profile's memory file is one more context file when it exists (same cap, redacted)
+                let mut context_files = p.context_files.clone();
+                if p.memory {
+                    let mem = memory::memory_path(&cwd, &p.name);
+                    if mem.is_file() {
+                        context_files.push(mem.to_string_lossy().into_owned());
+                    }
+                }
+                let context = collect_context(&cwd, &context_files, max_context, &mut notes)
                     .map_err(|e| {
                         refusal(
                             RefusalCode::InvalidProfile,
@@ -708,11 +758,13 @@ impl Harness {
                 let advisory = (has_tools && !is_claude)
                     .then(|| advisory_tool_policy(p))
                     .flatten();
+                let additions = instruction_additions(p);
                 let final_raw = build_final_prompt(
                     p,
                     &context,
                     schema.as_deref(),
                     advisory.as_deref(),
+                    &additions,
                     &req.prompt,
                 );
                 (
@@ -1119,6 +1171,7 @@ mod tests {
             &ctx,
             Some("{\"type\":\"object\"}"),
             Some("do not edit"),
+            &[],
             "review auth",
         );
         let order: Vec<usize> = [
@@ -1137,9 +1190,24 @@ mod tests {
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{s}");
         // a profile with nothing to add leaves the task alone
         let bare = profile("name=\"t\"\nagent=\"claude\"\n");
-        assert_eq!(build_final_prompt(&bare, &[], None, None, "task"), "task");
+        assert_eq!(
+            build_final_prompt(&bare, &[], None, None, &[], "task"),
+            "task"
+        );
         let diff = profile("name=\"t\"\nagent=\"claude\"\noutput_format=\"diff\"\n");
-        assert!(build_final_prompt(&diff, &[], None, None, "t").contains("unified diff"));
+        assert!(build_final_prompt(&diff, &[], None, None, &[], "t").contains("unified diff"));
+        // write_scope and memory are advisory lines inside the profile block
+        let scoped =
+            profile("name=\"t\"\nagent=\"claude\"\nwrite_scope=[\"src/**\"]\nmemory=true\n");
+        assert_eq!(effective_scope(&scoped), ["src/**"]);
+        let adds = instruction_additions(&scoped);
+        assert_eq!(adds.len(), 2);
+        assert!(adds[0].contains("src/**"));
+        assert!(adds[1].contains("## Lecciones"));
+        let with = build_final_prompt(&scoped, &[], None, None, &adds, "task");
+        assert!(with.contains("=== SELACHI PROFILE: t ==="));
+        assert!(with.contains("src/**") && with.contains("## Lecciones"));
+        assert!(profile_checks(&scoped).is_empty());
     }
 
     #[test]

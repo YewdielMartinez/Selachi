@@ -1,0 +1,26 @@
+[package]
+name = "ui_search"
+version = "0.1.0"
+edition = "2024"
+description = "Selachi project search (Ctrl+Shift+F): text / regex across the project with globs, gitignore, cancellation and streaming batches, grouped per file; opens the viewer at the hit line"
+
+[lints]
+workspace = true
+
+[dependencies]
+futures = { workspace = true }
+gpui.workspace = true
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+log.workspace = true
+panel_api = { version = "0.1.0", path = "../panel_api" }
+theme = { version = "0.1.0", path = "../theme" }
+ui_kit = { version = "0.1.0", path = "../ui_kit" }
+ui_viewer = { version = "0.1.0", path = "../ui_viewer" }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+ui_kit = { version = "0.1.0", path = "../ui_kit", features = ["test-support"] }

@@ -9,6 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use agent_harness::plan::{cli as plan_cli, record as plan_record};
+use agent_harness::profiles::memory::{append_lessons, memory_path};
 use agent_harness::{Confirmation, Harness, Registry};
 use chat_core::ThreadId;
 use gpui::{Context, Hsla, IntoElement, SharedString, Window, div, prelude::*, px};
@@ -39,6 +41,8 @@ const MAX_APPLY_LINES: usize = 12;
 pub(super) struct ApplyPrompt {
     pub view: ApplyView,
     pub busy: bool,
+    /// The changes are a plan's (its worktree since its base checkpoint), not a single run's.
+    pub plan: bool,
 }
 
 /// "agy (PID 4120)" for hints.
@@ -1000,6 +1004,13 @@ impl AppShell {
             AgentMapEvent::OpenLog(path) => self.agentmap_open_log(path, cx),
             AgentMapEvent::OpenInTab => self.agentmap_to_tab(window, cx),
             AgentMapEvent::DockRight => self.agentmap_to_dock(window, cx),
+            AgentMapEvent::StartPlan(id) => self.agentmap_start_plan(id, cx),
+            AgentMapEvent::CancelPlan(id) => self.agentmap_cancel_plan(id, cx),
+            AgentMapEvent::ApplyPlan(id) => self.agentmap_apply_plan(id, cx),
+            AgentMapEvent::OpenPlanFolder(id) => self.agentmap_open_plan_folder(id, cx),
+            AgentMapEvent::AcceptLessons { plan_id, task_id } => {
+                self.agentmap_accept_lessons(plan_id, task_id, cx)
+            }
         }
     }
 
@@ -1188,6 +1199,154 @@ impl AppShell {
     }
 
     // ------------------------------------------------------------------------------------
+    // Plans (the «Planes» board): plan records and `selachi-agent plan`, off the UI thread
+    // ------------------------------------------------------------------------------------
+
+    /// «Iniciar»: `selachi-agent plan start <id>` as its own process from the plan's project. The
+    /// user is the top-level caller: the plan may edit (only in its own worktree), never apply.
+    fn agentmap_start_plan(&mut self, id: String, cx: &mut Context<Self>) {
+        let (Some(dir), Ok(exe)) = (data_dir(), crate::cli::agent_exe()) else {
+            return;
+        };
+        if !exe.is_file() {
+            self.show_hint(
+                Hint::text(format!(
+                    "No se encontró {} junto a Selachi: reinstala para iniciar planes",
+                    crate::cli::AGENT_EXE
+                )),
+                cx,
+            );
+            return;
+        }
+        let label = id.clone();
+        let job = cx.background_executor().spawn(async move {
+            let rec = plan_record::load(&plan_record::plans_dir(&Registry::new(&dir)), &id)?;
+            let start = agentmap_host::RetryPlan {
+                args: vec!["plan".into(), "start".into(), id],
+                env: vec![
+                    ("SELACHI_PARENT_PERMISSION".into(), "accept-edits".into()),
+                    ("SELACHI_DELEGATION_DEPTH".into(), "0".into()),
+                ],
+                stdin: String::new(),
+                cwd: rec.project,
+            };
+            agentmap_host::spawn_retry(&exe, &start).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let text = match job.await {
+                Ok(()) => format!("Plan {label} iniciado"),
+                Err(e) => format!("No se pudo iniciar el plan: {e}"),
+            };
+            this.update(cx, |shell, cx| shell.show_hint(Hint::text(text), cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// «Cancelar plan»: the plan's cancel marker; its coordinator cancels the running tasks.
+    fn agentmap_cancel_plan(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(dir) = data_dir() else {
+            return;
+        };
+        let label = id.clone();
+        let job = cx.background_executor().spawn(async move {
+            plan_record::request_cancel(&plan_record::plans_dir(&Registry::new(&dir)), &id)
+        });
+        cx.spawn(async move |this, cx| {
+            let text = match job.await {
+                Ok(()) => format!("Cancelación solicitada para el plan {label}"),
+                Err(e) => format!("No se pudo cancelar el plan: {e}"),
+            };
+            this.update(cx, |shell, cx| shell.show_hint(Hint::text(text), cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// «Aplicar»: the same preview + confirmation dialog as a run's changes.
+    fn agentmap_apply_plan(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(dir) = data_dir() else {
+            return;
+        };
+        let job = cx.background_executor().spawn(async move {
+            let h = Harness::builder().data_dir(dir).build()?;
+            plan_cli::plan_apply(&h, &id).map(|(_, plan)| plan)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            this.update(cx, |shell, cx| match res {
+                Ok(plan) => {
+                    shell.prompts.apply = Some(ApplyPrompt {
+                        view: agentmap_host::apply_view(&plan),
+                        busy: false,
+                        plan: true,
+                    });
+                    shell.refresh(cx);
+                }
+                Err(e) => {
+                    shell.show_hint(Hint::text(format!("No se puede aplicar el plan: {e}")), cx)
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// «Abrir carpeta»: the plan's worktree (its project when it never got one).
+    fn agentmap_open_plan_folder(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(dir) = data_dir() else {
+            return;
+        };
+        let job = cx.background_executor().spawn(async move {
+            plan_record::load(&plan_record::plans_dir(&Registry::new(&dir)), &id)
+                .map(|rec| rec.worktree.unwrap_or(rec.project))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            this.update(cx, |shell, cx| match res {
+                Ok(path) => shell.agentmap_open_worktree(path, cx),
+                Err(e) => shell.show_hint(Hint::text(format!("No se encontró el plan: {e}")), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// «Guardar lecciones»: the task's `## Lecciones` go to its profile's memory file in the
+    /// project (`.selachi/memory/<perfil>.md`). Only ever on this click.
+    fn agentmap_accept_lessons(
+        &mut self,
+        plan_id: String,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = data_dir() else {
+            return;
+        };
+        let job = cx.background_executor().spawn(async move {
+            let rec = plan_record::load(&plan_record::plans_dir(&Registry::new(&dir)), &plan_id)?;
+            let task = rec
+                .task(&task_id)
+                .ok_or_else(|| format!("el plan no tiene la tarea {task_id}"))?;
+            let path = memory_path(&rec.project, &task.profile);
+            let n =
+                append_lessons(&path, &task.profile, &task.lessons).map_err(|e| e.to_string())?;
+            Ok::<_, String>((n, task.profile.clone()))
+        });
+        cx.spawn(async move |this, cx| {
+            let text = match job.await {
+                Ok((0, p)) => format!("La memoria de {p} ya tenía esas lecciones"),
+                Ok((1, p)) => format!("1 lección guardada en la memoria de {p}"),
+                Ok((n, p)) => format!("{n} lecciones guardadas en la memoria de {p}"),
+                Err(e) => format!("No se pudieron guardar las lecciones: {e}"),
+            };
+            this.update(cx, |shell, cx| shell.show_hint(Hint::text(text), cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------------------------
     // Apply (preview + explicit confirmation, never silent)
     // ------------------------------------------------------------------------------------
 
@@ -1207,6 +1366,7 @@ impl AppShell {
                     shell.prompts.apply = Some(ApplyPrompt {
                         view: agentmap_host::apply_view(&plan),
                         busy: false,
+                        plan: false,
                     });
                     shell.refresh(cx);
                 }
@@ -1230,26 +1390,30 @@ impl AppShell {
         }
         p.busy = true;
         let run_id = p.view.run_id.clone();
+        let is_plan = p.plan;
         let Some(dir) = data_dir() else {
             return;
         };
         self.refresh(cx);
         let job = cx.background_executor().spawn(async move {
-            Harness::builder()
-                .data_dir(dir)
-                .build()?
-                .apply(&run_id, Confirmation::Gui)
+            let h = Harness::builder().data_dir(dir).build()?;
+            if is_plan {
+                // Recomputed: the plan worktree may have changed since the dialog opened.
+                let (rec, plan) = plan_cli::plan_apply(&h, &run_id)?;
+                plan_cli::apply_confirmed(&h, rec, &plan)?;
+                return Ok((plan.files.len(), plan.target));
+            }
+            h.apply(&run_id, Confirmation::Gui)
+                .map(|rep| (rep.files.len(), rep.target))
         });
         cx.spawn(async move |this, cx| {
             let res = job.await;
             this.update(cx, |shell, cx| {
                 shell.prompts.apply = None;
                 let text = match res {
-                    Ok(rep) => format!(
-                        "Cambios aplicados: {} archivo{} en {}",
-                        rep.files.len(),
-                        if rep.files.len() == 1 { "" } else { "s" },
-                        rep.target
+                    Ok((n, target)) => format!(
+                        "Cambios aplicados: {n} archivo{} en {target}",
+                        if n == 1 { "" } else { "s" },
                     ),
                     Err(e) => format!("No se pudieron aplicar los cambios: {e}"),
                 };

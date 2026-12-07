@@ -10,18 +10,38 @@
 //!
 //! `$shared` is merged into every environment (a value with the same name in the environment wins).
 
+use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
 
 use crate::parse::Var;
 
 /// Files looked up, in order, when no explicit path is given.
 pub const ENV_FILE_NAMES: [&str; 2] = ["http-env.json", "http-client.env.json"];
 
+/// File name suffix of a Postman environment export.
+pub const POSTMAN_ENV_SUFFIX: &str = ".postman_environment.json";
+
+/// Where an environment lives, which decides how it is written back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EnvKind {
+    /// `http-env.json` / `http-client.env.json` (one file, several named environments).
+    #[default]
+    RestClient,
+    /// A standalone `*.postman_environment.json`.
+    Postman,
+}
+
 /// One named environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Environment {
     pub name: String,
     pub vars: Vec<Var>,
+    /// File it came from; `None` for an ad-hoc environment.
+    pub source: Option<PathBuf>,
+    pub kind: EnvKind,
 }
 
 impl Environment {
@@ -115,6 +135,8 @@ pub fn load_env_file(path: &Path) -> Environments {
         list.push(Environment {
             name: name.clone(),
             vars,
+            source: Some(path.to_path_buf()),
+            kind: EnvKind::RestClient,
         });
     }
     list.sort_by(|a, b| a.name.cmp(&b.name));
@@ -162,4 +184,229 @@ pub fn load_environments(dir: &Path, active: Option<&str>) -> Environments {
         candidate = folder.parent();
     }
     Environments::default()
+}
+
+/// Deepest folder level walked when looking for `*.postman_environment.json`.
+const ENV_MAX_DEPTH: usize = 3;
+
+/// Whether `path` is a Postman environment export.
+pub fn is_postman_env_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| {
+            name.to_ascii_lowercase()
+                .ends_with(POSTMAN_ENV_SUFFIX)
+        })
+}
+
+/// Reads one `*.postman_environment.json` (only the enabled values).
+pub fn load_postman_env_file(path: &Path) -> Option<Environment> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let object = value.as_object()?;
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let file = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            file.to_ascii_lowercase()
+                .strip_suffix(POSTMAN_ENV_SUFFIX)
+                .map(str::to_string)
+                .unwrap_or(file)
+        });
+    let mut vars = Vec::new();
+    if let Some(values) = object.get("values").and_then(Value::as_array) {
+        for entry in values {
+            if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(key) = entry.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            vars.push(Var {
+                name: key.to_string(),
+                value: scalar(entry.get("value").unwrap_or(&Value::Null)),
+            });
+        }
+    }
+    Some(Environment {
+        name,
+        vars,
+        source: Some(path.to_path_buf()),
+        kind: EnvKind::Postman,
+    })
+}
+
+/// Finds every `*.postman_environment.json` under `dir` (skipping build folders).
+pub fn discover_postman_env_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    walk_env_files(dir, 0, &mut out);
+    out.sort();
+    out
+}
+
+fn walk_env_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > ENV_MAX_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut folders = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            if matches!(
+                name.as_str(),
+                ".git" | "target" | "node_modules" | "dist" | "build" | ".next" | "vendor"
+            ) {
+                continue;
+            }
+            folders.push(path);
+        } else if is_postman_env_path(&path) {
+            out.push(path);
+        }
+    }
+    for folder in folders {
+        walk_env_files(&folder, depth + 1, out);
+    }
+}
+
+/// REST Client environments plus the Postman environments found under `dir`. REST Client ones win
+/// when a name repeats.
+pub fn load_project_environments(dir: &Path, active: Option<&str>) -> Environments {
+    let mut envs = load_environments(dir, active);
+    for path in discover_postman_env_files(dir) {
+        let Some(env) = load_postman_env_file(&path) else {
+            continue;
+        };
+        if envs.list.iter().any(|known| known.name == env.name) {
+            continue;
+        }
+        envs.list.push(env);
+    }
+    envs.list.sort_by(|a, b| a.name.cmp(&b.name));
+    if envs.active.is_none() {
+        envs.active = envs.list.first().map(|env| env.name.clone());
+    }
+    if envs.source.is_none() {
+        envs.source = envs.list.first().and_then(|env| env.source.clone());
+    }
+    envs
+}
+
+/// Whether a variable name looks like a secret and should be masked in the panel.
+pub fn looks_secret(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["token", "key", "secret", "password", "auth"]
+        .iter()
+        .any(|needle| name.contains(needle))
+}
+
+/// Writes `vars` back to the file the environment came from, preserving the rest of the file.
+pub fn save_environment(env: &Environment, vars: &[Var]) -> io::Result<()> {
+    match &env.source {
+        Some(path) if env.kind == EnvKind::Postman => save_postman_env(path, vars),
+        Some(path) => save_rest_env(path, &env.name, vars),
+        None => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the environment has no file to save to",
+        )),
+    }
+}
+
+/// Rewrites the environment object of a REST Client file (keeps `$shared` and the other
+/// environments untouched).
+pub fn save_rest_env(path: &Path, env_name: &str, vars: &[Var]) -> io::Result<()> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|_| "{}".to_string());
+    let mut value: Value = serde_json::from_str(&text)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let root = value
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a JSON object"))?;
+    let object = root
+        .entry(env_name.to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "environment is not an object"))?;
+    let wanted: HashSet<&str> = vars.iter().map(|var| var.name.as_str()).collect();
+    object.retain(|key, _| wanted.contains(key.as_str()));
+    for var in vars {
+        object.insert(var.name.clone(), Value::String(var.value.clone()));
+    }
+    write_json(path, &value)
+}
+
+/// Rewrites the enabled `values` of a Postman environment, preserving disabled entries and every
+/// other field of the file.
+pub fn save_postman_env(path: &Path, vars: &[Var]) -> io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut value: Value = serde_json::from_str(&text)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let root = value
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a JSON object"))?;
+    let wanted: Vec<(&str, &str)> = vars
+        .iter()
+        .map(|var| (var.name.as_str(), var.value.as_str()))
+        .collect();
+    let values = root
+        .entry("values")
+        .or_insert(Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "values is not an array"))?;
+    values.retain(|entry| {
+        if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return true;
+        }
+        entry
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| wanted.iter().any(|(name, _)| *name == key))
+    });
+    for entry in values.iter_mut() {
+        if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let Some(key) = entry.get("key").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some((_, new_value)) = wanted.iter().find(|(name, _)| *name == key)
+            && let Some(object) = entry.as_object_mut()
+        {
+            object.insert("value".to_string(), Value::String((*new_value).to_string()));
+        }
+    }
+    for (name, new_value) in &wanted {
+        if values.iter().any(|entry| {
+            entry.get("enabled").and_then(Value::as_bool) != Some(false)
+                && entry.get("key").and_then(Value::as_str) == Some(*name)
+        }) {
+            continue;
+        }
+        let mut object = Map::new();
+        object.insert("key".to_string(), Value::String((*name).to_string()));
+        object.insert("value".to_string(), Value::String((*new_value).to_string()));
+        object.insert("enabled".to_string(), Value::Bool(true));
+        values.push(Value::Object(object));
+    }
+    write_json(path, &value)
+}
+
+fn write_json(path: &Path, value: &Value) -> io::Result<()> {
+    let mut text = serde_json::to_string_pretty(value)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    text.push('\n');
+    std::fs::write(path, text)
 }

@@ -29,7 +29,7 @@ mod view;
 pub use chart::{bar_geometry, slot_tone};
 pub use data::{
     AGENT_ORDER, AgentTotals, CHART_DAYS, CostInfo, CostKind, DayUsage, ForecastLine, LIMIT_AGENTS,
-    LimitState, LimitWindow, UNKNOWN_RESET_MAX_AGE_MS, UsageQuery, UsageRange, UsageSnapshot,
+    LimitState, LimitWindow, UNKNOWN_RESET_MAX_AGE_MS, UsageAccount, UsageQuery, UsageRange, UsageSnapshot,
     agent_name, aggregate_agents, branch_cost_if, breakdown_tooltip, breakdown_tooltip_if,
     chart_day_bounds, cost_label, cost_label_if, cost_short, day_tooltip, forecast_line,
     forecast_lines, freshness_label, limit_agents, limit_state, reset_label, stack_cells,

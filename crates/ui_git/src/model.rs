@@ -35,12 +35,14 @@ use crate::pr::{
 
 mod conflicts;
 mod explore;
+mod project;
 mod repos;
 pub use conflicts::ConflictState;
 pub use explore::{
     BranchesState, CommitState, CommitView, CompareState, CompareView, Fetch, HistoryEvent,
     HistoryState, MAX_LOADED, PAGE, RefsSig,
 };
+pub use project::ProjectRepos;
 pub use repos::{FOCUS_REFRESH, RepoEvent, RepoLoad, RepoSources, ReposState};
 
 /// Debounce of the file watcher.
@@ -67,6 +69,10 @@ pub enum GitPanelEvent {
     },
     /// The user picked another worktree in the switcher: the host may `cd` the terminal.
     WorktreeSelected { path: PathBuf },
+    /// The user (or the single-repository shortcut) picked a repository of the project folder in
+    /// the switcher: the host may remember it per project and restore it with
+    /// [`GitModel::remember_repo`].
+    RepoPicked { project: PathBuf, path: PathBuf },
     /// "Redactar con agente" (backlog B3): the user asked an agent to draft a commit message or
     /// a PR description. **This is the only moment tokens are spent.** The host builds the prompt
     /// ([`GitPanelEvent::draft_prompt`]), runs the chosen agent read-only and answers with
@@ -191,6 +197,8 @@ pub struct GitignoreConfirm {
 
 pub struct GitModel {
     host_root: Option<PathBuf>,
+    /// The repositories of the project folder and the choice made among them.
+    project: ProjectRepos,
     override_root: Option<PathBuf>,
     repo: Option<Repo>,
     load: Load,
@@ -258,6 +266,7 @@ impl GitModel {
     pub fn new() -> Self {
         Self {
             host_root: None,
+            project: ProjectRepos::default(),
             override_root: None,
             repo: None,
             load: Load::NoRoot,
@@ -385,6 +394,11 @@ impl GitModel {
         self.override_root.as_deref().or(self.host_root.as_deref())
     }
 
+    /// The host's project folder (what the repository switcher scans), before any pick.
+    pub fn target_host(&self) -> Option<&Path> {
+        self.host_root.as_deref()
+    }
+
     /// A `Repo::watch` handle is alive (true only while visible).
     pub fn has_watcher(&self) -> bool {
         self.watch.is_some()
@@ -406,8 +420,9 @@ impl GitModel {
         if self.host_root == root {
             return;
         }
+        self.override_root = root.as_ref().and_then(|r| self.picked_for(r));
         self.host_root = root;
-        self.override_root = None;
+        self.reset_project_repos();
         self.retarget(cx);
     }
 
@@ -509,6 +524,7 @@ impl GitModel {
     }
 
     fn activate(&mut self, cx: &mut Context<Self>) {
+        self.ensure_project_repos(cx);
         if self.repo.is_some() {
             self.refresh(true, cx);
             self.start_watch(cx);
@@ -556,7 +572,10 @@ impl GitModel {
                     self.start_watch(cx);
                 }
             }
-            Ok(None) => self.load = Load::NotARepo,
+            Ok(None) => {
+                self.load = Load::NotARepo;
+                self.auto_pick_single(cx);
+            }
             Err(e) => self.load = Load::Failed(e.to_string()),
         }
         cx.notify();

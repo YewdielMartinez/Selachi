@@ -68,6 +68,7 @@ mod md;
 mod mentions;
 mod options;
 mod panel;
+mod paths;
 mod row_view;
 pub mod rows;
 mod slash;
@@ -90,8 +91,9 @@ pub use composer::{
     ButtonMode, Composer, ComposerEvent, ComposerState, Popup, Preview, button_mode, is_image_path,
 };
 pub use hub::{
-    ChatEvent, ChatHub, DraftPrefill, ExportFormat, FilesReady, LimitOptions, LimitOptionsChanged,
-    ModelsReady, PathAction, ScheduleGlobal, SchedulesChanged, pending_for_thread,
+    ApiRequestKind, ChatEvent, ChatEventBus, ChatHub, DraftPrefill, ExportFormat, FilesReady,
+    LimitOptions, LimitOptionsChanged, ModelsReady, PathAction, ScheduleGlobal, SchedulesChanged,
+    pending_for_thread,
 };
 pub use lineage::{
     COLLAPSE_AFTER, DelegationRun, ExternalNote, MAX_NEST_DEPTH, RunState, children_of,
@@ -108,6 +110,7 @@ pub use options::{
 };
 pub use panel::{CHAT_PANEL_ID, ChatPanel, ChatPanelEvent, ChatPanelProvider};
 pub use tab::ChatTab;
+pub use widgets::menu_row;
 pub use thread_list::{
     DeleteDialog, GroupKey, GroupMode, ListItem, PANEL_ID as THREADS_PANEL_ID, ThreadListView,
     ThreadsPanelProvider, build_items, subtitle,

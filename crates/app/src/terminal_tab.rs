@@ -226,6 +226,14 @@ impl TerminalTab {
             .update(cx, |v, cx| v.send_text_as(text, enter, origin, cx));
     }
 
+    /// Plain text of the output of the newest block (the command running now, or the last one),
+    /// capped at `max_bytes`. `None` before the shell starts or while a full-screen app shows.
+    pub fn last_block_output(&self, max_bytes: usize, cx: &App) -> Option<String> {
+        let session = self.view.read(cx).session.as_ref()?;
+        let last = session.blocks().last()?.id;
+        session.block_output_text(last, max_bytes)
+    }
+
     /// What was typed into a shell that has not started yet (tests).
     #[cfg(test)]
     pub(crate) fn queued_input(&self, cx: &App) -> Vec<u8> {

@@ -12,6 +12,11 @@
 //! request logs, stack-trace frames (PHP, Node, Rust, Python, Go) and the conventions of
 //! Composer, `php artisan`, PHPUnit, npm / pnpm, Vitest, `tsc` and `cargo`.
 //!
+//! Typed commands ([`classify_command`]) are a separate entry point: the caller knows where the
+//! command starts (after the prompt, from the shell's OSC 133 `B` mark), so the words of the line
+//! are read as a command line instead: the program, its subcommands, flags and quoted arguments.
+//! Numbers, ids and plain arguments keep the text colour.
+//!
 //! Cost: one pass over the tokens of the line, no regular expressions and no allocation besides
 //! the token list; rows without any word-like content return immediately.
 
@@ -28,6 +33,14 @@ pub enum Tint {
     Muted,
     /// Paths, URLs, hunk headers, informational labels.
     Accent,
+    /// The program of a typed command (`aws`, `git`).
+    Command,
+    /// A subcommand of a typed command (`ssm`, `start-session`, `commit`).
+    Subcommand,
+    /// An option of a typed command (`--target`, `-m`).
+    Flag,
+    /// A quoted argument of a typed command.
+    String,
 }
 
 /// Fills `out` with one entry per byte of `text` (`None` = leave the colour alone).
@@ -45,6 +58,20 @@ pub fn classify(text: &str, out: &mut Vec<Option<Tint>>) {
     };
     c.line_rules();
     c.token_rules();
+}
+
+/// Fills `out` for a command the user typed: `text[from..]` is the command (the prompt before
+/// `from` is left alone). `head` is `false` on a wrapped continuation line, whose first word is
+/// an argument, not the program.
+pub fn classify_command(text: &str, from: usize, head: bool, out: &mut Vec<Option<Tint>>) {
+    out.clear();
+    out.resize(text.len(), None);
+    let mut c = Classifier {
+        text,
+        out,
+        toks: &[],
+    };
+    c.command_rules(from, head, false);
 }
 
 type Tok = (usize, usize);
@@ -225,6 +252,11 @@ impl<'a> Classifier<'a> {
         }
         if trimmed.starts_with("Running ") && trimmed.contains('`') {
             return self.paint_to_end(text.len() - trimmed.len(), Tint::Muted);
+        }
+
+        // npm echoes the script it runs: `> astro dev`, `> app@1.0.0 start`.
+        if text.starts_with("> ") && self.toks.len() > 1 && is_package(self.tok(1)) {
+            return self.command_rules(self.toks[1].0, true, true);
         }
 
         // Git (long form) and its section headers.
@@ -569,6 +601,79 @@ impl<'a> Classifier<'a> {
         }
     }
 
+    /// The words of a typed command from byte `from` on. The first word is the program when
+    /// `program` is set, then come the subcommands of tools that have them, flags (which end the
+    /// subcommands), quoted arguments and paths. `echo` is npm's `> astro dev`: the second word is
+    /// a script, so one subcommand slot.
+    fn command_rules(&mut self, from: usize, program: bool, echo: bool) {
+        let text = self.text;
+        let mut at = from;
+        let mut in_command = program;
+        let mut slots = 0;
+        let mut target = false;
+        while let Some((a, b)) = word_at(text, at) {
+            at = b;
+            let word = &text[a..b];
+            if std::mem::take(&mut target) {
+                continue; // the file of `> out.txt`
+            }
+            if matches!(word, "|" | "||" | "&&" | ";" | "&") {
+                in_command = true;
+                slots = 0;
+                continue;
+            }
+            if word.contains(['>', '<']) {
+                target = word.ends_with(['>', '<']);
+                continue;
+            }
+            if in_command && is_assignment(word) {
+                continue; // `NODE_ENV=prod npm run build`
+            }
+            if word.len() > 1 && word.starts_with('-') && !word.as_bytes()[1].is_ascii_digit() {
+                slots = 0;
+                in_command = false;
+                // `--format=%h`, `--parameters='{...}'`: the option, then its value if quoted.
+                let flag_end = word.find(['=', '\'', '"']).map_or(b, |i| a + i);
+                self.paint(a, flag_end, Tint::Flag);
+                let value = if text[flag_end..b].starts_with('=') {
+                    flag_end + 1
+                } else {
+                    flag_end
+                };
+                if value < b && matches!(text.as_bytes()[value], b'\'' | b'"' | b'`') {
+                    self.paint(value, b, Tint::String);
+                }
+                continue;
+            }
+            if std::mem::take(&mut in_command) {
+                if !word.starts_with(['\'', '"', '`']) {
+                    self.paint(a, b, Tint::Command);
+                    slots = if echo {
+                        1
+                    } else {
+                        subcommand_slots(program_name(word))
+                    };
+                }
+                continue;
+            }
+            if word.starts_with(['\'', '"', '`']) {
+                slots = 0;
+                self.paint(a, b, Tint::String);
+                continue;
+            }
+            if slots > 0 && is_subcommand_word(word) {
+                slots -= 1;
+                self.paint(a, b, Tint::Subcommand);
+                continue;
+            }
+            slots = 0;
+            let (ca, cb) = core_of(word);
+            if ca < cb && is_path(&word[ca..cb]) {
+                self.paint(a + ca, a + cb, Tint::Accent);
+            }
+        }
+    }
+
     /// Index of the first token after which HTTP status codes may appear, if the line looks like
     /// a request log (`GET /x 200`, `"GET /x HTTP/1.1" 404`).
     fn http_context(&self) -> Option<usize> {
@@ -692,6 +797,101 @@ fn core_of(tok: &str) -> (usize, usize) {
 fn core_str(tok: &str) -> &str {
     let (a, b) = core_of(tok);
     &tok[a..b]
+}
+
+/// The next word of a command line at or after byte `i`, as `(start, end)`. A quoted part stays
+/// inside its word (`--parameters='{"a": 1}'` is one word); an unclosed quote runs to the end.
+fn word_at(text: &str, mut i: usize) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= b.len() {
+        return None;
+    }
+    let start = i;
+    while i < b.len() && !b[i].is_ascii_whitespace() {
+        if matches!(b[i], b'\'' | b'"' | b'`') {
+            let quote = b[i];
+            i += 1;
+            while i < b.len() && b[i] != quote {
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    Some((start, i.min(b.len())))
+}
+
+/// `NODE_ENV=prod`: a variable set for the command that follows.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.as_bytes()[0].is_ascii_digit()
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    })
+}
+
+/// `C:\tools\aws.exe` -> `aws`.
+fn program_name(word: &str) -> &str {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    match base.len().checked_sub(4) {
+        Some(i)
+            if base
+                .get(i..)
+                .is_some_and(|e| e.eq_ignore_ascii_case(".exe")) =>
+        {
+            &base[..i]
+        }
+        _ => base,
+    }
+}
+
+/// How many words after the program are subcommands: `aws ssm start-session`, `docker compose up`.
+fn subcommand_slots(program: &str) -> usize {
+    const TOOLS: &[&str] = &[
+        "aws",
+        "az",
+        "gcloud",
+        "kubectl",
+        "docker",
+        "docker-compose",
+        "git",
+        "npm",
+        "pnpm",
+        "yarn",
+        "dotnet",
+        "cargo",
+        "pip",
+        "pip3",
+        "gh",
+        "helm",
+        "terraform",
+    ];
+    if TOOLS.iter().any(|t| program.eq_ignore_ascii_case(t)) {
+        3
+    } else {
+        0
+    }
+}
+
+/// `ssm`, `start-session`, `commit`: a word that can name a subcommand (not a number or a path).
+fn is_subcommand_word(word: &str) -> bool {
+    word.len() <= 32
+        && word.bytes().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && word
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+/// `astro`, `app@1.0.0`, `@scope/pkg`: the name in an npm echo line.
+fn is_package(word: &str) -> bool {
+    word.bytes()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'@')
+        && word
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_@./".contains(&c))
 }
 
 fn is_url(core: &str) -> bool {
@@ -893,6 +1093,17 @@ mod tests {
     fn runs(text: &str, t: Tint) -> Vec<String> {
         let mut out = Vec::new();
         classify(text, &mut out);
+        spans(text, &out, t)
+    }
+
+    /// The same for a typed command from byte `from` on (a first line, see [`classify_command`]).
+    fn command_runs(text: &str, from: usize, t: Tint) -> Vec<String> {
+        let mut out = Vec::new();
+        classify_command(text, from, true, &mut out);
+        spans(text, &out, t)
+    }
+
+    fn spans(text: &str, out: &[Option<Tint>], t: Tint) -> Vec<String> {
         let mut res = Vec::new();
         let mut cur: Option<(usize, usize)> = None;
         for (i, tint) in out.iter().enumerate() {
@@ -1185,6 +1396,116 @@ mod tests {
             classify(line, &mut out);
             assert_eq!(out.len(), line.len());
         }
+    }
+
+    #[test]
+    fn typed_command_words_get_their_own_tints() {
+        let line = "aws ssm start-session --target i-0042f --parameters '{\"host\":[\"x\"]}'";
+        assert_eq!(command_runs(line, 0, Tint::Command), ["aws"]);
+        assert_eq!(
+            command_runs(line, 0, Tint::Subcommand),
+            ["ssm", "start-session"]
+        );
+        assert_eq!(
+            command_runs(line, 0, Tint::Flag),
+            ["--target", "--parameters"]
+        );
+        assert_eq!(
+            command_runs(line, 0, Tint::String),
+            ["'{\"host\":[\"x\"]}'"]
+        );
+        // The id and the numbers keep the text colour.
+        let mut out = Vec::new();
+        classify_command(line, 0, true, &mut out);
+        assert!(out[line.find("i-0042f").unwrap()].is_none());
+    }
+
+    #[test]
+    fn only_the_command_after_the_prompt_is_read() {
+        let row = "PS C:\\work> git commit -m \"fix bug\"";
+        let from = row.find("git").unwrap();
+        assert_eq!(command_runs(row, from, Tint::Command), ["git"]);
+        assert_eq!(command_runs(row, from, Tint::Subcommand), ["commit"]);
+        assert_eq!(command_runs(row, from, Tint::Flag), ["-m"]);
+        assert_eq!(command_runs(row, from, Tint::String), ["\"fix bug\""]);
+        let mut out = Vec::new();
+        classify_command(row, from, true, &mut out);
+        assert!(out[..from].iter().all(Option::is_none), "prompt untouched");
+    }
+
+    #[test]
+    fn pipelines_redirections_and_assignments() {
+        let line = "cargo build 2>&1 | grep -v warning";
+        assert_eq!(command_runs(line, 0, Tint::Command), ["cargo", "grep"]);
+        assert_eq!(command_runs(line, 0, Tint::Subcommand), ["build"]);
+        assert_eq!(command_runs(line, 0, Tint::Flag), ["-v"]);
+        assert!(command_runs(line, 0, Tint::Accent).is_empty());
+
+        // An assignment is not the program; `.exe` and an unclosed quote are handled too.
+        let line = "NODE_ENV=prod git.exe log --format='%h";
+        assert_eq!(command_runs(line, 0, Tint::Command), ["git.exe"]);
+        assert_eq!(command_runs(line, 0, Tint::Subcommand), ["log"]);
+        assert_eq!(command_runs(line, 0, Tint::Flag), ["--format"]);
+        assert_eq!(command_runs(line, 0, Tint::String), ["'%h"]);
+
+        let line = "> out.txt";
+        assert!(command_runs(line, 0, Tint::Command).is_empty());
+    }
+
+    #[test]
+    fn subcommands_stop_at_the_first_flag_and_unknown_tools_have_none() {
+        let line = "kubectl get pods -n prod";
+        assert_eq!(command_runs(line, 0, Tint::Subcommand), ["get", "pods"]);
+        assert_eq!(command_runs(line, 0, Tint::Flag), ["-n"]);
+
+        let line = "mytool build --fast 42";
+        assert_eq!(command_runs(line, 0, Tint::Command), ["mytool"]);
+        assert!(command_runs(line, 0, Tint::Subcommand).is_empty());
+        assert_eq!(command_runs(line, 0, Tint::Flag), ["--fast"]);
+
+        // `docker compose up`: three words of subcommands.
+        assert_eq!(
+            command_runs("docker compose up -d", 0, Tint::Subcommand),
+            ["compose", "up"]
+        );
+    }
+
+    #[test]
+    fn continuation_lines_have_no_program() {
+        let line = "start-session --target x";
+        let mut out = Vec::new();
+        classify_command(line, 0, false, &mut out);
+        assert_eq!(spans(line, &out, Tint::Flag), ["--target"]);
+        assert!(spans(line, &out, Tint::Command).is_empty(), "no program");
+        assert!(
+            spans(line, &out, Tint::Subcommand).is_empty(),
+            "no subcommand"
+        );
+    }
+
+    #[test]
+    fn npm_echo_lines_name_the_script() {
+        assert_eq!(runs("> astro dev", Tint::Command), ["astro"]);
+        assert_eq!(runs("> astro dev", Tint::Subcommand), ["dev"]);
+        assert_eq!(runs("> app@1.0.0 start", Tint::Subcommand), ["start"]);
+        // Not an echo: a number after the `>`.
+        assert!(!tinted("> 1 + 2 = 3"));
+    }
+
+    #[test]
+    fn output_rows_do_not_get_command_tints() {
+        assert!(!tinted("aws ssm start-session --target x"));
+        assert!(!tinted("git commit -m fix"));
+    }
+
+    #[test]
+    fn multibyte_commands_and_out_of_range_starts_are_safe() {
+        assert_eq!(command_runs("echo ñandú --x=é 'ü'", 0, Tint::Flag), ["--x"]);
+        let mut out = Vec::new();
+        classify_command("git", 10, true, &mut out);
+        assert!(out.iter().all(Option::is_none));
+        classify_command("", 0, true, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

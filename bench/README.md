@@ -104,6 +104,34 @@ Interesting secondary checks while flooding: Selachi must stay responsive (Ctrl+
 memory must stay bounded by the scrollback limit; run `measure.ps1` on a second window afterwards to see the
 residual memory.
 
+## Live performance HUD (in the app)
+
+`ui_doctor` ships a small overlay in the bottom-right corner with the numbers this harness measures,
+without leaving the app: real fps (frames painted in the last second), CPU time per frame
+(p50 / p95 / max, measured between the `frame_begin` / `frame_end` probes around the shell),
+frames over the 16.7 ms budget ("jank") and the process' **Private Bytes**. Clicking it expands the
+five views with the most renders per second (`ui_doctor::count_render`), which is how a re-render
+storm is spotted.
+
+Three ways to turn it on (all off by default; when off it paints nothing, samples nothing and asks
+for no extra frame):
+
+```powershell
+# 1. Ctrl+Shift+Alt+P in the window.
+# 2. Environment, for a benchmark run:
+$env:SELACHI_FPS = '1'
+# 3. config.toml (hot-reloaded):
+# [debug]
+# perf_hud = true
+```
+
+While it is on, the text refreshes at most twice per second and only when a frame is painted
+anyway: an idle window keeps sleeping and the overlay reads `reposo` (nothing was painted in the
+last second). The Doctor panel (Ctrl+Shift+D / the `doctor` panel) has **«Copiar informe»** next to
+«Copiar diagnóstico»: it copies the same fps / p95 / jank / RAM / top-views snapshot as markdown for
+an issue. Use it to compare an idle window (HUD off vs. on) when checking the "zero cost at rest"
+rule.
+
 ## Input latency: manual step (not automated)
 
 Keystroke-to-pixel latency cannot be measured reliably from inside a script because it needs the real display

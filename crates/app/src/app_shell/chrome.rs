@@ -606,6 +606,9 @@ impl AppShell {
                 self.toggle_right_panel(PanelId::new(ui_usage::PANEL_ID), cx)
             }
             SidebarEvent::Rail(action) => self.run_rail_action(action, window, cx),
+            SidebarEvent::RailAt(action, anchor, side) => {
+                self.run_rail_action_at(action, Some(anchor), side, window, cx)
+            }
             SidebarEvent::ToggleCollapsed => self.toggle_sidebar_collapsed(cx),
             SidebarEvent::ExpandOverlay => self.toggle_overlay(Overlay::Left, cx),
             SidebarEvent::DropOnSpace(paths) => self.drop_on_sidebar(&paths, cx),

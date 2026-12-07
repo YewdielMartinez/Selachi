@@ -141,7 +141,17 @@ impl AppShell {
     /// the session is restored (the saved selection wins). Tabs without a folder (settings) keep
     /// the selection as it is.
     pub(super) fn sync_selection_to_active(&mut self, cx: &mut Context<Self>) {
-        if let Some(root) = self.active_info(cx).and_then(|i| i.project_root.or(i.cwd)) {
+        let Some(info) = self.active_info(cx) else {
+            return;
+        };
+        // A terminal in a project (or one of its subfolders) selects that project, not the git
+        // repository it reports as its root: the next "+" keeps opening inside the project.
+        let known: Vec<PathBuf> = self.spaces.known.iter().map(|k| k.path.clone()).collect();
+        if let Some(root) = crate::unified_sidebar::selection_root(
+            info.cwd.as_deref(),
+            info.project_root.as_deref(),
+            &known,
+        ) {
             self.set_selected(Some(root), cx);
         }
     }
@@ -1077,6 +1087,22 @@ mod child_menu_tests {
         let other = PathBuf::from(r"C:\dev\web");
         apply_alias(&mut known, &other, "Web");
         assert!(known.iter().any(|k| k.path == other && k.label == "Web"));
+    }
+
+    #[test]
+    fn a_space_menu_opens_in_its_own_project_not_in_the_selected_one() {
+        let root = PathBuf::from(r"C:\dev\motion-kit");
+        let items = space_items(&root, false, false, true);
+        let terminal = items
+            .iter()
+            .find(|i| i.title == "Nueva terminal aquí")
+            .expect("the space offers a terminal");
+        assert_eq!(terminal.action, MenuAction::NewTerminal(root.clone()));
+        let chat = items
+            .iter()
+            .find(|i| i.title == "Nuevo chat aquí")
+            .expect("the space offers a chat");
+        assert_eq!(chat.action, MenuAction::NewChat(root));
     }
 
     #[test]

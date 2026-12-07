@@ -13,7 +13,7 @@ use gpui::{
 };
 use store::BottomBar;
 use theme::{Radius, Theme, rgb};
-use ui_kit::{AgentMark, DitherMeter, Icon, Pill, agent_icon};
+use ui_kit::{AgentMark, DitherMeter, Icon, Pill, Placement, Popover, agent_icon};
 
 use crate::git_monitor::{GitInfo, GitMonitor};
 use crate::mem;
@@ -64,6 +64,9 @@ pub fn format_reset(resets_at_ms: i64, now: i64) -> String {
 /// Click handler of the orphan pill.
 type OrphanClick = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// Picks a Claude account by id (empty = the default account).
+type AccountPick = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
 pub struct StatusBar {
     theme: Theme,
     mem_label: SharedString,
@@ -83,6 +86,12 @@ pub struct StatusBar {
     pr: Option<Entity<ui_git::GitModel>>,
     pr_sub: Option<Subscription>,
     on_attention: Option<OrphanClick>,
+    /// Claude accounts `(id, name)` and the active id; the pill is hidden while there are none.
+    accounts: Vec<(String, String)>,
+    active_account: String,
+    account_menu: bool,
+    on_account: Option<AccountPick>,
+    on_manage_accounts: Option<OrphanClick>,
     /// Git monitor of the active tab.
     git: Option<Entity<GitMonitor>>,
     git_sub: Option<Subscription>,
@@ -120,6 +129,11 @@ impl StatusBar {
             pr: None,
             pr_sub: None,
             on_attention: None,
+            accounts: Vec::new(),
+            active_account: String::new(),
+            account_menu: false,
+            on_account: None,
+            on_manage_accounts: None,
             git: None,
             git_sub: None,
             usage,
@@ -168,6 +182,114 @@ impl StatusBar {
     ) {
         self.on_tabs = Some(Rc::new(on_click));
         cx.notify();
+    }
+
+    /// The Claude accounts and the active one (`active` empty = the default account).
+    pub fn set_accounts(
+        &mut self,
+        accounts: Vec<(String, String)>,
+        active: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.accounts != accounts || self.active_account != active {
+            self.accounts = accounts;
+            self.active_account = active;
+            cx.notify();
+        }
+    }
+
+    /// Choosing an account in the pill's menu calls `pick` with its id; "Administrar cuentas…"
+    /// calls `manage`.
+    pub fn set_on_account(
+        &mut self,
+        pick: impl Fn(String, &mut Window, &mut App) + 'static,
+        manage: impl Fn(&mut Window, &mut App) + 'static,
+    ) {
+        self.on_account = Some(Rc::new(pick));
+        self.on_manage_accounts = Some(Rc::new(manage));
+    }
+
+    /// The active Claude account with the menu to switch it; the first pill of the bar.
+    fn account_pill(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if self.accounts.is_empty() {
+            return None;
+        }
+        let t = self.theme;
+        let this = cx.entity();
+        let name = self
+            .accounts
+            .iter()
+            .find(|(id, _)| *id == self.active_account)
+            .map_or("Predeterminada", |(_, n)| n.as_str());
+        let pill = Pill::compact("account-pill", &t)
+            .label(format!("Claude · {name}"))
+            .tooltip("Cuenta de Claude de los chats nuevos. Clic para cambiarla.")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.account_menu = !this.account_menu;
+                cx.notify();
+            }));
+        let mut choices = vec![(String::new(), "Predeterminada".to_string())];
+        choices.extend(self.accounts.iter().cloned());
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        for (i, (id, label)) in choices.into_iter().enumerate() {
+            let selected = id == self.active_account;
+            let pick = self.on_account.clone();
+            rows.push(
+                ui_chat::menu_row(
+                    SharedString::from(format!("account-pick-{i}")),
+                    &t,
+                    None,
+                    label,
+                    None,
+                    selected,
+                    true,
+                    cx.listener(move |this, _, window, cx| {
+                        this.account_menu = false;
+                        if let Some(f) = &pick {
+                            f(id.clone(), window, cx);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        let manage = self.on_manage_accounts.clone();
+        rows.push(
+            ui_chat::menu_row(
+                "account-manage",
+                &t,
+                None,
+                "Administrar cuentas…",
+                None,
+                false,
+                true,
+                cx.listener(move |this, _, window, cx| {
+                    this.account_menu = false;
+                    if let Some(f) = &manage {
+                        f(window, cx);
+                    }
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+        );
+        Some(
+            Popover::new("account-pop", &t)
+                .open(self.account_menu)
+                .placement(Placement::TopStart)
+                .width(220.0)
+                .padding(6.0)
+                .on_dismiss(move |_, cx| {
+                    this.update(cx, |b, cx| {
+                        b.account_menu = false;
+                        cx.notify();
+                    })
+                })
+                .trigger(pill)
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     /// "12 pestañas · 3 proyectos": hidden below two tabs (the sidebar / strip say it already).
@@ -472,6 +594,8 @@ impl Render for StatusBar {
         let pr = self.pr_pill(cx);
         let pr_compact = self.pr_pill(cx);
         let attention_compact = self.attention_pill(cx);
+        let account = self.account_pill(cx);
+        let account_compact = self.account_pill(cx);
         // The shell already asks for the compact bar when the window is narrow; this keeps the
         // contents consistent if it did not.
         if self.mode == BottomBar::Full && full_fits && !self.dedupe_usage {
@@ -486,6 +610,7 @@ impl Render for StatusBar {
                 .px(px(8.0))
                 .font_family(ty.ui_family)
                 .text_size(px(ty.ui_size_sm))
+                .children(account)
                 .children(
                     usage
                         .as_ref()
@@ -520,6 +645,7 @@ impl Render for StatusBar {
             .px(px(8.0))
             .font_family(ty.ui_family)
             .text_size(px(ty.ui_size_sm))
+            .children(account_compact)
             .children(git.map(|g| self.git_pill(&g)))
             .children(pr_compact)
             .children(orphans_compact)

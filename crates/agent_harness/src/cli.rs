@@ -10,6 +10,8 @@
 //!                      [--cancel-previous] [--json]   (a new run that takes over a finished one)
 //! selachi-agent profiles list|show|dry-run|init|import-claude ...   (see [`crate::profiles::cli`])
 //! selachi-agent team list|show|dry-run|run|init|status|result|cancel ...   (see [`crate::teams::cli`])
+//! selachi-agent plan validate|run|start|status|list|cancel|apply ...   (see [`crate::plan::cli`])
+//! selachi-agent stats [--days N] [--json]   (see [`crate::stats`])
 //! selachi-agent status <run_id> [--json]
 //! selachi-agent result <run_id> [--json]
 //! selachi-agent cancel <run_id> [--json]
@@ -30,6 +32,7 @@ use crate::apply::{Confirmation, Risk};
 use crate::approval_policy::ApprovalMode;
 use crate::control::CancelOutcome;
 use crate::output::RunStatus;
+use crate::plan::cli::{self as plan_cli, PlanCmd};
 use crate::policy::Permission;
 use crate::profiles::cli::{self as profiles_cli, ProfilesCmd};
 use crate::run::{ContinueRequest, Harness, RunRequest};
@@ -55,6 +58,14 @@ USAGE
   selachi-agent team run     <team> \"<task>\" [--files a,b] [--all] [--budget-tokens <n>] [--json]   (the task goes to each role of the team)
   selachi-agent team init    [--project] [--only <name>] [--force] [--dry-run]   (writes starter roles and teams)
   selachi-agent team status|result|cancel <team_run_id> [--json]
+  selachi-agent plan validate <file> [--cwd <dir>] [--json]
+  selachi-agent plan run      <file> [--cwd <dir>] [--start] [--async] [--json]   (start=manual stays in draft)
+  selachi-agent plan start    <id> [--json]
+  selachi-agent plan status   <id> [--json]
+  selachi-agent plan list     [--json]
+  selachi-agent plan cancel   <id> [--json]
+  selachi-agent plan apply    <id> [--dry-run] [--yes] [--json]
+  selachi-agent stats  [--days N] [--json]   (success rate, tokens and cost per profile/agent/model)
   selachi-agent status <run_id> [--json]
   selachi-agent result <run_id> [--json]
   selachi-agent cancel <run_id> [--json]
@@ -112,6 +123,7 @@ pub enum Command {
     Continue(ContinueArgs),
     Profiles(ProfilesCmd),
     Team(TeamCmd),
+    Plan(PlanCmd),
     Status {
         id: String,
         json: bool,
@@ -331,6 +343,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "mcp" => &[],
         "profiles" => &[], // validated per action by `profiles::cli::parse`
         "team" => &[],     // validated per action by `teams::cli::parse`
+        "plan" => &[],     // validated per action by `plan::cli::parse`
         other => {
             return Err(format!(
                 "unknown command `{other}`; see `selachi-agent --help`"
@@ -342,6 +355,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
     if sub == "team" {
         return teams_cli::parse(positional, &flags).map(Command::Team);
+    }
+    if sub == "plan" {
+        return plan_cli::parse(positional, &flags).map(Command::Plan);
     }
     if let Some((bad, _)) = flags.iter().find(|(f, _)| !allowed.contains(&f.as_str())) {
         return Err(format!("`{sub}` does not take {bad}"));
@@ -564,6 +580,10 @@ fn run_harness(announce: bool) -> Result<Harness, String> {
 
 /// Run the CLI. Returns the process exit code.
 pub fn run_cli(args: &[String]) -> i32 {
+    // `stats` owns its own flags (Spanish help, `--days`); it reads the registry and runs nothing.
+    if let Some(("stats", rest)) = args.split_first().map(|(a, r)| (a.as_str(), r)) {
+        return crate::stats::stats_cli(rest);
+    }
     let cmd = match parse(args) {
         Ok(c) => c,
         Err(e) => {
@@ -624,6 +644,7 @@ fn execute(cmd: Command) -> Result<i32, String> {
         Command::Mcp => Ok(crate::mcp::run_stdio()),
         Command::Profiles(p) => profiles_cli::execute(p),
         Command::Team(t) => teams_cli::execute(t),
+        Command::Plan(p) => plan_cli::execute(p),
         Command::Run(a) => {
             let h = run_harness(a.announce_run_id)?;
             warn_config(&h);

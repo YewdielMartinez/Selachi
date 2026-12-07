@@ -289,3 +289,52 @@ fn at_name(line: &str) -> Option<String> {
         Some(name.to_string())
     }
 }
+
+/// Rewrites the leading `@var = value` block of a `.http` file from the panel. Only the globals
+/// before the first request line are replaced; comments, separators and requests stay verbatim.
+pub fn rewrite_globals(text: &str, globals: &[Var]) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut kept: Vec<&str> = Vec::new();
+    let mut before_first = true;
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        if before_first {
+            if trimmed.starts_with("###") {
+                kept.push(line);
+                continue;
+            }
+            if parse_var(trimmed).is_some() {
+                continue;
+            }
+            if request_line(trimmed).is_some() {
+                before_first = false;
+            }
+            kept.push(line);
+        } else {
+            kept.push(line);
+        }
+    }
+
+    let mut out = String::new();
+    for var in globals {
+        out.push('@');
+        out.push_str(&var.name);
+        out.push_str(" = ");
+        out.push_str(&var.value);
+        out.push_str(newline);
+    }
+    if !globals.is_empty() {
+        out.push_str(newline);
+    }
+    for (index, line) in kept.iter().enumerate() {
+        if index > 0 {
+            out.push_str(newline);
+        }
+        out.push_str(line);
+    }
+    if text.ends_with('\n') && !out.ends_with(newline) {
+        out.push_str(newline);
+    }
+    out
+}

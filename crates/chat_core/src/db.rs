@@ -126,6 +126,8 @@ CREATE TABLE queued_messages(
     PRIMARY KEY(thread_id, id)
 );
 "#,
+    // v7: the Claude account (its `CLAUDE_CONFIG_DIR`) a thread runs on; NULL = the default one.
+    "ALTER TABLE threads ADD COLUMN config_dir TEXT;",
 ];
 
 /// Latest schema version this build knows.
@@ -369,8 +371,8 @@ impl ChatDb {
             c.execute(
                 "INSERT INTO threads(title, project_root, worktree_path, agent_kind, model, permission_mode, \
                  status, created, updated, archived, checkpoint_before_turn, effort, \
-                 parent_thread_id, parent_tab, depth, delegated_by) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 parent_thread_id, parent_tab, depth, delegated_by, config_dir) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     new.title,
                     new.spec.project_root.to_string_lossy(),
@@ -385,9 +387,23 @@ impl ChatDb {
                     link.parent_tab,
                     link.depth,
                     link.delegated_by,
+                    new.spec.config_dir,
                 ],
             )?;
             Ok(ThreadId(c.last_insert_rowid()))
+        })
+    }
+
+    /// The Claude account folder (`CLAUDE_CONFIG_DIR`) the thread runs on; `None` = the default.
+    pub fn thread_config_dir(&self, id: ThreadId) -> Result<Option<String>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT config_dir FROM threads WHERE id = ?1",
+                [id.0],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
         })
     }
 
@@ -522,6 +538,17 @@ impl ChatDb {
             c.execute(
                 "UPDATE threads SET agent_kind = ?2, model = ?3, agent_session_id = ?4, updated = ?5, effort = ?6 WHERE id = ?1",
                 params![id.0, agent, model, session, now_ms(), effort],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Points the thread at another Claude account folder (`None` = the default).
+    pub fn set_config_dir(&self, id: ThreadId, dir: Option<String>) -> Result<()> {
+        self.exec_sync(move |c| {
+            c.execute(
+                "UPDATE threads SET config_dir = ?2 WHERE id = ?1",
+                params![id.0, dir],
             )?;
             Ok(())
         })

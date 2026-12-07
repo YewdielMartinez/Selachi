@@ -10,7 +10,8 @@
 //!   10 MB response cap). No request is ever made here outside [`client::execute`].
 //! * [`history`]: the local run log, with every `Authorization` value masked before it reaches the
 //!   disk (and [`secrets_core::redact`] applied on top).
-//! * [`curl`]: "copy as curl" text for a prepared request.
+//! * [`curl`]: "copy as curl" text for a prepared request, and reading a `curl` command back into a
+//!   [`Request`].
 //!
 //! The parser and the substitution engine never touch the network, which keeps the tests hermetic.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
@@ -20,13 +21,21 @@ pub mod curl;
 pub mod env;
 pub mod history;
 pub mod parse;
+pub mod postman;
 pub mod vars;
 
 pub use client::{ClientOptions, HttpError, HttpResult, MAX_BODY_BYTES, PreparedRequest, execute};
-pub use curl::to_curl;
-pub use env::{ENV_FILE_NAMES, Environment, Environments, load_env_file, load_environments};
+pub use curl::{from_curl, to_curl};
+pub use env::{
+    ENV_FILE_NAMES, EnvKind, Environment, Environments, discover_postman_env_files,
+    is_postman_env_path, load_env_file, load_environments, load_postman_env_file,
+    load_project_environments, looks_secret, save_environment, save_postman_env, save_rest_env,
+};
 pub use history::{History, HistoryEntry, history_path};
-pub use parse::{HttpFile, Request, Var, parse};
+pub use parse::{HttpFile, Request, Var, parse, rewrite_globals};
+pub use postman::{
+    looks_like_collection_prefix, parse_collection, save_collection_variables,
+};
 pub use vars::{Dynamic, Resolver, build_request, build_request_with, substitute, substitute_with};
 
 #[cfg(test)]

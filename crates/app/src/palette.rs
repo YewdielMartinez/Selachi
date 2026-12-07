@@ -5,6 +5,7 @@
 //! (`AppShell::on_palette`).
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use ui_kit::Icon;
 use ui_palette::ActionEntry;
@@ -42,6 +43,8 @@ pub mod id {
     /// «Enviar al equipo…»: the chat composer's text goes to a team (ola 11).
     pub const TEAM_SEND: &str = "team.send";
     pub const PROJECT_ADD: &str = "project.add";
+    /// «Cambiar cuenta de Claude»: the next account becomes the one new chats use.
+    pub const CLAUDE_ACCOUNT_NEXT: &str = "claude.account_next";
     /// «Programar mensaje en esta terminal…».
     pub const SCHEDULE_TERMINAL: &str = "schedule.terminal";
     /// «Mensajes programados».
@@ -62,9 +65,49 @@ pub mod id {
     pub const HTTP_RUN: &str = "http.run";
     /// «Buscar en el proyecto»: opens the search panel (Ctrl+Shift+F).
     pub const SEARCH_PROJECT: &str = "search.project";
+    /// «Abrir lanzador»: shows the launcher panel (`ui_launcher`).
+    pub const LAUNCHER_OPEN: &str = "launcher.open";
+    /// «Ejecutar lanzador…»: the palette narrows to the launchers of the project and the global
+    /// ones; picking one runs it.
+    pub const LAUNCHER_PICK: &str = "launcher.pick";
+    /// Prefix of the entries `launcher_entries` builds (`launcher.run:<id>`).
+    pub const LAUNCHER_RUN_PREFIX: &str = "launcher.run:";
     pub const PANEL_PREFIX: &str = "panel.";
     /// «Archivo activo: …»: the file of the active viewer tab, opened through the shell.
     pub const FILE_PREFIX: &str = "file.";
+    /// Quick open (`Ctrl+P`): the picked project file. The payload is
+    /// `"<v|e>\t<line, 0 = none>\t<absolute path>"` (see `app_shell::quick_open`).
+    pub const QUICK_OPEN_PREFIX: &str = "quickopen:";
+}
+
+/// The «Lanzador: …» entries the palette lists now (filled when the user asks to run one).
+static LAUNCHER_ENTRIES: Mutex<Vec<ActionEntry>> = Mutex::new(Vec::new());
+
+/// Replaces the launcher entries the palette lists.
+pub fn set_launcher_entries(entries: Vec<ActionEntry>) {
+    if let Ok(mut g) = LAUNCHER_ENTRIES.lock() {
+        *g = entries;
+    }
+}
+
+/// One «Lanzador: <name>» entry per launcher that applies to `root`: the project's first, then
+/// the global ones. Launchers of other projects are left out.
+pub fn launcher_entries(items: &[ui_launcher::Launcher], root: Option<&Path>) -> Vec<ActionEntry> {
+    let project = items
+        .iter()
+        .filter(|l| root.is_some_and(|r| l.belongs_to(r)));
+    let global = items.iter().filter(|l| l.project.is_none());
+    project
+        .chain(global)
+        .map(|l| {
+            ActionEntry::new(
+                format!("{}{}", id::LAUNCHER_RUN_PREFIX, l.id),
+                format!("Lanzador: {}", l.name),
+            )
+            .icon(Icon::Play)
+            .keywords(format!("lanzador ejecutar {}", l.command))
+        })
+        .collect()
 }
 
 /// The actions of the palette's `>` scope. Panels are added by the shell from the registry.
@@ -79,6 +122,9 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(id::CHAT_NEW, "Nuevo chat con un agente")
             .icon(Icon::Agents)
             .keywords("hilo conversación claude codex opencode agente"),
+        ActionEntry::new(id::CLAUDE_ACCOUNT_NEXT, "Cambiar cuenta de Claude")
+            .icon(Icon::Agents)
+            .keywords("claude cuenta account trabajo personal login cambiar alternar"),
         ActionEntry::new(id::PROJECT_ADD, "Agregar proyecto…")
             .icon(Icon::Folder)
             .keywords("carpeta proyecto abrir crear nuevo espacio"),
@@ -158,6 +204,14 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(id::ENV_REVIEW, "Entorno: revisar .env")
             .icon(Icon::Lock)
             .keywords("env dotenv variables secretos gitignore claves terminal"),
+        ActionEntry::new(id::LAUNCHER_OPEN, "Abrir lanzador")
+            .icon(Icon::Bolt)
+            .keywords("lanzador lanzadores comandos guardados npm dotnet docker tunel panel abrir"),
+        ActionEntry::new(id::LAUNCHER_PICK, "Ejecutar lanzador…")
+            .icon(Icon::Play)
+            .keywords(
+                "lanzador lanzadores ejecutar correr iniciar npm dotnet docker tunel aws dev",
+            ),
         ActionEntry::new(
             id::HTTP_RUN,
             "API: ejecutar petición bajo el cursor / del archivo activo",
@@ -212,6 +266,7 @@ fn action_panel(action: &str) -> Option<&'static str> {
         id::GIT_HISTORY | id::GIT_REPOS => p::GIT,
         id::PORT_FREE => p::PROCS,
         id::ENV_REVIEW => p::ENV,
+        id::LAUNCHER_OPEN | id::LAUNCHER_PICK => p::LAUNCHER,
         id::ATTENTION_NEXT => p::ATTENTION,
         id::AGENTMAP_OPEN | id::AGENTMAP_CLEANUP => p::AGENTMAP,
         id::SETTINGS_OPEN => p::SETTINGS,
@@ -262,6 +317,11 @@ pub fn palette_actions_for(
             .icon(Icon::Delegate)
             .keywords("equipo roles tarea"),
         );
+    }
+    if panels.enabled(store::config::panel_ids::LAUNCHER)
+        && let Ok(g) = LAUNCHER_ENTRIES.lock()
+    {
+        actions.extend(g.iter().cloned());
     }
     for action in ui_viewer::OpenAction::ALL {
         actions.push(
@@ -391,6 +451,8 @@ mod tests {
                 id::GIT_REPOS,
                 id::PORT_FREE,
                 id::ENV_REVIEW,
+                id::LAUNCHER_OPEN,
+                id::LAUNCHER_PICK,
                 id::ATTENTION_NEXT,
                 id::AGENTMAP_OPEN,
                 id::AGENTMAP_CLEANUP,
@@ -411,6 +473,36 @@ mod tests {
                 assert!(ids.iter().any(|i| i == shown), "{shown} is listed");
             }
         });
+    }
+
+    #[test]
+    fn the_launcher_picker_lists_the_project_then_the_globals() {
+        let job = |id: u64, name: &str, project: Option<&str>| ui_launcher::Launcher {
+            id,
+            name: name.into(),
+            command: format!("run {name}"),
+            project: project.map(Into::into),
+            ..Default::default()
+        };
+        let items = [
+            job(1, "otro", Some(r"C:\other")),
+            job(2, "tunel", None),
+            job(3, "web", Some(r"C:\repo")),
+        ];
+        let titles = |root: Option<&str>| -> Vec<String> {
+            launcher_entries(&items, root.map(Path::new))
+                .into_iter()
+                .map(|e| format!("{}={}", e.id, e.title))
+                .collect()
+        };
+        assert_eq!(
+            titles(Some(r"c:/repo/")),
+            [
+                "launcher.run:3=Lanzador: web",
+                "launcher.run:2=Lanzador: tunel"
+            ]
+        );
+        assert_eq!(titles(None), ["launcher.run:2=Lanzador: tunel"]);
     }
 
     #[test]

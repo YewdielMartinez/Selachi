@@ -37,6 +37,7 @@ use crate::widgets::{
 
 mod conflicts;
 mod explorer;
+mod project;
 mod repos;
 pub use explorer::SPLIT_FROM_PX;
 mod pr_view;
@@ -223,12 +224,18 @@ pub struct GitPanel {
     commit_branch_open: bool,
     show_all_files: bool,
     compare_mode: git_svc::CompareMode,
+    /// "Comparar…": the two reference fields and which side the suggestion list fills.
+    cmp_a: Entity<TextField>,
+    cmp_b: Entity<TextField>,
+    cmp_pick: Option<ComparePick>,
     /// The history / branches as a full view (wide layouts).
     full: Option<Tab>,
     tab: Tab,
     collapsed: HashSet<&'static str>,
     show_all: HashSet<Section>,
     wt_open: bool,
+    /// The header's repository switcher is open.
+    repo_open: bool,
     wt_new: bool,
     cp_new: bool,
     /// "Resolver conflictos": the block whose base is unfolded, the file preview and the
@@ -254,6 +261,12 @@ pub struct GitPanel {
 enum ConflictConfirm {
     Continue,
     Abort,
+}
+
+/// The "Comparar…" picker: whether the suggestion list fills A (`true`) or B.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ComparePick {
+    pub side_a: bool,
 }
 
 impl GitPanel {
@@ -318,9 +331,20 @@ impl GitPanel {
                 .bare()
                 .placeholder("nombre de la rama nueva")
         });
+        let cmp_a = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("rama, tag o commit")
+        });
+        let cmp_b = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("rama, tag, commit o árbol de trabajo")
+        });
         let mut subs = vec![cx.observe(&model, |this, _, cx| {
             this.take_history_request(cx);
             this.take_repos_request(cx);
+            this.take_compare_request(cx);
             cx.notify();
         })];
         subs.push(
@@ -335,6 +359,32 @@ impl GitPanel {
                 }
             }));
         }
+        subs.push(cx.subscribe(
+            &cmp_a,
+            |this, _, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Changed => {
+                    if let Some(p) = this.cmp_pick.as_mut() {
+                        p.side_a = true;
+                    }
+                    cx.notify();
+                }
+                TextFieldEvent::Submit => this.run_compare_pick(cx),
+                _ => {}
+            },
+        ));
+        subs.push(cx.subscribe(
+            &cmp_b,
+            |this, _, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Changed => {
+                    if let Some(p) = this.cmp_pick.as_mut() {
+                        p.side_a = false;
+                    }
+                    cx.notify();
+                }
+                TextFieldEvent::Submit => this.run_compare_pick(cx),
+                _ => {}
+            },
+        ));
         for field in [&pr_title, &pr_body] {
             subs.push(cx.subscribe(field, |_, _, ev: &TextFieldEvent, cx| {
                 if matches!(ev, TextFieldEvent::Changed) {
@@ -404,11 +454,15 @@ impl GitPanel {
             commit_branch_open: false,
             show_all_files: false,
             compare_mode: git_svc::CompareMode::MergeBase,
+            cmp_a,
+            cmp_b,
+            cmp_pick: None,
             full: None,
             tab: Tab::Changes,
             collapsed: HashSet::new(),
             show_all: HashSet::new(),
             wt_open: false,
+            repo_open: false,
             wt_new: false,
             cp_new: false,
             conflict_base: HashSet::new(),
@@ -459,6 +513,8 @@ impl GitPanel {
                 &self.branch_filter,
                 &self.new_branch,
                 &self.commit_branch,
+                &self.cmp_a,
+                &self.cmp_b,
             ] {
                 let theme = ctx.theme;
                 f.update(cx, |f, cx| f.set_theme(theme, cx));
@@ -743,6 +799,7 @@ impl GitPanel {
                     });
                 }
             });
+        let repo_switcher = self.repo_switcher(cx);
         let menu = self.worktree_menu(data, window, cx);
         let popover = Popover::new("git-wt-pop", &theme)
             .open(self.wt_open)
@@ -836,7 +893,15 @@ impl GitPanel {
                     .justify_between()
                     .gap(px(8.0))
                     .child(div().min_w_0().flex_shrink().child(pill))
-                    .child(popover),
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .when_some(repo_switcher, |d, s| d.child(s))
+                            .child(popover),
+                    ),
             )
             .child(sync);
         let gate = self.model.read(cx).gate().clone();
@@ -2032,11 +2097,13 @@ impl Render for GitPanel {
                 "Sin carpeta",
                 "Abre una terminal dentro de un repositorio.",
             ),
-            (Load::NotARepo, _) => empty_state(
-                &theme,
-                "No es un repositorio git",
-                "Esta carpeta no está bajo control de versiones.",
-            ),
+            (Load::NotARepo, _) => self.repo_picker(cx).unwrap_or_else(|| {
+                empty_state(
+                    &theme,
+                    "No es un repositorio git",
+                    "Esta carpeta no está bajo control de versiones.",
+                )
+            }),
             (Load::Failed(e), None) => empty_state(&theme, "No se pudo leer git", e),
             (_, None) => empty_state(&theme, "Leyendo repositorio…", ""),
             (_, Some(d)) => {

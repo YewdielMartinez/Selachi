@@ -1,0 +1,69 @@
+# Publish to Cloudflare R2: when a GitHub release is PUBLISHED (release.yml only makes a draft; you
+# review it and publish it by hand), copy its assets to R2 and point latest.json at the new version.
+# Also runnable by hand (Actions -> Publish to R2 -> Run workflow) for an existing tag.
+#
+# Repository secrets (Settings -> Secrets and variables -> Actions):
+#   CLOUDFLARE_API_TOKEN   API token with "Workers R2 Storage: Edit"
+#   CLOUDFLARE_ACCOUNT_ID  account id
+# Repository variables:
+#   R2_BUCKET              bucket name (default selachi-releases)
+#   R2_PUBLIC_URL          public base URL of the bucket (custom domain or https://pub-xxx.r2.dev)
+# Without the secrets the job is skipped, so forks and unconfigured clones do nothing.
+name: Publish to R2
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+      latest:
+        description: "Update latest.json"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  r2:
+    name: upload to R2
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+    steps:
+      - name: Skip (no Cloudflare secrets)
+        if: env.HAS_TOKEN != 'true'
+        run: echo "CLOUDFLARE_API_TOKEN is not set; nothing to publish."
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: env.HAS_TOKEN == 'true'
+
+      - name: Download the release assets
+        if: env.HAS_TOKEN == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          mkdir -p release-assets
+          gh release download "$TAG" --dir release-assets
+          gh release view "$TAG" --json body --jq .body > release-notes.md
+          ls -la release-assets
+
+      # The tag and flags reach the script through env vars (never interpolated into the script text).
+      - name: Upload to R2
+        if: env.HAS_TOKEN == 'true'
+        shell: pwsh
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          LATEST: ${{ github.event_name == 'release' && !github.event.release.prerelease || inputs.latest }}
+        run: |
+          $latest = $env:LATEST -eq 'true' -and $env:R2_PUBLIC_URL
+          ./packaging/release-r2.ps1 -Version $env:TAG -Dir release-assets -Notes release-notes.md -Latest:$latest -Force

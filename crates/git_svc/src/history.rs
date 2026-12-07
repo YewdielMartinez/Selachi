@@ -14,8 +14,11 @@ use crate::repo::Repo;
 
 /// Records of a commit list: `hash, short, parents, author, email, unix time, refs, subject`.
 const LOG_FORMAT: &str = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1e";
-/// Commits of `base..target` listed by a comparison.
-pub const COMPARE_COMMITS: usize = 100;
+/// Commits listed per side by a comparison (the side may have more: see `Comparison::ahead` /
+/// `behind` for the full counts).
+pub const COMPARE_COMMITS: usize = 500;
+/// Files listed by a comparison; a larger change set is truncated (see `Comparison::files_total`).
+pub const COMPARE_FILES: usize = 2000;
 /// Untracked files listed by "branch vs working tree".
 const MAX_UNTRACKED: usize = 200;
 /// Untracked files bigger than this are listed without line counts.
@@ -496,13 +499,19 @@ pub struct Comparison {
     pub target: Option<String>,
     pub mode: CompareMode,
     pub merge_base: Option<String>,
-    /// Commits `target` has that `base` does not.
+    /// Commits `target` has that `base` does not (`commits_b`).
     pub ahead: u32,
-    /// Commits `base` has that `target` does not.
+    /// Commits `base` has that `target` does not (`commits_a`).
     pub behind: u32,
+    /// Files that differ, up to [`COMPARE_FILES`].
     pub files: Vec<CommitFile>,
-    /// `base..target` (up to [`COMPARE_COMMITS`]); for the working tree, `base..HEAD`.
-    pub commits: Vec<LogEntry>,
+    /// How many files differ in total (may exceed `files.len()`).
+    pub files_total: usize,
+    /// Unique commits of `base` (`target..base`, up to [`COMPARE_COMMITS`]).
+    pub commits_a: Vec<LogEntry>,
+    /// Unique commits of `target`, or of `HEAD` for the working tree (`base..target`, up to
+    /// [`COMPARE_COMMITS`]).
+    pub commits_b: Vec<LogEntry>,
 }
 
 impl Comparison {
@@ -537,6 +546,8 @@ impl Repo {
         }
         if q.all {
             args.push("--all".into());
+            // Branches interleave by date otherwise and the graph zig-zags: parents after children.
+            args.push("--topo-order".into());
         } else {
             match q.rev.as_deref() {
                 Some(r) => args.push(check_rev(r)?.to_string()),
@@ -752,6 +763,26 @@ impl Repo {
         Ok(list)
     }
 
+    /// Tags, most recent first, for a reference picker.
+    pub fn tags(&self) -> Result<Vec<RefLabel>> {
+        let fmt = "--format=%(refname:short)%1e";
+        let raw = run_git_ok(
+            &self.root,
+            &["for-each-ref", "--sort=-creatordate", fmt, "refs/tags"],
+        )?;
+        Ok(raw
+            .stdout_string()
+            .split('\u{1e}')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| RefLabel {
+                name: name.to_string(),
+                kind: RefKind::Tag,
+                current: false,
+            })
+            .collect())
+    }
+
     /// Compares `base` with `target` (`None` = the working tree).
     pub fn compare(
         &self,
@@ -782,11 +813,20 @@ impl Repo {
             files.extend(self.untracked_files(&files));
         }
         files.sort_by_cached_key(|f| f.path.to_string_lossy().to_lowercase());
+        let files_total = files.len();
+        files.truncate(COMPARE_FILES);
 
-        let commits = self
+        let commits_b = self
             .log_page(&LogQuery {
                 limit: COMPARE_COMMITS,
                 rev: Some(format!("{base}..{tip}")),
+                ..LogQuery::default()
+            })
+            .unwrap_or_default();
+        let commits_a = self
+            .log_page(&LogQuery {
+                limit: COMPARE_COMMITS,
+                rev: Some(format!("{tip}..{base}")),
                 ..LogQuery::default()
             })
             .unwrap_or_default();
@@ -798,7 +838,9 @@ impl Repo {
             ahead,
             behind,
             files,
-            commits,
+            files_total,
+            commits_a,
+            commits_b,
         })
     }
 
@@ -887,6 +929,24 @@ impl Repo {
             .map(|r| r.success())
             .unwrap_or(false)
     }
+}
+
+/// Compares two refs. `three_dot` uses the merge base (`a...b`, like a pull request); otherwise the
+/// two tips are diffed directly (`a b`).
+pub fn compare_refs(repo: &Repo, a: &str, b: &str, three_dot: bool) -> Result<Comparison> {
+    let mode = if three_dot {
+        CompareMode::MergeBase
+    } else {
+        CompareMode::Direct
+    };
+    repo.compare(a, Some(b), mode)
+}
+
+/// Unified diff of `path` between the merge-base of `a` and `b` and `b` (the three-dot span, like
+/// [`compare_refs`] with `three_dot = true`).
+pub fn file_diff_between(repo: &Repo, a: &str, b: &str, path: &Path) -> Result<String> {
+    let file = CommitFile::new(path.to_path_buf(), None, CommitFileStatus::Modified);
+    repo.compare_diff(a, Some(b), CompareMode::MergeBase, &file)
 }
 
 /// Both names of a rename / copy, else the path.
@@ -1027,5 +1087,162 @@ mod tests {
         };
         assert_eq!(b("origin/feat/x", true).switch_name(), "feat/x");
         assert_eq!(b("feat/x", false).switch_name(), "feat/x");
+    }
+
+    // ----- comparisons against a real temporary repository ---------------------------------
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn commit(dir: &Path, msg: &str) {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", msg]);
+    }
+
+    fn new_repo(dir: &Path) {
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        commit(dir, "init");
+    }
+
+    fn open(dir: &Path) -> Repo {
+        Repo::discover(dir).unwrap().expect("a repository")
+    }
+
+    fn letters(c: &Comparison) -> Vec<(String, char)> {
+        let mut v: Vec<_> = c
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.path.to_string_lossy().replace('\\', "/"),
+                    f.status.letter(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn compare_three_dot_vs_two_dot_and_commits_per_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        new_repo(d);
+        git(d, &["switch", "-q", "-c", "feature"]);
+        std::fs::write(d.join("feat.txt"), "feature\n").unwrap();
+        commit(d, "feat work");
+        git(d, &["switch", "-q", "main"]);
+        std::fs::write(d.join("main.txt"), "main\n").unwrap();
+        commit(d, "main work");
+        let repo = open(d);
+
+        let mb = compare_refs(&repo, "main", "feature", true).unwrap();
+        assert_eq!((mb.ahead, mb.behind), (1, 1), "one commit each way");
+        assert_eq!(mb.commits_b.len(), 1);
+        assert_eq!(mb.commits_b[0].subject, "feat work");
+        assert_eq!(mb.commits_a.len(), 1);
+        assert_eq!(mb.commits_a[0].subject, "main work");
+        assert_eq!(mb.files_total, 1);
+        assert_eq!(
+            mb.files[0].path.to_string_lossy().replace('\\', "/"),
+            "feat.txt",
+            "from the merge base only the feature side changed"
+        );
+
+        let direct = compare_refs(&repo, "main", "feature", false).unwrap();
+        let paths: Vec<String> = direct
+            .files
+            .iter()
+            .map(|f| f.path.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(paths.contains(&"feat.txt".to_string()));
+        assert!(
+            paths.contains(&"main.txt".to_string()),
+            "the direct diff also sees main's file missing on feature: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn compare_reports_added_modified_deleted_and_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q"]);
+        for (name, body) in [
+            ("keep.txt", "keep\n"),
+            ("mod.txt", "old\n"),
+            ("del.txt", "bye\n"),
+            ("old.txt", "move me\n"),
+        ] {
+            std::fs::write(d.join(name), body).unwrap();
+        }
+        commit(d, "base");
+        git(d, &["switch", "-q", "-c", "feature"]);
+        std::fs::write(d.join("new.txt"), "new\n").unwrap();
+        std::fs::write(d.join("mod.txt"), "new body\n").unwrap();
+        std::fs::remove_file(d.join("del.txt")).unwrap();
+        git(d, &["mv", "old.txt", "renamed.txt"]);
+        commit(d, "change kinds");
+
+        let cmp = compare_refs(&open(d), "main", "feature", true).unwrap();
+        assert_eq!(
+            letters(&cmp),
+            vec![
+                ("del.txt".to_string(), 'D'),
+                ("mod.txt".to_string(), 'M'),
+                ("new.txt".to_string(), 'A'),
+                ("renamed.txt".to_string(), 'R'),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_diff_between_uses_the_three_dot_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        new_repo(d);
+        git(d, &["switch", "-q", "-c", "feature"]);
+        std::fs::write(d.join("feat.txt"), "feature\n").unwrap();
+        commit(d, "feat work");
+        git(d, &["switch", "-q", "main"]);
+
+        let repo = open(d);
+        let diff = file_diff_between(&repo, "main", "feature", Path::new("feat.txt")).unwrap();
+        assert!(diff.contains("+feature"), "{diff}");
+        assert!(diff.contains("feat.txt"));
+    }
+
+    #[test]
+    fn tags_lists_local_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        new_repo(d);
+        git(d, &["tag", "v1.0"]);
+        git(d, &["tag", "-a", "v2.0", "-m", "release"]);
+        let tags = open(d).tags().unwrap();
+        let names: Vec<_> = tags.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"v1.0"));
+        assert!(names.contains(&"v2.0"));
+        assert!(tags.iter().all(|t| t.kind == RefKind::Tag && !t.current));
     }
 }

@@ -36,6 +36,7 @@
 //! weekly_usage_threshold_percent = 90 # 0 = never refuse
 //! approval_timeout_secs = 120
 //! approvals = "ask"                   # ask | allowlist | auto (see approval_policy)
+//! loop_action = "warn"                # warn | stop | off: what to do when the agent loops (see watchdog)
 //! extra_agents = []                   # more agent executables to flag as external, e.g. ["aider"]
 //! ```
 //!
@@ -50,6 +51,7 @@
 #![cfg(windows)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod account;
 pub mod agents;
 pub mod always_profile;
 pub mod apply;
@@ -64,14 +66,17 @@ pub mod jobs;
 pub mod mcp;
 pub mod models;
 pub mod output;
+pub mod plan;
 pub mod policy;
 pub mod profiles;
 pub mod registry;
 pub mod run;
 pub mod slots;
+pub mod stats;
 pub mod teams;
 pub mod turns;
 pub mod usage;
+pub mod watchdog;
 
 pub use agents::{
     agent_name, canonical_name, list_agents, AgentList, AgentResolver, ModelsMode, SystemResolver,

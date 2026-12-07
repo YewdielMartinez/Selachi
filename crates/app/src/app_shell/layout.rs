@@ -697,7 +697,9 @@ impl AppShell {
         let updates_moved = self.config.updates != config.updates;
         let keys_moved = self.config.keybindings != config.keybindings;
         let chat_moved = self.config.chat != config.chat
-            || self.config.agents.permission_default != config.agents.permission_default;
+            || self.config.agents.permission_default != config.agents.permission_default
+            || self.config.agents.claude_accounts != config.agents.claude_accounts
+            || self.config.agents.active_claude_account != config.agents.active_claude_account;
         let usage_moved = self.config.agents.usage_week_start != config.agents.usage_week_start
             || self.config.agents.show_estimates != config.agents.show_estimates;
         self.config = config;
@@ -769,13 +771,24 @@ impl AppShell {
             }
             self.layout_panel = Some(view);
         }
-        self.refresh(cx);
+        self.sync_layout_popover(cx);
     }
 
     pub(super) fn close_layout_panel(&mut self, cx: &mut Context<Self>) {
         if self.layout_panel.take().is_some() {
-            self.refresh(cx);
+            self.sync_layout_popover(cx);
         }
+    }
+
+    /// Opening / closing the layout popover changes one field of the titlebar model: push just
+    /// that (and repaint the shell for Zen's push) instead of a full `refresh`, which would rebuild
+    /// every chrome model (sidebar rows, git, panels) for a popover toggle.
+    fn sync_layout_popover(&mut self, cx: &mut Context<Self>) {
+        let panel = self.layout_panel.clone();
+        self.chrome
+            .titlebar
+            .update(cx, |t, cx| t.set_layout_panel(panel, cx));
+        cx.notify();
     }
 
     // ------------------------------------------------------------------------------------

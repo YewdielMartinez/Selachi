@@ -5,7 +5,8 @@
 //! selachi-agent profiles show    <name> [--cwd DIR] [--json]
 //! selachi-agent profiles dry-run <name> "<prompt>" [--cwd DIR] [--agent A] [--model M] [--permission P]
 //!                                [--worktree] [--timeout T] [--budget-tokens N] [--json]
-//! selachi-agent profiles init    [--project] [--cwd DIR] [--only NAME[,NAME]] [--force] [--dry-run]
+//! selachi-agent profiles init    [--project] [--cwd DIR] [--pack principales|especializados|todos]
+//!                                [--only NAME[,NAME]] [--force] [--dry-run]
 //! selachi-agent profiles import-claude [--project] [--cwd DIR] [--from DIR] [--force] [--dry-run] [--yes]
 //! ```
 //!
@@ -20,6 +21,7 @@ use serde_json::{json, Value};
 use crate::cli::{build_run_args, harness, warn_config, RunArgs};
 use crate::run::RunRequest;
 
+use super::templates::Pack;
 use super::{import, slugify, templates, Library, Listing, Profile};
 
 /// A parsed `profiles` command.
@@ -44,6 +46,7 @@ pub enum ProfilesCmd {
         dry_run: bool,
         cwd: Option<PathBuf>,
         only: Vec<String>,
+        pack: Pack,
     },
     ImportClaude {
         project: bool,
@@ -76,7 +79,14 @@ fn allowed(action: &str) -> &'static [&'static str] {
             "--approvals",
             "--allow-command",
         ],
-        "init" => &["--project", "--cwd", "--only", "--force", "--dry-run"],
+        "init" => &[
+            "--project",
+            "--cwd",
+            "--pack",
+            "--only",
+            "--force",
+            "--dry-run",
+        ],
         "import-claude" => &[
             "--project",
             "--cwd",
@@ -161,6 +171,7 @@ pub fn parse(mut positional: Vec<String>, flags: &Flags) -> Result<ProfilesCmd, 
                 force: has("--force"),
                 dry_run: has("--dry-run"),
                 cwd,
+                pack: Pack::parse(&val("--pack").unwrap_or_default())?,
                 only: val("--only")
                     .map(|v| {
                         v.split(',')
@@ -233,13 +244,13 @@ pub fn list_text(l: &Listing, lib: &Library) -> String {
             .clamp(4, 28);
         let _ = writeln!(
             s,
-            "{:<w$}  {:<9} {:<13} {:<5} {:<8} DESCRIPTION",
-            "NAME", "AGENT", "PERMISSION", "TREE", "SCOPE"
+            "{:<w$}  {:<9} {:<13} {:<5} {:<8} {:<15} DESCRIPTION",
+            "NAME", "AGENT", "PERMISSION", "TREE", "SCOPE", "CATEGORY"
         );
         for p in &l.profiles {
             let _ = writeln!(
                 s,
-                "{:<w$}  {:<9} {:<13} {:<5} {:<8} {}",
+                "{:<w$}  {:<9} {:<13} {:<5} {:<8} {:<15} {}",
                 short(&p.name, w),
                 short(&p.agent, 9),
                 p.permission.map(|x| x.as_str()).unwrap_or("read-only"),
@@ -249,6 +260,7 @@ pub fn list_text(l: &Listing, lib: &Library) -> String {
                 } else {
                     p.scope.as_str()
                 },
+                p.category.as_deref().unwrap_or("-"),
                 short(&p.description, 60)
             );
         }
@@ -307,6 +319,18 @@ pub fn show_text(p: &Profile) -> String {
             p.allowed_tools.join(", "),
             p.denied_tools.join(", ")
         );
+    }
+    if let Some(c) = &p.category {
+        let _ = writeln!(s, "category: {c}");
+    }
+    if !p.write_scope.is_empty() {
+        let _ = writeln!(s, "write_scope: {}", p.write_scope.join(", "));
+    }
+    if !p.checks.is_empty() {
+        let _ = writeln!(s, "checks: {}", p.checks.join("  |  "));
+    }
+    if p.memory {
+        let _ = writeln!(s, "memory: true");
     }
     if !p.context_files.is_empty() {
         let _ = writeln!(s, "context_files: {}", p.context_files.join(", "));
@@ -477,6 +501,7 @@ pub fn execute(cmd: ProfilesCmd) -> Result<i32, String> {
             dry_run,
             cwd,
             only,
+            pack,
         } => {
             let h = harness(false)?;
             let dir = if project {
@@ -484,7 +509,7 @@ pub fn execute(cmd: ProfilesCmd) -> Result<i32, String> {
             } else {
                 store::paths::agent_profiles_dir_in(h.data_dir())
             };
-            let mut chosen = templates::starters();
+            let mut chosen = templates::starters_for(pack);
             if !only.is_empty() {
                 let want: Vec<String> = only.iter().map(|o| o.to_lowercase()).collect();
                 let known: Vec<String> = chosen.iter().map(|p| p.name.clone()).collect();
@@ -605,5 +630,42 @@ pub fn execute(cmd: ProfilesCmd) -> Result<i32, String> {
             }
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags(pair: Option<(&str, Option<&str>)>) -> Vec<(String, Option<String>)> {
+        pair.map(|(k, v)| vec![(k.to_string(), v.map(str::to_string))])
+            .unwrap_or_default()
+    }
+
+    fn init_pack(f: &[(String, Option<String>)]) -> Pack {
+        match parse(vec!["init".into()], f).unwrap() {
+            ProfilesCmd::Init { pack, .. } => pack,
+            other => panic!("not init: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn init_accepts_a_pack_and_defaults_to_principales() {
+        assert_eq!(init_pack(&[]), Pack::Principales);
+        assert_eq!(
+            init_pack(&flags(Some(("--pack", Some("especializados"))))),
+            Pack::Especializados
+        );
+        assert_eq!(
+            init_pack(&flags(Some(("--pack", Some("TODOS"))))),
+            Pack::Todos
+        );
+        assert!(
+            parse(vec!["init".into()], &flags(Some(("--pack", Some("otro")))))
+                .unwrap_err()
+                .contains("--pack")
+        );
+        // any other flag is still rejected for init
+        assert!(parse(vec!["init".into()], &flags(Some(("--json", None)))).is_err());
     }
 }

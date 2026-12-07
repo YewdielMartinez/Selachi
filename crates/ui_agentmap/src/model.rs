@@ -25,6 +25,7 @@ use crate::activity::{
 };
 use crate::events::AgentMapEvent;
 use crate::events_log::{LogBatch, LogEvent, LogReader};
+use crate::plans::{PlanRecord, read_plans};
 use crate::prefs::{MapPrefs, MapSession};
 use crate::registry::{ApprovalEntry, read_runs};
 use crate::source::SessionSource;
@@ -134,6 +135,13 @@ pub struct AgentMapModel {
     source: Arc<dyn SessionSource>,
     runs_dir: PathBuf,
     forest: Arc<Forest>,
+    /// The plan records under `<runs_dir>/plans`, newest first (read in the background).
+    plans: Arc<Vec<PlanRecord>>,
+    plans_loaded: bool,
+    plans_loading: bool,
+    plans_again: bool,
+    plans_watcher: Option<DirWatcher>,
+    plans_task: Option<Task<()>>,
     /// The orchestrator the host asked for (always present in the forest).
     wanted: Option<NodeKey>,
     /// The project of the active tab: the map shows only its agents unless «Todos los proyectos».
@@ -338,6 +346,12 @@ impl AgentMapModel {
             source,
             runs_dir: runs_dir.into(),
             forest: Arc::new(Forest::default()),
+            plans: Arc::new(Vec::new()),
+            plans_loaded: false,
+            plans_loading: false,
+            plans_again: false,
+            plans_watcher: None,
+            plans_task: None,
             wanted: None,
             active_project: None,
             project_known: false,
@@ -386,6 +400,56 @@ impl AgentMapModel {
 
     pub fn forest(&self) -> &Arc<Forest> {
         &self.forest
+    }
+
+    /// The plan records of `<runs_dir>/plans`, newest first. Empty until the first read finishes.
+    pub fn plans(&self) -> &Arc<Vec<PlanRecord>> {
+        &self.plans
+    }
+
+    /// The first read of the plans folder finished (so "no plans" is a fact, not "still reading").
+    pub fn plans_loaded(&self) -> bool {
+        self.plans_loaded
+    }
+
+    /// Reads the plans folder again off the UI thread. A no-op while no view is attached; folds
+    /// calls made while a read is running. The view never calls this: the second `DirWatcher`
+    /// does, so there are no timers.
+    pub fn refresh_plans(&mut self, cx: &mut Context<Self>) {
+        if self.viewers == 0 {
+            return;
+        }
+        if self.plans_loading {
+            self.plans_again = true;
+            return;
+        }
+        self.plans_loading = true;
+        let dir = self.plans_dir();
+        self.plans_task = Some(cx.spawn(async move |this, cx| {
+            let plans = cx
+                .background_executor()
+                .spawn(async move { read_plans(&dir) })
+                .await;
+            this.update(cx, |m, cx| m.loaded_plans(plans, cx)).ok();
+        }));
+    }
+
+    fn plans_dir(&self) -> PathBuf {
+        self.runs_dir.join("plans")
+    }
+
+    fn loaded_plans(&mut self, plans: Vec<PlanRecord>, cx: &mut Context<Self>) {
+        self.plans_loading = false;
+        self.plans_task = None;
+        self.plans_loaded = true;
+        let changed = *self.plans != plans;
+        if changed {
+            self.plans = Arc::new(plans);
+            cx.notify();
+        }
+        if std::mem::take(&mut self.plans_again) {
+            self.refresh_plans(cx);
+        }
     }
 
     /// Replaces the model choices the "Continuar con otro" selector offers per agent id
@@ -441,9 +505,10 @@ impl AgentMapModel {
         self.external.get(parent).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// The registry watcher and the chat stream are alive (true only while a view is attached).
+    /// The registry watcher, the plans watcher and the chat stream are alive (true only while a
+    /// view is attached).
     pub fn is_watching(&self) -> bool {
-        self.watcher.is_some() || !self.tasks.is_empty()
+        self.watcher.is_some() || self.plans_watcher.is_some() || !self.tasks.is_empty()
     }
 
     /// The project of the active tab (`None` = "Sin proyecto").
@@ -1155,7 +1220,11 @@ impl AgentMapModel {
 
     fn stop_watching(&mut self) {
         self.watcher = None;
+        self.plans_watcher = None;
         self.tasks.clear();
+        self.plans_task = None;
+        self.plans_loading = false;
+        self.plans_again = false;
         self.debounce = None;
         self.load_task = None;
         self.detail_tasks.clear();
@@ -1177,6 +1246,8 @@ impl AgentMapModel {
         self.ext_usage.clear();
         self.ext_meta.clear();
         self.activity = None;
+        self.plans = Arc::new(Vec::new());
+        self.plans_loaded = false;
         self.reg_sig = None;
     }
 
@@ -1194,6 +1265,23 @@ impl AgentMapModel {
             }
             Err(e) => log::warn!("agent map: cannot watch {}: {e}", self.runs_dir.display()),
         }
+        // The registry watcher is not recursive: the plan records live in a subfolder, so they get
+        // a watcher of their own with the same lifecycle.
+        let plans_dir = self.plans_dir();
+        match DirWatcher::start(&plans_dir, WATCH_DEBOUNCE) {
+            Ok((watcher, mut rx)) => {
+                self.plans_watcher = Some(watcher);
+                self.tasks.push(cx.spawn(async move |this, cx| {
+                    while rx.next().await.is_some() {
+                        if this.update(cx, |m, cx| m.refresh_plans(cx)).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            Err(e) => log::warn!("agent map: cannot watch {}: {e}", plans_dir.display()),
+        }
+        self.refresh_plans(cx);
         if let Some(mut updates) = self.source.updates() {
             self.tasks.push(cx.spawn(async move |this, cx| {
                 while let Some(u) = updates.next().await {

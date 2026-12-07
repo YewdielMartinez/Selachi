@@ -238,6 +238,7 @@ impl MapPrefs {
                 MapMode::Tree => "tree",
                 MapMode::Graph => "graph",
                 MapMode::Timeline => "timeline",
+                MapMode::Plans => "plans",
             },
             "group": self.group.id_word(),
             "sort": self.sort.word(),
@@ -262,6 +263,7 @@ impl MapPrefs {
         p.mode = match word("mode") {
             Some("graph") => MapMode::Graph,
             Some("timeline") => MapMode::Timeline,
+            Some("plans") => MapMode::Plans,
             _ => MapMode::Tree,
         };
         p.group = word("group").and_then(GroupBy::parse).unwrap_or_default();

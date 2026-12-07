@@ -261,6 +261,18 @@ impl AppShell {
 
     /// Pushes `[chat]` to the hub: at startup, when the hub opens and on every hot reload.
     pub(super) fn apply_copy_settings(&mut self, cx: &mut Context<Self>) {
+        // The Claude accounts: the status bar pill and the composer's picker read them.
+        let accounts: Vec<(String, String)> = self
+            .config
+            .agents
+            .claude_accounts
+            .iter()
+            .map(|a| (a.id.clone(), a.name.clone()))
+            .collect();
+        let active = self.config.agents.active_account().map(|a| a.id.clone());
+        self.status.update(cx, |s, cx| {
+            s.set_accounts(accounts, active.unwrap_or_default(), cx)
+        });
         let Some(hub) = self.chat.read(cx).hub() else {
             return;
         };
@@ -279,7 +291,103 @@ impl AppShell {
             h.set_default_permission(permission);
             h.set_auto_compact(&auto_compact);
             h.set_model_prefs(&model_prefs);
+            h.set_claude_accounts(&self.config.agents, cx);
         });
+    }
+
+    /// Makes `id` (empty = the default account) the account new Claude chats use, right away and
+    /// saved. Chats that already exist keep theirs. The account's shared settings are refreshed
+    /// from the default one first when it asks for them.
+    pub(super) fn set_active_claude_account(&mut self, id: String, cx: &mut Context<Self>) {
+        let agents = &self.config.agents;
+        if agents.active_claude_account == id
+            || (!id.is_empty() && !agents.claude_accounts.iter().any(|a| a.id == id))
+        {
+            return;
+        }
+        let chosen = agents.claude_accounts.iter().find(|a| a.id == id).cloned();
+        let mut cfg = (*self.config).clone();
+        cfg.agents.active_claude_account = id;
+        self.config = std::sync::Arc::new(cfg);
+        if let Some(a) = chosen.filter(|a| a.share_settings) {
+            self.share_account_settings(&a, cx);
+        }
+        self.apply_copy_settings(cx);
+        self.schedule_save(cx);
+        if let Some(settings) = self.settings_view() {
+            let cfg = (*self.config).clone();
+            settings.update(cx, |v, cx| v.set_config(cfg, cx));
+        }
+        let name = self
+            .config
+            .agents
+            .active_account()
+            .map_or("Predeterminada".to_string(), |a| a.name.clone());
+        self.show_hint(Hint::text(format!("Cuenta de Claude: {name}")), cx);
+    }
+
+    /// The palette command: the next account (the default one is part of the cycle).
+    pub(super) fn cycle_claude_account(&mut self, cx: &mut Context<Self>) {
+        if self.config.agents.claude_accounts.is_empty() {
+            self.show_hint(
+                Hint::text("Añade una cuenta en Ajustes > Agentes para poder cambiar"),
+                cx,
+            );
+            return;
+        }
+        let next = self.config.agents.next_account_id();
+        self.set_active_claude_account(next, cx);
+    }
+
+    /// Copies the user's Claude settings into `account`'s folder (off the UI thread).
+    fn share_account_settings(&self, account: &store::ClaudeAccount, cx: &mut Context<Self>) {
+        let dir = std::path::PathBuf::from(&account.config_dir);
+        cx.background_executor()
+            .spawn(async move {
+                use agents_driver::claude_account::{default_config_dir, share_settings};
+                if let Some(Err(e)) = default_config_dir().map(|d| share_settings(&d, &dir)) {
+                    log::warn!("could not share Claude settings: {e}");
+                }
+            })
+            .detach();
+    }
+
+    /// "Iniciar sesión" of an account (Ajustes > Agentes): a terminal whose environment points
+    /// Claude Code at the account's folder, running `claude` (a folder without credentials asks
+    /// for the login by itself; `/login` switches it later).
+    pub(super) fn login_claude_account(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(account) = self
+            .config
+            .agents
+            .claude_accounts
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(&account.config_dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.show_hint(Hint::text(format!("No se pudo crear la carpeta: {e}")), cx);
+            return;
+        }
+        if account.share_settings {
+            self.share_account_settings(&account, cx);
+        }
+        let home = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or(dir);
+        let env = vec![(
+            agents_driver::proc::CLAUDE_CONFIG_DIR.to_string(),
+            account.config_dir.clone(),
+        )];
+        self.open_env_tab(home, env, window, cx);
+        self.type_in_active_as("claude", true, term_core::CommandOrigin::Agent, cx);
     }
 
     /// The model picker changed a pin, the default or the recents of an agent: keep it in the config
@@ -439,7 +547,10 @@ impl AppShell {
             return;
         };
         let live = self.config.agents.live_limits;
-        let task = cx.background_spawn(async move { chat_host::limit_candidates(live) });
+        // Claude's limits are the ones of the account this thread runs on.
+        let account = hub.read(cx).store().thread_config_dir(thread);
+        let task = cx
+            .background_spawn(async move { chat_host::limit_candidates(live, account.as_deref()) });
         cx.spawn(async move |_this, cx| {
             let candidates = task.await;
             let detected_ms = hit.detected_ms;
@@ -480,6 +591,7 @@ impl AppShell {
                 let abs = if p.is_absolute() { p } else { cwd.join(p) };
                 self.open_viewer(abs, None, true, None, window, cx);
             }
+            ChatEvent::OpenInApi { text, kind } => self.open_in_api(&text, kind, cx),
             ChatEvent::RestoreCheckpoint { thread, id } => self.request_restore(thread, id, cx),
             ChatEvent::OpenAgentMap(child) => self.open_agentmap_for_run(child, cx),
             ChatEvent::CopySettingsChanged(s) => self.save_copy_settings(s, cx),

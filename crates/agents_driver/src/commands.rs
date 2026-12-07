@@ -5,8 +5,9 @@
 //!
 //! Roots per agent:
 //! - Claude Code: the project folder and each parent up to the repository root
-//!   (`<dir>/.claude/skills`, `<dir>/.claude/commands`), the user's `~/.claude`, and the installed
-//!   plugins (`~/.claude/plugins/installed_plugins.json`, each plugin's `skills` and `commands`).
+//!   (`<dir>/.claude/skills`, `<dir>/.claude/commands`), the user's `~/.claude` (or the chat's
+//!   account folder, `CLAUDE_CONFIG_DIR`), and the installed plugins
+//!   (`<config>/plugins/installed_plugins.json`, each plugin's `skills` and `commands`).
 //! - Codex: `~/.codex/prompts/*.md`, listed as `prompts:<name>`.
 //! - OpenCode: `<dir>/.opencode/command` and `~/.config/opencode/command`.
 //!
@@ -398,7 +399,13 @@ fn walk_plugin(scan: &mut Scan, dir: &Path, name: &str, depth: usize) {
 }
 
 /// Built-ins of `kind` plus what is on disk for it, with the stamps that validate the list.
-fn scan(kind: &AgentKind, cwd: &Path, home: Option<&Path>) -> (Vec<SlashCommand>, Scan) {
+/// `claude_dir`: the folder Claude reads the user's skills, commands and plugins from.
+fn scan(
+    kind: &AgentKind,
+    cwd: &Path,
+    home: Option<&Path>,
+    claude_dir: Option<&Path>,
+) -> (Vec<SlashCommand>, Scan) {
     let mut sc = Scan::default();
     match kind {
         AgentKind::ClaudeCode => {
@@ -416,8 +423,7 @@ fn scan(kind: &AgentKind, cwd: &Path, home: Option<&Path>) -> (Vec<SlashCommand>
                 );
                 walk_skills(&mut sc, &claude.join("skills"), &project);
             }
-            if let Some(h) = home {
-                let claude = h.join(".claude");
+            if let Some(claude) = claude_dir.map(Path::to_path_buf) {
                 sc.watch(&claude);
                 let user = Place::plain(CommandSource::User);
                 walk_commands(
@@ -479,7 +485,7 @@ struct Cached {
     cmds: Vec<SlashCommand>,
 }
 
-type CacheKey = (String, PathBuf, Option<PathBuf>);
+type CacheKey = (String, PathBuf, Option<PathBuf>, Option<PathBuf>);
 
 static CACHE: Mutex<Option<HashMap<CacheKey, Cached>>> = Mutex::new(None);
 
@@ -487,18 +493,39 @@ static CACHE: Mutex<Option<HashMap<CacheKey, Cached>>> = Mutex::new(None);
 /// entries win over the user's, which win over plugins'. Empty for ACP agents, which report their
 /// own list once they run.
 pub fn discover(kind: &AgentKind, cwd: &Path) -> Vec<SlashCommand> {
-    discover_in(kind, cwd, home().as_deref())
+    discover_for(kind, cwd, None)
+}
+
+/// [`discover`] for a chat of the Claude account whose `CLAUDE_CONFIG_DIR` is `claude_dir`
+/// (`None`: the default `~/.claude`): its user-level skills, commands and plugins are the ones
+/// listed. Other agents ignore it.
+pub fn discover_for(kind: &AgentKind, cwd: &Path, claude_dir: Option<&Path>) -> Vec<SlashCommand> {
+    discover_with(kind, cwd, home().as_deref(), claude_dir)
 }
 
 /// [`discover`] with the home folder given explicitly (tests use a fixture home).
 pub fn discover_in(kind: &AgentKind, cwd: &Path, home: Option<&Path>) -> Vec<SlashCommand> {
+    discover_with(kind, cwd, home, None)
+}
+
+/// [`discover_for`] with the home folder given explicitly.
+pub fn discover_with(
+    kind: &AgentKind,
+    cwd: &Path,
+    home: Option<&Path>,
+    claude_dir: Option<&Path>,
+) -> Vec<SlashCommand> {
     if matches!(kind, AgentKind::Acp { .. }) {
         return Vec::new();
     }
+    let claude_dir: Option<PathBuf> = claude_dir
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".claude")));
     let key: CacheKey = (
         format!("{kind:?}"),
         cwd.to_path_buf(),
         home.map(Path::to_path_buf),
+        claude_dir.clone(),
     );
     {
         let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -509,7 +536,7 @@ pub fn discover_in(kind: &AgentKind, cwd: &Path, home: Option<&Path>) -> Vec<Sla
         }
     }
     // Scanned without holding the lock: reads can be slow on a cold disk.
-    let (cmds, sc) = scan(kind, cwd, home);
+    let (cmds, sc) = scan(kind, cwd, home, claude_dir.as_deref());
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(HashMap::new).insert(
         key,
@@ -730,6 +757,35 @@ mod tests {
         assert!(discover_in(&AgentKind::ClaudeCode, &proj, Some(&home))
             .iter()
             .any(|c| c.name == "two"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_account_folder_replaces_the_default_user_folder() {
+        let root = fixture("account");
+        let home = root.join("home");
+        let work = root.join("work-account");
+        let proj = root.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        write(&home.join(".claude/commands/personal.md"), "p");
+        write(&work.join("commands/billing.md"), "b");
+        write(&work.join("skills/audit/SKILL.md"), "---\ndescription: Audita\n---");
+        write(&proj.join(".claude/commands/shared.md"), "s");
+
+        let kind = AgentKind::ClaudeCode;
+        let default = discover_with(&kind, &proj, Some(&home), None);
+        assert!(default.iter().any(|c| c.name == "personal"));
+        assert!(!default.iter().any(|c| c.name == "billing"));
+
+        let acct = discover_with(&kind, &proj, Some(&home), Some(&work));
+        assert!(acct.iter().any(|c| c.name == "billing" && c.source == CommandSource::User));
+        assert!(acct.iter().any(|c| c.name == "audit"));
+        assert!(!acct.iter().any(|c| c.name == "personal"), "the default folder is not read");
+        assert!(acct.iter().any(|c| c.name == "shared"), "project entries stay");
+        // Each account has its own cache entry.
+        assert!(discover_with(&kind, &proj, Some(&home), None)
+            .iter()
+            .any(|c| c.name == "personal"));
         let _ = fs::remove_dir_all(&root);
     }
 

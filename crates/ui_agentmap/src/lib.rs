@@ -6,11 +6,17 @@
 //!   `store::DirWatcher` on that folder plus the chat store's update stream, both active only while
 //!   a view is attached. With the map closed it holds nothing and does nothing.
 //! * [`AgentMapView`] + [`AgentMapPanelProvider`] (id `agentmap`, zones Main and Right): a compact
-//!   vertical tree by default, an optional graph (columns by depth, connectors painted with quads)
-//!   and an optional timeline (Gantt bars that show the parallelism). Rows are virtualized.
+//!   vertical tree by default, an optional graph (columns by depth, connectors painted with quads),
+//!   an optional timeline (Gantt bars that show the parallelism) and an optional **plan board**
+//!   (the tasks of `<agent-runs>/plans/<id>.json` in four columns; empty until the harness writes
+//!   one). Rows are virtualized and the plan board is a static grid: no continuous animations,
+//!   nothing repaints unless the record changed.
 //! * The inspector (click a node): the exact prompt the orchestrator sent (redacted), the limits that
 //!   applied, who launched it, the transcript, the diff, the approvals and the actions. Actions are
-//!   [`AgentMapEvent`]s; the map runs nothing.
+//!   [`AgentMapEvent`]s; the map runs nothing. The plan board reuses that rule: it emits
+//!   [`AgentMapEvent::StartPlan`] (draft), [`AgentMapEvent::CancelPlan`] (in flight),
+//!   [`AgentMapEvent::ApplyPlan`] (done), [`AgentMapEvent::OpenPlanFolder`] and
+//!   [`AgentMapEvent::AcceptLessons`] (a task with `## Lecciones`); the host does the work.
 //!
 //! ```ignore
 //! // once, at startup
@@ -37,6 +43,8 @@ mod inspector;
 mod model;
 mod organize;
 mod parts;
+mod plan_ui;
+mod plans;
 mod prefs;
 mod registry;
 mod source;
@@ -68,6 +76,10 @@ pub use organize::{
     filter_counts_in, group_collapse_id, keep_flags, list_rows, nav_target, node_collapse_id,
     node_matches, other_project_count, project_groups, project_sections, roots_in_project,
     scope_nodes, scope_nodes_in, scope_totals, scope_totals_in, timeline_lanes,
+};
+pub use plans::{
+    MAX_PLAN_BYTES, MAX_PLANS, PLAN_ID_PREFIX, PlanAttempt, PlanCheck, PlanColumn, PlanDiffStat,
+    PlanRecord, PlanStatus, PlanTask, TaskState, columns_of, order_newest, read_plans,
 };
 pub use prefs::{
     CLEANUP_GRACE_CHOICES, GroupBy, HIDE_OLDER_CHOICES, MAX_COLLAPSED, MapPrefs, MapSession,

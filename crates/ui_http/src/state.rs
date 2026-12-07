@@ -1,5 +1,6 @@
-//! The panel's state machine, without GPUI: the project, the discovered `.http` files, the loaded
-//! document, the active environment, the selected request, the last response and the run history.
+//! The panel's state machine, without GPUI: the project, the discovered `.http` / Postman
+//! collection files, the loaded document, the active environment, the selected request, the last
+//! response and the run history.
 //!
 //! File discovery and "which request is under this line" are pure and unit-tested; the panel itself
 //! only paints what is here.
@@ -8,24 +9,56 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use http_core::{Environments, HistoryEntry, HttpFile, HttpResult, PreparedRequest};
+use http_core::{Environments, HistoryEntry, HttpFile, HttpResult, PreparedRequest, Var};
 
+/// Label of the in-memory request loaded from the chat ("Probar en API"). It is never a file.
+pub const SCRATCH_LABEL: &str = "Borrador del chat";
 /// Extensions the panel opens.
 pub const EXTENSIONS: [&str; 2] = ["http", "rest"];
 /// Maximum files discovered under a project.
 pub const MAX_FILES: usize = 200;
 /// Maximum folder depth walked when looking for `.http` files.
 pub const MAX_DEPTH: usize = 3;
+/// Bytes read to tell a Postman collection from any other JSON.
+const COLLECTION_PROBE: usize = 8 * 1024;
 
-/// Whether `path` is an API runner file.
+/// Whether `path` is an API runner file: `.http` / `.rest`, a `*.postman_collection.json`, or any
+/// `.json` whose first kilobytes have the collection shape.
 pub fn is_http_path(path: &Path) -> bool {
-    path.extension()
+    if http_core::is_postman_env_path(path) {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(std::ffi::OsStr::to_str)
+        && EXTENSIONS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    {
+        return true;
+    }
+    let name = path
+        .file_name()
         .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|ext| {
-            EXTENSIONS
-                .iter()
-                .any(|known| ext.eq_ignore_ascii_case(known))
-        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !name.ends_with(".json") {
+        return false;
+    }
+    if name.ends_with(".postman_collection.json") {
+        return true;
+    }
+    looks_like_collection_file(path)
+}
+
+fn looks_like_collection_file(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buffer = [0u8; COLLECTION_PROBE];
+    let Ok(read) = file.read(&mut buffer) else {
+        return false;
+    };
+    http_core::looks_like_collection_prefix(&buffer[..read])
 }
 
 /// Finds `.http` / `.rest` files under `root` (skipping build and dependency folders).
@@ -92,6 +125,10 @@ pub struct Doc {
     pub http: HttpFile,
     pub envs: Environments,
     pub read_error: Option<String>,
+    /// `true` when the file is a Postman collection (globals are saved back into it).
+    pub postman: bool,
+    /// `true` when the document is a chat draft that lives only in memory (never written to disk).
+    pub scratch: bool,
 }
 
 impl Doc {
@@ -103,14 +140,39 @@ impl Doc {
                 Some(format!("No se pudo leer el archivo: {error}")),
             ),
         };
-        let http = http_core::parse(&text);
-        let envs = http_core::load_environments(path.parent().unwrap_or(Path::new(".")), None);
+        let (http, postman) = match http_core::parse_collection(&text) {
+            Some(file) => (file, true),
+            None => (http_core::parse(&text), false),
+        };
+        let envs = http_core::load_project_environments(path.parent().unwrap_or(Path::new(".")), None);
         Self {
             path: path.to_path_buf(),
             text,
             http,
             envs,
             read_error,
+            postman,
+            scratch: false,
+        }
+    }
+
+    /// A one-request document that is not a file: the chat's "Probar en API" fills it. Its
+    /// environments are the project's, so `{{vars}}` in the request still resolve.
+    pub fn scratch(request: http_core::Request, root: Option<&Path>) -> Self {
+        let envs = root
+            .map(|root| http_core::load_project_environments(root, None))
+            .unwrap_or_default();
+        Self {
+            path: PathBuf::from(SCRATCH_LABEL),
+            text: String::new(),
+            http: HttpFile {
+                globals: Vec::new(),
+                requests: vec![request],
+            },
+            envs,
+            read_error: None,
+            postman: false,
+            scratch: true,
         }
     }
 
@@ -172,6 +234,63 @@ impl HttpState {
 
     pub fn env_name(&self) -> Option<&str> {
         self.env_name.as_deref()
+    }
+
+    /// The selected environment (falling back to the document's default).
+    pub fn active_env(&self) -> Option<&http_core::Environment> {
+        let doc = self.doc.as_ref()?;
+        self.env_name
+            .as_deref()
+            .and_then(|name| doc.envs.list.iter().find(|env| env.name == name))
+            .or_else(|| doc.envs.active_env())
+    }
+
+    /// Variables of the selected environment.
+    pub fn env_vars(&self) -> Vec<Var> {
+        self.active_env().map(|env| env.vars.clone()).unwrap_or_default()
+    }
+
+    /// Replaces the variables of `env_name` in memory (after they were written to disk).
+    pub fn replace_env_vars(&mut self, env_name: &str, vars: Vec<Var>) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let mut envs = doc.envs.clone();
+        if let Some(env) = envs.list.iter_mut().find(|env| env.name == env_name) {
+            env.vars = vars;
+        } else {
+            return;
+        }
+        let mut next = Doc {
+            path: doc.path.clone(),
+            text: doc.text.clone(),
+            http: doc.http.clone(),
+            envs,
+            read_error: doc.read_error.clone(),
+            postman: doc.postman,
+            scratch: doc.scratch,
+        };
+        next.envs.active = Some(env_name.to_string());
+        self.doc = Some(Arc::new(next));
+    }
+
+    /// Replaces the document globals in memory (after they were written to disk).
+    pub fn replace_globals(&mut self, vars: Vec<Var>) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let mut http = doc.http.clone();
+        http.globals = vars;
+        let next = Doc {
+            path: doc.path.clone(),
+            text: doc.text.clone(),
+            http,
+            envs: doc.envs.clone(),
+            read_error: doc.read_error.clone(),
+            postman: doc.postman,
+            scratch: doc.scratch,
+        };
+        self.doc = Some(Arc::new(next));
     }
 
     pub fn selected(&self) -> Option<usize> {
@@ -314,6 +433,44 @@ mod tests {
         assert!(is_http_path(Path::new("C:/a/api.REST")));
         assert!(!is_http_path(Path::new("C:/a/api.txt")));
         assert!(!is_http_path(Path::new("C:/a/http")));
+        assert!(is_http_path(Path::new("C:/a/demo.postman_collection.json")));
+        assert!(!is_http_path(Path::new("C:/a/dev.postman_environment.json")));
+    }
+
+    #[test]
+    fn any_json_with_the_collection_shape_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let collection = dir.path().join("api.json");
+        std::fs::write(
+            &collection,
+            r#"{"info":{"schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},"item":[]}"#,
+        )
+        .unwrap();
+        let other = dir.path().join("package.json");
+        std::fs::write(&other, r#"{"name":"x","version":"1.0.0"}"#).unwrap();
+        assert!(is_http_path(&collection));
+        assert!(!is_http_path(&other));
+    }
+
+    #[test]
+    fn discovery_lists_collections_and_skips_environment_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("demo.postman_collection.json"),
+            r#"{"info":{"schema":"collection"},"item":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("dev.postman_environment.json"),
+            r#"{"name":"dev","values":[]}"#,
+        )
+        .unwrap();
+        let files = discover_files(dir.path());
+        let names: Vec<String> = files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["demo.postman_collection.json".to_string()]);
     }
 
     #[test]
@@ -360,5 +517,23 @@ mod tests {
         let mut state = HttpState::default();
         state.set_doc(doc);
         assert_eq!(state.selected(), Some(0));
+    }
+
+    #[test]
+    fn a_scratch_document_is_one_in_memory_request_ready_to_run() {
+        let request =
+            http_core::from_curl("curl -X POST https://x/items -H 'X-Trace: 1' -d '{\"a\":1}'")
+                .unwrap();
+        let doc = Doc::scratch(request, None);
+        assert!(doc.scratch);
+        assert_eq!(doc.path, PathBuf::from(SCRATCH_LABEL));
+        assert!(doc.text.is_empty());
+        assert_eq!(doc.requests().len(), 1);
+        assert_eq!(doc.requests()[0].method, "POST");
+
+        let mut state = HttpState::default();
+        state.set_doc(doc);
+        assert_eq!(state.selected(), Some(0));
+        assert!(state.doc().unwrap().scratch);
     }
 }

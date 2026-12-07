@@ -59,6 +59,9 @@ pub enum ChatEvent {
         path: String,
         cwd: PathBuf,
     },
+    /// "Probar en API" on a code block: load `text` as a scratch request in the API Runner panel
+    /// (nothing is written to disk and nothing is sent).
+    OpenInApi { text: String, kind: ApiRequestKind },
     /// "Restaurar…" on a checkpoint row. The host confirms and restores through `git_svc`.
     RestoreCheckpoint { thread: ThreadId, id: String },
     /// A thread was deleted: close its tab.
@@ -114,6 +117,14 @@ pub enum ChatEvent {
     ChatConfigChanged(store::ChatConfig),
 }
 
+/// How the text of a "Probar en API" block is read: as an `.http` / `.rest` request or a `curl`
+/// command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiRequestKind {
+    Http,
+    Curl,
+}
+
 /// Which file a "Exportar…" action produces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -156,6 +167,20 @@ pub struct SchedulesChanged;
 pub struct ScheduleGlobal(pub store::Schedules);
 
 impl gpui::Global for ScheduleGlobal {}
+
+/// The hub every chat view shares, available to renders that have no `ChatHub` at hand (the code
+/// blocks of Markdown emit [`ChatEvent::OpenInApi`] from a click without threading the hub down).
+#[derive(Clone)]
+pub struct ChatEventBus(pub WeakEntity<ChatHub>);
+
+impl gpui::Global for ChatEventBus {}
+
+impl ChatEventBus {
+    /// Emits `event` through the hub, if it is still alive.
+    pub fn emit(&self, event: ChatEvent, cx: &mut App) {
+        let _ = self.0.update(cx, |hub, cx| hub.emit_event(event, cx));
+    }
+}
 
 /// Pending schedules targeting `thread`, soonest first.
 pub fn pending_for_thread(schedules: &store::Schedules, thread: ThreadId) -> Vec<store::Schedule> {
@@ -223,6 +248,9 @@ pub struct ChatHub {
     chat_last: Option<ChatStart>,
     /// Automatic compaction per agent key ([`compact_key`]); missing = the defaults.
     compact: HashMap<String, chat_core::compact::CompactSetting>,
+    /// `[[agents.claude_accounts]]` and the one new Claude chats use (`active_claude_account`).
+    claude_accounts: Vec<store::ClaudeAccount>,
+    active_claude_account: String,
     error: Option<String>,
     _pump: Task<()>,
 }
@@ -295,7 +323,9 @@ fn path_key(p: &Path) -> String {
 impl ChatHub {
     /// Creates the hub entity. Starts the update pump and loads the thread list in the background.
     pub fn create(store: ChatStore, theme: Theme, cx: &mut App) -> Entity<Self> {
-        cx.new(|cx| Self::new(store, theme, cx))
+        let hub = cx.new(|cx| Self::new(store, theme, cx));
+        cx.set_global(ChatEventBus(hub.downgrade()));
+        hub
     }
 
     pub fn new(store: ChatStore, theme: Theme, cx: &mut Context<Self>) -> Self {
@@ -342,6 +372,8 @@ impl ChatHub {
             chat_default: None,
             chat_last: None,
             compact: HashMap::new(),
+            claude_accounts: Vec::new(),
+            active_claude_account: String::new(),
             error: None,
             _pump: pump,
         };
@@ -830,6 +862,29 @@ impl ChatHub {
         config: &std::collections::BTreeMap<String, store::AgentModelPrefs>,
     ) {
         self.model_prefs = config.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    }
+
+    /// The Claude accounts of `[agents]` (the host loads them and hears changes).
+    pub fn set_claude_accounts(&mut self, agents: &store::config::Agents, cx: &mut Context<Self>) {
+        if self.claude_accounts != agents.claude_accounts
+            || self.active_claude_account != agents.active_claude_account
+        {
+            self.claude_accounts = agents.claude_accounts.clone();
+            self.active_claude_account = agents.active_claude_account.clone();
+            cx.notify();
+        }
+    }
+
+    pub fn claude_accounts(&self) -> &[store::ClaudeAccount] {
+        &self.claude_accounts
+    }
+
+    /// Folder of the account new Claude chats use; `None` = the default account.
+    pub fn active_account_dir(&self) -> Option<String> {
+        self.claude_accounts
+            .iter()
+            .find(|a| a.id == self.active_claude_account)
+            .map(|a| a.config_dir.clone())
     }
 
     /// The picker's pins, default and recents of `kind`.

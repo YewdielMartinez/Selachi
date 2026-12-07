@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 
-pub const TOOL_NAMES: [&str; 12] = [
+pub const TOOL_NAMES: [&str; 16] = [
     "list_agents",
     "list_profiles",
     "run_agent",
@@ -18,6 +18,10 @@ pub const TOOL_NAMES: [&str; 12] = [
     "run_team",
     "team_status",
     "cancel_team",
+    "run_plan",
+    "plan_status",
+    "cancel_plan",
+    "list_plans",
 ];
 
 fn run_id_prop() -> Value {
@@ -300,6 +304,72 @@ pub fn tools() -> Vec<Value> {
             "Cancel a running team: every running role is stopped and no other role starts. ES: cancela un equipo en curso, con todos sus roles.",
             json!({"type": "object", "properties": {"team_run_id": {"type": "string", "minLength": 1, "description": "Id returned by run_team. ES: id de la ejecución del equipo."}}, "required": ["team_run_id"], "additionalProperties": false}),
             json!({"title": "Cancel a team run", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}),
+        ),
+        tool(
+            "run_plan",
+            "Run a plan of dependent tasks",
+            "Create (and, with start=true, run) a deterministic plan: a graph of tasks, each one done by an existing agent profile. \
+             Selachi creates ONE git worktree for the plan and runs the tasks in dependency order (writing tasks one at a time, \
+             read-only ones in parallel); after each task it verifies by itself the files changed against the task's scope and runs \
+             the profile's and the task's shell checks; a failed task is retried with the failure in its prompt, and its dependents \
+             are skipped. Nothing is applied to the project: review with plan_status and apply only with the user's confirmation \
+             (`selachi-agent plan apply <id>` on a terminal). This call is always asynchronous: it returns the plan id at once. \
+             Pass EITHER `plan` (the plan object, see the minimal shape below) OR `path` (a TOML/JSON file, normally \
+             `<project>/.selachi/plans/<name>.toml`), plus `project`. `start` defaults to true; false validates and leaves it in draft. \
+             Minimal plan: {\"name\":\"Login\",\"goal\":\"add JWT login\",\"task\":[{\"id\":\"diseno\",\"profile\":\"Arquitecto\",\
+             \"goal\":\"design the auth module\"},{\"id\":\"api\",\"profile\":\"Backend\",\"goal\":\"implement it\",\"depends\":[\"diseno\"],\
+             \"accept\":[\"tests pass\"],\"scope\":[\"src/**\"]}]}. The task ids are [a-z0-9-]; a task's `scope` replaces its profile's \
+             write_scope; `checks` add to the profile's. The prompts must not contain secrets. \
+             ES: crea y (con start=true) ejecuta un plan de tareas con dependencias; devuelve el id al instante y nunca aplica solo.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "plan": {
+                        "type": "object",
+                        "description": "The plan as an object: name, goal, optional budget_tokens / max_concurrent / max_retries / checks / start, and `task` (an array of {id, profile, goal, accept, depends, scope, checks, budget_tokens}). ES: el plan como objeto JSON."
+                    },
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Absolute path of a plan file (TOML or JSON) instead of `plan`. ES: ruta de un archivo de plan en lugar de `plan`."
+                    },
+                    "project": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Absolute path of the project (it must be a git repository; the plan's worktree is created from it). ES: ruta absoluta del proyecto."
+                    },
+                    "start": {
+                        "type": "boolean",
+                        "description": "true (default) starts the plan at once; false only validates and leaves it in draft (start it later with `selachi-agent plan start <id>`). ES: iniciar ya; false deja el plan en borrador."
+                    }
+                },
+                "required": ["project"],
+                "additionalProperties": false
+            }),
+            json!({"title": "Run a plan of dependent tasks", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true}),
+        ),
+        tool(
+            "plan_status",
+            "Status and reports of a plan",
+            "Status of a plan (draft, running, verifying, done, failed, cancelled), every task with its state, attempts, run ids, \
+             scope violations and checks, the final checks and the diff stat. While it runs, finished tasks already have their report. \
+             ES: estado y tareas de un plan, con intentos, checks y base del diff.",
+            json!({"type": "object", "properties": {"plan_id": {"type": "string", "minLength": 1, "description": "Id returned by run_plan. ES: id del plan."}}, "required": ["plan_id"], "additionalProperties": false}),
+            json!({"title": "Status and reports of a plan", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
+        ),
+        tool(
+            "cancel_plan",
+            "Cancel a plan",
+            "Cancel a running plan: every running task is stopped and no other task starts. ES: cancela un plan en curso.",
+            json!({"type": "object", "properties": {"plan_id": {"type": "string", "minLength": 1, "description": "Id returned by run_plan. ES: id del plan."}}, "required": ["plan_id"], "additionalProperties": false}),
+            json!({"title": "Cancel a plan", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}),
+        ),
+        tool(
+            "list_plans",
+            "List plans",
+            "List the plans of this machine (newest first): id, name, status, project, tokens used and how many tasks are done. ES: lista los planes, del más nuevo al más viejo.",
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            json!({"title": "List plans", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
         ),
     ]
 }

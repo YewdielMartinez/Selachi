@@ -167,3 +167,40 @@ async fn the_copy_button_puts_the_markdown_diagnosis_on_the_clipboard(cx: &mut T
         "the button says it copied"
     );
 }
+
+#[gpui::test]
+async fn the_perf_button_copies_the_frame_report(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.text_system().add_fonts(theme::fonts::embedded()).ok();
+    });
+    let (model, _src) = new_model(cx);
+    // A couple of frames so the report has numbers to show.
+    for _ in 0..3 {
+        model.read_with(cx, |m, _| m.record_frame(Duration::from_millis(2)));
+    }
+    let (panel, vcx) = {
+        let m = model;
+        ui_kit::testing::open_window(cx, move |_, cx| {
+            DoctorPanel::new(
+                PanelCtx::new(PanelZone::Right, WidthClass::Regular, Theme::dark()),
+                m,
+                "9.9".into(),
+                cx,
+            )
+        })
+    };
+    vcx.run_until_parked();
+    ui_kit::testing::click_id(vcx, "doctor-perf-copy");
+    let copied = vcx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("the perf report is on the clipboard");
+    assert!(copied.contains("## Selachi rendimiento"), "{copied}");
+    for needle in ["**FPS", "CPU de frame", "Jank", "RAM privada", "Vistas por renders"] {
+        assert!(copied.contains(needle), "missing {needle:?}\n{copied}");
+    }
+    assert!(
+        panel.read_with(vcx, |p, _| p.is_perf_copied()),
+        "the perf button says it copied"
+    );
+}

@@ -48,4 +48,15 @@ pub enum AgentMapEvent {
     /// Cancel a whole team run (its team run id): the user confirmed. The host writes the team's
     /// cancel marker and every role is cancelled.
     CancelTeam(String),
+    /// Start a plan that is still a draft (`status = draft`): the host runs `plan start <id>`.
+    StartPlan(String),
+    /// Cancel a plan in flight: the host writes the plan's cancel marker and its live runs stop.
+    CancelPlan(String),
+    /// Bring the plan's whole worktree diff to the project. The host shows its confirmation first.
+    ApplyPlan(String),
+    /// Open the folder that holds the plan record (`<agent-runs>/plans`), or the plan's project.
+    OpenPlanFolder(String),
+    /// Save the `## Lecciones` of a finished task into the profile's memory file. Only the user can
+    /// ask for it: the plan engine never writes memory on its own.
+    AcceptLessons { plan_id: String, task_id: String },
 }

@@ -1,5 +1,7 @@
 //! `Wireframe`: a layout preset drawn as 1-bit pixel-art blocks (thumbnails of the layout panel).
 
+use std::rc::Rc;
+
 use gpui::{
     App, Bounds, IntoElement, RenderOnce, Window, canvas, div, fill, point, prelude::*, px, size,
 };
@@ -169,7 +171,9 @@ impl Wireframe {
     }
 }
 
-/// Cells (x, y) of a block that are ink, in grid coordinates. Pure so it can be tested.
+/// Cells (x, y) of a block that are ink, in grid coordinates. Only the tests need the flat list
+/// (the renderer paints [`ink_runs`]); pure so it can be checked against them.
+#[cfg(test)]
 pub(crate) fn ink_cells(r: WireRect, cols: u8, rows: u8) -> Vec<(u8, u8)> {
     let x1 = r.x.saturating_add(r.w).min(cols);
     let y1 = r.y.saturating_add(r.h).min(rows);
@@ -178,12 +182,40 @@ pub(crate) fn ink_cells(r: WireRect, cols: u8, rows: u8) -> Vec<(u8, u8)> {
         for x in r.x..x1 {
             let on = match r.fill {
                 WireFill::Solid => true,
-                WireFill::Dither => (x + y) % 2 == 0,
+                WireFill::Dither => (x + y).is_multiple_of(2),
                 WireFill::Outline => x == r.x || y == r.y || x == x1 - 1 || y == y1 - 1,
             };
             if on {
                 out.push((x, y));
             }
+        }
+    }
+    out
+}
+
+/// Horizontal runs `(x, y, len)` of lit cells of a block, in grid coordinates. Painting one quad
+/// per run (instead of per cell) keeps the pixel-art thumbnails cheap. Pure so it can be tested.
+pub(crate) fn ink_runs(r: WireRect, cols: u8, rows: u8) -> Vec<(u8, u8, u8)> {
+    let x1 = r.x.saturating_add(r.w).min(cols);
+    let y1 = r.y.saturating_add(r.h).min(rows);
+    let lit = |x: u8, y: u8| match r.fill {
+        WireFill::Solid => true,
+        WireFill::Dither => (x + y).is_multiple_of(2),
+        WireFill::Outline => x == r.x || y == r.y || x == x1 - 1 || y == y1 - 1,
+    };
+    let mut out = Vec::new();
+    for y in r.y..y1 {
+        let mut x = r.x;
+        while x < x1 {
+            if !lit(x, y) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < x1 && lit(x, y) {
+                x += 1;
+            }
+            out.push((start, y, x - start));
         }
     }
     out
@@ -198,7 +230,16 @@ impl RenderOnce for Wireframe {
             (c.surface_2, c.outline)
         };
         let (cols, rows, cell) = (self.cols, self.rows, self.cell);
-        let rects = self.rects;
+        // The lit cells are resolved once, when the element is built, into horizontal runs: the
+        // paint callback then emits one quad per run instead of one per cell. A window repaint
+        // (only the popover animating, say) re-runs `paint`, not `render`, so this also keeps the
+        // pixel art cheap while other things move.
+        let runs: Rc<Vec<(u8, u8, u8)>> = Rc::new(
+            self.rects
+                .iter()
+                .flat_map(|r| ink_runs(*r, cols, rows))
+                .collect(),
+        );
         let w = f32::from(cols) * cell;
         let h = f32::from(rows) * cell;
         div()
@@ -210,17 +251,18 @@ impl RenderOnce for Wireframe {
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), window, _| {
-                        for r in &rects {
-                            for (x, y) in ink_cells(*r, cols, rows) {
-                                let origin = point(
-                                    bounds.origin.x + px(f32::from(x) * cell),
-                                    bounds.origin.y + px(f32::from(y) * cell),
-                                );
-                                window.paint_quad(fill(
-                                    Bounds::new(origin, size(px(cell), px(cell))),
-                                    ink,
-                                ));
-                            }
+                        for &(x, y, len) in runs.iter() {
+                            let origin = point(
+                                bounds.origin.x + px(f32::from(x) * cell),
+                                bounds.origin.y + px(f32::from(y) * cell),
+                            );
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    origin,
+                                    size(px(f32::from(len) * cell), px(cell)),
+                                ),
+                                ink,
+                            ));
                         }
                     },
                 )
@@ -256,6 +298,29 @@ mod tests {
             8
         );
         assert!(ink_cells(WireRect::new(30, 18, 10, 10, WireFill::Solid), 32, 20).len() <= 4);
+    }
+
+    #[test]
+    fn runs_cover_exactly_the_same_cells_as_ink_cells() {
+        for fill in [WireFill::Solid, WireFill::Dither, WireFill::Outline] {
+            let r = WireRect::new(2, 3, 7, 5, fill);
+            let mut from_runs = Vec::new();
+            for (x, y, len) in ink_runs(r, 32, 20) {
+                for dx in 0..len {
+                    from_runs.push((x + dx, y));
+                }
+            }
+            let mut cells = ink_cells(r, 32, 20);
+            cells.sort_unstable();
+            from_runs.sort_unstable();
+            assert_eq!(from_runs, cells, "{fill:?}");
+        }
+    }
+
+    #[test]
+    fn a_solid_block_paints_one_run_per_row() {
+        let runs = ink_runs(WireRect::new(1, 0, 4, 3, WireFill::Solid), 32, 20);
+        assert_eq!(runs, vec![(1, 0, 4), (1, 1, 4), (1, 2, 4)]);
     }
 
     #[test]

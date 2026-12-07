@@ -9,9 +9,10 @@ use crate::hint::HintAction;
 use crate::settings_tab::SettingsTab;
 use crate::terminal_tab::{TermRequest, TerminalAction};
 use crate::viewer_host;
-use ui_git::{GitPanelEvent, HistoryEvent, OpFinished, RepoEvent, RepoSources};
+use ui_git::{GitModel, GitPanelEvent, HistoryEvent, OpFinished, RepoEvent, RepoSources};
 use ui_review::{AttentionItem, ReviewEvent, ReviewSource};
-use ui_viewer::{GitMark, ProjectSearchProvider, ViewerConfig};
+use ui_search::SearchProvider as ProjectSearchProvider;
+use ui_viewer::{GitMark, ViewerConfig};
 
 /// The `search` panel provider, kept alive so every «Buscar en el proyecto» goes to the same panel
 /// (and so a `SearchText` can seed its query before the first build).
@@ -20,6 +21,10 @@ struct SearchUi {
 }
 
 impl gpui::Global for SearchUi {}
+
+/// The file tree re-lists this long after the repository watcher last reported a change: long
+/// enough to coalesce a burst of writes (an agent run, a build) into one listing.
+const FILES_REFRESH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// The file tree's markers for the changed files of a repository (absolute paths).
 fn git_marks(info: &GitInfo) -> HashMap<PathBuf, GitMark> {
@@ -75,6 +80,7 @@ impl AppShell {
                     this.after_git_operation(cx);
                 }),
             );
+            self.restore_repo_picks(git.clone(), cx);
             // History: a commit or comparison diff opens in a review tab.
             self._subs.push(cx.subscribe_in(
                 &git,
@@ -185,6 +191,48 @@ impl AppShell {
         };
         let confirm = self.config.git.confirm_sensitive;
         git.update(cx, |g, _| g.set_confirm_sensitive(confirm));
+    }
+
+    /// `RepoPicked`: the pick of a project folder is written to the state database (`meta`, off the
+    /// UI thread). The model already keeps it for this session.
+    fn save_repo_pick(&self, project: PathBuf, repo: PathBuf, cx: &mut Context<Self>) {
+        let Some(db) = self.session.read(cx).db().cloned() else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let (project, repo) = (project.to_string_lossy(), repo.to_string_lossy());
+                if let Err(e) = db.set_repo_pick(&project, &repo) {
+                    log::warn!("could not save the repository pick: {e}");
+                }
+            })
+            .detach();
+    }
+
+    /// Startup: the picks of earlier sessions go back into the git model. A repository whose
+    /// folder is gone is left out. The folders are checked off the UI thread.
+    fn restore_repo_picks(&self, git: Entity<GitModel>, cx: &mut Context<Self>) {
+        let Some(db) = self.session.read(cx).db().cloned() else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            let picks = cx
+                .background_executor()
+                .spawn(async move {
+                    db.repo_picks()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|(_, repo)| PathBuf::from(repo).exists())
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = git.update(cx, |g, cx| {
+                for (project, repo) in picks {
+                    g.remember_repo(PathBuf::from(project), PathBuf::from(repo), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// The window gained focus: the PR / CI state refreshes when it is older than five minutes.
@@ -304,6 +352,18 @@ impl AppShell {
             return;
         };
         services.files.set_git_status(git_marks(&info), cx);
+        // The same watcher that reports git changes sees files appear, change or disappear (an
+        // agent run, the terminal, an editor). Re-list the tree after a short debounce so it never
+        // goes stale while idle: replacing the task cancels the previous timer.
+        self.files_refresh = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FILES_REFRESH_DEBOUNCE).await;
+            this.update(cx, |_, cx| {
+                if let Some(services) = cx.try_global::<Services>().cloned() {
+                    services.files.refresh(cx);
+                }
+            })
+            .ok();
+        }));
     }
 
     /// A git operation of the panel ended: the status bar and the tree re-read the repository.
@@ -434,6 +494,7 @@ impl AppShell {
                     .and_then(|git| git.read(cx).root().map(PathBuf::from));
                 self.send_to_agent(clean, hidden, cwd, window, cx);
             }
+            GitPanelEvent::RepoPicked { project, path } => self.save_repo_pick(project, path, cx),
             GitPanelEvent::WorktreeSelected { path } => {
                 let text = format!("Worktree {}", crate::paths::tab_label(&path));
                 self.show_hint(
@@ -708,6 +769,9 @@ impl AppShell {
                 })
                 .detach();
             }
+            // The viewer's light editor saved the file (it already re-read it): the tree and the
+            // git marks catch up now instead of waiting for the watcher.
+            ViewerEvent::Saved { .. } => self.after_git_operation(cx),
             // The banner of a file without highlighting: Ajustes > Plugins with that grammar open.
             ViewerEvent::InstallGrammar { id } => {
                 self.open_settings(window, cx);
@@ -1114,6 +1178,28 @@ impl AppShell {
         }
     }
 
+    /// "Probar en API" on a chat code block: the block is parsed (`curl` or `.http`) and loaded in
+    /// the API Runner as an in-memory draft, ready for "Ejecutar". Nothing is written or sent.
+    pub(super) fn open_in_api(
+        &mut self,
+        text: &str,
+        kind: ui_chat::ApiRequestKind,
+        cx: &mut Context<Self>,
+    ) {
+        let http_block = matches!(kind, ui_chat::ApiRequestKind::Http);
+        if !ui_http::load_scratch_text(cx, text, http_block) {
+            self.show_hint(Hint::text("No se pudo leer la petición del bloque"), cx);
+            return;
+        }
+        let id = PanelId::new(ui_http::PANEL_ID);
+        if !self.right_panel_active(&id) {
+            self.toggle_right_panel(id, cx);
+        } else {
+            // Already on screen: repaint it so its next render picks up the draft.
+            self.refresh(cx);
+        }
+    }
+
     /// "Buscar en el proyecto" (palette, Ctrl+Shift+F, or `ViewerEvent::SearchText`): shows the
     /// `search` panel and, when `text` is not empty, puts it in its query box. The provider is
     /// registered lazily the first time so the panel exists even though `main.rs` predates it.
@@ -1205,6 +1291,9 @@ impl AppShell {
             }
             E::Action(id) => self.run_action(id.as_ref(), window, cx),
             E::Closed => {
+                // File mode (Ctrl+P) took the `>` scope over: put the host actions, git commands
+                // and presets back so every later palette opening is normal again.
+                self.restore_palette_sources_if_file_mode(cx);
                 // The palette closes right after an action that opened a menu or a dialog: those
                 // keep the focus they just took. The same goes for a panel: "Panel: …" focuses its
                 // zone, and stealing it back to the terminal would undo that.
@@ -1305,6 +1394,7 @@ impl AppShell {
                 }
             }
             action_id::SETTINGS_OPEN => self.open_settings(window, cx),
+            action_id::CLAUDE_ACCOUNT_NEXT => self.cycle_claude_account(cx),
             action_id::SIDEBAR_TOGGLE => self.toggle_sidebar_collapsed(cx),
             action_id::AGENTMAP_OPEN => {
                 if self.config.panel_enabled(panel_ids::AGENTMAP) {
@@ -1342,6 +1432,16 @@ impl AppShell {
                     self.open_env_panel(cx);
                 }
             }
+            action_id::LAUNCHER_OPEN => {
+                if self.config.panel_enabled(panel_ids::LAUNCHER) {
+                    self.show_panel(PanelId::new(panel_ids::LAUNCHER), window, cx);
+                }
+            }
+            action_id::LAUNCHER_PICK => {
+                if self.config.panel_enabled(panel_ids::LAUNCHER) {
+                    self.open_launcher_picker(window, cx);
+                }
+            }
             action_id::HTTP_RUN => self.open_http_from_palette(cx),
             action_id::SEARCH_PROJECT => {
                 self.open_project_search(String::new(), window, cx);
@@ -1353,10 +1453,16 @@ impl AppShell {
                     self.capture_note(text, cx);
                 } else if let Some(team) = other.strip_prefix(super::teams::TEAM_RUN_PREFIX) {
                     self.send_to_team(team.to_string(), cx);
+                } else if let Some(id) = other.strip_prefix(action_id::LAUNCHER_RUN_PREFIX) {
+                    self.run_launcher_by_id(id, window, cx);
                 } else if let Some(panel) = other.strip_prefix(action_id::PANEL_PREFIX) {
                     // From the palette a panel is *shown*: if it is already open it is focused,
                     // never toggled closed.
                     self.show_panel(PanelId::new(panel), window, cx);
+                } else if let Some(target) = other.strip_prefix(action_id::QUICK_OPEN_PREFIX) {
+                    // Quick open (Ctrl+P): Enter opens the file in the viewer, Ctrl+Enter in the
+                    // external editor. One line: the rest lives in `app_shell::quick_open`.
+                    self.open_quick_open_target(target, window, cx);
                 } else {
                     log::warn!("unknown palette action {other}");
                 }
@@ -1369,6 +1475,14 @@ impl AppShell {
     // ------------------------------------------------------------------------------------
 
     /// Opens the settings tab (creating the view the first time), or brings it forward.
+    /// "Administrar cuentas…" of the status bar pill: Ajustes on the Agentes page.
+    pub(super) fn manage_claude_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some(view) = self.settings_view() {
+            view.update(cx, |v, cx| v.set_section(ui_settings::Section::Agents, cx));
+        }
+    }
+
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modes.onboarding.is_some() {
             return;
@@ -1449,6 +1563,7 @@ impl AppShell {
                 }
             }
             E::RerunOnboarding => self.start_onboarding(window, cx),
+            E::LoginClaudeAccount { id } => self.login_claude_account(&id, window, cx),
             E::PluginInstalled { id, restart } => {
                 let tail = if restart {
                     " (se activa al reiniciar)"
@@ -1472,8 +1587,44 @@ impl AppShell {
             E::CheckUpdates => self.check_updates_now(cx),
             E::InstallUpdate => self.install_update_now(cx),
             E::RestartRequested => self.restart_now(cx),
+            E::OpenFile(path) => self.open_viewer_as(path, None, false, None, true, window, cx),
+            E::InstallProfiles { pack } => self.install_profile_pack(pack, cx),
             E::Saved | E::InstallGrammar { .. } => {}
         }
+    }
+
+    /// Ajustes › Perfiles › «Instalar perfiles…»: the starters of `pack` that are missing from the
+    /// global profiles folder (an existing file is never overwritten), off the UI thread.
+    fn install_profile_pack(&mut self, pack: String, cx: &mut Context<Self>) {
+        use agent_harness::profiles::templates::{Pack, install_missing};
+        let Some(dir) = super::delegation::data_dir() else {
+            return;
+        };
+        let job = cx.background_executor().spawn(async move {
+            let pack = Pack::parse(&pack)?;
+            install_missing(&store::paths::agent_profiles_dir_in(&dir), pack)
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            this.update(cx, |shell, cx| {
+                let text = match res {
+                    Ok(0) => "Esos perfiles ya estaban instalados".to_string(),
+                    Ok(n) => format!(
+                        "{n} perfil{} instalado{}",
+                        if n == 1 { "" } else { "es" },
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    Err(e) => format!("No se pudieron instalar los perfiles: {e}"),
+                };
+                if let Some(view) = shell.modes.settings.as_ref().map(|(v, _)| v.clone()) {
+                    view.update(cx, |s, cx| s.reload_profiles(cx));
+                }
+                shell.show_hint(Hint::text(text), cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// "Reiniciar ahora" (Ajustes › Complementos › Paneles): close and start Selachi again so the

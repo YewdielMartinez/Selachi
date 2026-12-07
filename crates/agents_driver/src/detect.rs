@@ -42,6 +42,12 @@ pub fn logged_in_from(files: &[PathBuf], env_vars: &[&str]) -> Option<bool> {
     (by_file || by_env).then_some(true)
 }
 
+/// `Some(true)` if the Claude account whose `CLAUDE_CONFIG_DIR` is `config_dir` has credentials
+/// (its own `.credentials.json`; the environment is not consulted: it belongs to no account).
+pub fn claude_logged_in(config_dir: &Path) -> Option<bool> {
+    logged_in_from(&[config_dir.join(".credentials.json")], &[])
+}
+
 fn credential_files(name: &str, home: Option<&Path>) -> Vec<PathBuf> {
     let Some(home) = home else { return Vec::new() };
     match name {
@@ -152,6 +158,16 @@ pub fn detect() -> Vec<DetectedAgent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_account_folder_is_logged_in_by_its_own_credentials() {
+        let dir = std::env::temp_dir().join(format!("sel-acct-login-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(claude_logged_in(&dir), None);
+        std::fs::write(dir.join(".credentials.json"), "{}").unwrap();
+        assert_eq!(claude_logged_in(&dir), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn logged_in_requires_evidence() {

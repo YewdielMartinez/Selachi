@@ -1401,3 +1401,132 @@ fn export_copies_the_markdown_to_the_clipboard(cx: &mut TestAppContext) {
     assert!(copied.contains("respuesta de prueba"), "{copied}");
     assert!(view.read_with(vcx, |v, _| v.toast.is_some()));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Selecting text: the row keeps its layout and the hover bar does not follow the pointer
+// ---------------------------------------------------------------------------------------------
+
+#[gpui::test]
+fn selecting_text_keeps_the_row_layout_and_freezes_the_hover_bar(cx: &mut TestAppContext) {
+    use crate::rows::RowKind;
+    use ui_kit::SelPos;
+
+    let e = env(
+        cx,
+        FakeFactory::new(|_, _| {
+            vec![
+                Step::now(AgentEvent::Status(AgentStatus::Working)),
+                Step::now(AgentEvent::Text {
+                    text: "Una respuesta con texto suficiente para arrastrar y seleccionar.\n\n\
+                           Segunda línea de la respuesta."
+                        .into(),
+                    delta: false,
+                }),
+                Step::now(AgentEvent::Status(AgentStatus::Done)),
+            ]
+        }),
+    );
+    let (view, vcx, rt) = thread_view(cx, &e);
+    view.update(vcx, |v, cx| v.send("hola".into(), vec![], cx));
+    assert!(rt.wait_for(Duration::from_secs(10), |s| s.status == ThreadStatus::Done));
+    settle(vcx, "the rows", |vcx| {
+        view.update(vcx, |v, cx| v.sync(cx));
+        view.read_with(vcx, |v, _| {
+            v.rows
+                .iter()
+                .any(|r| matches!(r.kind, RowKind::Text { .. }))
+        })
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let key = view
+        .read_with(vcx, |v, _| {
+            v.rows
+                .iter()
+                .find(|r| matches!(r.kind, RowKind::Text { .. }))
+                .map(|r| r.key.clone())
+        })
+        .expect("the reply is painted");
+    let id = crate::row_view::row_id(&key);
+    let row_sel = format!("row-hover-{id}");
+    let row_before = ui_kit::testing::bounds_of(vcx, &row_sel).expect("row painted");
+    let group = view
+        .read_with(vcx, |v, _| v.selections.get(&(key.clone(), 0)).cloned())
+        .expect("the message selection group");
+    let first = group.position_of(SelPos::new(0, 0)).expect("painted");
+    let last_seg = *group.painted_segments().last().expect("segments painted");
+    let last = group
+        .position_of(SelPos::new(last_seg, 3))
+        .expect("painted");
+    let start = gpui::point(first.x, first.y + gpui::px(6.0));
+    let end = gpui::point(last.x, last.y + gpui::px(6.0));
+    let text_before = group.bounds_of(last_seg).expect("text painted");
+
+    // Hovering the text shows the bar, absolutely: the row and its text keep their bounds.
+    vcx.simulate_mouse_move(start, None::<gpui::MouseButton>, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(vcx, |v, _| v.bar_built.as_ref() == Some(&key)),
+        "the hover bar shows over the row"
+    );
+    assert_eq!(ui_kit::testing::bounds_of(vcx, &row_sel), Some(row_before));
+
+    // Press and drag: a selection appears (with its own floating bar) but the row must not grow
+    // and the text must not move under the cursor.
+    vcx.simulate_event(gpui::MouseDownEvent {
+        position: start,
+        modifiers: gpui::Modifiers::none(),
+        button: gpui::MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+    });
+    assert!(
+        view.read_with(vcx, |v, _| v.selecting),
+        "a selection drag is in progress"
+    );
+    vcx.run_until_parked();
+    vcx.simulate_mouse_move(end, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        group.selected_text().is_some_and(|t| !t.trim().is_empty()),
+        "the drag selected text"
+    );
+    assert_eq!(
+        ui_kit::testing::bounds_of(vcx, &row_sel),
+        Some(row_before),
+        "the row must not grow while selecting (the selection bar is an overlay)"
+    );
+    assert_eq!(
+        group.bounds_of(last_seg),
+        Some(text_before),
+        "the text must not move under the cursor"
+    );
+    assert!(
+        ui_kit::testing::bounds_of(vcx, &format!("sel-bar-{id}")).is_some(),
+        "the selection bar is still offered"
+    );
+
+    // While dragging, moving away does not move the hover state: the bar stays as it was.
+    let away = gpui::point(gpui::px(2.0), gpui::px(2.0));
+    vcx.simulate_mouse_move(away, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(vcx, |v, _| v.bar_built.as_ref() == Some(&key)),
+        "the hover bar is frozen during the drag"
+    );
+
+    // Releasing ends the drag and the layout stays put.
+    vcx.simulate_event(gpui::MouseUpEvent {
+        position: away,
+        modifiers: gpui::Modifiers::none(),
+        button: gpui::MouseButton::Left,
+        click_count: 1,
+    });
+    vcx.run_until_parked();
+    assert!(
+        !view.read_with(vcx, |v, _| v.selecting),
+        "releasing ends the selection drag"
+    );
+    assert_eq!(ui_kit::testing::bounds_of(vcx, &row_sel), Some(row_before));
+}

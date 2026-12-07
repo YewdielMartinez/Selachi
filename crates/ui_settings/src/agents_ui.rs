@@ -289,6 +289,7 @@ impl SettingsView {
         });
 
         let delegation = self.delegation_groups(narrow, cx);
+        let accounts = self.claude_accounts_group(narrow, cx);
         let mut out = vec![
             tabs,
             detected.into_any_element(),
@@ -368,6 +369,7 @@ impl SettingsView {
             .into_any_element(),
         );
         out.extend(delegation);
+        out.push(accounts);
         out
     }
 }

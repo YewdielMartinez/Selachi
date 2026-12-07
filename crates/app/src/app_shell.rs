@@ -86,11 +86,13 @@ mod demos;
 mod dock;
 mod history;
 mod integrations;
+mod launchers;
 mod layout;
 mod notes;
 #[cfg(test)]
 mod profile_parity;
 mod projects;
+pub(crate) mod quick_open;
 mod render;
 mod scheduler;
 pub(crate) mod shortcuts;
@@ -460,6 +462,9 @@ pub struct AppShell {
     grammars: Vec<String>,
     /// Keeps the file tree's git markers in sync with the active tab's repository.
     marks_sub: Option<Subscription>,
+    /// Pending debounced re-listing of the file tree after the repository's watcher reported a
+    /// change. Replaced on every report, so it never piles up and is idle when nothing changes.
+    files_refresh: Option<Task<()>>,
     /// Paths this session added to a `.gitignore`; the tree shows them as "Ya ignorado".
     ignored_paths: HashSet<PathBuf>,
     /// Owners (process jobs) of tabs that were closed and still have processes.
@@ -719,6 +724,20 @@ impl AppShell {
                     cx,
                 );
             });
+            let (pick, manage) = (cx.weak_entity(), cx.weak_entity());
+            status.update(cx, |s, _| {
+                s.set_on_account(
+                    move |id, _, cx| {
+                        pick.update(cx, |shell, cx| shell.set_active_claude_account(id, cx))
+                            .ok();
+                    },
+                    move |window, cx| {
+                        manage
+                            .update(cx, |shell, cx| shell.manage_claude_accounts(window, cx))
+                            .ok();
+                    },
+                );
+            });
             let mut paths = vec![];
             if let Ok(p) = store::paths::state_db_path() {
                 paths.push(("state.db".to_string(), p));
@@ -919,6 +938,7 @@ impl AppShell {
             right: None,
             grammars: Vec::new(),
             marks_sub: None,
+            files_refresh: None,
             ignored_paths: HashSet::new(),
             closed_owners: Vec::new(),
             agentmap_feed: crate::agentmap_feed::AgentMapFeed::default(),
@@ -1002,6 +1022,7 @@ impl AppShell {
         self.sync_chrome(cx);
         self.sync_agentmap_context(cx);
         self.sync_tree_poll(cx);
+        self.sync_launchers(cx);
         self.queue_window_sync(cx);
         cx.notify();
     }

@@ -1,10 +1,10 @@
-//! Ctrl+click paths in terminal output (PLAN section 13).
+//! Ctrl+click paths in terminal output (PLAN section 13), and `http://` / `https://` URLs.
 //!
-//! While Ctrl is held and the pointer moves, the hovered row is scanned with
-//! `viewer_svc::find_paths`; the matches are cached by the row's content hash (plus the working
-//! directory they were resolved against), and whether a candidate exists on disk is asked lazily
-//! with one `stat` the first time the pointer is over it. Nothing runs without Ctrl, so the idle
-//! and the normal-typing cost is zero.
+//! While Ctrl or Shift is held and the pointer moves, the hovered row is scanned with
+//! `viewer_svc::find_paths` and for URLs; the matches are cached by the row's content hash (plus
+//! the working directory they were resolved against), and whether a path candidate exists on disk
+//! is asked lazily with one `stat` the first time the pointer is over it. URLs need no disk check.
+//! Nothing runs without a modifier, so the idle and the normal-typing cost is zero.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -27,11 +27,63 @@ pub struct LinkHit {
     pub col: Option<u32>,
 }
 
+/// A URL under the pointer, opened in the default browser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UrlHit {
+    /// Columns to underline, `start..end` (end exclusive).
+    pub cols: Range<usize>,
+    pub url: String,
+}
+
+/// What the pointer is over: an existing path or a URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    Path(LinkHit),
+    Url(UrlHit),
+}
+
+impl Link {
+    pub fn cols(&self) -> Range<usize> {
+        match self {
+            Self::Path(hit) => hit.cols.clone(),
+            Self::Url(hit) => hit.cols.clone(),
+        }
+    }
+}
+
 struct RowMatch {
     cols: Range<usize>,
     found: PathMatch,
     /// `None` = not asked yet; `Some(None)` = does not exist.
     resolved: Option<Option<Resolved>>,
+}
+
+/// The candidates of one row: URLs (no disk check) and path candidates.
+struct RowMatches {
+    urls: Vec<UrlHit>,
+    paths: Vec<RowMatch>,
+}
+
+impl RowMatches {
+    fn scan(cells: &[CellView], cwd: &Path) -> Self {
+        let row = RowText::of(cells);
+        let urls = find_urls(&row.text)
+            .into_iter()
+            .map(|(bytes, url)| UrlHit {
+                cols: row.cols(&bytes),
+                url,
+            })
+            .collect();
+        let paths = viewer_svc::find_paths(&row.text, cwd)
+            .into_iter()
+            .map(|m| RowMatch {
+                cols: row.cols(&m.range),
+                found: m,
+                resolved: None,
+            })
+            .collect();
+        Self { urls, paths }
+    }
 }
 
 /// The text of a row and where each character sits.
@@ -77,46 +129,91 @@ impl RowText {
 /// Per-row match cache of one terminal.
 #[derive(Default)]
 pub struct LinkCache {
-    rows: HashMap<u64, Vec<RowMatch>>,
+    rows: HashMap<u64, RowMatches>,
 }
 
 impl LinkCache {
-    /// The existing path under column `col` of a row whose cells are `cells`.
+    /// The URL or the existing path under column `col` of a row whose cells are `cells`.
     pub fn hit(
         &mut self,
         row_hash: u64,
         cells: &[CellView],
         col: usize,
         cwd: &Path,
-    ) -> Option<LinkHit> {
+    ) -> Option<Link> {
         if self.rows.len() > CACHE_ROWS {
             self.rows.clear();
         }
         let key = row_hash ^ cwd_hash(cwd).rotate_left(17);
-        let matches = self.rows.entry(key).or_insert_with(|| {
-            let row = RowText::of(cells);
-            viewer_svc::find_paths(&row.text, cwd)
-                .into_iter()
-                .map(|m| RowMatch {
-                    cols: row.cols(&m.range),
-                    found: m,
-                    resolved: None,
-                })
-                .collect()
-        });
-        let m = matches.iter_mut().find(|m| m.cols.contains(&col))?;
+        let row = self
+            .rows
+            .entry(key)
+            .or_insert_with(|| RowMatches::scan(cells, cwd));
+        if let Some(url) = row.urls.iter().find(|u| u.cols.contains(&col)) {
+            return Some(Link::Url(url.clone()));
+        }
+        let m = row.paths.iter_mut().find(|m| m.cols.contains(&col))?;
         let resolved = m
             .resolved
             .get_or_insert_with(|| m.found.resolve())
             .clone()?;
-        Some(LinkHit {
+        Some(Link::Path(LinkHit {
             cols: m.cols.clone(),
             path: resolved.path,
             is_dir: resolved.is_dir,
             line: m.found.line,
             col: m.found.col,
-        })
+        }))
     }
+}
+
+/// `http://` and `https://` URLs in `text`, as byte ranges with the trailing punctuation cut off
+/// (`(see http://x.dev).` gives `http://x.dev`).
+fn find_urls(text: &str) -> Vec<(Range<usize>, String)> {
+    // ASCII lowercasing keeps every byte offset, so the ranges index `text` as well.
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(start) = ["https://", "http://"]
+        .iter()
+        .filter_map(|p| lower[from..].find(p).map(|i| from + i))
+        .min()
+    {
+        let raw = lower[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`'))
+            .unwrap_or(lower.len() - start);
+        from = start + raw;
+        let url = trim_url(&text[start..start + raw]);
+        let scheme = if lower[start..].starts_with("https://") {
+            8
+        } else {
+            7
+        };
+        if url.len() > scheme {
+            out.push((start..start + url.len(), url.to_string()));
+        }
+    }
+    out
+}
+
+/// `url` without the punctuation that ends a sentence rather than the URL. A closing bracket is
+/// cut only when it has no opening partner inside the URL.
+fn trim_url(url: &str) -> &str {
+    let mut s = url;
+    while let Some(c) = s.chars().last() {
+        let cut = match c {
+            ')' => s.matches('(').count() < s.matches(')').count(),
+            ']' => s.matches('[').count() < s.matches(']').count(),
+            '}' => s.matches('{').count() < s.matches('}').count(),
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' => true,
+            _ => false,
+        };
+        if !cut {
+            break;
+        }
+        s = &s[..s.len() - c.len_utf8()];
+    }
+    s
 }
 
 fn cwd_hash(p: &Path) -> u64 {
@@ -169,7 +266,9 @@ mod tests {
         let row = cells(line);
         let mut cache = LinkCache::default();
         let start = line.find("main.rs").unwrap();
-        let hit = cache.hit(1, &row, start + 2, &dir).expect("hit");
+        let Some(Link::Path(hit)) = cache.hit(1, &row, start + 2, &dir) else {
+            panic!("a path");
+        };
         assert_eq!((hit.line, hit.col, hit.is_dir), (Some(12), Some(5), false));
         assert_eq!(hit.cols, start..start + "main.rs:12:5".len());
         assert_eq!(hit.path, dir.join("main.rs"));
@@ -178,6 +277,41 @@ mod tests {
         let missing = cells("see nope.rs:3");
         assert!(cache.hit(2, &missing, 5, &dir).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn finds_urls_and_strips_trailing_punctuation() {
+        let text =
+            "  Local:   http://localhost:4330/, see (https://example.com/a_(b)). 'http://x.dev/p'.";
+        let urls = find_urls(text);
+        let got: Vec<&str> = urls.iter().map(|(_, u)| u.as_str()).collect();
+        assert_eq!(
+            got,
+            [
+                "http://localhost:4330/",
+                "https://example.com/a_(b)",
+                "http://x.dev/p",
+            ]
+        );
+        for (range, url) in &urls {
+            assert_eq!(&text[range.clone()], url);
+        }
+        // A bare scheme is not a URL.
+        assert!(find_urls("see http:// and https://.").is_empty());
+    }
+
+    #[test]
+    fn a_url_under_the_pointer_is_found_without_the_disk() {
+        let line = "  Local: http://localhost:4330  ";
+        let row = cells(line);
+        let mut cache = LinkCache::default();
+        let start = line.find("http").unwrap();
+        let Some(Link::Url(hit)) = cache.hit(3, &row, start + 4, Path::new(".")) else {
+            panic!("a url");
+        };
+        assert_eq!(hit.url, "http://localhost:4330");
+        assert_eq!(hit.cols, start..start + hit.url.len());
+        assert!(cache.hit(3, &row, 1, Path::new(".")).is_none());
     }
 
     #[test]
@@ -195,7 +329,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let row = cells(&format!("cd {}", dir.display()));
         let mut cache = LinkCache::default();
-        if let Some(hit) = cache.hit(9, &row, 5, &dir) {
+        if let Some(Link::Path(hit)) = cache.hit(9, &row, 5, &dir) {
             assert!(hit.is_dir);
         }
     }

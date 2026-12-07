@@ -385,3 +385,93 @@ fn dragging_the_body_split_keeps_the_right_panel_painted(cx: &mut TestAppContext
     });
     vcx.run_until_parked();
 }
+
+#[gpui::test]
+fn the_layout_button_closes_the_popover_on_a_second_click(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig(cx);
+    let bounds = testing::bounds_of(vcx, "tb-layout").expect("the layout button is painted");
+    testing::click_at(vcx, bounds.center());
+    vcx.run_until_parked();
+    assert!(
+        shell.read_with(vcx, |s, _| s.layout_panel.is_some()),
+        "the first click opens the popover"
+    );
+    testing::click_at(vcx, bounds.center());
+    vcx.run_until_parked();
+    assert!(
+        shell.read_with(vcx, |s, _| s.layout_panel.is_none()),
+        "the second click closes it"
+    );
+}
+
+#[gpui::test]
+fn the_panels_button_toggles_the_picker_closed_on_a_second_click(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig(cx);
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.init_panels_picker(window, cx)));
+    vcx.run_until_parked();
+    let button = testing::bounds_of(vcx, "tb-panels").expect("the Paneles button is on the bar");
+    testing::click_at(vcx, button.center());
+    vcx.run_until_parked();
+    let picker = vcx.update(|_, cx| {
+        cx.try_global::<PanelsUi>()
+            .expect("the picker is mounted")
+            .panel
+            .clone()
+    });
+    assert!(
+        picker.read_with(vcx, |p, _| p.is_open()),
+        "the first click opens the picker"
+    );
+    testing::click_at(vcx, button.center());
+    vcx.run_until_parked();
+    assert!(
+        !picker.read_with(vcx, |p, _| p.is_open()),
+        "the second click closes it"
+    );
+}
+
+#[gpui::test]
+fn the_picker_anchors_to_the_paneles_button_even_with_more_panel_buttons(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig(cx);
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.init_panels_picker(window, cx);
+            // Another panel button is painted to the right of «Paneles»: before the fix every
+            // panel button wrote its own rect into the shared anchor cell, so the picker opened
+            // anchored to the last one's place instead of this one.
+            let mut layout = s.config.layout.clone();
+            layout.overrides.titlebar = Some(store::TitlebarOverrides {
+                panel_buttons: Some(vec![
+                    store::PanelId::new("probe-a"),
+                    store::PanelId::new("layout"),
+                ]),
+            });
+            s.set_layout_config(layout, false, cx);
+        });
+    });
+    vcx.run_until_parked();
+    let panels = testing::bounds_of(vcx, "tb-panels").expect("the Paneles button is painted");
+    let probe = testing::bounds_of(vcx, "tb-probe-a").expect("the probe-a button is painted");
+    assert!(
+        probe.origin.x > panels.origin.x,
+        "probe-a is painted after Paneles"
+    );
+    testing::click_at(vcx, panels.center());
+    vcx.run_until_parked();
+    let picker = vcx.update(|_, cx| {
+        cx.try_global::<PanelsUi>()
+            .expect("the picker is mounted")
+            .panel
+            .clone()
+    });
+    match picker.read_with(vcx, |p, _| p.mode) {
+        PanelsMode::Anchored { bounds, .. } => {
+            assert!(
+                (f32::from(bounds.origin.x) - f32::from(panels.origin.x)).abs() < 1.0
+                    && (f32::from(bounds.origin.y) - f32::from(panels.origin.y)).abs() < 1.0,
+                "the picker is anchored to the Paneles button ({bounds:?}), not the last one ({probe:?})"
+            );
+        }
+        PanelsMode::Centered => panic!("the button must open the picker anchored, not centered"),
+    }
+}

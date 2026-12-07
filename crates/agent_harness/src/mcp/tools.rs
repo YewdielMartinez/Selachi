@@ -3,7 +3,7 @@
 //! refusal `code` and the reason, so the calling model can adapt (lower the permission, pick another
 //! agent, wait for the budget) instead of retrying blindly.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -105,6 +105,10 @@ pub fn call(ctx: &Ctx, name: &str, args: Value, state: &CallState) -> Option<Too
         "run_team" => run_team(&h, &args, state),
         "team_status" => team_status(&h, &s("team_run_id").unwrap_or_default()),
         "cancel_team" => cancel_team(&h, &s("team_run_id").unwrap_or_default()),
+        "run_plan" => run_plan(&h, &args),
+        "plan_status" => plan_status(&h, &s("plan_id").unwrap_or_default()),
+        "cancel_plan" => cancel_plan(&h, &s("plan_id").unwrap_or_default()),
+        "list_plans" => list_plans(&h),
         _ => return None,
     })
 }
@@ -712,4 +716,200 @@ fn cancel_team(h: &Harness, id: &str) -> ToolOutput {
         format!("team run {id}: {outcome} ({})", now.status.as_str()),
         json!({"team_run_id": id, "outcome": outcome, "status": now.status.as_str()}),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Plans (batch 4)
+// ---------------------------------------------------------------------------
+
+/// `run_plan`: create the draft record (and its stored definition), then start it in a detached
+/// `selachi-agent plan start <id>` child. Always asynchronous: the id is returned at once. Never
+/// applies anything.
+fn run_plan(h: &Harness, args: &Value) -> ToolOutput {
+    let get = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+    let project_s = match get("project") {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => return ToolOutput::error("invalid arguments for run_plan: `project` is required"),
+    };
+    let project = match std::fs::canonicalize(&project_s) {
+        Ok(p) => PathBuf::from(store::paths::clean_display(&p.to_string_lossy())),
+        Err(e) => {
+            return ToolOutput::error(format!(
+                "project {project_s} is not an existing directory: {e}"
+            ))
+        }
+    };
+    let inline = args.get("plan").filter(|v| !v.is_null());
+    let path = get("path").filter(|p| !p.trim().is_empty());
+    let (file_plan, label) = match (inline, path.clone()) {
+        (Some(_), Some(_)) => {
+            return ToolOutput::error(
+                "invalid arguments for run_plan: give `plan` or `path`, not both",
+            )
+        }
+        (None, None) => {
+            return ToolOutput::error(
+                "invalid arguments for run_plan: `plan` or `path` is required",
+            )
+        }
+        (Some(v), None) => match serde_json::from_value::<crate::plan::PlanFile>(v.clone()) {
+            Ok(f) => (f, "mcp:plan".to_string()),
+            Err(e) => return ToolOutput::error(format!("invalid `plan` object: {e}")),
+        },
+        (None, Some(p)) => {
+            let path = PathBuf::from(&p);
+            match crate::plan::PlanFile::parse_file(&path) {
+                Ok(f) => (f, p),
+                Err(e) => return ToolOutput::error(e.to_string()),
+            }
+        }
+    };
+    let plan = match file_plan.validate(Path::new(&label), &|name| {
+        h.library(Some(&project)).find(name).is_ok()
+    }) {
+        Ok(p) => p,
+        Err(e) => return ToolOutput::error(e.to_string()),
+    };
+    let dir = crate::plan::record::plans_dir(h.registry());
+    let id = crate::plan::record::new_id(&dir);
+    let rec = crate::plan::record::PlanRecord::from_plan(
+        &plan,
+        &project,
+        id.clone(),
+        path.map(PathBuf::from),
+        &|name| {
+            h.library(Some(&project))
+                .find(name)
+                .ok()
+                .map(|p| crate::plan::ProfileView {
+                    agent: p.agent,
+                    model: p.model,
+                    permission: p.permission.unwrap_or(Permission::ReadOnly),
+                    worktree: p.worktree,
+                    write_scope: p.write_scope,
+                    checks: p.checks,
+                    memory: p.memory,
+                })
+        },
+    );
+    if let Err(e) = crate::plan::record::save(&dir, &rec) {
+        return ToolOutput::error(format!("cannot write the plan record: {e}"));
+    }
+    if let Err(e) = crate::plan::record::save_spec(&dir, &id, &file_plan) {
+        return ToolOutput::error(format!("cannot write the plan definition: {e}"));
+    }
+    let start = args.get("start").and_then(Value::as_bool).unwrap_or(true);
+    if !start {
+        return ToolOutput::ok(
+            format!(
+                "plan {id} validated and saved in draft ({} task(s)); start it with `selachi-agent plan start {id}`",
+                plan.tasks.len()
+            ),
+            json!({
+                "plan_id": id,
+                "status": "draft",
+                "async": true,
+                "name": plan.name,
+                "tasks": plan.tasks.len(),
+                "project": project,
+            }),
+        );
+    }
+    match crate::plan::cli::spawn_start(&id) {
+        Ok(pid) => ToolOutput::ok(
+            format!(
+                "plan {id} started in the background (pid {pid}); poll with plan_status (cancel_plan stops it). \
+                 Nothing is applied: the user must review and run `selachi-agent plan apply {id}` to bring the changes in."
+            ),
+            json!({
+                "plan_id": id,
+                "status": "running",
+                "async": true,
+                "pid": pid,
+                "name": plan.name,
+                "tasks": plan.tasks.len(),
+                "project": project,
+            }),
+        ),
+        Err(e) => {
+            let mut rec = rec;
+            rec.status = crate::plan::record::PlanStatus::Failed;
+            rec.reason = Some(e.clone());
+            rec.ended_at = Some(crate::plan::record::now_rfc3339());
+            let _ = crate::plan::record::save(&dir, &rec);
+            ToolOutput::error(e)
+        }
+    }
+}
+
+fn plan_status(h: &Harness, id: &str) -> ToolOutput {
+    match crate::plan::record::load(&crate::plan::record::plans_dir(h.registry()), id) {
+        Ok(rec) => ToolOutput::ok(rec.to_text(), to_value(&rec)),
+        Err(e) => ToolOutput::error(e),
+    }
+}
+
+fn cancel_plan(h: &Harness, id: &str) -> ToolOutput {
+    let dir = crate::plan::record::plans_dir(h.registry());
+    let rec = match crate::plan::record::load(&dir, id) {
+        Ok(r) => r,
+        Err(e) => return ToolOutput::error(e),
+    };
+    if rec.status.is_final() {
+        return ToolOutput::ok(
+            format!("plan {id} had already finished ({})", rec.status.as_str()),
+            json!({"plan_id": id, "outcome": "already_finished", "status": rec.status.as_str()}),
+        );
+    }
+    if let Err(e) = crate::plan::record::request_cancel(&dir, id) {
+        return ToolOutput::error(format!("cannot request the cancellation: {e}"));
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut now = rec;
+    while std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(r) = crate::plan::record::load(&dir, id) {
+            now = r;
+            if now.status.is_final() {
+                break;
+            }
+        }
+    }
+    let outcome = if now.status.is_final() {
+        "cancelled"
+    } else {
+        "requested"
+    };
+    ToolOutput::ok(
+        format!("plan {id}: {outcome} ({})", now.status.as_str()),
+        json!({"plan_id": id, "outcome": outcome, "status": now.status.as_str()}),
+    )
+}
+
+fn list_plans(h: &Harness) -> ToolOutput {
+    let plans = crate::plan::record::list(&crate::plan::record::plans_dir(h.registry()));
+    let values: Vec<Value> = plans.iter().map(|p| p.summary_value()).collect();
+    let text = if plans.is_empty() {
+        "no plans; create one with run_plan".to_string()
+    } else {
+        let mut s = String::from("plans (newest first):\n");
+        for p in &plans {
+            let done = p
+                .tasks
+                .iter()
+                .filter(|t| t.state == crate::plan::record::TaskState::Done)
+                .count();
+            s.push_str(&format!(
+                "- {} [{}]: {} ({}/{} tasks) · {}\n",
+                p.id,
+                p.status.as_str(),
+                p.name,
+                done,
+                p.tasks.len(),
+                p.project.display()
+            ));
+        }
+        s
+    };
+    ToolOutput::ok(text, json!({"plans": values}))
 }

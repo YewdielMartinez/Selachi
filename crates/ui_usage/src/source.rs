@@ -5,7 +5,7 @@
 //! indexed reads, and only one runs at a time anyway). Every method here is **blocking**; the model
 //! only calls it on gpui's background executor.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -37,6 +37,18 @@ pub const FORECAST_RECENT: Duration = Duration::from_secs(3600);
 /// and only while the panel is visible. Tests and demos implement their own.
 pub trait LiveLimitSource: Send + Sync + 'static {
     fn fetch(&self, provider: LimitProvider) -> Result<ProviderLimits, LimitError>;
+
+    /// Like [`fetch`](Self::fetch) for the Claude account `id` (empty = the default one) whose
+    /// config folder is `config_dir`; only Claude reads it, the other providers ignore it.
+    /// Sources without accounts keep this default.
+    fn fetch_for(
+        &self,
+        provider: LimitProvider,
+        _account: &str,
+        _config_dir: Option<&Path>,
+    ) -> Result<ProviderLimits, LimitError> {
+        self.fetch(provider)
+    }
 }
 
 /// The real source: `agents_svc::live_limits` over the providers' endpoints. A good read is also
@@ -54,10 +66,24 @@ impl OnlineLimits {
 
 impl LiveLimitSource for OnlineLimits {
     fn fetch(&self, provider: LimitProvider) -> Result<ProviderLimits, LimitError> {
-        let limits = agents_svc::live_limits::fetch(provider)?;
+        self.fetch_for(provider, "", None)
+    }
+
+    fn fetch_for(
+        &self,
+        provider: LimitProvider,
+        account: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<ProviderLimits, LimitError> {
+        let limits = match provider {
+            LimitProvider::Claude => agents_svc::live_limits::fetch_claude_account(config_dir)?,
+            other => agents_svc::live_limits::fetch(other)?,
+        };
         if let Some(path) = &self.db {
+            // Only Claude's reads belong to an account; the default one is stored untagged.
+            let tag = (provider == LimitProvider::Claude && !account.is_empty()).then_some(account);
             let recorded = Store::open(path)
-                .and_then(|store| agents_svc::live_limits::record(&store, &limits));
+                .and_then(|store| agents_svc::live_limits::record_for(&store, &limits, tag));
             if let Err(e) = recorded {
                 log::warn!("live limits: could not record the read: {e:#}");
             }
@@ -122,7 +148,12 @@ impl UsageSource for StoreSource {
             Inner::Shared(store) => {
                 let mut store = lock(store);
                 store.set_week_start(week_start);
-                load_from(&store, query)
+                // The store is the host's too: put its own filter back when done.
+                let before = store.account_filter().map(str::to_string);
+                store.set_account_filter(query.account.clone());
+                let out = load_from(&store, query);
+                store.set_account_filter(before);
+                out
             }
             Inner::Path { path, store } => {
                 if store.is_none() {
@@ -131,6 +162,7 @@ impl UsageSource for StoreSource {
                 match store.as_mut() {
                     Some(s) => {
                         s.set_week_start(week_start);
+                        s.set_account_filter(query.account.clone());
                         load_from(s, query)
                     }
                     None => Err("base de datos de uso no disponible".to_string()),
@@ -140,7 +172,8 @@ impl UsageSource for StoreSource {
     }
 }
 
-/// The refresh itself over an open store.
+/// The refresh itself over an open store (limited to the account the store's filter names,
+/// see `Store::set_account_filter`; [`StoreSource`] sets it from `query.account`).
 pub fn load_from(store: &Store, query: &UsageQuery) -> Result<UsageSnapshot, String> {
     let err = |e: anyhow::Error| format!("{e:#}");
     let now = local_now();

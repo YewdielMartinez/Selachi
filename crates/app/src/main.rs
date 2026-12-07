@@ -25,6 +25,7 @@ mod grouping;
 mod hint;
 mod history_browser;
 mod keybindings;
+mod launcher_host;
 mod layout_host;
 mod links;
 mod mem;
@@ -157,6 +158,13 @@ fn register_panels(panels: &store::config::Panels, cx: &mut App) {
             env_host::open_env_terminal,
         )));
     }
+    if on(panel_ids::LAUNCHER) {
+        ui_launcher::install(cx);
+        registry.register(ui_launcher::LauncherPanelProvider::from_global(
+            std::rc::Rc::new(launcher_host::run_action),
+            cx,
+        ));
+    }
     // API Runner (ecosistema 5.5): available in the registry and the palette, not in the default rail.
     registry.register(ui_http::HttpPanelProvider);
     registry.register(chat_host::ThreadsProvider);
@@ -226,6 +234,7 @@ fn main() {
             keybindings::bind_static(cx);
             ui_git::init(cx);
             ui_viewer::bind_keys(cx);
+            ui_search::bind_keys(cx);
             ui_review::init(cx);
             ui_chat::init(cx);
             ui_settings::init(cx);

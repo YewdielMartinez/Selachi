@@ -46,6 +46,8 @@ pub mod panel_ids {
     pub const LAYOUT: &str = "layout";
     /// The environment panel (`ui_env`).
     pub const ENV: &str = "env";
+    /// The launcher panel (`ui_launcher`).
+    pub const LAUNCHER: &str = "launcher";
     /// The notes panel (`ui_notes`).
     pub const NOTES: &str = "notes";
     /// The install diagnostics panel (`ui_doctor`).
@@ -57,10 +59,11 @@ pub mod panel_ids {
 }
 
 /// Ids of the buttons the titlebar shows by default in the unified layout, in display order.
-pub const DEFAULT_TITLEBAR_BUTTONS: [&str; 8] = [
+pub const DEFAULT_TITLEBAR_BUTTONS: [&str; 9] = [
     panel_ids::GIT,
     panel_ids::FILES,
     panel_ids::PROCS,
+    panel_ids::LAUNCHER,
     panel_ids::USAGE,
     panel_ids::REVIEW,
     panel_ids::AGENTMAP,
@@ -351,6 +354,10 @@ pub struct SidebarLayout {
     pub nested_tabs: bool,
     /// Unified sidebar: compact usage meter and the settings button at the bottom.
     pub footer_usage: bool,
+    /// Unified sidebar: the «Lanzador» list under each project. Filled from the top-level
+    /// `[sidebar] show_launchers` (not from the layout overrides); the sidebar paints it only
+    /// when it is on.
+    pub show_launchers: bool,
     /// Rows show the model (and the branch) as a second line.
     pub row_model: bool,
     /// Rows show the elapsed time.
@@ -368,6 +375,7 @@ impl Default for SidebarLayout {
             panel_icons: false,
             nested_tabs: false,
             footer_usage: false,
+            show_launchers: false,
             row_model: true,
             row_time: true,
         }
@@ -1084,6 +1092,7 @@ impl Config {
     /// dropped (a right panel that is disabled falls back to "Ninguno").
     pub fn layout_for(&self, cwd: &Path) -> ResolvedLayout {
         let mut layout = self.layout.resolve_for(cwd);
+        layout.sidebar.show_launchers = self.sidebar.show_launchers;
         layout.drop_disabled_panels(&self.panels);
         layout
     }
@@ -1091,6 +1100,7 @@ impl Config {
     /// The layout without any per-project override, with disabled panels dropped.
     pub fn global_layout(&self) -> ResolvedLayout {
         let mut layout = self.layout.resolve();
+        layout.sidebar.show_launchers = self.sidebar.show_launchers;
         layout.drop_disabled_panels(&self.panels);
         layout
     }
@@ -1114,7 +1124,7 @@ impl Config {
 /// Did anything under `[layout]` change between two configs? Lets the UI
 /// re-layout only on hot reloads that touched the layout.
 pub fn layout_changed(old: &Config, new: &Config) -> bool {
-    old.layout != new.layout
+    old.layout != new.layout || old.sidebar != new.sidebar
 }
 
 // ---------------------------------------------------------------------------

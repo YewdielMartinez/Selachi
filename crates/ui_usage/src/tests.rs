@@ -749,6 +749,7 @@ fn branches_flag_incomplete_costs_and_need_a_project() {
         range: UsageRange::Last7Days,
         session_id: None,
         project_root: Some("C:\\p\\selachi".into()),
+        account: None,
     };
     let snap = load_from(&store, &q).unwrap();
     let branches = snap.branches.as_ref().unwrap();
@@ -1266,4 +1267,32 @@ async fn without_a_live_source_the_panel_never_reads_anything(cx: &mut TestAppCo
     model.update(cx, |m, cx| m.set_visible(true, cx));
     cx.run_until_parked();
     assert!(model.read_with(cx, |m, _| !m.has_live_source() && m.live_requests() == 0));
+}
+
+// ----- Claude accounts ------------------------------------------------------------------------------
+
+#[test]
+fn the_store_source_limits_the_numbers_to_the_queried_account() {
+    use crate::source::{StoreSource, UsageSource};
+    let store = Store::open_in_memory().unwrap();
+    let n = now();
+    let ev = |key: &str, out| event(Agent::Claude, key, n - H, tok(0, out), None, "C:/p");
+    store.upsert_usage_for(&ev("d", 100), None).unwrap();
+    store.upsert_usage_for(&ev("w", 40), Some("work")).unwrap();
+    let shared = Arc::new(std::sync::Mutex::new(store));
+    let source = StoreSource::shared(shared.clone());
+    let query = |account: Option<&str>| UsageQuery {
+        range: UsageRange::Last7Days,
+        account: account.map(str::to_string),
+        ..UsageQuery::default()
+    };
+    let out = |account: Option<&str>| source.load(&query(account)).unwrap().total_billable();
+    assert_eq!(out(None), 140);
+    assert_eq!(out(Some("")), 100);
+    assert_eq!(out(Some("work")), 40);
+    assert_eq!(
+        shared.lock().unwrap().account_filter(),
+        None,
+        "the host's own filter is put back"
+    );
 }

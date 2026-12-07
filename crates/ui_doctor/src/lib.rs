@@ -15,15 +15,17 @@
 mod frames;
 mod health;
 mod model;
+pub mod perf;
 mod source;
 mod view;
 
-pub use frames::{FrameStats, frame_begin, frame_end};
+pub use frames::{FrameStats, FrameWindow, frame_begin, frame_end};
 pub use health::{
     AppStats, ChildProc, DbPaths, DbSize, FrameInfo, HISTORY, Health, RawSample, format_bytes,
     format_ms, format_pct,
 };
 pub use model::{DoctorModel, SAMPLE_INTERVAL};
+pub use perf::{TogglePerfHud, count_render};
 pub use source::{DoctorSource, SystemSource};
 pub use view::{DoctorPanel, DoctorPanelProvider, PANEL_ID, thumbnail};
 

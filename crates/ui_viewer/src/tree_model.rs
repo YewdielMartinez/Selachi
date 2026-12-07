@@ -22,17 +22,27 @@ pub const MAX_ENTRIES: usize = 5_000;
 pub struct Entry {
     pub name: String,
     pub is_dir: bool,
+    /// Hidden by `.gitignore` rules. Only set by [`list_dir_marked`] with `show_ignored` on; the
+    /// panel draws these rows attenuated instead of leaving them out.
+    pub ignored: bool,
+    /// Greater than zero only for the synthetic trailing row that reports how many entries were
+    /// cut by [`MAX_ENTRIES`] (`… N más (usa el filtro)`). It is not a real file.
+    pub more: usize,
+}
+
+impl Entry {
+    /// A real (not synthetic) entry.
+    pub fn is_real(&self) -> bool {
+        self.more == 0
+    }
 }
 
 fn skip_git(entry: &ignore::DirEntry) -> bool {
     entry.file_name() != ".git"
 }
 
-/// Lists `dir` (one level): directories first, then files, each group case-insensitively sorted.
-/// With `respect_ignore`, entries hidden by `.gitignore` rules are left out. Unreadable
-/// directories yield an empty list.
-pub fn list_dir(dir: &Path, respect_ignore: bool) -> Vec<Entry> {
-    let walker = WalkBuilder::new(dir)
+fn walk_one_level(dir: &Path, respect_ignore: bool) -> Vec<Entry> {
+    WalkBuilder::new(dir)
         .max_depth(Some(1))
         .hidden(false)
         .git_ignore(respect_ignore)
@@ -42,18 +52,86 @@ pub fn list_dir(dir: &Path, respect_ignore: bool) -> Vec<Entry> {
         .parents(respect_ignore)
         .require_git(false)
         .filter_entry(skip_git)
-        .build();
-    let mut entries: Vec<Entry> = walker
+        .build()
         .filter_map(Result::ok)
         .filter(|e| e.depth() == 1)
-        .take(MAX_ENTRIES)
         .map(|e| Entry {
             name: e.file_name().to_string_lossy().into_owned(),
             is_dir: e.file_type().is_some_and(|t| t.is_dir()),
+            ignored: false,
+            more: 0,
         })
-        .collect();
+        .collect()
+}
+
+/// The listing of a directory, after the [`MAX_ENTRIES`] cap and with the trailing "N más" row
+/// when it applied.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    /// Real entries on disk, including the ones the cap left out.
+    pub total: usize,
+}
+
+impl Listing {
+    /// Entries left out by the cap (`0` when the whole directory fit).
+    pub fn truncated(&self) -> usize {
+        self.total
+            .saturating_sub(self.entries.iter().filter(|e| e.is_real()).count())
+    }
+}
+
+fn list_dir_up_to(dir: &Path, respect_ignore: bool, cap: usize) -> Listing {
+    let mut entries = walk_one_level(dir, respect_ignore);
     sort_entries(&mut entries);
-    entries
+    let total = entries.len();
+    let cut = total.saturating_sub(cap);
+    if cut > 0 {
+        entries.truncate(cap);
+        entries.push(Entry {
+            name: format!("… {cut} más (usa el filtro)"),
+            is_dir: false,
+            ignored: false,
+            more: cut,
+        });
+    }
+    Listing { entries, total }
+}
+
+/// Lists `dir` (one level): directories first, then files, each group case-insensitively sorted.
+/// With `respect_ignore`, entries hidden by `.gitignore` rules are left out. Unreadable
+/// directories yield an empty list. Sorted **before** the [`MAX_ENTRIES`] cap; a cut listing ends
+/// with a synthetic [`Entry`] whose `more` is the number of entries left out.
+pub fn list_dir(dir: &Path, respect_ignore: bool) -> Vec<Entry> {
+    list_dir_counted(dir, respect_ignore).entries
+}
+
+/// Like [`list_dir`] but keeps the real total so the caller can say how many entries were cut.
+pub fn list_dir_counted(dir: &Path, respect_ignore: bool) -> Listing {
+    list_dir_up_to(dir, respect_ignore, MAX_ENTRIES)
+}
+
+/// Lists `dir` for display. With `show_ignored` off this is exactly [`list_dir`] (ignored entries
+/// are hidden). With it on, every entry is listed and the ones `.gitignore` would hide carry
+/// [`Entry::ignored`] so the panel can draw them attenuated. `.git` is never listed.
+pub fn list_dir_marked(dir: &Path, show_ignored: bool) -> Vec<Entry> {
+    if !show_ignored {
+        return list_dir(dir, true);
+    }
+    let allowed: HashSet<String> = list_dir(dir, true)
+        .into_iter()
+        .filter(Entry::is_real)
+        .map(|e| e.name)
+        .collect();
+    list_dir(dir, false)
+        .into_iter()
+        .map(|mut e| {
+            if e.is_real() && !allowed.contains(&e.name) {
+                e.ignored = true;
+            }
+            e
+        })
+        .collect()
 }
 
 /// Directories first, then names compared case-insensitively.
@@ -72,6 +150,10 @@ pub struct TreeNode {
     pub name: String,
     pub path: PathBuf,
     pub is_dir: bool,
+    /// Hidden by `.gitignore` (the panel draws it attenuated when "Mostrar ignorados" is on).
+    pub ignored: bool,
+    /// Greater than zero for the synthetic trailing "N más" row: it is not clickable.
+    pub more: usize,
     /// 0 for the entries directly under the root.
     pub depth: u16,
     pub parent: Option<usize>,
@@ -112,6 +194,8 @@ impl FileTree {
             name,
             path: root,
             is_dir: true,
+            ignored: false,
+            more: 0,
             depth: 0,
             parent: None,
             children: Vec::new(),
@@ -224,12 +308,15 @@ impl FileTree {
             .collect();
         let mut children = Vec::with_capacity(entries.len());
         for e in entries {
-            let expanded = e.is_dir && previous.get(&e.name).copied().unwrap_or(false);
+            let expanded =
+                e.is_dir && e.more == 0 && previous.get(&e.name).copied().unwrap_or(false);
             let id = self.nodes.len();
             self.nodes.push(TreeNode {
                 path: parent_path.join(&e.name),
                 name: e.name,
                 is_dir: e.is_dir,
+                ignored: e.ignored,
+                more: e.more,
                 depth,
                 parent: Some(index),
                 children: Vec::new(),
@@ -247,13 +334,13 @@ impl FileTree {
     }
 
     /// Forgets every listing (keeping which folders are expanded) so the next
-    /// [`FileTree::pending_loads`] re-lists them from disk.
+    /// [`FileTree::pending_loads`] re-lists them from disk. The visible rows are kept until the
+    /// new listings arrive (a refresh does not blank the tree for a frame).
     pub fn invalidate(&mut self) {
         for n in &mut self.nodes {
             n.loaded = false;
             n.loading = false;
         }
-        self.rows.clear();
     }
 
     /// Expands every ancestor of `path` (which must be under the root) so the file is visible.
@@ -486,18 +573,26 @@ mod tests {
             Entry {
                 name: "b.txt".into(),
                 is_dir: false,
+                ignored: false,
+                more: 0,
             },
             Entry {
                 name: "Zeta".into(),
                 is_dir: true,
+                ignored: false,
+                more: 0,
             },
             Entry {
                 name: "A.txt".into(),
                 is_dir: false,
+                ignored: false,
+                more: 0,
             },
             Entry {
                 name: "alpha".into(),
                 is_dir: true,
+                ignored: false,
+                more: 0,
             },
         ];
         sort_entries(&mut e);
@@ -666,5 +761,52 @@ mod tests {
         // multi-word: every word must be in the path
         assert_eq!(filter_files(p.path(), "src deep", true).len(), 1);
         assert!(filter_files(p.path(), "   ", true).is_empty());
+    }
+
+    #[test]
+    fn showing_ignored_marks_them_instead_of_hiding_them() {
+        let p = project();
+        let marked = list_dir_marked(p.path(), true);
+        let by = |name: &str| {
+            marked
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("{name} is listed"))
+        };
+        assert!(by("target").ignored, "the ignored folder is marked");
+        assert!(by("debug.log").ignored, "the ignored file is marked");
+        assert!(!by("Cargo.toml").ignored);
+        assert!(!by("src").ignored);
+        assert!(
+            !marked.iter().any(|e| e.name == ".git"),
+            ".git is never listed"
+        );
+        // With the toggle off nothing ignored is listed at all.
+        let hidden = list_dir_marked(p.path(), false);
+        assert!(!names(&hidden).contains(&"target"));
+        assert!(!names(&hidden).contains(&"debug.log"));
+    }
+
+    #[test]
+    fn truncation_keeps_the_sorted_head_and_counts_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["d.rs", "a.rs", "c.rs", "b.rs"] {
+            fs::write(dir.path().join(n), "x").unwrap();
+        }
+        let listing = list_dir_up_to(dir.path(), true, 2);
+        assert_eq!(listing.total, 4);
+        assert_eq!(listing.truncated(), 2);
+        // The two first names *after sorting*, plus the synthetic "N más" row.
+        assert_eq!(
+            names(&listing.entries),
+            ["a.rs", "b.rs", "… 2 más (usa el filtro)"]
+        );
+        let marker = listing.entries.last().unwrap();
+        assert_eq!(marker.more, 2);
+        assert!(!marker.is_real());
+        // A listing that fits has no marker.
+        let whole = list_dir_up_to(dir.path(), true, 10);
+        assert_eq!(whole.truncated(), 0);
+        assert!(whole.entries.iter().all(Entry::is_real));
     }
 }

@@ -121,6 +121,40 @@ pub fn scan_roots(roots: &[ScanRoot]) -> Vec<PathBuf> {
     found.into_iter().collect()
 }
 
+/// The repositories a project folder offers to the git panel: the repository containing `dir`
+/// (first, when there is one) and every repository below it up to [`DEFAULT_SCAN_DEPTH`] levels,
+/// nested ones and submodules included. This is what lets a plain folder holding several repositories
+/// (`work/api`, `work/web`) or a repository with nested ones be handled. Sorted after the first
+/// entry, no duplicates; `node_modules`, `target` and hidden folders are not entered.
+pub fn project_repos(dir: &Path) -> Vec<PathBuf> {
+    let own = Repo::discover(dir).ok().flatten().map(|r| r.root);
+    let mut found: BTreeSet<PathBuf> = BTreeSet::new();
+    // Below `dir` (even when `dir` is itself a repository, which `scan_roots` would not enter).
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || SKIPPED_DIRS.contains(&name.as_ref()) {
+                continue;
+            }
+            found.extend(scan_roots(&[ScanRoot {
+                path: entry.path(),
+                depth: DEFAULT_SCAN_DEPTH - 1,
+            }]));
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Some(own) = own {
+        found.remove(&own);
+        out.push(own);
+    }
+    out.extend(found);
+    out
+}
+
 /// The summary of the repository containing `path`. `Ok(None)` when `path` is not in a work tree.
 pub fn summarize(path: &Path) -> Result<Option<RepoSummary>> {
     let Some(repo) = Repo::discover(path)? else {
@@ -240,6 +274,28 @@ mod tests {
         assert!(names.contains(&"deep".to_string()));
         assert!(!names.contains(&"too-deep".to_string()));
         assert_eq!(found.len(), 3);
+    }
+
+    #[test]
+    fn project_repos_lists_sibling_and_nested_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        // A plain folder with two repositories: both are offered, none is "the" repository.
+        repo_at(&base.join("api"), "2025-01-01T00:00:00Z");
+        repo_at(&base.join("web"), "2025-01-01T00:00:00Z");
+        repo_at(&base.join("node_modules").join("pkg"), "2025-01-01T00:00:00Z");
+        let found = project_repos(base);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].ends_with("api") && found[1].ends_with("web"));
+        // A repository with a nested one: itself first, then the nested one.
+        repo_at(&base.join("api").join("tools").join("cli"), "2025-01-01T00:00:00Z");
+        let found = project_repos(&base.join("api"));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].ends_with("api") && found[1].ends_with("cli"));
+        // From a subfolder of a repository: the repository still comes first.
+        let found = project_repos(&base.join("api").join("tools"));
+        assert!(found[0].ends_with("api"), "{found:?}");
+        assert!(project_repos(&base.join("missing")).is_empty());
     }
 
     #[test]

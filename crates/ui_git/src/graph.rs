@@ -28,6 +28,8 @@ pub struct GraphRow {
     pub col: usize,
     /// Color slot of the dot.
     pub color: usize,
+    /// The commit has two or more parents (a merge): the dot is drawn as a ring.
+    pub merge: bool,
     /// Lanes entering the row from above (`Some(color)` = a line comes in).
     pub up: Vec<Lane>,
     /// Lanes leaving the row downwards.
@@ -119,6 +121,7 @@ pub fn layout(entries: &[LogEntry]) -> Vec<GraphRow> {
         rows.push(GraphRow {
             col,
             color,
+            merge: e.parents.len() > 1,
             up,
             down,
             merges_in,
@@ -181,6 +184,8 @@ mod tests {
             e("base", &[]),
         ]);
         assert_eq!(rows[0].col, 0);
+        assert!(rows[0].merge, "two parents: a merge node");
+        assert!(!rows[1].merge && !rows[3].merge);
         assert_eq!(rows[0].forks_out.len(), 1, "the second parent gets a lane");
         let f_lane = rows[0].forks_out[0].0;
         assert_eq!(f_lane, 1);

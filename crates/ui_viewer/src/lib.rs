@@ -28,6 +28,7 @@
 
 mod data_tree;
 mod diff_rows;
+mod edit;
 mod event;
 mod file_icon;
 mod format;
@@ -49,6 +50,7 @@ mod syntax;
 mod tab;
 mod touches;
 mod tree_model;
+mod tree_ops;
 mod tree_panel;
 mod viewer;
 
@@ -78,7 +80,9 @@ pub use tab::{ViewerTab, open_tab};
 pub use touches::{
     AgentSession, AgentTouchesTab, AgentTouchesView, DiffStat, FileEntry, Touch, group_touches,
 };
-pub use tree_model::{Entry, FileTree, FilterHit, GitMark, Toggle, filter_files, list_dir};
+pub use tree_model::{
+    Entry, FileTree, FilterHit, GitMark, Listing, Toggle, filter_files, list_dir,
+};
 pub use tree_panel::DraggedPath;
 pub use tree_panel::{FileTreePanel, FileTreeProvider, PANEL_ID as FILES_PANEL_ID};
 pub use viewer::{FileViewer, ViewerConfig, bind_keys, checker_dark_cells};

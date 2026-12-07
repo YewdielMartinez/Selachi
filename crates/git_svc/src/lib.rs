@@ -46,13 +46,14 @@ pub use gh::{
 };
 pub use gitignore::GitignoreMode;
 pub use history::{
-    check_rev, parse_log_entries, parse_name_status, parse_numstat_z, parse_refs, Branch,
-    CommitDetail, CommitFile, CommitFileStatus, CompareMode, Comparison, LogEntry, LogQuery,
-    RefKind, RefLabel, COMPARE_COMMITS, MAX_FILE_BYTES,
+    check_rev, compare_refs, file_diff_between, parse_log_entries, parse_name_status,
+    parse_numstat_z, parse_refs, Branch, CommitDetail, CommitFile, CommitFileStatus, CompareMode,
+    Comparison, LogEntry, LogQuery, RefKind, RefLabel, COMPARE_COMMITS, COMPARE_FILES,
+    MAX_FILE_BYTES,
 };
 pub use repo::Repo;
 pub use repos::{
-    list_repos, scan_roots, summarize, RepoFilter, RepoSummary, ScanRoot, DEFAULT_SCAN_DEPTH,
+    list_repos, project_repos, scan_roots, summarize, RepoFilter, RepoSummary, ScanRoot, DEFAULT_SCAN_DEPTH,
 };
 pub use status::{parse_status, ChangeKind, FileChange, RepoStatus};
 pub use watch::WatchHandle;

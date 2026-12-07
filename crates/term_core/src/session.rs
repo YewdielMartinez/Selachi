@@ -585,6 +585,9 @@ impl Session {
         let palette = self.shared.palette();
         let term = self.term.lock();
         build_snapshot_into(&term, &palette, out);
+        self.shared
+            .tracker()
+            .fill_command_inputs(&term, &mut out.command_inputs);
     }
 
     /// Scrolls the viewport by `delta_lines`; positive scrolls up into history.

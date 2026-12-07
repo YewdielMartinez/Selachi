@@ -395,3 +395,106 @@ fn right_click_on_a_profile_row_opens_its_menu_and_delete_asks_first(cx: &mut Te
         assert!(e.confirm == Some(Confirm::Delete), "asks before deleting");
     });
 }
+
+#[test]
+fn toml_round_trip_keeps_new_keys_and_comments() {
+    let existing =
+        "# Comentario que debe sobrevivir\nname = \"Viejo\"\nwait_for_background = false\n";
+    let p = Profile {
+        name: "Api".into(),
+        category: Some("principal".into()),
+        write_scope: vec!["crates/api/**".into(), "tests/**".into()],
+        checks: vec!["cargo check --workspace".into()],
+        memory: true,
+        wait_for_background: Some(false),
+        ..Profile::default()
+    };
+    let merged = profiles::to_toml_merged(existing, &p);
+    assert!(
+        merged.contains("# Comentario que debe sobrevivir"),
+        "{merged}"
+    );
+    assert!(merged.contains("wait_for_background = false"), "{merged}");
+    let back = profiles::from_toml(&merged).unwrap();
+    assert_eq!(back.name, "Api");
+    assert_eq!(back.category.as_deref(), Some("principal"));
+    assert_eq!(back.write_scope, vec!["crates/api/**", "tests/**"]);
+    assert_eq!(back.checks, vec!["cargo check --workspace"]);
+    assert!(back.memory);
+    assert_eq!(back.wait_for_background, Some(false));
+}
+
+#[test]
+fn globs_and_checks_are_validated_like_the_harness() {
+    for bad in ["..", "../secretos.txt", "/etc/passwd", "C:\\Windows\\x"] {
+        assert!(profiles::glob_error(bad).is_some(), "{bad}");
+    }
+    for ok in ["crates/api/**", "tests/**", "src/a b.rs"] {
+        assert!(profiles::glob_error(ok).is_none(), "{ok}");
+    }
+    assert!(profiles::check_error("").is_some());
+    assert!(profiles::check_error("   ").is_some());
+    assert!(profiles::check_error(&"x".repeat(profiles::MAX_CHECK_CHARS + 1)).is_some());
+    assert!(profiles::check_error("cargo test -p api").is_none());
+    // blank lines of the text areas are not commands
+    assert_eq!(
+        lines("cargo check\n\n  \ncargo test -p api"),
+        vec!["cargo check", "cargo test -p api"]
+    );
+    // the profile validator reports each one on its field
+    let p = Profile {
+        name: "x".into(),
+        write_scope: vec!["../fuera".into()],
+        checks: vec!["".into()],
+        ..Profile::default()
+    };
+    let fields: Vec<_> = profiles::validate(&p, &[])
+        .into_iter()
+        .map(|i| i.field)
+        .collect();
+    assert!(fields.contains(&"write_scope"), "{fields:?}");
+    assert!(fields.contains(&"checks"), "{fields:?}");
+}
+
+#[test]
+fn list_groups_by_category_with_counts_and_names_sorted() {
+    let entry = |name: &str, cat: Option<&str>| Entry {
+        scope: Scope::Global,
+        path: PathBuf::from(format!("{name}.toml")),
+        profile: Ok(Profile {
+            name: name.into(),
+            category: cat.map(str::to_string),
+            ..Profile::default()
+        }),
+    };
+    let broken = Entry {
+        scope: Scope::Global,
+        path: PathBuf::from("roto.toml"),
+        profile: Err("x".into()),
+    };
+    let entries = vec![
+        entry("Zeta", None),
+        entry("Beta", Some("principal")),
+        entry("alfa", Some("especializado")),
+        entry("Alfa", Some("principal")),
+        broken,
+    ];
+    let groups = group_entries(&entries);
+    let names =
+        |ix: usize| -> Vec<String> { groups[ix].1.iter().map(|i| entries[*i].title()).collect() };
+    assert_eq!(groups[0].0, "Principales");
+    assert_eq!(names(0), vec!["Alfa", "Beta"]);
+    assert_eq!(groups[1].0, "Especializados");
+    assert_eq!(names(1), vec!["alfa"]);
+    // a profile without a category and an unreadable file both land in "Otros"
+    assert_eq!(groups[2].0, "Otros");
+    assert_eq!(names(2), vec!["roto", "Zeta"]);
+}
+
+#[test]
+fn memory_path_is_under_the_project() {
+    let path = profiles::memory_path(std::path::Path::new("proj"), "Revisor de seguridad");
+    assert!(path.to_string_lossy().contains(".selachi"));
+    assert!(path.to_string_lossy().contains("memory"));
+    assert!(path.ends_with("revisor-de-seguridad.md"));
+}

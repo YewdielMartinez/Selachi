@@ -13,17 +13,17 @@ use git_svc::{
     RefLabel,
 };
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Entity, FontWeight, Hsla, InteractiveElement,
+    AnyElement, App, ClickEvent, ClipboardItem, Entity, FontWeight, Hsla, Rgba, InteractiveElement,
     IntoElement, ParentElement, PathBuilder, SharedString, StatefulInteractiveElement, Styled,
     Window, canvas, div, point, prelude::*, px,
 };
 use theme::{Radius, Theme, rgb};
 use ui_kit::{
     ContextMenu, GhostButton, Icon, MenuItem, Pill, RowMenus, ScrollArea, Spinner, TabItem, Tabs,
-    Tooltip, VirtualList, icon,
+    TextField, Tooltip, VirtualList, icon,
 };
 
-use super::{GitPanel, Tab, TextFieldEvent};
+use super::{ComparePick, GitPanel, Tab, TextFieldEvent};
 use crate::data::{DiffTarget, GitData, revision_to_open};
 use crate::fmt::{plural, relative_time, truncate_end, unix_secs};
 use crate::graph::{self, COLORS, GraphRow, MAX_COLS};
@@ -41,6 +41,17 @@ const COL_W: f32 = 12.0;
 const FILES_LIMIT: usize = 200;
 /// Commits of a comparison listed.
 const COMPARE_ROWS: usize = 40;
+/// The label the "Comparar…" picker uses for the working tree.
+pub const WORKTREE: &str = "árbol de trabajo";
+
+/// One reference offered by the "Comparar…" picker.
+struct CmpCandidate {
+    /// What the row shows.
+    label: String,
+    /// What goes into the field (a revision, or [`WORKTREE`]).
+    rev: String,
+    hint: &'static str,
+}
 
 // ---------------------------------------------------------------------------------------------
 // Pure helpers
@@ -133,6 +144,7 @@ pub fn graph_segments(row: &GraphRow, h: f32) -> (Vec<Segment>, (f32, f32)) {
 /// The graph cell of a row: `cols` columns wide, `h` tall.
 fn graph_cell(theme: &Theme, row: GraphRow, cols: usize, h: f32) -> AnyElement {
     let colors = lane_colors(theme);
+    let theme_bg: Hsla = theme.colors.surface_1.into();
     canvas(
         |_, _, _| {},
         move |bounds, (), window: &mut Window, _cx: &mut App| {
@@ -142,7 +154,12 @@ fn graph_cell(theme: &Theme, row: GraphRow, cols: usize, h: f32) -> AnyElement {
                 let pts: Vec<(f32, f32)> = pts.iter().map(|(x, y)| (ox + x, oy + y)).collect();
                 stroke(window, colors[color % COLORS], &pts);
             }
-            dot(window, colors[row.color % COLORS], ox + dx, oy + dy, 3.6);
+            let lane = colors[row.color % COLORS];
+            dot(window, lane, ox + dx, oy + dy, 3.6);
+            if row.merge {
+                // Merge node: a ring (a hole in the dot, 1.4px of lane color left around it).
+                dot(window, theme_bg, ox + dx, oy + dy, 1.8);
+            }
         },
     )
     .w(px(cols as f32 * COL_W))
@@ -151,10 +168,14 @@ fn graph_cell(theme: &Theme, row: GraphRow, cols: usize, h: f32) -> AnyElement {
     .into_any_element()
 }
 
-fn ref_pill(theme: &Theme, r: &RefLabel) -> AnyElement {
+/// A ref pill. `lane` (the lane color of the commit it labels) tints local and remote branches
+/// and tags so a label matches its line in the graph; `HEAD` and the current branch keep the
+/// accent. Without a lane (branch list, detail) the kind decides the color.
+fn ref_pill(theme: &Theme, r: &RefLabel, lane: Option<Hsla>) -> AnyElement {
     let c = theme.colors;
     let color = match (r.kind, r.current) {
         (RefKind::Head, _) | (RefKind::Local, true) => c.accent,
+        _ if lane.is_some() => lane.map(Rgba::from).unwrap_or(c.accent),
         (RefKind::Local, false) => c.success,
         (RefKind::Remote, _) => c.info,
         (RefKind::Tag, _) => c.warning,
@@ -258,6 +279,46 @@ impl GitPanel {
         }
     }
 
+    /// A comparison was started from a menu: show the branches tab once.
+    pub(super) fn take_compare_request(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.model.update(cx, |m, _| m.take_compare_request()) {
+            self.cmp_pick = None;
+            self.open_explorer(Tab::Branches, cx);
+        }
+    }
+
+    /// "Comparar…": fills the picker from the current branch and the working tree.
+    pub(super) fn open_compare_picker(&mut self, cx: &mut gpui::Context<Self>) {
+        let current = self
+            .model
+            .read(cx)
+            .data()
+            .and_then(|d| d.status.branch.clone())
+            .unwrap_or_else(|| "HEAD".into());
+        self.cmp_a.update(cx, |f, cx| f.set_text(&current, cx));
+        self.cmp_b.update(cx, |f, cx| f.set_text(WORKTREE, cx));
+        self.cmp_pick = Some(ComparePick { side_a: false });
+        self.model.update(cx, |m, cx| m.ensure_history(cx));
+        self.open_explorer(Tab::Branches, cx);
+    }
+
+    /// Runs the comparison configured in the picker (Enter or "Comparar").
+    pub(super) fn run_compare_pick(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.cmp_pick.is_none() {
+            return;
+        }
+        let a = self.cmp_a.read(cx).text().trim().to_string();
+        let b = self.cmp_b.read(cx).text().trim().to_string();
+        if a.is_empty() || b.is_empty() {
+            return;
+        }
+        let target = (b != WORKTREE).then_some(b.as_str());
+        let mode = self.compare_mode;
+        self.cmp_pick = None;
+        self.model
+            .update(cx, |m, cx| m.compare(&a, target, mode, cx));
+    }
+
     fn split(&self) -> bool {
         !self.is_compact() && self.width() >= SPLIT_FROM_PX
     }
@@ -338,6 +399,7 @@ impl GitPanel {
         };
         let model = self.model.clone();
         let m2 = self.model.clone();
+        let this_cmp = cx.entity();
         let toolbar = div()
             .flex_none()
             .w_full()
@@ -361,6 +423,15 @@ impl GitPanel {
                             let all = !m.history().all_refs;
                             m.set_history_all(all, cx)
                         })
+                    }),
+            )
+            .child(
+                Pill::compact("git-hist-cmp", &theme)
+                    .label("Comparar…")
+                    .icon(Icon::GitBranch)
+                    .tooltip("Comparar dos ramas, tags o commits")
+                    .on_click(move |_, _, cx| {
+                        this_cmp.update(cx, |p, cx| p.open_compare_picker(cx))
                     }),
             )
             .child(icon_action(
@@ -438,7 +509,7 @@ impl GitPanel {
 
     fn commit_list(&mut self, cx: &mut gpui::Context<Self>) -> AnyElement {
         let theme = self.ctx.theme;
-        let (entries, graph, has_more, loading_more, selected) = {
+        let (entries, graph, has_more, loading_more, selected, marked) = {
             let h = self.model.read(cx).history();
             (
                 h.entries.clone(),
@@ -446,6 +517,7 @@ impl GitPanel {
                 h.has_more,
                 h.loading_more,
                 h.selected.as_ref().map(|s| s.hash.clone()),
+                h.marked.clone(),
             )
         };
         if entries.is_empty() {
@@ -467,13 +539,15 @@ impl GitPanel {
         let more = self.model.clone();
         let t = theme;
         let menus = self.row_menus.clone();
+        let picked = marked.clone();
         let list = VirtualList::new("git-commits", entries.len(), ROW_H, move |range, _, _| {
             range
                 .filter_map(|i| entries.get(i).map(|e| (i, e)))
                 .map(|(i, e)| {
                     let is_sel = selected.as_deref() == Some(e.hash.as_str());
+                    let is_marked = picked.iter().any(|h| h == &e.hash);
                     let g = graph.get(i).cloned();
-                    commit_row(&t, e, g, cols, is_sel, budget, now, &model, &menus)
+                    commit_row(&t, e, g, cols, is_sel, is_marked, budget, now, &model, &menus)
                 })
                 .collect()
         })
@@ -486,7 +560,55 @@ impl GitPanel {
         .loading_more(loading_more)
         .end_label("Fin del historial")
         .on_end_reached(move |_, cx| more.update(cx, |m, cx| m.history_more(cx)));
-        list.into_any_element()
+        if marked.len() < 2 {
+            return list.into_any_element();
+        }
+        // Ctrl+clic marked two commits: offer the comparison and a way to clear the marks.
+        let m_cmp = self.model.clone();
+        let m_clear = self.model.clone();
+        let bar = div()
+            .flex_none()
+            .w_full()
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(Radius::CONTROL))
+            .bg(theme.colors.surface_2)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(theme.typography.ui_size_xs))
+                    .text_color(theme.colors.muted)
+                    .child(format!(
+                        "2 commits seleccionados: {} y {}",
+                        short(&marked[0]),
+                        short(&marked[1])
+                    )),
+            )
+            .child(
+                GhostButton::new("git-cmp-marked", &theme, "Comparar seleccionados").on_click(
+                    move |_, _, cx| m_cmp.update(cx, |m, cx| m.compare_marked(cx)),
+                ),
+            )
+            .child(GhostButton::new("git-cmp-marked-clear", &theme, "Quitar").on_click(
+                move |_, _, cx| {
+                    m_clear.update(cx, |m, cx| m.clear_marked(cx));
+                },
+            ));
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(bar)
+            .child(list)
+            .into_any_element()
     }
 
     fn commit_detail_view(&mut self, back: bool, cx: &mut gpui::Context<Self>) -> AnyElement {
@@ -573,7 +695,7 @@ impl GitPanel {
                 .child(short(&e.hash))
                 .into_any_element(),
         ];
-        chips.extend(e.refs.iter().map(|r| ref_pill(&theme, r)));
+        chips.extend(e.refs.iter().map(|r| ref_pill(&theme, r, None)));
         col = col.child(
             div()
                 .px(px(4.0))
@@ -926,6 +1048,9 @@ impl GitPanel {
     ) -> AnyElement {
         let theme = self.ctx.theme;
         self.model.update(cx, |m, cx| m.ensure_branches(cx));
+        if self.cmp_pick.is_some() {
+            return self.cmp_picker_view(window, cx);
+        }
         if let Some(c) = self.model.read(cx).branches().compare.clone() {
             return self.compare_view(&c, cx);
         }
@@ -935,6 +1060,7 @@ impl GitPanel {
             (b.fetch.clone(), b.list.clone(), b.selected.clone())
         };
         let this = cx.entity();
+        let this_cmp = cx.entity();
         let m_reload = self.model.clone();
         let toolbar = div()
             .flex_none()
@@ -949,6 +1075,15 @@ impl GitPanel {
                 window,
                 cx,
             )))
+            .child(
+                Pill::compact("git-branch-cmp-open", &theme)
+                    .label("Comparar…")
+                    .icon(Icon::GitBranch)
+                    .tooltip("Comparar dos ramas, tags o commits")
+                    .on_click(move |_, _, cx| {
+                        this_cmp.update(cx, |p, cx| p.open_compare_picker(cx))
+                    }),
+            )
             .child(
                 Pill::compact("git-branch-new", &theme)
                     .icon(Icon::Plus)
@@ -1160,6 +1295,268 @@ impl GitPanel {
             .into_any_element()
     }
 
+    /// The reference picker: A is the base, B what is compared (or the working tree).
+    fn cmp_picker_view(&mut self, window: &Window, cx: &mut gpui::Context<Self>) -> AnyElement {
+        let theme = self.ctx.theme;
+        let c = theme.colors;
+        let Some(pick) = self.cmp_pick else {
+            return empty_state(&theme, "Comparar", "");
+        };
+        let a = self.cmp_a.read(cx).text().to_string();
+        let b = self.cmp_b.read(cx).text().to_string();
+        let active = if pick.side_a { a.clone() } else { b.clone() };
+        let filter = active.trim().to_lowercase();
+        let mut cands = self.compare_candidates(cx);
+        if !filter.is_empty() {
+            cands.retain(|x| {
+                x.label.to_lowercase().contains(&filter) || x.rev.to_lowercase().contains(&filter)
+            });
+        }
+        let ready = !a.trim().is_empty() && !b.trim().is_empty();
+        let this = cx.entity();
+        let t_swap = cx.entity();
+        let t_a = cx.entity();
+        let t_b = cx.entity();
+        let t_run = cx.entity();
+        let t_cancel = cx.entity();
+        let (fa, fb) = (self.cmp_a.clone(), self.cmp_b.clone());
+        let swap = {
+            let (fa, fb) = (fa.clone(), fb.clone());
+            move |_: &ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                let ta = fa.read(cx).text().to_string();
+                let tb = fb.read(cx).text().to_string();
+                fa.update(cx, |f, cx| f.set_text(&tb, cx));
+                fb.update(cx, |f, cx| f.set_text(&ta, cx));
+                t_swap.update(cx, |p, cx| {
+                    if let Some(p) = p.cmp_pick.as_mut() {
+                        p.side_a = true;
+                    }
+                    cx.notify();
+                });
+            }
+        };
+        let mut col = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .px(px(4.0))
+                    .text_size(px(theme.typography.ui_size_lg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.text)
+                    .child("Comparar dos referencias"),
+            )
+            .child(
+                div()
+                    .px(px(4.0))
+                    .text_size(px(theme.typography.ui_size_xs))
+                    .text_color(c.muted)
+                    .child("A es la base. B es lo que se compara (una rama, un tag, un commit o el árbol de trabajo)."),
+            );
+        let field = |label: &'static str,
+                     field: &Entity<TextField>,
+                     side_a: bool,
+                     this: &Entity<GitPanel>| {
+            let theme = self.ctx.theme;
+            let t = this.clone();
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            Pill::compact(SharedString::from(format!("git-cmp-side-{label}")), &theme)
+                                .label(label)
+                                .active(if side_a { pick.side_a } else { !pick.side_a })
+                                .tooltip("Las sugerencias rellenan este lado")
+                                .on_click(move |_, _, cx| {
+                                    t.update(cx, |p, cx| {
+                                        if let Some(p) = p.cmp_pick.as_mut() {
+                                            p.side_a = side_a;
+                                        }
+                                        cx.notify();
+                                    })
+                                }),
+                        ),
+                )
+                .child(div().w_full().child(self.input_box(field, false, window, cx)))
+        };
+        col = col.child(
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(px(6.0))
+                .child(field("A", &self.cmp_a, true, &t_a))
+                .child(
+                    GhostButton::new("git-cmp-pick-swap", &theme, "⇄")
+                        .tooltip("Invertir A y B")
+                        .on_click(swap),
+                )
+                .child(field("B", &self.cmp_b, false, &t_b)),
+        );
+        col = col.child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    ui_kit::Button::tonal("git-cmp-pick-run", &theme, "Comparar")
+                        .disabled(!ready)
+                        .on_click(move |_, _, cx| {
+                            t_run.update(cx, |p, cx| p.run_compare_pick(cx))
+                        }),
+                )
+                .child(
+                    GhostButton::new("git-cmp-pick-cancel", &theme, "Cancelar").on_click(
+                        move |_, _, cx| {
+                            t_cancel.update(cx, |p, cx| {
+                                p.cmp_pick = None;
+                                cx.notify();
+                            })
+                        },
+                    ),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typography.ui_size_xs))
+                        .text_color(c.muted)
+                        .child(if pick.side_a {
+                            "Sugerencias para A"
+                        } else {
+                            "Sugerencias para B"
+                        }),
+                ),
+        );
+        let mut list = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(1.0));
+        if cands.is_empty() {
+            list = list.child(muted_text(&theme, "Ninguna referencia coincide."));
+        }
+        let side_a = pick.side_a;
+        let row_bg = c.surface_2;
+        for (i, cand) in cands.iter().take(40).enumerate() {
+            let row_model = this.clone();
+            let fa = fa.clone();
+            let fb = fb.clone();
+            let rev = cand.rev.clone();
+            let label = cand.label.clone();
+            let hint = cand.hint;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("git-cmp-cand-{i}")))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(Radius::CONTROL))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(row_bg))
+                    .on_click(move |_, _, cx| {
+                        let field = if side_a { &fa } else { &fb };
+                        field.update(cx, |f, cx| f.set_text(&rev, cx));
+                        row_model.update(cx, |p, cx| {
+                            if let Some(p) = p.cmp_pick.as_mut() {
+                                p.side_a = !side_a;
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(theme.typography.ui_size_md))
+                            .text_color(theme.colors.text)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(theme.typography.ui_size_xs))
+                            .text_color(theme.colors.muted)
+                            .child(hint),
+                    ),
+            );
+        }
+        let scroll = self.scroll_handle("git-cmp-pick");
+        col = col.child(
+            ScrollArea::new("git-cmp-pick", &theme)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .track_scroll(scroll)
+                .child(list),
+        );
+        col.into_any_element()
+    }
+
+    /// References the picker offers: HEAD, the working tree, branches, tags and recent commits.
+    fn compare_candidates(&self, cx: &gpui::App) -> Vec<CmpCandidate> {
+        let m = self.model.read(cx);
+        let mut out = vec![
+            CmpCandidate {
+                label: "HEAD".into(),
+                rev: "HEAD".into(),
+                hint: "punta actual",
+            },
+            CmpCandidate {
+                label: WORKTREE.into(),
+                rev: WORKTREE.into(),
+                hint: "cambios sin commitear",
+            },
+        ];
+        for b in m.branches().list.iter() {
+            out.push(CmpCandidate {
+                label: b.name.clone(),
+                rev: b.name.clone(),
+                hint: if b.remote { "rama remota" } else { "rama" },
+            });
+        }
+        for t in m.branches().tags.iter() {
+            out.push(CmpCandidate {
+                label: t.name.clone(),
+                rev: t.name.clone(),
+                hint: "tag",
+            });
+        }
+        for e in m.history().entries.iter().take(40) {
+            out.push(CmpCandidate {
+                label: format!("{} {}", e.short_hash, truncate_end(&e.subject, 48)),
+                rev: e.hash.clone(),
+                hint: "commit reciente",
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|c| seen.insert(c.rev.clone()));
+        out
+    }
+
     fn compare_view(&mut self, c: &CompareView, cx: &mut gpui::Context<Self>) -> AnyElement {
         let theme = self.ctx.theme;
         let col_ = theme.colors;
@@ -1264,17 +1661,13 @@ impl GitPanel {
         let mut out: Vec<AnyElement> = Vec::new();
         let ahead_label = cmp.target.as_deref().unwrap_or("el árbol de trabajo");
         let mut summary = format!(
-            "{ahead_label} tiene {} que {} no tiene",
-            plural(cmp.ahead as usize, "commit", "commits"),
-            truncate_end(&cmp.base, 24)
+            "{} adelante / {} atrás desde la base común",
+            cmp.ahead, cmp.behind
         );
-        if cmp.behind > 0 {
-            summary.push_str(&format!(
-                " · {} tiene {} que no están en {ahead_label}",
-                truncate_end(&cmp.base, 24),
-                cmp.behind
-            ));
-        }
+        summary.push_str(&format!(
+            " · {ahead_label} sobre {}",
+            truncate_end(&cmp.base, 24)
+        ));
         out.push(
             div()
                 .px(px(4.0))
@@ -1298,7 +1691,7 @@ impl GitPanel {
                         .whitespace_nowrap()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c.muted)
-                        .child(plural(cmp.files.len(), "archivo", "archivos")),
+                        .child(plural(cmp.files_total, "archivo", "archivos")),
                 )
                 .child(
                     div()
@@ -1363,84 +1756,43 @@ impl GitPanel {
                 out.push(diff_card(&theme, slot, compact, &self.model));
             }
         }
-        if !cmp.commits.is_empty() {
+        if cmp.files_total > cmp.files.len() {
             out.push(
-                div()
-                    .px(px(4.0))
-                    .pt(px(8.0))
-                    .text_size(px(theme.typography.ui_size_sm))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c.muted)
-                    .child(format!(
-                        "{} de {} → {}",
-                        plural(cmp.commits.len(), "commit", "commits"),
-                        truncate_end(&cmp.base, 20),
-                        truncate_end(cmp.target.as_deref().unwrap_or("HEAD"), 20)
-                    ))
-                    .into_any_element(),
+                muted_text(
+                    &theme,
+                    format!(
+                        "… y {} archivos más (se listan {})",
+                        cmp.files_total - cmp.files.len(),
+                        cmp.files.len()
+                    ),
+                )
+                .into_any_element(),
             );
-            let now = unix_secs(SystemTime::now());
-            for e in cmp.commits.iter().take(COMPARE_ROWS) {
-                let model = self.model.clone();
-                let hash = e.hash.clone();
-                let this = cx.entity();
-                out.push(
-                    div()
-                        .id(SharedString::from(format!("cmpc-{}", e.short_hash)))
-                        .w_full()
-                        .h(px(28.0))
-                        .flex_none()
-                        .px(px(6.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .rounded(px(Radius::CONTROL))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(c.surface_2))
-                        .tooltip(Tooltip::text(&theme, "Ver este commit en el historial"))
-                        .on_click(move |_, _, cx| {
-                            model.update(cx, |m, cx| m.select_commit(&hash, cx));
-                            this.update(cx, |p, cx| p.open_explorer(Tab::History, cx));
-                        })
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_family(theme.typography.mono_family)
-                                .text_size(px(theme.typography.ui_size_xs))
-                                .text_color(c.muted)
-                                .child(e.short_hash.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(theme.typography.ui_size_md))
-                                .text_color(c.text)
-                                .child(e.subject.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(theme.typography.ui_size_xs))
-                                .text_color(c.muted)
-                                .child(relative_time(e.timestamp, now)),
-                        )
-                        .into_any_element(),
-                );
-            }
-            if cmp.commits.len() > COMPARE_ROWS {
-                out.push(
-                    muted_text(
-                        &theme,
-                        format!("… y {} más", cmp.commits.len() - COMPARE_ROWS),
-                    )
-                    .into_any_element(),
-                );
-            }
         }
+        let target_name = cmp
+            .target
+            .clone()
+            .unwrap_or_else(|| "HEAD".into());
+        out.extend(self.compare_commit_rows(
+            &cmp.commits_b,
+            format!(
+                "Solo en {} ({} de {})",
+                truncate_end(&target_name, 24),
+                cmp.commits_b.len(),
+                cmp.ahead
+            ),
+            cx,
+        ));
+        out.extend(self.compare_commit_rows(
+            &cmp.commits_a,
+            format!(
+                "Solo en {} ({} de {})",
+                truncate_end(&cmp.base, 24),
+                cmp.commits_a.len(),
+                cmp.behind
+            ),
+            cx,
+        ));
         div()
             .w_full()
             .flex_none()
@@ -1449,6 +1801,92 @@ impl GitPanel {
             .gap(px(2.0))
             .children(out)
             .into_any_element()
+    }
+
+    /// The unique commits of one side of a comparison; `heading` already carries the counts.
+    fn compare_commit_rows(
+        &mut self,
+        entries: &[LogEntry],
+        heading: String,
+        cx: &mut gpui::Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = self.ctx.theme;
+        let c = theme.colors;
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<AnyElement> = vec![
+            div()
+                .px(px(4.0))
+                .pt(px(8.0))
+                .text_size(px(theme.typography.ui_size_sm))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c.muted)
+                .child(heading)
+                .into_any_element(),
+        ];
+        let now = unix_secs(SystemTime::now());
+        for e in entries.iter().take(COMPARE_ROWS) {
+            let model = self.model.clone();
+            let hash = e.hash.clone();
+            let this = cx.entity();
+            out.push(
+                div()
+                    .id(SharedString::from(format!("cmpc-{}", e.short_hash)))
+                    .w_full()
+                    .h(px(28.0))
+                    .flex_none()
+                    .px(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(Radius::CONTROL))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(c.surface_2))
+                    .tooltip(Tooltip::text(&theme, "Ver este commit en el historial"))
+                    .on_click(move |_, _, cx| {
+                        model.update(cx, |m, cx| m.select_commit(&hash, cx));
+                        this.update(cx, |p, cx| p.open_explorer(Tab::History, cx));
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(theme.typography.mono_family)
+                            .text_size(px(theme.typography.ui_size_xs))
+                            .text_color(c.muted)
+                            .child(e.short_hash.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(theme.typography.ui_size_md))
+                            .text_color(c.text)
+                            .child(e.subject.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(theme.typography.ui_size_xs))
+                            .text_color(c.muted)
+                            .child(relative_time(e.timestamp, now)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if entries.len() > COMPARE_ROWS {
+            out.push(
+                muted_text(
+                    &theme,
+                    format!("… y {} más", entries.len() - COMPARE_ROWS),
+                )
+                .into_any_element(),
+            );
+        }
+        out
     }
 
     /// A text field inside the tone box, same look as the commit box fields.
@@ -1523,21 +1961,25 @@ fn commit_row(
     graph: Option<GraphRow>,
     cols: usize,
     selected: bool,
+    marked: bool,
     budget: usize,
     now: i64,
     model: &Entity<GitModel>,
     menus: &RowMenus,
 ) -> AnyElement {
     let c = theme.colors;
-    let hash = e.hash.clone();
+    let (hash_sel, hash_mark) = (e.hash.clone(), e.hash.clone());
     let menu = menus.get(format!("commit-{}", e.hash));
     let items = commit_menu_items(model, e);
     let model = model.clone();
+    let lane = graph
+        .as_ref()
+        .map(|g| lane_colors(theme)[g.color % COLORS]);
     let refs: Vec<AnyElement> = e
         .refs
         .iter()
         .take(3)
-        .map(|r| ref_pill(theme, r))
+        .map(|r| ref_pill(theme, r, lane))
         .chain((e.refs.len() > 3).then(|| {
             div()
                 .text_size(px(theme.typography.ui_size_xs))
@@ -1569,9 +2011,16 @@ fn commit_row(
         .rounded(px(Radius::CONTROL))
         .cursor_pointer()
         .when(selected, |d| d.bg(c.surface_3))
-        .when(!selected, |d| d.hover(move |s| s.bg(c.surface_2)))
+        .when(marked, |d| d.border_1().border_color(c.accent))
+        .when(!selected && !marked, |d| d.hover(move |s| s.bg(c.surface_2)))
         .tooltip(Tooltip::text(theme, format!("{}\n{}", e.hash, e.subject)))
-        .on_click(move |_, _, cx| model.update(cx, |m, cx| m.select_commit(&hash, cx)))
+        .on_click(move |ev: &ClickEvent, _, cx| {
+            if ev.modifiers().control {
+                model.update(cx, |m, cx| m.toggle_marked(&hash_mark, cx));
+            } else {
+                model.update(cx, |m, cx| m.select_commit(&hash_sel, cx));
+            }
+        })
         .when_some(graph, |d, g| d.child(graph_cell(theme, g, cols, ROW_H)))
         .child(
             div()
@@ -1636,6 +2085,21 @@ fn commit_menu_items(model: &Entity<GitModel>, e: &LogEntry) -> Vec<MenuItem> {
             .on_select(on(|m, h, _, cx| m.open_commit_review(h, cx))),
         MenuItem::separator(),
         action(
+            "git-commit-ctx-cmp-head",
+            "Comparar con HEAD",
+            Icon::GitBranch,
+        )
+        .on_select(on(|m, h, _, cx| {
+            m.compare(h, Some("HEAD"), CompareMode::MergeBase, cx)
+        })),
+        action(
+            "git-commit-ctx-cmp-wt",
+            "Comparar con el árbol de trabajo",
+            Icon::Files,
+        )
+        .on_select(on(|m, h, _, cx| m.compare(h, None, CompareMode::MergeBase, cx))),
+        MenuItem::separator(),
+        action(
             "git-commit-ctx-explain",
             "Explicar con agente",
             Icon::Agents,
@@ -1692,9 +2156,10 @@ fn commit_file_menu_items(
 
 /// The right-click / "..." actions of a branch row.
 fn branch_menu_items(model: &Entity<GitModel>, b: &Branch) -> Vec<MenuItem> {
-    let (m1, m2) = (model.clone(), model.clone());
-    let (n1, n2) = (b.name.clone(), b.name.clone());
+    let (m1, m2, m3) = (model.clone(), model.clone(), model.clone());
+    let n1 = b.name.clone();
     let branch = b.clone();
+    let (cmp_current, current_name) = (b.name.clone(), b.name.clone());
     vec![
         MenuItem::action("git-branch-ctx-open", "Ver la rama")
             .icon(Icon::ArrowUpRight)
@@ -1703,10 +2168,16 @@ fn branch_menu_items(model: &Entity<GitModel>, b: &Branch) -> Vec<MenuItem> {
             .icon(Icon::GitBranch)
             .disabled(b.current)
             .on_select(move |_, cx| m2.update(cx, |m, cx| m.switch_to_branch(&branch, cx))),
+        MenuItem::action("git-branch-ctx-cmp", "Comparar con la actual")
+            .icon(Icon::GitBranch)
+            .disabled(b.current)
+            .on_select(move |_, cx| {
+                m3.update(cx, |m, cx| m.compare_branch_with_current(&cmp_current, cx))
+            }),
         MenuItem::separator(),
         MenuItem::action("git-branch-ctx-copy", "Copiar nombre")
             .icon(Icon::Copy)
-            .on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(n2.clone()))),
+            .on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(current_name.clone()))),
     ]
 }
 
@@ -1733,6 +2204,7 @@ fn branch_row(
                 kind: RefKind::Local,
                 current: true,
             },
+            None,
         ));
     }
     if b.ahead > 0 || b.behind > 0 {

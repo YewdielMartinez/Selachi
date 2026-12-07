@@ -18,7 +18,7 @@ use ui_kit::{ActionButton, Icon, Pill};
 
 use crate::app_shell::TERM_PAD;
 use crate::block_layout::{self, VisRow};
-use crate::links::{LinkCache, LinkHit};
+use crate::links::{Link, LinkCache};
 use crate::terminal_view::{TerminalEvent, TerminalView};
 
 /// Longest block output copied or sent to an agent (the middle is cut past it).
@@ -32,7 +32,8 @@ const CHAT_OUTPUT_LINES: usize = 200;
 const BAR_H: f32 = 28.0;
 const BAR_H_WITH_ACTION: f32 = 44.0;
 
-/// What a click on a hovered link does: Ctrl opens the viewer, Shift reveals it in the Explorer.
+/// What a click on a hovered path does: Ctrl opens the viewer, Shift reveals it in the Explorer.
+/// A URL opens in the browser whichever of the two is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkGesture {
     Open,
@@ -108,8 +109,8 @@ pub struct BlockUi {
     pub mouse: Option<Point<Pixels>>,
     pub ctrl: bool,
     pub shift: bool,
-    /// Ctrl/Shift-hovered path and the painted row it is on.
-    pub link: Option<(usize, LinkHit)>,
+    /// Ctrl/Shift-hovered path or URL and the painted row it is on.
+    pub link: Option<(usize, Link)>,
     pub links: LinkCache,
 }
 
@@ -252,8 +253,8 @@ impl TerminalView {
         }
     }
 
-    /// The existing path at column `col` of viewport row `term_row`.
-    fn link_at(&mut self, term_row: usize, col: usize) -> Option<LinkHit> {
+    /// The existing path or URL at column `col` of viewport row `term_row`.
+    fn link_at(&mut self, term_row: usize, col: usize) -> Option<Link> {
         let cwd = self
             .cwd()
             .map(std::path::Path::to_path_buf)
@@ -316,22 +317,26 @@ impl TerminalView {
     }
 
     /// Handles a left click that is not for the shell: Ctrl+click opens a path, Shift+click
-    /// reveals it in the Explorer, a click on a fold summary folds. Returns `true` when consumed.
+    /// reveals it in the Explorer, either opens a URL, a click on a fold summary folds. Returns
+    /// `true` when consumed.
     pub(crate) fn click_special(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
         self.block_ui.mouse = Some(e.position);
         self.block_ui.ctrl = e.modifiers.control;
         self.block_ui.shift = e.modifiers.shift;
         if let Some(gesture) = link_gesture(e.modifiers.control, e.modifiers.shift) {
             self.update_hover(cx);
-            if let Some((_, hit)) = self.block_ui.link.clone() {
-                match gesture {
-                    LinkGesture::Open => cx.emit(TerminalEvent::OpenPath {
+            if let Some((_, link)) = self.block_ui.link.clone() {
+                match (link, gesture) {
+                    (Link::Url(hit), _) => cx.open_url(&hit.url),
+                    (Link::Path(hit), LinkGesture::Open) => cx.emit(TerminalEvent::OpenPath {
                         path: hit.path,
                         line: hit.line,
                         col: hit.col,
                         is_dir: hit.is_dir,
                     }),
-                    LinkGesture::Reveal => cx.emit(TerminalEvent::RevealPath { path: hit.path }),
+                    (Link::Path(hit), LinkGesture::Reveal) => {
+                        cx.emit(TerminalEvent::RevealPath { path: hit.path })
+                    }
                 }
                 return true;
             }

@@ -168,6 +168,9 @@ pub struct ThreadSpec {
     pub model: Option<String>,
     /// Reasoning effort (`low | medium | high | xhigh | max`); `None` = the agent's default.
     pub effort: Option<String>,
+    /// Claude account the thread runs on: its `CLAUDE_CONFIG_DIR` (`None` = the default `~/.claude`).
+    /// Fixed at creation: the sessions live under that folder, so a resume needs the same one.
+    pub config_dir: Option<String>,
     pub permission: PermissionMode,
     /// Create a git worktree `selachi/<slug>` for the thread and run the agent there (A8).
     pub use_worktree: bool,
@@ -201,6 +204,7 @@ impl ThreadSpec {
             agent,
             model: None,
             effort: None,
+            config_dir: None,
             permission: PermissionMode::Ask,
             use_worktree: false,
             checkpoint_before_turn: false,

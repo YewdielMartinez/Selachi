@@ -701,8 +701,16 @@ impl Render for UsagePanel {
         let compact = self.is_compact();
         let wide = !compact && matches!(self.ctx.zone, PanelZone::Main | PanelZone::Bottom);
         let pad = if compact { 12.0 } else { 16.0 };
-        let (range, snap, error, has_source, show_estimates, live, live_on) = {
+        let (range, snap, error, has_source, show_estimates, live, live_on, account) = {
             let m = self.model.read(cx);
+            let account = (!m.accounts().is_empty()).then(|| match m.account() {
+                None => "Todas las cuentas".to_string(),
+                Some(id) => m
+                    .accounts()
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map_or_else(|| id.to_string(), |a| a.name.clone()),
+            });
             (
                 m.range(),
                 m.snapshot().cloned(),
@@ -711,9 +719,11 @@ impl Render for UsagePanel {
                 m.show_estimates(),
                 m.live().clone(),
                 m.live_enabled_set().clone(),
+                account,
             )
         };
         let refresh_model = self.model.clone();
+        let account_model = self.model.clone();
         let model = self.model.clone();
         let view = cx.entity();
 
@@ -739,7 +749,23 @@ impl Render for UsagePanel {
             })
             .into_any_element()
         };
-        let header = div().flex().flex_row().flex_none().child(selector);
+        // Several Claude accounts: a pill that cycles through them (the numbers follow).
+        let account_pill = account.map(|label| {
+            let m = account_model;
+            Pill::new("usage-account", &theme)
+                .label(label)
+                .active(true)
+                .tooltip("Cambiar de cuenta de Claude")
+                .on_click(move |_, _, cx| m.update(cx, |m, cx| m.cycle_account(cx)))
+        });
+        let header = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(8.0))
+            .child(selector)
+            .children(account_pill);
 
         let mut left: Vec<AnyElement> = Vec::new();
         let mut right: Vec<AnyElement> = Vec::new();

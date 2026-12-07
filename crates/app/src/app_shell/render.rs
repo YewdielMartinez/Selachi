@@ -14,6 +14,7 @@ use ui_kit::{Align, Button, Card, Icon, IconButton, Positioned, ResizablePane, i
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::repaint::bump(crate::repaint::View::Shell);
+        ui_doctor::count_render("Shell");
         if let Some(ob) = self.onboarding_view() {
             return self.onboarding_root(ob, window).into_any_element();
         }
@@ -828,12 +829,7 @@ impl AppShell {
         };
         // The pane wraps its content in a plain (non-flex) box, so the centre's `flex_1` would
         // collapse to its content height: give it a flex row to stretch in, like before the split.
-        let center = div()
-            .size_full()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .child(center);
+        let center = div().size_full().min_h_0().min_w_0().flex().child(center);
         let mut panes = vec![
             ResizablePane::new(center)
                 .min_ratio(1.0 - BOTTOM_HOST_MAX)
@@ -1524,6 +1520,12 @@ impl AppShell {
             .child(self.palette.clone())
             .children(panels_picker)
             .children(move_menu)
+            // Opt-in performance HUD (bottom-right): nothing at all while disabled.
+            .children(
+                frame_stats
+                    .as_ref()
+                    .and_then(|s| ui_doctor::perf::hud(&theme, s, self.config.debug.perf_hud)),
+            )
             .children(frame_stats.map(ui_doctor::frame_end))
             .into_any_element()
     }

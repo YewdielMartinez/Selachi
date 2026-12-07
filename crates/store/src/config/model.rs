@@ -44,6 +44,29 @@ pub struct Config {
     pub updates: Updates,
     /// How the tabs scale with many projects and files (`[tabs]`, ola 12A).
     pub tabs: TabsConfig,
+    /// Unified sidebar options (`[sidebar]`).
+    pub sidebar: Sidebar,
+    /// Developer aids (`[debug]`): the live performance HUD.
+    pub debug: DebugConfig,
+}
+
+/// `[debug]`: developer aids that are off unless asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugConfig {
+    /// Paint the performance HUD (fps, frame p50/p95, jank, private RAM and the busiest views) in
+    /// the bottom-right corner. Also toggled at runtime with Ctrl+Shift+Alt+P and forced on with
+    /// `SELACHI_FPS=1`; off by default and free when off (no painting, no sampling, no repaints).
+    pub perf_hud: bool,
+}
+
+/// `[sidebar]`: what the unified sidebar lists under each project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sidebar {
+    /// List each project's launchers under its space. Off by default: the «Lanzador» panel and
+    /// the palette still reach them.
+    pub show_launchers: bool,
 }
 
 /// `[tabs]`: preview tabs, the per-project limit of file tabs and the grouping of the tab strip.
@@ -344,6 +367,12 @@ pub const PANEL_CATALOG: &[PanelSpec] = &[
         id: "env",
         title: "Entorno",
         description: "Variables y perfiles de entorno.",
+        core: false,
+    },
+    PanelSpec {
+        id: "launcher",
+        title: "Lanzadores",
+        description: "Comandos guardados de un clic: npm run dev, dotnet run, túneles de AWS.",
         core: false,
     },
     PanelSpec {
@@ -916,6 +945,35 @@ pub struct Agents {
     pub auto_compact: BTreeMap<String, AutoCompact>,
     /// `[agents.models.<agent>]`: the model picker's pins, default and recents per agent.
     pub models: BTreeMap<String, AgentModelPrefs>,
+    /// `[[agents.claude_accounts]]`: extra Claude Code logins, each with its own `CLAUDE_CONFIG_DIR`.
+    /// The default account (no override, `~/.claude`) is implicit and is not listed.
+    pub claude_accounts: Vec<ClaudeAccount>,
+    /// Id of the account new Claude chats use; empty (or unknown) = the default `~/.claude`.
+    pub active_claude_account: String,
+}
+
+impl Agents {
+    /// The account new Claude chats use, `None` for the default one.
+    pub fn active_account(&self) -> Option<&ClaudeAccount> {
+        self.claude_accounts
+            .iter()
+            .find(|a| a.id == self.active_claude_account)
+    }
+
+    /// The account after the active one (the default account sits between the last and the
+    /// first): the id to store in `active_claude_account`, empty for the default.
+    pub fn next_account_id(&self) -> String {
+        let ids = self.claude_accounts.iter().map(|a| a.id.as_str());
+        let cur = self.active_account().map(|a| a.id.as_str());
+        match cur {
+            None => ids.clone().next().unwrap_or_default().to_string(),
+            Some(c) => ids
+                .skip_while(|id| *id != c)
+                .nth(1)
+                .unwrap_or_default()
+                .to_string(),
+        }
+    }
 }
 
 impl Default for Agents {
@@ -929,6 +987,55 @@ impl Default for Agents {
             live_limits: LiveLimits::default(),
             auto_compact: BTreeMap::new(),
             models: BTreeMap::new(),
+            claude_accounts: Vec::new(),
+            active_claude_account: String::new(),
+        }
+    }
+}
+
+/// A Claude Code login kept apart from the others: Claude reads its credentials, settings and
+/// sessions from `CLAUDE_CONFIG_DIR`, so one folder per account is all the isolation needed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeAccount {
+    /// Stable key (`trabajo`); never changes when the account is renamed.
+    pub id: String,
+    pub name: String,
+    pub config_dir: String,
+    /// Copy `CLAUDE.md`, `settings.json`, `skills/`, `agents/` and `commands/` from the default
+    /// account when logging in or switching to this one (never the credentials).
+    pub share_settings: bool,
+}
+
+impl ClaudeAccount {
+    /// A new account called `name`: the id is its slug (made unique among `existing`) and the
+    /// folder is `<home>\.claude-<id>`.
+    pub fn new(name: &str, home: &std::path::Path, existing: &[ClaudeAccount]) -> Self {
+        let slug = name
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .split('-')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let base = if slug.is_empty() { "cuenta".to_string() } else { slug };
+        let mut id = base.clone();
+        let mut n = 2;
+        while existing.iter().any(|a| a.id == id) {
+            id = format!("{base}-{n}");
+            n += 1;
+        }
+        Self {
+            config_dir: home
+                .join(format!(".claude-{id}"))
+                .to_string_lossy()
+                .into_owned(),
+            id,
+            name: name.trim().to_string(),
+            share_settings: false,
         }
     }
 }

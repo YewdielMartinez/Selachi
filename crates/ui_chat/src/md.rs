@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClipboardItem, ElementId, FontStyle, FontWeight, HighlightStyle, InteractiveText,
-    IntoElement, ParentElement as _, SharedString, StrikethroughStyle, Styled as _, StyledText,
-    TextRun, div, prelude::*, px, relative,
+    AnyElement, App, ClipboardItem, ElementId, FontStyle, FontWeight, HighlightStyle,
+    InteractiveText, IntoElement, ParentElement as _, SharedString, StrikethroughStyle,
+    Styled as _, StyledText, TextRun, Window, div, prelude::*, px, relative,
 };
 use theme::{Mode, Radius, Rgba, Theme, rgb};
 use ui_kit::{Gap, Icon, Segments, SelectableText, SelectionGroup, icon};
@@ -126,6 +126,9 @@ pub type LineSpans = Vec<(Range<usize>, HighlightKind)>;
 #[derive(Clone, Debug, Default)]
 pub struct CodeHl {
     pub lines: Vec<LineSpans>,
+    /// Nothing but commands (a shell block or a block with no language): it gets the "Ejecutar"
+    /// action.
+    pub runnable: bool,
 }
 
 /// Blocks plus the highlight of each code block in document order.
@@ -133,6 +136,46 @@ pub struct CodeHl {
 pub struct ParsedMd {
     pub blocks: Vec<MdBlock>,
     pub code: Vec<CodeHl>,
+}
+
+/// The "Probar en API" action a fenced block offers, if any. `http` / `rest` blocks are read as
+/// `.http` files; `bash`, `sh`, `shell`, `powershell`, `cmd` (and blocks with no language) only
+/// when their first word is `curl`.
+pub fn api_block_kind(lang: Option<&str>, text: &str) -> Option<crate::hub::ApiRequestKind> {
+    use crate::hub::ApiRequestKind;
+    let name = lang
+        .unwrap_or("")
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let body = text.trim_start();
+    if body.is_empty() {
+        return None;
+    }
+    if name == "http" || name == "rest" {
+        return Some(ApiRequestKind::Http);
+    }
+    let shell = name.is_empty()
+        || matches!(
+            name.as_str(),
+            "bash" | "sh" | "shell" | "zsh" | "powershell" | "pwsh" | "cmd"
+        );
+    if !shell {
+        return None;
+    }
+    let first = body.lines().next().unwrap_or("").trim_start();
+    let mut parts = first.splitn(2, char::is_whitespace);
+    let command = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("");
+    if rest.trim().is_empty() {
+        return None;
+    }
+    if command.eq_ignore_ascii_case("curl") || command.eq_ignore_ascii_case("curl.exe") {
+        Some(ApiRequestKind::Curl)
+    } else {
+        None
+    }
 }
 
 /// `(ordinal, language, text)` of every code block, depth first in document order.
@@ -154,20 +197,66 @@ pub fn code_blocks(blocks: &[MdBlock]) -> Vec<(usize, String, String)> {
     out
 }
 
-/// Parses `text` and highlights its code blocks.
+/// Parses `text` and highlights its code blocks. Shell blocks, and blocks with no language that
+/// are only commands, are coloured by the shell tokenizer (no grammar is needed for them); the
+/// other languages by their tree-sitter grammar.
 pub fn parse_markdown(text: &str) -> ParsedMd {
     let blocks = markdown_blocks(text);
     let code = code_blocks(&blocks)
         .into_iter()
         .map(|(_, lang, body)| {
-            let lines = match Lang::from_name(lang.split_whitespace().next().unwrap_or("")) {
-                Some(l) if body.len() <= MAX_HIGHLIGHT_BYTES => highlight_text(l.id(), &body),
-                _ => Vec::new(),
+            let name = lang
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let shell = tint::is_shell_lang(&name);
+            let commands = (shell || name.is_empty()) && tint::is_command_block(&body, shell);
+            let lines = if body.len() > MAX_HIGHLIGHT_BYTES {
+                Vec::new()
+            } else if shell || commands {
+                shell_spans(&body, shell)
+            } else {
+                match Lang::from_name(&name) {
+                    Some(l) => highlight_text(l.id(), &body),
+                    None => Vec::new(),
+                }
             };
-            CodeHl { lines }
+            CodeHl {
+                lines,
+                runnable: commands,
+            }
         })
         .collect();
     ParsedMd { blocks, code }
+}
+
+/// Highlight spans of a shell block: the tokens of its command lines, in the colours of the
+/// inline commands (see [`tone_kind`]). Paths and the rest stay plain.
+fn shell_spans(body: &str, explicit: bool) -> Vec<LineSpans> {
+    tint::tokenize_shell_block(body, explicit)
+        .into_iter()
+        .map(|line| {
+            line.into_iter()
+                .map(|(r, t)| (r, tone_kind(t)))
+                .filter(|(_, k)| *k != HighlightKind::Plain)
+                .collect()
+        })
+        .collect()
+}
+
+/// The highlight class of a command token: a code block and an inline command share colours.
+fn tone_kind(tone: Tone) -> HighlightKind {
+    match tone {
+        Tone::Command => HighlightKind::Function,
+        Tone::Subcommand => HighlightKind::Type,
+        Tone::Flag => HighlightKind::Property,
+        Tone::Str => HighlightKind::String,
+        Tone::Var => HighlightKind::Constant,
+        Tone::Operator => HighlightKind::Operator,
+        Tone::Comment => HighlightKind::Comment,
+        Tone::Path | Tone::Added | Tone::Removed => HighlightKind::Plain,
+    }
 }
 
 /// Text of an assistant block with its lazily parsed Markdown. Cheap to clone.
@@ -222,12 +311,15 @@ impl InlineStyle {
     }
 }
 
-/// Inline content as one string plus styled ranges and link ranges.
+/// Inline content as one string plus styled ranges, link ranges and the inline code spans that
+/// are file paths (`crate::paths`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FlatInline {
     pub text: String,
     pub runs: Vec<(Range<usize>, InlineStyle)>,
     pub links: Vec<(Range<usize>, String)>,
+    /// Inline code that is a path, with its `:line[:col]` suffix and its range in `text`.
+    pub paths: Vec<crate::paths::FlatPath>,
 }
 
 pub fn flatten(inlines: &[MdInline]) -> FlatInline {
@@ -236,11 +328,11 @@ pub fn flatten(inlines: &[MdInline]) -> FlatInline {
     out
 }
 
-fn push(out: &mut FlatInline, s: &str, style: InlineStyle, link: Option<&str>) {
-    if s.is_empty() {
-        return;
-    }
+fn push(out: &mut FlatInline, s: &str, style: InlineStyle, link: Option<&str>) -> Range<usize> {
     let start = out.text.len();
+    if s.is_empty() {
+        return start..start;
+    }
     out.text.push_str(s);
     let range = start..out.text.len();
     if !style.is_plain() {
@@ -249,24 +341,46 @@ fn push(out: &mut FlatInline, s: &str, style: InlineStyle, link: Option<&str>) {
     if let Some(url) = link {
         match out.links.last_mut() {
             Some((r, u)) if r.end == start && u == url => r.end = range.end,
-            _ => out.links.push((range, url.to_owned())),
+            _ => out.links.push((range.clone(), url.to_owned())),
         }
     }
+    range
 }
 
 fn walk(inlines: &[MdInline], style: InlineStyle, link: Option<&str>, out: &mut FlatInline) {
     for i in inlines {
         match i {
-            MdInline::Text(t) => push(out, t, style, link),
-            MdInline::Code(t) => push(
-                out,
-                t,
-                InlineStyle {
-                    code: true,
-                    ..style
-                },
-                link,
-            ),
+            MdInline::Text(t) => {
+                push(out, t, style, link);
+            }
+            MdInline::Code(t) => {
+                let linked = link.is_some() || style.link;
+                let range = push(
+                    out,
+                    t,
+                    InlineStyle {
+                        code: true,
+                        ..style
+                    },
+                    link,
+                );
+                // Inline code that reads as a path is remembered here (purely lexically) so the
+                // renderer can paint it as a tinted, clickable chip. Code inside a link is left
+                // alone: the link's own URL wins.
+                if !linked
+                    && !t.is_empty()
+                    && let Some(p) = crate::paths::detect(t)
+                {
+                    let suffix = p.suffix.map(|s| range.start + s.start..range.start + s.end);
+                    out.paths.push(crate::paths::FlatPath {
+                        range,
+                        suffix,
+                        path: p.path,
+                        line: p.line,
+                        col: p.col,
+                    });
+                }
+            }
             MdInline::Emph(c) => walk(
                 c,
                 InlineStyle {
@@ -303,9 +417,15 @@ fn walk(inlines: &[MdInline], style: InlineStyle, link: Option<&str>, out: &mut 
                 Some(url),
                 out,
             ),
-            MdInline::Image { alt, .. } => push(out, &format!("[{alt}]"), style, link),
-            MdInline::SoftBreak => push(out, " ", style, link),
-            MdInline::HardBreak => push(out, "\n", style, link),
+            MdInline::Image { alt, .. } => {
+                push(out, &format!("[{alt}]"), style, link);
+            }
+            MdInline::SoftBreak => {
+                push(out, " ", style, link);
+            }
+            MdInline::HardBreak => {
+                push(out, "\n", style, link);
+            }
         }
     }
 }
@@ -365,7 +485,13 @@ pub struct MdRender<'a> {
     cwd: Option<PathBuf>,
     /// Existence cache for the links (see [`PathCache`]).
     cache: Option<Rc<PathCache>>,
+    /// Where the "Ejecutar" action of a command block sends its command (see [`RunCode`]).
+    run: Option<RunCode>,
 }
+
+/// Sends the command of a code block to a terminal (the host's `OpenInTerminal`). Given to the
+/// render of a thread's text, so the command blocks get the "Ejecutar" button.
+pub type RunCode = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 impl<'a> MdRender<'a> {
     pub fn new(theme: Theme, parsed: &'a ParsedMd, id_base: usize) -> Self {
@@ -381,6 +507,7 @@ impl<'a> MdRender<'a> {
             gap: Cell::new(Gap::Block),
             cwd: None,
             cache: None,
+            run: None,
         }
     }
 
@@ -388,6 +515,12 @@ impl<'a> MdRender<'a> {
     pub fn with_links(mut self, cwd: PathBuf, cache: Rc<PathCache>) -> Self {
         self.cwd = Some(cwd);
         self.cache = Some(cache);
+        self
+    }
+
+    /// Gives the command blocks their "Ejecutar" action (`None`: no action).
+    pub fn with_run(mut self, run: Option<RunCode>) -> Self {
+        self.run = run;
         self
     }
 
@@ -460,7 +593,8 @@ pub fn render_md_selectable(
 }
 
 /// [`render_md_selectable`], resolving relative file paths against `cwd` and linking only the
-/// ones that exist (`cache` keeps the checks off the paint path).
+/// ones that exist (`cache` keeps the checks off the paint path). `run` gives the command blocks
+/// their "Ejecutar" action.
 pub fn render_md_selectable_in(
     parsed: &ParsedMd,
     theme: Theme,
@@ -468,10 +602,12 @@ pub fn render_md_selectable_in(
     group: &SelectionGroup,
     cwd: &Path,
     cache: &Rc<PathCache>,
+    run: Option<RunCode>,
 ) -> AnyElement {
     let r = MdRender::new(theme, parsed, id_base)
         .with_group(group.clone())
-        .with_links(cwd.to_path_buf(), cache.clone());
+        .with_links(cwd.to_path_buf(), cache.clone())
+        .with_run(run);
     let blocks: Vec<AnyElement> = parsed.blocks.iter().map(|b| render_block(b, &r)).collect();
     group.set_segments(r.segs.take());
     group
@@ -527,12 +663,14 @@ pub fn render_plain_selectable(
         .into_any_element()
 }
 
-/// Tones found inside one flattened inline (commands in code spans, paths, diff statistics) and
-/// the `selachi-file:` links of the paths.
+/// Tones found inside one flattened inline (commands in code spans, paths, diff statistics), the
+/// `selachi-file:` links of the paths, and the inline code spans that are paths (for the tinted
+/// chip and the attenuated `:line` suffix).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Enrich {
     pub tones: Vec<(Range<usize>, Tone)>,
     pub files: Vec<(Range<usize>, String)>,
+    pub paths: Vec<crate::paths::FlatPath>,
 }
 
 /// What colours a message: shell commands (inline code that reads as one) by token, file paths
@@ -563,6 +701,11 @@ fn enrich_with(flat: &FlatInline, cwd: Option<&Path>, cache: Option<&PathCache>)
                 }
                 out.tones.push((abs, tone));
             }
+        } else if let Some(p) = flat.paths.iter().find(|p| p.range == *r) {
+            // The whole span is a path: accent chip, attenuated suffix, clickable.
+            out.tones.push((r.clone(), Tone::Path));
+            out.files.push((r.clone(), inline_file_url(p, cwd)));
+            out.paths.push(p.clone());
         } else {
             add_paths(t, r.start, &mut out, cwd, cache);
         }
@@ -622,19 +765,25 @@ fn add_paths(
     }
 }
 
+/// `selachi-file:` URL of a path found in inline code, relative ones resolved against `cwd` (the
+/// same base the other path links use). Unlike [`file_links`] the existence cache is not consulted:
+/// the assistant's mention is painted and clickable even before the file exists.
+fn inline_file_url(p: &crate::paths::FlatPath, cwd: Option<&Path>) -> String {
+    let raw = Path::new(&p.path);
+    let path = match cwd {
+        Some(cwd) if !raw.is_absolute() => cwd.join(raw),
+        _ => raw.to_path_buf(),
+    };
+    file_url(&path, p.line, p.col)
+}
+
 /// Color of a tone (the theme's palette; paths use the link accent).
 pub fn tone_color(tone: Tone, theme: &Theme) -> Rgba {
-    let k = |kind| color_for(kind, theme).unwrap_or(theme.colors.text);
     match tone {
-        Tone::Command => k(HighlightKind::Function),
-        Tone::Subcommand => k(HighlightKind::Type),
-        Tone::Flag => k(HighlightKind::Property),
-        Tone::Str => k(HighlightKind::String),
         Tone::Path => theme.colors.accent,
-        Tone::Operator => theme.colors.muted,
-        Tone::Var => k(HighlightKind::Constant),
         Tone::Added => theme.colors.success,
         Tone::Removed => theme.colors.error,
+        _ => color_for(tone_kind(tone), theme).unwrap_or(theme.colors.text),
     }
 }
 
@@ -721,9 +870,14 @@ struct Seg {
     style: InlineStyle,
     tone: Option<Tone>,
     file: bool,
+    /// The stretch is an inline-code path (`crate::paths`).
+    path: bool,
+    /// The stretch is the `:line[:col]` suffix of an inline-code path.
+    suffix: bool,
 }
 
-/// Splits the text where the markdown style, a tone or a file link changes.
+/// Splits the text where the markdown style, a tone, a file link or a path (and its suffix)
+/// changes.
 fn segments(flat: &FlatInline, en: &Enrich) -> Vec<Seg> {
     let mut cuts = vec![0, flat.text.len()];
     for (r, _) in &flat.runs {
@@ -734,6 +888,12 @@ fn segments(flat: &FlatInline, en: &Enrich) -> Vec<Seg> {
     }
     for (r, _) in &en.files {
         cuts.extend([r.start, r.end]);
+    }
+    for p in &en.paths {
+        cuts.extend([p.range.start, p.range.end]);
+        if let Some(s) = &p.suffix {
+            cuts.extend([s.start, s.end]);
+        }
     }
     cuts.sort_unstable();
     cuts.dedup();
@@ -761,14 +921,30 @@ fn segments(flat: &FlatInline, en: &Enrich) -> Vec<Seg> {
                 .files
                 .iter()
                 .any(|(x, _)| x.start <= r.start && r.end <= x.end);
+            let path = en
+                .paths
+                .iter()
+                .any(|p| p.range.start <= r.start && r.end <= p.range.end);
+            let suffix = en.paths.iter().any(|p| {
+                p.suffix
+                    .as_ref()
+                    .is_some_and(|s| s.start <= r.start && r.end <= s.end)
+            });
             Seg {
                 range: r,
                 style,
                 tone,
                 file,
+                path,
+                suffix,
             }
         })
         .collect()
+}
+
+/// Chip background of an inline-code path: the accent token, heavily faded (never a raw hex).
+fn accent_chip(accent: Rgba) -> Rgba {
+    Rgba { a: 0.14, ..accent }
 }
 
 fn inline_styles(
@@ -803,6 +979,17 @@ fn inline_styles(
             if let Some(t) = g.tone {
                 h.color = Some(tone_color(t, theme).into());
             }
+            if g.path {
+                // Accent chip (the token faded, never a literal hex) and an underline that marks
+                // it as the link it is; the suffix keeps the chip but fades to muted.
+                h.background_color = Some(accent_chip(c.accent).into());
+                h.color = Some(c.accent.into());
+                h.underline = Some(gpui::UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(c.accent.into()),
+                    wavy: false,
+                });
+            }
             if s.link || g.file {
                 h.color = Some(c.accent.into());
                 h.underline = Some(gpui::UnderlineStyle {
@@ -810,6 +997,9 @@ fn inline_styles(
                     color: Some(c.accent.into()),
                     wavy: false,
                 });
+            }
+            if g.suffix {
+                h.color = Some(c.muted.into());
             }
             (g.range, h)
         })
@@ -840,7 +1030,7 @@ fn code_runs(
             if s.italic {
                 f.style = FontStyle::Italic;
             }
-            let (mut fg, bg) = match (s.code, s.link) {
+            let (mut fg, mut bg) = match (s.code, s.link) {
                 (_, true) => (c.accent, None),
                 (true, false) => (c.text, Some(c.surface_2)),
                 (false, false) => (color, None),
@@ -848,10 +1038,18 @@ fn code_runs(
             if let Some(t) = g.tone {
                 fg = tone_color(t, theme);
             }
-            let linky = s.link || g.file;
-            if g.file {
+            if g.path {
+                // Accent chip and text, like the highlight path; the suffix fades to muted.
+                fg = c.accent;
+                bg = Some(accent_chip(c.accent));
+            }
+            if g.file || s.link {
                 fg = c.accent;
             }
+            if g.suffix {
+                fg = c.muted;
+            }
+            let linky = s.link || g.file || g.path;
             TextRun {
                 len: g.range.len(),
                 font: f,
@@ -1081,8 +1279,84 @@ fn code_block(lang: Option<&str>, text: &str, r: &MdRender<'_>) -> AnyElement {
                 .into_any_element()
         })
         .collect();
+    // A command block can run in a terminal tab. Prompts are dropped, so a `$ cargo test` copied
+    // from a transcript runs as `cargo test`.
+    let run_btn = match (&r.run, hl) {
+        (Some(run), Some(h)) if h.runnable => {
+            let run = run.clone();
+            let cmd: String = body
+                .lines()
+                .map(tint::without_prompt)
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(
+                div()
+                    .id(r.id("md-run"))
+                    .occlude()
+                    .flex_none()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .rounded(px(Radius::CONTROL))
+                    .cursor_pointer()
+                    .text_size(px(ty.ui_size_xs))
+                    .text_color(c.muted)
+                    .hover(move |s| s.bg(c.surface_3).text_color(c.text))
+                    .tooltip(ui_kit::Tooltip::text(
+                        &theme,
+                        "Abrir una terminal en la carpeta del hilo y escribir el comando",
+                    ))
+                    .child(icon(Icon::Terminal, 12.0, c.muted))
+                    .child("Ejecutar")
+                    .on_click(move |_, window, cx| run(cmd.as_str(), window, cx))
+                    .into_any_element(),
+            )
+        }
+        _ => None,
+    };
     let copy_text = body.to_string();
     let copy_group = r.group.clone();
+    let api_btn = r
+        .run
+        .as_ref()
+        .and_then(|_| api_block_kind(lang, body))
+        .map(|kind| {
+            let text = body.to_string();
+            div()
+                .id(r.id("md-api"))
+                .occlude()
+                .flex_none()
+                .h(px(22.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .rounded(px(Radius::CONTROL))
+                .cursor_pointer()
+                .text_size(px(ty.ui_size_xs))
+                .text_color(c.muted)
+                .hover(move |s| s.bg(c.surface_3).text_color(c.text))
+                .tooltip(ui_kit::Tooltip::text(
+                    &theme,
+                    "Cargar la petición en el panel API (sin enviarla)",
+                ))
+                .child(icon(Icon::Link, 12.0, c.muted))
+                .child("Probar en API")
+                .on_click(move |_, _window, cx: &mut App| {
+                    if let Some(bus) = cx.try_global::<crate::hub::ChatEventBus>().cloned() {
+                        bus.emit(
+                            crate::hub::ChatEvent::OpenInApi {
+                                text: text.clone(),
+                                kind,
+                            },
+                            cx,
+                        );
+                    }
+                })
+                .into_any_element()
+        });
     let copy = div()
         .id(r.id("md-copy"))
         .occlude()
@@ -1133,7 +1407,16 @@ fn code_block(lang: Option<&str>, text: &str, r: &MdRender<'_>) -> AnyElement {
                             lang.filter(|l| !l.is_empty()).unwrap_or("texto").to_owned(),
                         )),
                 )
-                .child(copy),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .children(api_btn)
+                        .children(run_btn)
+                        .child(copy),
+                ),
         )
         .child(
             div()
@@ -1341,6 +1624,27 @@ mod tests {
     }
 
     #[test]
+    fn shell_blocks_are_coloured_and_command_only_blocks_are_runnable() {
+        let parsed = parse_markdown(
+            "```bash\n# build\ncargo build --release\nOutput here\n```\n\n\
+             ```\nnpm test\n```\n\n```\nHola mundo\n```\n",
+        );
+        assert_eq!(parsed.code.len(), 3);
+        let bash = &parsed.code[0];
+        assert!(!bash.runnable, "an output line makes the block prose");
+        assert_eq!(bash.lines[0], vec![(0..7, HighlightKind::Comment)]);
+        assert_eq!(bash.lines[1][0], (0..5, HighlightKind::Function));
+        assert_eq!(bash.lines[1][1], (6..11, HighlightKind::Type));
+        assert!(bash.lines[2].is_empty());
+        let cmd = &parsed.code[1];
+        assert!(cmd.runnable);
+        assert_eq!(cmd.lines[0][0], (0..3, HighlightKind::Function));
+        let prose = &parsed.code[2];
+        assert!(!prose.runnable);
+        assert!(prose.lines.iter().all(Vec::is_empty));
+    }
+
+    #[test]
     fn only_web_links_open() {
         assert!(is_openable("https://selachi.dev"));
         assert!(is_openable("mailto:a@b.c"));
@@ -1406,6 +1710,47 @@ mod tests {
     }
 
     #[test]
+    fn flatten_marks_inline_code_that_is_a_path() {
+        let f = flatten(&[
+            Text("mira ".into()),
+            Code("crates/ui_viewer/src/tree_panel.rs:3".into()),
+            Text(" y ".into()),
+            Code("respect_ignore: true".into()),
+            Text(" y ".into()),
+            Code(".env".into()),
+        ]);
+        // Only the two real paths are remembered; the field-like code stays plain.
+        assert_eq!(f.paths.len(), 2, "{:?}", f.paths);
+        let first = &f.paths[0];
+        assert_eq!(
+            &f.text[first.range.clone()],
+            "crates/ui_viewer/src/tree_panel.rs:3"
+        );
+        assert_eq!(&f.text[first.suffix.clone().unwrap()], ":3");
+        assert_eq!((first.line, first.col), (Some(3), None));
+        assert_eq!(&f.text[f.paths[1].range.clone()], ".env");
+        assert!(f.paths[1].suffix.is_none());
+    }
+
+    #[test]
+    fn inline_code_paths_are_toned_and_linked_like_prose_paths() {
+        let f = flatten(&[Text("ver ".into()), Code("integrations.rs:353".into())]);
+        let en = enrich(&f);
+        assert_eq!(en.paths.len(), 1);
+        assert_eq!(en.files.len(), 1);
+        assert_eq!(en.files[0].1, "selachi-file:integrations.rs:353");
+        assert!(
+            en.tones
+                .iter()
+                .any(|(r, t)| *t == Tone::Path && *r == en.paths[0].range)
+        );
+        // Plain inline code is left as it was: no path mark, no link.
+        let f = flatten(&[Code("respect_ignore: true".into())]);
+        let en = enrich(&f);
+        assert!(en.paths.is_empty() && en.files.is_empty());
+    }
+
+    #[test]
     fn only_existing_paths_become_links_and_the_check_is_cached() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -1439,5 +1784,57 @@ mod image_tests {
         );
         let found = local_images(&parse_markdown(&md), dir.path());
         assert_eq!(found, vec![rel]);
+    }
+}
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+    use crate::hub::ApiRequestKind;
+
+    #[test]
+    fn http_and_rest_blocks_offer_the_api_action() {
+        assert_eq!(
+            api_block_kind(Some("http"), "GET https://x/health"),
+            Some(ApiRequestKind::Http)
+        );
+        assert_eq!(
+            api_block_kind(Some("REST"), "POST https://x/users"),
+            Some(ApiRequestKind::Http)
+        );
+        assert_eq!(api_block_kind(Some("http"), "   "), None);
+    }
+
+    #[test]
+    fn shell_blocks_offer_the_api_action_only_for_curl() {
+        assert_eq!(
+            api_block_kind(Some("bash"), "curl https://x/users"),
+            Some(ApiRequestKind::Curl)
+        );
+        assert_eq!(
+            api_block_kind(Some("sh"), "  curl -X POST https://x/users"),
+            Some(ApiRequestKind::Curl)
+        );
+        assert_eq!(
+            api_block_kind(Some("powershell"), "curl.exe https://x"),
+            Some(ApiRequestKind::Curl)
+        );
+        assert_eq!(
+            api_block_kind(Some("cmd"), "curl -H 'X: 1' https://x"),
+            Some(ApiRequestKind::Curl)
+        );
+        assert_eq!(
+            api_block_kind(None, "curl https://x/users"),
+            Some(ApiRequestKind::Curl)
+        );
+    }
+
+    #[test]
+    fn other_blocks_do_not_offer_the_api_action() {
+        assert_eq!(api_block_kind(Some("bash"), "ls -la"), None);
+        assert_eq!(api_block_kind(Some("sh"), "echo curl https://x"), None);
+        assert_eq!(api_block_kind(Some("curl"), "curl https://x"), None);
+        assert_eq!(api_block_kind(Some("rust"), "curl https://x"), None);
+        assert_eq!(api_block_kind(Some("bash"), "curl"), None);
     }
 }

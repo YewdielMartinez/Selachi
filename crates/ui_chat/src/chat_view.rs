@@ -55,6 +55,8 @@ pub struct DraftSpec {
     pub effort: Option<String>,
     pub permission: PermissionMode,
     pub use_worktree: bool,
+    /// Claude account folder; `None` = follow the active account when the thread is created.
+    pub account: Option<Option<String>>,
 }
 
 impl DraftSpec {
@@ -66,6 +68,7 @@ impl DraftSpec {
             effort: None,
             permission: PermissionMode::Ask,
             use_worktree: false,
+            account: None,
         }
     }
 
@@ -81,6 +84,11 @@ impl DraftSpec {
             .effort
             .clone()
             .filter(|_| agents_driver::supports_effort(&self.agent));
+        spec.config_dir = self
+            .account
+            .clone()
+            .flatten()
+            .filter(|_| self.agent == AgentKind::ClaudeCode);
         spec.permission = self.permission;
         spec.use_worktree = self.use_worktree;
         spec.checkpoint_before_turn = should_checkpoint(self.permission);
@@ -152,13 +160,15 @@ pub struct ChatView {
     cstate_dirty: bool,
     /// Commands found on disk for the agent and folder of this view (until the agent reports its own).
     discovered: Vec<agents_driver::SlashCommand>,
-    disc_key: Option<(AgentKind, PathBuf)>,
+    disc_key: Option<(AgentKind, PathBuf, Option<String>)>,
     title_edit: Option<Entity<ui_kit::TextField>>,
     title_subs: Vec<Subscription>,
     branch: Option<String>,
     pending_perm: Option<PermissionMode>,
     pending_model: Option<Option<String>>,
     pending_effort: Option<Option<String>>,
+    /// Claude account folder of the bound thread (`None` = the default account).
+    thread_account: Option<String>,
     notice: Option<String>,
     /// Pending schedules for this thread (the "1 programado · 14:30" chip), soonest first.
     scheduled: Vec<store::Schedule>,
@@ -181,6 +191,9 @@ pub struct ChatView {
     pub(crate) bar_zone: BarZone,
     /// Hides the bar a moment after the pointer left its row (see `copy_ui`).
     pub(crate) hover_leave: Option<Task<()>>,
+    /// The left button is down on a message's text: a selection drag is under way, so the hover
+    /// probe is suspended (the bar stays as it was) until the button is released.
+    pub(crate) selecting: bool,
     /// Focus scope of each bar that was built: focus inside it keeps it open.
     pub(crate) bar_focus: HashMap<RowKey, gpui::FocusHandle>,
     /// The row whose action bar was built in the last frame.
@@ -279,6 +292,7 @@ impl ChatView {
             pending_perm: None,
             pending_model: None,
             pending_effort: None,
+            thread_account: None,
             notice: None,
             scheduled: Vec::new(),
             limit_asked: None,
@@ -291,6 +305,7 @@ impl ChatView {
             hover_row: None,
             bar_zone: Rc::new(RefCell::new(None)),
             hover_leave: None,
+            selecting: false,
             bar_focus: HashMap::new(),
             bar_built: None,
             menu: None,
@@ -644,6 +659,7 @@ impl ChatView {
     pub fn bind_runtime(&mut self, rt: ThreadRuntime, cx: &mut Context<Self>) {
         let id = rt.id();
         self.record = Some(rt.record());
+        self.thread_account = rt.config_dir();
         self.runtime = Some(rt);
         self.mode = ViewMode::Thread;
         self.cache = RowCache::default();
@@ -736,11 +752,20 @@ impl ChatView {
     /// Reads the commands and skills on disk once per (agent, folder): the palette has something
     /// to show before the agent process exists.
     fn refresh_discovered(&mut self, cx: &mut Context<Self>) {
+        // The Claude account's folder decides which user-level skills and commands exist.
         let key = match (&self.mode, &self.record) {
-            (ViewMode::Draft { spec, .. }, _) => {
-                spec.project.clone().map(|p| (spec.agent.clone(), p))
-            }
-            (_, Some(r)) => Some((r.agent.clone(), r.cwd().to_path_buf())),
+            (ViewMode::Draft { spec, .. }, _) => spec.project.clone().map(|p| {
+                let account = match &spec.account {
+                    Some(dir) => dir.clone(),
+                    None => self.hub.read(cx).active_account_dir(),
+                };
+                (spec.agent.clone(), p, account)
+            }),
+            (_, Some(r)) => Some((
+                r.agent.clone(),
+                r.cwd().to_path_buf(),
+                self.thread_account.clone(),
+            )),
             _ => None,
         };
         let Some(key) = key else { return };
@@ -749,9 +774,11 @@ impl ChatView {
         }
         self.disc_key = Some(key.clone());
         self.discovered.clear();
-        let (kind, cwd) = key;
-        let task =
-            cx.background_spawn(async move { agents_driver::commands::discover(&kind, &cwd) });
+        let (kind, cwd, account) = key;
+        let task = cx.background_spawn(async move {
+            let dir = account.as_deref().map(std::path::Path::new);
+            agents_driver::commands::discover_for(&kind, &cwd, dir)
+        });
         cx.spawn(async move |this, cx| {
             let found = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -926,6 +953,10 @@ impl ChatView {
                 agent: spec.agent.clone(),
                 model: spec.model.clone(),
                 effort: spec.effort.clone(),
+                account: spec
+                    .account
+                    .clone()
+                    .unwrap_or_else(|| hub.active_account_dir()),
                 agents,
                 project_root: spec.project.clone(),
                 branch: None,
@@ -951,6 +982,7 @@ impl ChatView {
                     Some(e) => e.clone(),
                     None => r.effort.clone(),
                 },
+                account: self.thread_account.clone(),
                 agents,
                 project_root: Some(r.cwd().to_path_buf()),
                 branch: self.branch.clone(),
@@ -1049,6 +1081,9 @@ impl ChatView {
         };
         if *creating {
             return;
+        }
+        if spec.account.is_none() {
+            spec.account = Some(self.hub.read(cx).active_account_dir());
         }
         // a draft that picked no model starts with the agent's default the user chose
         if spec.model.is_none() {
@@ -1275,6 +1310,32 @@ impl ChatView {
                 }
                 _ => {}
             },
+            ComposerEvent::SetAccount(dir) => match (&mut self.mode, self.runtime.clone()) {
+                (ViewMode::Draft { spec, .. }, _) => {
+                    spec.account = Some(dir);
+                    self.cstate_dirty = true;
+                    self.refresh_discovered(cx);
+                    cx.notify();
+                }
+                (_, Some(rt)) => {
+                    let hub = self.hub.read(cx);
+                    let acct = dir
+                        .as_deref()
+                        .and_then(|d| hub.claude_accounts().iter().find(|a| a.config_dir == d));
+                    let label = acct.map_or("Predeterminada".to_string(), |a| a.name.clone());
+                    let share = acct.is_some_and(|a| a.share_settings);
+                    match rt.switch_account(dir.clone(), label, share) {
+                        Ok(()) => {
+                            self.thread_account = dir;
+                            self.cstate_dirty = true;
+                            self.refresh_discovered(cx);
+                            cx.notify();
+                        }
+                        Err(e) => self.set_notice(format!("No se pudo cambiar de cuenta: {e}"), cx),
+                    }
+                }
+                _ => {}
+            },
             ComposerEvent::PickAgent(kind) => match (&mut self.mode, self.runtime.clone()) {
                 (ViewMode::Draft { spec, .. }, _) => {
                     spec.agent = kind;
@@ -1464,6 +1525,19 @@ impl ChatView {
             (agent_mark(&r.agent), model_label(model.as_deref()))
         });
         let cost = self.cost_label(cx);
+        // With several Claude accounts, which one this chat runs on (click: the composer's menu).
+        let account = rec
+            .as_ref()
+            .filter(|r| r.agent == AgentKind::ClaudeCode)
+            .and_then(|_| {
+                let accounts = self.hub.read(cx).claude_accounts();
+                (!accounts.is_empty()).then(|| {
+                    accounts
+                        .iter()
+                        .find(|a| Some(&a.config_dir) == self.thread_account.as_ref())
+                        .map_or("Predeterminada".to_string(), |a| a.name.clone())
+                })
+            });
         let menu = rec.is_some().then(|| self.thread_menu(window, cx));
         let narrow = self.viewport_w < 640.0;
         let inner = div()
@@ -1497,6 +1571,27 @@ impl ChatView {
                     .text_color(c.muted)
                     .tooltip(ui_kit::Tooltip::text(&t, tip))
                     .child(SharedString::from(text))
+            }))
+            .children(account.map(|name| {
+                div()
+                    .id("chat-account")
+                    .flex_none()
+                    .max_w(px(140.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(Radius::CHIP))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(c.surface_2))
+                    .tooltip(ui_kit::Tooltip::text(&t, "Cuenta de Claude de este chat"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.composer.update(cx, |c, cx| c.toggle_account_menu(cx));
+                    }))
+                    .child(SharedString::from(name))
             }))
             .children(agent.map(|(mark, model)| {
                 div()
@@ -1971,6 +2066,56 @@ impl ChatView {
             .as_ref()
             .and_then(|rt| rt.queued().first().map(|q| q.id));
         cx.notify();
+    }
+
+    /// A left press on a message's text starts a possible selection drag. While it lasts the hover
+    /// probe is suspended, so no bar appears or disappears under the pointer and the text cannot
+    /// move away from the drag.
+    pub(crate) fn begin_selection_drag(&mut self, cx: &mut Context<Self>) {
+        if !self.selecting {
+            self.selecting = true;
+            cx.notify();
+        }
+    }
+
+    /// The left button is up: hover can follow the pointer again.
+    pub(crate) fn end_selection_drag(&mut self, cx: &mut Context<Self>) {
+        if self.selecting {
+            self.selecting = false;
+            cx.notify();
+        }
+    }
+
+    /// Window-level release watcher: ends [`Self::selecting`] wherever the button comes up (also
+    /// outside the chat). While selecting, a move with no button covers a release the window
+    /// missed. Absolute and hitbox-less: it neither paints nor takes space.
+    fn drag_probe(&self, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity().downgrade();
+        let up = this.clone();
+        let moved = this;
+        let selecting = self.selecting;
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture && ev.button == MouseButton::Left {
+                        up.update(cx, |v, cx| v.end_selection_drag(cx)).ok();
+                    }
+                });
+                if selecting {
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Capture
+                            && ev.pressed_button != Some(MouseButton::Left)
+                        {
+                            moved.update(cx, |v, cx| v.end_selection_drag(cx)).ok();
+                        }
+                    });
+                }
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
     }
 
     fn render_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2853,6 +2998,7 @@ impl Render for ChatView {
             .line_height(relative(1.4))
             .child(self.measured.probe())
             .child(self.resize_probe())
+            .child(self.drag_probe(cx))
             .child(content)
     }
 }

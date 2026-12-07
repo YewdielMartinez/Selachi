@@ -1510,3 +1510,90 @@ fn export_markdown_json_and_reimport_create_a_new_thread() {
     rt.close();
     irt.close();
 }
+
+#[test]
+fn a_claude_thread_spawns_and_resumes_under_its_account_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = done_script();
+    let store = store_at(dir.path(), &factory, None);
+    let config_of = |i: usize| {
+        let env = factory.rec.lock().spawns[i].1.env.clone();
+        env.into_iter()
+            .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+            .map(|(_, v)| v)
+    };
+
+    let mut work = spec(dir.path(), AgentKind::ClaudeCode);
+    work.config_dir = Some("C:/h/.claude-work".into());
+    let rec = store.create_thread(work).unwrap();
+    let rt = store.open(rec.id).unwrap();
+    rt.send("hi", vec![]).unwrap();
+    factory.wait("spawn", |r| r.spawns.len() == 1);
+    assert_eq!(config_of(0), Some(Some("C:/h/.claude-work".to_string())));
+    rt.close();
+    drop(store);
+
+    // After a restart the same folder is used, so `--resume` finds the session.
+    let store = store_at(dir.path(), &factory, None);
+    let rt = store.open(rec.id).unwrap();
+    rt.send("again", vec![]).unwrap();
+    factory.wait("respawn", |r| r.spawns.len() == 2);
+    assert_eq!(config_of(1), Some(Some("C:/h/.claude-work".to_string())));
+    rt.close();
+
+    // The default account removes any inherited variable instead of leaving it alone.
+    let rec = store
+        .create_thread(spec(dir.path(), AgentKind::ClaudeCode))
+        .unwrap();
+    let rt = store.open(rec.id).unwrap();
+    rt.send("hi", vec![]).unwrap();
+    factory.wait("default spawn", |r| r.spawns.len() == 3);
+    assert_eq!(config_of(2), Some(None));
+    rt.close();
+}
+
+#[test]
+fn switching_account_copies_the_session_and_resumes_under_the_new_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("acct-a"), dir.path().join("acct-b"));
+    let proj = a.join("projects").join("C--work");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("sess-1.jsonl"), "{}\n").unwrap();
+    let factory = FakeFactory::new(|_, _| {
+        vec![
+            AgentEvent::SessionStarted {
+                session_id: "sess-1".into(),
+                model: None,
+            },
+            AgentEvent::Status(AgentStatus::Working),
+            AgentEvent::Status(AgentStatus::Done),
+        ]
+    });
+    let store = store_at(dir.path(), &factory, None);
+    let mut sp = spec(dir.path(), AgentKind::ClaudeCode);
+    sp.config_dir = Some(a.to_string_lossy().into_owned());
+    let rec = store.create_thread(sp).unwrap();
+    let rt = store.open(rec.id).unwrap();
+    rt.send("hi", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Done));
+
+    rt.switch_account(Some(b.to_string_lossy().into_owned()), "Personal".into(), false)
+        .unwrap();
+    assert!(rt.wait_for(T, |s| s
+        .messages
+        .iter()
+        .any(|m| m.plain_text().contains("Personal"))));
+    assert!(b.join("projects/C--work/sess-1.jsonl").is_file());
+    assert!(proj.join("sess-1.jsonl").is_file(), "the first account keeps its copy");
+    assert_eq!(rt.config_dir(), Some(b.to_string_lossy().into_owned()));
+
+    rt.send("again", vec![]).unwrap();
+    factory.wait("respawn", |r| r.spawns.len() == 2);
+    let rec = factory.rec.lock();
+    assert_eq!(rec.spawns[1].1.resume_session.as_deref(), Some("sess-1"));
+    assert!(rec.spawns[1]
+        .1
+        .env
+        .iter()
+        .any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v.as_deref() == Some(&*b.to_string_lossy())));
+}

@@ -34,6 +34,7 @@
 //! index_url`, `[layout]`...): there is no side storage.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod accounts_ui;
 mod agents;
 mod agents_ui;
 mod delegation_ui;

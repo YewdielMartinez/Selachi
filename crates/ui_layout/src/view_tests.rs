@@ -145,3 +145,34 @@ fn escape_cancels_the_naming_and_returns_the_focus(cx: &mut TestAppContext) {
     let root = panel.read_with(vcx, |p, _| p.root_focus.clone());
     assert!(testing::is_focused(vcx, &root));
 }
+
+#[gpui::test]
+fn clicking_a_toggle_twice_returns_to_the_starting_layout(cx: &mut TestAppContext) {
+    let (panel, seen, vcx) = open(cx);
+    testing::click_id(vcx, "zen");
+    vcx.run_until_parked();
+    assert!(panel.read_with(vcx, |p, _| p.layout().zen));
+    testing::click_id(vcx, "zen");
+    vcx.run_until_parked();
+    assert!(
+        !panel.read_with(vcx, |p, _| p.layout().zen),
+        "the second click turns the toggle off again"
+    );
+    assert_eq!(seen.borrow().len(), 2, "each click emitted one config");
+}
+
+#[gpui::test]
+fn the_builtin_presets_are_resolved_once_when_the_panel_is_built(cx: &mut TestAppContext) {
+    let (panel, _, vcx) = open(cx);
+    let builtins = panel.read_with(vcx, |p, _| p.builtins.clone());
+    assert_eq!(builtins.len(), BuiltinPreset::ALL.len());
+    for (id, .., layout) in &builtins {
+        assert!(matches!(id, PresetId::Builtin(_)));
+        // The cached thumbnail layouts are already normalized: resolving them again is a no-op.
+        let mut again = layout.clone();
+        assert!(
+            again.normalize().is_empty(),
+            "{id:?} was not normalized before caching"
+        );
+    }
+}

@@ -22,6 +22,8 @@ pub enum Tone {
     Operator,
     /// `$VAR`, `%VAR%`, `$env:VAR`.
     Var,
+    /// `# ...` to the end of the line (shell and PowerShell comments).
+    Comment,
     /// `+12`
     Added,
     /// `-3`
@@ -246,7 +248,7 @@ pub fn looks_like_command(s: &str) -> bool {
 fn is_operator(w: &str) -> bool {
     matches!(
         w,
-        "|" | "||" | "&&" | "&" | ";" | ">" | ">>" | "<" | "2>" | "2>&1" | "&>"
+        "|" | "||" | "&&" | "&" | ";" | ">" | ">>" | "<" | "2>" | "2>&1" | "&>" | "\\" | "`" | "^"
     )
 }
 
@@ -304,13 +306,23 @@ fn words(s: &str) -> Vec<(Range<usize>, &str)> {
 
 /// Tones of a shell command line. The first word of every pipeline segment is the command (a
 /// known program also colours its subcommand), `-x` / `--x` are flags, quoted text is a string,
-/// words with a path separator or a known extension are paths, `|` `&&` `>`... operators.
+/// words with a path separator or a known extension are paths, `|` `&&` `>`... operators, and a
+/// word starting with `#` opens a comment that runs to the end of the line.
 pub fn tokenize_command(s: &str) -> Vec<(Range<usize>, Tone)> {
+    tokenize_from(s, true)
+}
+
+/// [`tokenize_command`] where the first word is a command only when `expect_cmd` (a line that a
+/// `\` or `` ` `` continues is arguments).
+fn tokenize_from(s: &str, mut expect_cmd: bool) -> Vec<(Range<usize>, Tone)> {
     let mut out = Vec::new();
-    let mut expect_cmd = true;
     let mut sub_pending = false;
     let mut prompt_skipped = false;
     for (r, w) in words(s) {
+        if w.starts_with('#') {
+            out.push((r.start..s.len(), Tone::Comment));
+            break;
+        }
         if !prompt_skipped && out.is_empty() && matches!(w, "$" | ">" | "PS>") {
             prompt_skipped = true;
             out.push((r, Tone::Operator));
@@ -374,6 +386,76 @@ pub fn tokenize_command(s: &str) -> Vec<(Range<usize>, Tone)> {
         }
     }
     out
+}
+
+/// A line that a `\` (bash), `` ` `` (PowerShell) or `^` (cmd) at its end continues.
+fn continues(line: &str) -> bool {
+    line.trim_end().ends_with(['\\', '`', '^'])
+}
+
+/// Does a line of a shell block read as a command? A [`looks_like_command`] line, or, when the
+/// block says it is shell (`explicit`), a line that starts with a known program.
+fn reads_as_command(line: &str, explicit: bool) -> bool {
+    looks_like_command(line) || (explicit && line.split_whitespace().next().is_some_and(is_program))
+}
+
+/// Is a fenced block nothing but commands: every line a command, a `#` comment or the
+/// continuation of one, and at least one command? Output mixed in makes it prose. `explicit`: the
+/// block's language is a shell.
+pub fn is_command_block(body: &str, explicit: bool) -> bool {
+    let mut commands = 0;
+    let mut cont = false;
+    for line in body.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            cont = false;
+            continue;
+        }
+        if !cont && !t.starts_with('#') {
+            if !reads_as_command(t, explicit) {
+                return false;
+            }
+            commands += 1;
+        }
+        cont = continues(t);
+    }
+    commands > 0
+}
+
+/// Token colours of a shell block, one list per line (line-relative ranges). Only the lines that
+/// read as commands, their continuations and the `#` comments are tokenized; the rest (output)
+/// stays plain.
+pub fn tokenize_shell_block(body: &str, explicit: bool) -> Vec<Vec<(Range<usize>, Tone)>> {
+    let mut cont = false;
+    body.split('\n')
+        .map(|line| {
+            let t = line.trim();
+            let continued = cont;
+            cont = !t.is_empty() && continues(t);
+            if continued || t.starts_with('#') || reads_as_command(t, explicit) {
+                tokenize_from(line, !continued)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
+/// Fenced-block language names that are shells (the first word of the info string, lowercase).
+pub fn is_shell_lang(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "bash" | "sh" | "shell" | "zsh" | "console" | "powershell" | "pwsh" | "ps1" | "cmd"
+    )
+}
+
+/// The command of a line copied from a transcript: a leading `$ `, `> ` or `PS> ` is dropped.
+pub fn without_prompt(line: &str) -> &str {
+    let t = line.trim_start();
+    ["PS> ", "$ ", "> "]
+        .iter()
+        .find_map(|p| t.strip_prefix(p))
+        .unwrap_or(line)
 }
 
 /// File mentions in `s`: `src/x.ts`, `src\x.ts:12`, `a.rs:3:9`, `C:\dev\a.rs`, `Cargo.toml`.
@@ -564,6 +646,73 @@ mod tests {
             "a glob value that is not a path stays plain"
         );
         assert_eq!(toks("$ ls")[0], ("$", Operator));
+    }
+
+    #[test]
+    fn comments_run_to_the_end_of_the_line() {
+        use Tone::*;
+        assert_eq!(
+            toks("git status # ver cambios"),
+            vec![
+                ("git", Command),
+                ("status", Subcommand),
+                ("# ver cambios", Comment)
+            ]
+        );
+        assert_eq!(
+            toks(r#"echo "a # b""#),
+            vec![("echo", Command), (r#""a # b""#, Str)]
+        );
+    }
+
+    #[test]
+    fn shell_blocks_colour_commands_and_continuations_only() {
+        use Tone::*;
+        let install = "npm install \\";
+        let body = format!("# instalar\n{install}\n  --save-dev vitest\n\nTotal: 3 packages");
+        let lines = tokenize_shell_block(&body, true);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], vec![(0..10, Comment)]);
+        let l1: Vec<_> = lines[1]
+            .iter()
+            .map(|(r, t)| (&install[r.clone()], *t))
+            .collect();
+        assert_eq!(
+            l1,
+            vec![("npm", Command), ("install", Subcommand), ("\\", Operator)]
+        );
+        assert_eq!(
+            lines[2],
+            vec![(2..12, Flag)],
+            "a continued line is arguments"
+        );
+        assert!(lines[3].is_empty());
+        assert!(lines[4].is_empty(), "output stays plain");
+    }
+
+    #[test]
+    fn command_blocks_need_only_commands() {
+        assert!(is_command_block("cargo test -p ui_chat", false));
+        assert!(is_command_block("$ npm i\n# luego\nnpm run dev", false));
+        assert!(is_command_block(
+            "npm install \\\n  --save-dev vitest",
+            false
+        ));
+        assert!(!is_command_block("npm install\nAdded 3 packages", false));
+        assert!(!is_command_block("Hola mundo", false));
+        assert!(!is_command_block("# solo un comentario", true));
+        assert!(!is_command_block("{\"a\": 1}", false));
+        assert!(is_command_block("ls -la\n", true));
+    }
+
+    #[test]
+    fn shell_names_and_prompts() {
+        assert!(is_shell_lang("PowerShell"));
+        assert!(is_shell_lang("bash"));
+        assert!(!is_shell_lang("rust"));
+        assert_eq!(without_prompt("$ cargo build"), "cargo build");
+        assert_eq!(without_prompt("PS> npm i"), "npm i");
+        assert_eq!(without_prompt("cargo test"), "cargo test");
     }
 
     #[test]

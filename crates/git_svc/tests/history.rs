@@ -371,7 +371,9 @@ fn compare_branches_both_modes_and_working_tree() {
         .collect();
     assert_eq!(names, ["base.txt", "feat.txt"]);
     assert_eq!(c.totals(), (3, 0));
-    assert_eq!(c.commits.len(), 2);
+    assert_eq!(c.commits_b.len(), 2);
+    assert_eq!(c.commits_a.len(), 1, "only main's new commit");
+    assert_eq!(c.files_total, 2);
     assert!(c.merge_base.is_some());
     let diff = r
         .compare_diff("main", Some("feature"), CompareMode::MergeBase, &c.files[0])

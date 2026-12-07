@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use chat_core::{ApprovalDecision, ApprovalState, CostSource, ToolClass, ToolStatus};
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement as _, SharedString,
-    Styled as _, div, prelude::*, px, relative,
+    AnyElement, App, ClickEvent, Context, FontWeight, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 use theme::Radius;
 use ui_kit::{
@@ -49,15 +49,36 @@ impl ChatView {
             .then(|| self.selection_bar(&row.key, id, cx))
             .flatten();
         let key = row.key.clone();
-        let has_selection = selection_bar.is_some();
+        let selecting = self.selecting;
+        // A left press on the text may start a selection drag: track it so the hover bar is not
+        // shown, hidden or moved while the user drags (the bar is an absolute overlay: it never
+        // changes the row's height, the text stays under the pointer).
+        let body = if hoverable {
+            div()
+                .w_full()
+                .min_w_0()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                        this.begin_selection_drag(cx)
+                    }),
+                )
+                .child(body)
+                .into_any_element()
+        } else {
+            body
+        };
         let hover = div()
             .id(("row-hover", id))
             .debug_selector(move || format!("row-hover-{id}"))
             .relative()
             .w_full()
             .min_w_0()
-            .when(hoverable, |d| d.child(self.hover_probe(&key, cx)))
-            .when(has_selection, |d| d.pb(px(32.0)))
+            // While a selection drag is active the probe is left out: the pointer does not move
+            // the hover state (or notify the view) until the button is released.
+            .when(hoverable && !selecting, |d| {
+                d.child(self.hover_probe(&key, cx))
+            })
             .child(body)
             .children(selection_bar)
             .children(bar)
@@ -115,13 +136,11 @@ impl ChatView {
             .then(|| self.selection_bar(&row.key, id, cx))
             .flatten();
         let key = row.key.clone();
-        let has_selection = selection_bar.is_some();
         let hover = div()
             .id(("static-row", id))
             .relative()
             .w_full()
             .min_w_0()
-            .when(has_selection, |d| d.pb(px(32.0)))
             .child(body)
             .children(selection_bar);
         let body = if hoverable {
@@ -275,6 +294,20 @@ impl ChatView {
                 let cwd = self.cwd();
                 let paths = self.paths.clone();
                 let md_images = crate::md::local_images(body.parsed(), &cwd);
+                // The command blocks of a thread's text run through the same hook as the tool
+                // rows' "Abrir en terminal".
+                let run = self.thread_id().map(|thread| {
+                    let hub = self.hub.clone();
+                    let cwd = cwd.clone();
+                    Rc::new(move |command: &str, _: &mut Window, cx: &mut App| {
+                        let ev = crate::hub::ChatEvent::OpenInTerminal {
+                            thread,
+                            command: command.to_owned(),
+                            cwd: cwd.clone(),
+                        };
+                        hub.update(cx, |h, cx| h.emit_event(ev, cx));
+                    }) as crate::md::RunCode
+                });
                 div()
                     .w_full()
                     .min_w_0()
@@ -287,6 +320,7 @@ impl ChatView {
                         &group,
                         &cwd,
                         &paths,
+                        run,
                     ))
                     .when(!md_images.is_empty(), |d| {
                         d.child(

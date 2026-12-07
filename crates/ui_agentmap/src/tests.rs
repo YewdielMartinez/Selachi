@@ -2802,3 +2802,83 @@ fn page_keys_move_the_tree_selection_and_keep_it_visible(cx: &mut TestAppContext
         "PageUp did not bring the view back up ({after_down} -> {after_up})"
     );
 }
+
+#[gpui::test]
+fn the_plan_board_lists_plans_and_renders_a_card_detail(cx: &mut TestAppContext) {
+    let rig = rig();
+    let plans_dir = rig.runs().join("plans");
+    std::fs::create_dir_all(&plans_dir).unwrap();
+    std::fs::write(
+        plans_dir.join("plan-test.json"),
+        r#"{
+          "version": 1,
+          "id": "plan-test",
+          "name": "Login con JWT",
+          "goal": "Agregar login con JWT al API",
+          "project": "C:/p",
+          "status": "running",
+          "created_at": "2026-12-07T15:30:12Z",
+          "budget_tokens": 100000,
+          "used_tokens": 4000,
+          "cost_usd": 0.2,
+          "tasks": [
+            {
+              "id": "diseno",
+              "profile": "Arquitecto",
+              "agent": "claude",
+              "model": "opus",
+              "goal": "Diseña la interfaz",
+              "state": "done",
+              "attempts": [{
+                "run_id": "2", "status": "ok", "tokens": 2000, "cost_usd": 0.1,
+                "checks": [{"cmd": "cargo check", "ok": true, "exit_code": 0,
+                            "secs": 1.5, "output_tail": "ok"}]
+              }],
+              "summary": "Tipos definidos",
+              "lessons": ["Reusar el módulo auth"]
+            },
+            {
+              "id": "api",
+              "profile": "Backend",
+              "agent": "codex",
+              "goal": "Implementa el endpoint",
+              "depends": ["diseno"],
+              "state": "pending",
+              "attempts": []
+            }
+          ],
+          "diff_stat": {"files": 1, "added": 5, "removed": 0}
+        }"#,
+    )
+    .unwrap();
+
+    let m = model(cx, &rig);
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    cx.read_entity(&m, |m, _| {
+        assert!(m.plans_loaded());
+        assert_eq!(m.plans().len(), 1);
+        assert_eq!(m.plans()[0].name, "Login con JWT");
+    });
+
+    let (view, vcx) = open_view(cx, &m);
+    view.update(vcx, |v, cx| v.set_mode(MapMode::Plans, cx));
+    vcx.run_until_parked();
+    for _ in 0..3 {
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+    view.update(vcx, |v, cx| {
+        v.selected_task = Some("diseno".to_string());
+        cx.notify();
+    });
+    for _ in 0..3 {
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+    // the empty folder takes the explanatory state, not the board
+    assert!(
+        testing::bounds_of(vcx, "agentmap-plan-board").is_some(),
+        "the plan board must be on screen"
+    );
+}

@@ -30,6 +30,10 @@ use std::time::UNIX_EPOCH;
 pub struct IngestConfig {
     /// Root of Claude Code projects (`~/.claude/projects`).
     pub claude_projects: Option<PathBuf>,
+    /// Extra Claude accounts as `(account id, projects folder)`: each account's own
+    /// `<config_dir>/projects`. Their rows are tagged with the id; `claude_projects` is the
+    /// default account.
+    pub claude_accounts: Vec<(String, PathBuf)>,
     /// Root of Codex sessions (`~/.codex/sessions`).
     pub codex_sessions: Option<PathBuf>,
     /// OpenCode data directory (`~/.local/share/opencode`): `opencode.db` and legacy `storage/`.
@@ -53,6 +57,7 @@ impl IngestConfig {
             .map(|p| p.join("sessions"));
         IngestConfig {
             claude_projects: claude,
+            claude_accounts: Vec::new(),
             codex_sessions: codex,
             opencode_data: opencode::default_data_dir(),
             antigravity_data: antigravity::default_gemini_dir(),
@@ -84,6 +89,9 @@ impl IngestConfig {
         if let Some(p) = &self.claude_projects {
             v.push((p.clone(), true));
         }
+        for (_, p) in &self.claude_accounts {
+            v.push((p.clone(), true));
+        }
         if let Some(p) = &self.codex_sessions {
             v.push((p.clone(), true));
         }
@@ -109,7 +117,11 @@ impl IngestConfig {
     /// to run on every file-system event.
     pub fn classify(&self, path: &Path) -> Option<SourceKind> {
         let name = path.file_name()?.to_str()?;
-        if let Some(root) = &self.claude_projects {
+        let claude_roots = self
+            .claude_projects
+            .iter()
+            .chain(self.claude_accounts.iter().map(|(_, p)| p));
+        for root in claude_roots {
             if path.starts_with(root) {
                 return path
                     .extension()
@@ -146,6 +158,16 @@ impl IngestConfig {
             }
         }
         None
+    }
+}
+
+impl IngestConfig {
+    /// The Claude account whose projects folder holds `path`; `None` for the default account.
+    fn claude_account_of(&self, path: &Path) -> Option<String> {
+        self.claude_accounts
+            .iter()
+            .find(|(_, root)| path.starts_with(root))
+            .map(|(id, _)| id.clone())
     }
 }
 
@@ -199,6 +221,8 @@ struct SourceFile {
     path: PathBuf,
     agent: Agent,
     kind: Kind,
+    /// Claude account id the file belongs to (`None`: the default one, or not a Claude log).
+    account: Option<String>,
 }
 
 impl Ingestor {
@@ -225,7 +249,13 @@ impl Ingestor {
 
     fn discover(&self) -> Vec<SourceFile> {
         let mut out = vec![];
-        if let Some(root) = &self.cfg.claude_projects {
+        let default = self.cfg.claude_projects.iter().map(|p| (None, p));
+        let extra = self
+            .cfg
+            .claude_accounts
+            .iter()
+            .map(|(id, p)| (Some(id), p));
+        for (account, root) in default.chain(extra) {
             let mut files = vec![];
             walk(root, &mut files);
             for p in files {
@@ -234,6 +264,7 @@ impl Ingestor {
                         path: p,
                         agent: Agent::Claude,
                         kind: Kind::Plain,
+                        account: account.cloned(),
                     });
                 }
             }
@@ -251,12 +282,14 @@ impl Ingestor {
                         path: p,
                         agent: Agent::Codex,
                         kind: Kind::Zst,
+                        account: None,
                     });
                 } else if name.ends_with(".jsonl") {
                     out.push(SourceFile {
                         path: p,
                         agent: Agent::Codex,
                         kind: Kind::Plain,
+                        account: None,
                     });
                 }
             }
@@ -322,10 +355,14 @@ impl Ingestor {
                         Agent::Claude => rep.claude_files += 1,
                         _ => rep.codex_files += 1,
                     }
+                    let account = (agent == Agent::Claude)
+                        .then(|| self.cfg.claude_account_of(p))
+                        .flatten();
                     let f = SourceFile {
                         path: p.clone(),
                         agent,
                         kind,
+                        account,
                     };
                     if let Err(e) = self.scan_file(&f, &mut rep) {
                         if is_db_error(&e) {
@@ -745,7 +782,15 @@ impl Ingestor {
                             continue;
                         }
                         rep.lines += 1;
-                        process_line(&self.store, f.agent, line, &fallback_session, &mut ctx, rep)?;
+                        process_line(
+                            &self.store,
+                            f.agent,
+                            f.account.as_deref(),
+                            line,
+                            &fallback_session,
+                            &mut ctx,
+                            rep,
+                        )?;
                     }
                     Err(e) => {
                         read_err = Some(anyhow::Error::new(e).context("read"));
@@ -789,6 +834,7 @@ impl Ingestor {
 fn process_line(
     store: &Store,
     agent: Agent,
+    account: Option<&str>,
     line: &str,
     fallback_session: &str,
     ctx: &mut CodexCtx,
@@ -803,7 +849,7 @@ fn process_line(
                     rep.synthetic_skipped += 1;
                 }
                 if let Some(e) = &l.usage {
-                    count_upsert(store.upsert_usage(e)?, rep);
+                    count_upsert(store.upsert_usage_for(e, account)?, rep);
                 }
                 for t in &l.touches {
                     if store.insert_touch(t)? {
@@ -811,7 +857,7 @@ fn process_line(
                     }
                 }
                 if let Some(r) = &l.rate_limit {
-                    if store.insert_rate_limit(r)? {
+                    if store.insert_rate_limit_for(r, account)? {
                         rep.rate_snapshots_inserted += 1;
                     }
                 }

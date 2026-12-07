@@ -33,6 +33,7 @@
 //! | `file_edit` | `path` (project-relative, `/`), `added`, `removed` (line counts, approximate when the agent's tool input was truncated); written after the `tool_end` of a successful edit, one per file |
 //! | `approval` | `request` (redacted command, or `tool: detail`), `decision` = `allowed` \| `denied` \| `auto` \| `blocked` \| `always_run` \| `always_profile`, `mode` (`ask` \| `allowlist` \| `auto`, the mode in force when it was asked), `reason` (optional: why it was denied / blocked, or a note) |
 //! | `status` | `status`: `working` \| `waiting` \| `done` \| `error` while the agent runs (the chat thread's status), then exactly one final run status: `done` \| `error` \| `cancelled` \| `timed_out` \| `budget_exceeded` |
+//! | `loop_detected` | `kind` = `command_failing` \| `tool_repeated` \| `file_read_repeated`, `detail` (what looped), `count` (how many times when it fired); written once per signature by the loop watchdog |
 //! | `follow_up` | `reason` = `background` \| `denial`, `text`: the automatic message the harness sent after a turn that ended early (a command still running, or a refused request the agent had not been told about) |
 //! | `follow_up` | `reason` = `background` \| `denial`, `text`: the automatic message the harness sent after a turn that ended early (a command still running, or a refused request the agent had not been told about) |
 //! | `truncated` | `limit_bytes`: written once when the file reached 5 MB |
@@ -149,6 +150,13 @@ pub enum EventBody {
         reason: String,
         text: String,
     },
+    /// The loop watchdog noticed the agent going in circles (see [`crate::watchdog`]).
+    LoopDetected {
+        /// `command_failing` | `tool_repeated` | `file_read_repeated`.
+        kind: String,
+        detail: String,
+        count: u32,
+    },
 }
 
 fn yes() -> bool {
@@ -186,7 +194,9 @@ impl RunEvent {
 
     fn tier(&self) -> u8 {
         match self.body {
-            EventBody::Status { .. } | EventBody::Truncated { .. } => 0,
+            EventBody::Status { .. }
+            | EventBody::Truncated { .. }
+            | EventBody::LoopDetected { .. } => 0,
             EventBody::ToolEnd { .. } | EventBody::Approval { .. } => 1,
             _ => 2,
         }
@@ -350,6 +360,10 @@ pub struct Recorder {
     pending: String,
     last_delta: Option<Instant>,
     delta_interval: Duration,
+    /// Optional loop watchdog: every committed event goes through it (see [`crate::watchdog`]).
+    watchdog: Option<crate::watchdog::Watchdog>,
+    /// Alerts the watchdog produced since the run last looked at them.
+    loop_alerts: Vec<crate::watchdog::LoopAlert>,
 }
 
 impl Recorder {
@@ -367,7 +381,19 @@ impl Recorder {
             pending: String::new(),
             last_delta: None,
             delta_interval: DELTA_INTERVAL,
+            watchdog: None,
+            loop_alerts: Vec::new(),
         }
+    }
+
+    /// Watch this run for loops. Not called with `[delegation] loop_action = "off"`.
+    pub fn set_watchdog(&mut self, watchdog: crate::watchdog::Watchdog) {
+        self.watchdog = Some(watchdog);
+    }
+
+    /// The alerts the watchdog produced since the last call.
+    pub fn take_alerts(&mut self) -> Vec<crate::watchdog::LoopAlert> {
+        std::mem::take(&mut self.loop_alerts)
     }
 
     pub fn log(&self) -> &EventLog {
@@ -414,6 +440,18 @@ impl Recorder {
     pub fn commit(&mut self) {
         for ev in std::mem::take(&mut self.out) {
             self.log.append(&ev);
+            let Some(watchdog) = self.watchdog.as_mut() else {
+                continue;
+            };
+            if let Some(alert) = watchdog.observe(&ev) {
+                let body = EventBody::LoopDetected {
+                    kind: alert.kind.as_str().to_string(),
+                    detail: alert.detail.clone(),
+                    count: alert.count,
+                };
+                self.log.append(&RunEvent::new(ev.t, body));
+                self.loop_alerts.push(alert);
+            }
         }
     }
 
@@ -846,6 +884,23 @@ mod tests {
         assert!(v.get("path").is_none());
         let v: Value = serde_json::from_str(&evs[2].to_line()).unwrap();
         assert_eq!(v["decision"], "always_profile");
+        // the loop watchdog event round-trips under its documented type
+        let looped = RunEvent::new(
+            4,
+            EventBody::LoopDetected {
+                kind: "command_failing".into(),
+                detail: "el comando «cargo test» falló 3 veces".into(),
+                count: 3,
+            },
+        );
+        assert_eq!(
+            RunEvent::parse_line(&looped.to_line()).as_ref(),
+            Some(&looped)
+        );
+        let v: Value = serde_json::from_str(&looped.to_line()).unwrap();
+        assert_eq!(v["type"], "loop_detected");
+        assert_eq!(v["kind"], "command_failing");
+        assert_eq!(v["count"], 3);
         // a reader ignores unknown fields and unknown kinds
         assert!(
             RunEvent::parse_line(r#"{"t":1,"type":"status","status":"done","extra":1}"#).is_some()

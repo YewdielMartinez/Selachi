@@ -69,6 +69,8 @@ pub struct ComposerState {
     pub model: Option<String>,
     /// Reasoning effort (`low`..`max`); the pill only exists for agents that support it.
     pub effort: Option<String>,
+    /// Claude account folder the chat runs on (`None` = the default account).
+    pub account: Option<String>,
     pub agents: Vec<AgentOption>,
     /// Root of the project: where `@` mentions come from.
     pub project_root: Option<PathBuf>,
@@ -130,6 +132,7 @@ impl Default for ComposerState {
             agent: AgentKind::ClaudeCode,
             model: None,
             effort: None,
+            account: None,
             agents: crate::options::default_agents(),
             project_root: None,
             branch: None,
@@ -196,6 +199,9 @@ pub enum ComposerEvent {
     SetModel(Option<String>),
     /// `None` = the agent's default effort.
     SetEffort(Option<String>),
+    /// The Claude account (its folder; `None` = the default one). A draft just remembers it; a
+    /// thread moves to it keeping the conversation.
+    SetAccount(Option<String>),
     /// The user picked another agent in the menu: the owner decides (a draft just switches; a
     /// thread asks for the handoff preview and calls [`Composer::set_handoff_preview`]).
     PickAgent(AgentKind),
@@ -230,6 +236,7 @@ pub enum Popup {
     Permission,
     Model,
     Effort,
+    Account,
     Agent,
     Handoff {
         agent: AgentKind,
@@ -872,6 +879,12 @@ impl Composer {
         }
         self.popup = Some(p);
         cx.notify();
+    }
+
+    /// Opens the Claude account menu (the chat header's account label asks for it); a second
+    /// call closes it.
+    pub fn toggle_account_menu(&mut self, cx: &mut Context<Self>) {
+        self.toggle_popup(Popup::Account, cx);
     }
 
     pub fn close_popup(&mut self, cx: &mut Context<Self>) {
@@ -3115,6 +3128,65 @@ impl Composer {
         )
     }
 
+    /// The Claude account pill: only for Claude chats when accounts are configured.
+    fn account_popover(&self, open: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = self.theme;
+        let accounts = self.hub.read(cx).claude_accounts().to_vec();
+        if accounts.is_empty() || self.state.agent != AgentKind::ClaudeCode {
+            return None;
+        }
+        let this = cx.entity();
+        let current = self.state.account.clone();
+        let label = accounts
+            .iter()
+            .find(|a| Some(&a.config_dir) == current.as_ref())
+            .map_or("Predeterminada", |a| a.name.as_str());
+        let pill = Pill::new("cmp-account", &t)
+            .label(label.to_string())
+            .child(chevron(&t))
+            .tooltip("Cuenta de Claude de este chat")
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_popup(Popup::Account, cx)),
+            );
+        let mut choices: Vec<(String, Option<String>)> = vec![("Predeterminada".into(), None)];
+        choices.extend(accounts.into_iter().map(|a| (a.name, Some(a.config_dir))));
+        let rows: Vec<AnyElement> = choices
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, dir))| {
+                let selected = dir == current;
+                menu_row(
+                    SharedString::from(format!("account-{i}")),
+                    &t,
+                    None,
+                    name,
+                    None,
+                    selected,
+                    true,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.popup = None;
+                        if !selected {
+                            cx.emit(ComposerEvent::SetAccount(dir.clone()));
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
+            })
+            .collect();
+        Some(
+            Popover::new("cmp-account-pop", &t)
+                .open(open)
+                .placement(Placement::TopEnd)
+                .width(220.0)
+                .padding(6.0)
+                .on_dismiss(move |_, cx| this.update(cx, |c, cx| c.close_popup(cx)))
+                .trigger(pill)
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     fn agent_popover(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let ty = self.theme.typography;
         let t = self.theme;
@@ -3751,6 +3823,7 @@ impl Render for Composer {
                     .children(self.compact_chip())
                     .child(self.info_popover(matches!(popup, Some(Popup::Info)), cx))
                     .child(self.permission_popover(matches!(popup, Some(Popup::Permission)), cx))
+                    .children(self.account_popover(matches!(popup, Some(Popup::Account)), cx))
                     .child(self.model_popover(matches!(popup, Some(Popup::Model)), cx))
                     .children(self.effort_popover(matches!(popup, Some(Popup::Effort)), cx))
                     .child(self.agent_popover(compact, cx))

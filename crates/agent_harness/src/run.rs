@@ -648,7 +648,14 @@ impl Harness {
         let permission_reason = permission_reason(&req, &prep, &caller, parent_lowered.as_deref());
 
         // 6. child thread (+ worktree)
-        if prep.worktree && !matches!(git_svc::Repo::discover(&cwd), Ok(Some(_))) {
+        let mut use_worktree = prep.worktree;
+        if use_worktree && in_plan_worktree(&cwd) {
+            // A plan task already runs in the plan's own worktree; a nested one would hide the
+            // previous tasks' changes from it and from the plan's scope check.
+            use_worktree = false;
+            notes.push("the plan's worktree is used instead of a new one".into());
+        }
+        if use_worktree && !matches!(git_svc::Repo::discover(&cwd), Ok(Some(_))) {
             return Err(Refusal::new(
                 RefusalCode::NotAGitRepo,
                 format!(
@@ -664,6 +671,24 @@ impl Harness {
         // sink the run: `caller_now` already linked it to nothing, limited it to read-only and said so.
         let parent_thread = caller.parent_thread;
         let mut spec = ThreadSpec::new(&cwd, kind.clone());
+        if kind == agents_driver::AgentKind::ClaudeCode {
+            // The child runs on the account of the chat that delegated it.
+            let parent = parent_thread.and_then(|p| {
+                let id = ThreadId(p);
+                store
+                    .get_thread(id)
+                    .ok()
+                    .flatten()
+                    .map(|_| store.thread_config_dir(id))
+            });
+            spec.config_dir = crate::account::pick_config_dir(
+                parent,
+                std::env::var(agents_driver::proc::CLAUDE_CONFIG_DIR)
+                    .ok()
+                    .as_deref(),
+                crate::account::active_config_dir_in(&self.data_dir),
+            );
+        }
         spec.title = Some(thread_title(&agent, &prep.task_prompt));
         spec.model = prep.model.clone();
         spec.effort = prep
@@ -671,7 +696,7 @@ impl Harness {
             .clone()
             .filter(|_| agents_driver::supports_effort(&kind));
         spec.permission = permission.to_driver();
-        spec.use_worktree = prep.worktree;
+        spec.use_worktree = use_worktree;
         spec.link = Some(ThreadLink {
             parent_thread_id: parent_thread.map(ThreadId),
             parent_tab: caller.parent_tab.clone(),
@@ -767,6 +792,9 @@ impl Harness {
             EventLog::open(self.registry.dir(), &run_id),
             &[record.project_root.as_path(), run_dir.as_path()],
         );
+        if self.cfg.loop_action != crate::watchdog::LoopAction::Off {
+            recorder.set_watchdog(crate::watchdog::Watchdog::new());
+        }
         let rt = match store.open(thread.id) {
             Ok(rt) => rt,
             Err(e) => return Err(Stop::Failed(format!("cannot open the child thread: {e}"))),
@@ -885,6 +913,10 @@ impl Harness {
             Outcome::Done => (RunStatus::Done, None),
             Outcome::Failed(msg) => (RunStatus::Error, Some(redacted(state.error.as_deref().unwrap_or(msg)))),
             Outcome::Cancelled => (RunStatus::Cancelled, Some("cancelled with `selachi-agent cancel`".to_string())),
+            Outcome::LoopDetected(detail) => (
+                RunStatus::Cancelled,
+                Some(format!("bucle detectado: {detail}")),
+            ),
             Outcome::TimedOut => (RunStatus::TimedOut, Some(format!("no result within {} s; the agent was interrupted", timeout.as_secs()))),
             Outcome::OverBudget(limit) => (
                 RunStatus::BudgetExceeded,
@@ -1065,6 +1097,13 @@ impl Harness {
         let handled: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
         loop {
             rec.sync(rt);
+            for alert in rec.take_alerts() {
+                notes.push(format!("bucle detectado: {}", alert.detail));
+                if self.cfg.loop_action == crate::watchdog::LoopAction::Stop {
+                    let _ = rt.interrupt();
+                    return Outcome::LoopDetected(alert.detail);
+                }
+            }
             let (total, kept) =
                 rt.with_state(|s| (s.policy_denied_total, s.policy_denials.clone()));
             Self::log_denials(total, &kept, ctx, rec);
@@ -1459,4 +1498,12 @@ enum Outcome {
     Cancelled,
     TimedOut,
     OverBudget(u64),
+    /// The loop watchdog asked to stop the run (`[delegation] loop_action = "stop"`).
+    LoopDetected(String),
+}
+
+/// Whether `cwd` is inside a plan's worktree (branch `selachi/plan-<id>`, see [`crate::plan`]).
+fn in_plan_worktree(cwd: &std::path::Path) -> bool {
+    matches!(git_svc::Repo::discover(cwd), Ok(Some(repo))
+        if repo.status().ok().and_then(|s| s.branch).is_some_and(|b| b.starts_with("selachi/plan-")))
 }

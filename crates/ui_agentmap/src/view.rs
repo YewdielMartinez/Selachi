@@ -60,16 +60,25 @@ pub enum MapMode {
     Graph,
     /// Gantt bars over time, one lane per agent: shows the parallelism.
     Timeline,
+    /// The optional plan board: the tasks of a plan in columns (only useful with the harness'
+    /// plans; the other modes never change).
+    Plans,
 }
 
 impl MapMode {
-    pub const ALL: [MapMode; 3] = [MapMode::Tree, MapMode::Graph, MapMode::Timeline];
+    pub const ALL: [MapMode; 4] = [
+        MapMode::Tree,
+        MapMode::Graph,
+        MapMode::Timeline,
+        MapMode::Plans,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             MapMode::Tree => "Árbol",
             MapMode::Graph => "Grafo",
             MapMode::Timeline => "Línea de tiempo",
+            MapMode::Plans => "Planes",
         }
     }
 
@@ -77,6 +86,7 @@ impl MapMode {
     pub fn short_label(self) -> &'static str {
         match self {
             MapMode::Timeline => "Tiempo",
+            MapMode::Plans => "Plan",
             other => other.label(),
         }
     }
@@ -190,6 +200,14 @@ pub struct AgentMapView {
     pub(crate) pending: Option<Pending>,
     pub(crate) root_select: Entity<Select>,
     root_options: Vec<(String, String)>,
+    /// The plan picker of the "Planes" mode (a dropdown above the board).
+    pub(crate) plan_select: Entity<Select>,
+    pub(crate) plan_options: Vec<(String, String)>,
+    /// The plan shown (its id) and the task whose detail is open, if any.
+    pub(crate) selected_plan: Option<String>,
+    pub(crate) selected_task: Option<String>,
+    pub(crate) plan_scroll: ScrollHandle,
+    pub(crate) plan_detail_scroll: ScrollHandle,
     pub(crate) search: Entity<TextField>,
     /// The organization panel (grouping, order, hide old) is open.
     pub(crate) options_open: bool,
@@ -233,6 +251,7 @@ impl AgentMapView {
         let theme = ctx.theme;
         model.update(cx, |m, cx| m.attach(cx));
         let root_select = cx.new(|cx| Select::new("agentmap-root", theme, cx).width(220.0));
+        let plan_select = cx.new(|cx| Select::new("agentmap-plan", theme, cx).width(260.0));
         let initial = model.read(cx).session().query.clone();
         let search = cx.new(|cx| {
             TextField::new(theme, cx)
@@ -247,6 +266,17 @@ impl AgentMapView {
                     return;
                 };
                 this.choose_root(&value, cx);
+            }),
+            cx.subscribe(&plan_select, |this, select, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(_) = ev;
+                let Some(value) = select.read(cx).value().cloned() else {
+                    return;
+                };
+                this.selected_plan = Some(value.to_string());
+                this.selected_task = None;
+                this.plan_detail_scroll
+                    .set_offset(gpui::point(px(0.0), px(0.0)));
+                cx.notify();
             }),
             cx.subscribe(&search, |this, field, ev: &TextFieldEvent, cx| {
                 if let TextFieldEvent::Changed = ev {
@@ -270,6 +300,12 @@ impl AgentMapView {
             pending: None,
             root_select,
             root_options: Vec::new(),
+            plan_select,
+            plan_options: Vec::new(),
+            selected_plan: None,
+            selected_task: None,
+            plan_scroll: ScrollHandle::new(),
+            plan_detail_scroll: ScrollHandle::new(),
             search,
             options_open: false,
             tree_scroll: UniformListScrollHandle::new(),
@@ -344,6 +380,8 @@ impl AgentMapView {
             self.theme = ctx.theme;
             self.root_select
                 .update(cx, |s, cx| s.set_theme(ctx.theme, cx));
+            self.plan_select
+                .update(cx, |s, cx| s.set_theme(ctx.theme, cx));
             self.search.update(cx, |s, cx| s.set_theme(ctx.theme, cx));
         }
         self.ctx = ctx;
@@ -395,6 +433,7 @@ impl AgentMapView {
                 }
             }
             MapMode::Graph => {}
+            MapMode::Plans => {}
         }
         cx.notify();
     }
@@ -605,14 +644,14 @@ impl AgentMapView {
             .is_some_and(|w| (w - self.laid_out_w.get()).abs() <= 0.5)
     }
 
-    fn body_width(&self) -> Option<f32> {
+    pub(crate) fn body_width(&self) -> Option<f32> {
         self.measured.width().map(|w| w - 2.0 * panel_pad(w))
     }
 
     /// A centered message (icon, title, wrapping body) that uses the width of the panel, up to
     /// `MESSAGE_MAX_W`. Not `EmptyState`: its body is a content-sized flex item, which the dock
     /// lays out as a one-word column.
-    fn message(
+    pub(crate) fn message(
         &self,
         icon_kind: Icon,
         title: impl Into<SharedString>,
@@ -848,9 +887,14 @@ impl Render for AgentMapView {
         };
         let shown = self.shown(cx);
         let forest = shown.forest.clone();
-        let selected = selected_key
-            .as_ref()
-            .and_then(|k| forest.index_of(k).map(|i| (k.clone(), i)));
+        let plans_mode = shown.prefs.mode == MapMode::Plans;
+        let selected = if plans_mode {
+            None
+        } else {
+            selected_key
+                .as_ref()
+                .and_then(|k| forest.index_of(k).map(|i| (k.clone(), i)))
+        };
 
         let header = self.header(&shown, narrow, cx);
         let main_w = if split && selected.is_some() {
@@ -859,22 +903,27 @@ impl Render for AgentMapView {
             root_w
         };
 
-        let body: AnyElement = match shown.scope {
-            Some(scope) => match shown.prefs.mode {
-                MapMode::Tree => {
-                    let rows = shown.rows();
-                    if rows.is_empty() {
-                        self.no_results(cx)
-                    } else {
-                        self.tree_body(forest, rows, selected_key.clone(), main_w, cx)
+        let body: AnyElement = if plans_mode {
+            self.plans_body(main_w, cx)
+        } else {
+            match shown.scope {
+                Some(scope) => match shown.prefs.mode {
+                    MapMode::Tree => {
+                        let rows = shown.rows();
+                        if rows.is_empty() {
+                            self.no_results(cx)
+                        } else {
+                            self.tree_body(forest, rows, selected_key.clone(), main_w, cx)
+                        }
                     }
-                }
-                MapMode::Graph => self.graph_body(&shown, scope, selected_key.clone(), cx),
-                MapMode::Timeline => {
-                    self.timeline_body(&shown, scope, selected_key.clone(), main_w, cx)
-                }
-            },
-            None => self.empty(loaded, &shown, cx),
+                    MapMode::Graph => self.graph_body(&shown, scope, selected_key.clone(), cx),
+                    MapMode::Timeline => {
+                        self.timeline_body(&shown, scope, selected_key.clone(), main_w, cx)
+                    }
+                    MapMode::Plans => unreachable!("plans mode is handled above"),
+                },
+                None => self.empty(loaded, &shown, cx),
+            }
         };
 
         let inspector = selected.map(|(key, idx)| self.inspector(key, idx, split, cx));
@@ -929,7 +978,7 @@ impl Render for AgentMapView {
                 .into_any_element(),
         };
 
-        let hide_header = !split && selected_key.is_some() && shown.scope.is_some();
+        let hide_header = !plans_mode && !split && selected_key.is_some() && shown.scope.is_some();
         let root = div()
             .relative()
             .size_full()

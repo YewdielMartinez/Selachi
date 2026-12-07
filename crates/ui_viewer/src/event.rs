@@ -30,6 +30,9 @@ pub enum ViewerEvent {
     OpenDiff { path: PathBuf, base: Option<String> },
     /// "Abrir en editor": hand the file to VS Code / `$EDITOR`. `line` is 1-based.
     OpenInEditor { path: PathBuf, line: Option<usize> },
+    /// The viewer's light editor saved `path`. The host refreshes the tree / any cached view of the
+    /// file; the viewer itself has already re-read the file and is back in read-only mode.
+    Saved { path: PathBuf },
     /// "Enviar al agente" on a tree row: the host mentions `path` (`@relative/path`) in the active
     /// chat's composer, or opens a new chat in `root` (the tree's project) when none is open.
     SendToAgent {

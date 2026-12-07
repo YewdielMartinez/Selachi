@@ -252,7 +252,8 @@ struct ScanOutcome {
     failed: bool,
 }
 
-/// Blocking: open (if needed), ingest `work`, query. Only call it off the UI thread.
+/// [`scan_job_for`] over every Claude account.
+#[cfg(test)]
 fn scan_job(
     existing: Option<Ingestor>,
     db: &Option<PathBuf>,
@@ -260,6 +261,20 @@ fn scan_job(
     work: &Work,
     resummarize: bool,
     week_start: Weekday,
+) -> ScanOutcome {
+    scan_job_for(existing, db, cfg, work, resummarize, week_start, None)
+}
+
+/// Blocking: open (if needed), ingest `work`, query. Only call it off the UI thread. `account`
+/// limits the numbers to one Claude account (`Some("")` = the default one, `None` = all).
+fn scan_job_for(
+    existing: Option<Ingestor>,
+    db: &Option<PathBuf>,
+    cfg: &IngestConfig,
+    work: &Work,
+    resummarize: bool,
+    week_start: Weekday,
+    account: Option<String>,
 ) -> ScanOutcome {
     let mut ing = match existing {
         Some(i) => i,
@@ -277,6 +292,7 @@ fn scan_job(
         },
     };
     ing.store_mut().set_week_start(week_start);
+    ing.store_mut().set_account_filter(account);
     let mut data_changed = false;
     let mut failed = false;
     let report = match work {
@@ -383,8 +399,14 @@ pub struct UsageMonitor {
     week_start: Weekday,
     /// `[agents] show_estimates`: hide the figures that are only estimates.
     show_estimates: bool,
-    /// The week start changed while a job was running: read the numbers again when it ends.
+    /// The week start or the account changed while a job was running: read the numbers again
+    /// when it ends.
     week_dirty: bool,
+    /// The weekly pill's account (`Some("")` = the default one); `None` while no extra account
+    /// exists, so everything counts.
+    account: Option<String>,
+    /// The accounts' folders changed while a job was running: restart the watcher and rescan.
+    accounts_dirty: bool,
 }
 
 impl UsageMonitor {
@@ -408,6 +430,8 @@ impl UsageMonitor {
             week_start: Weekday::Mon,
             show_estimates: true,
             week_dirty: false,
+            account: None,
+            accounts_dirty: false,
         };
         // Init job: install the watchers and read the numbers already in the database. No log
         // is touched here; the first focus (or the pin) triggers the full scan.
@@ -421,7 +445,8 @@ impl UsageMonitor {
                     .background_executor()
                     .spawn(async move {
                         let watcher = LogWatcher::start(&cfg);
-                        let out = scan_job(None, &db, &cfg, &Work::Summary, true, week_start);
+                        let out =
+                            scan_job_for(None, &db, &cfg, &Work::Summary, true, week_start, None);
                         (watcher, out)
                     })
                     .await;
@@ -429,7 +454,9 @@ impl UsageMonitor {
                     m.watcher = Some(Arc::new(watcher));
                     m.in_flight = false;
                     m.apply(out, false, cx);
-                    if std::mem::take(&mut m.week_dirty) {
+                    if std::mem::take(&mut m.accounts_dirty) {
+                        m.reload_accounts(cx);
+                    } else if std::mem::take(&mut m.week_dirty) {
                         m.start(Work::Summary, true, cx);
                     }
                     m.check(ACTIVATION_GAP, cx);
@@ -467,9 +494,50 @@ impl UsageMonitor {
     /// panel's model.
     pub fn apply_agents_config(&mut self, agents: &store::config::Agents, cx: &mut Context<Self>) {
         let week_start = weekday_of(agents.usage_week_start);
+        let roots: Vec<(String, PathBuf)> = agents
+            .claude_accounts
+            .iter()
+            .filter(|a| !a.config_dir.trim().is_empty())
+            .map(|a| {
+                (
+                    a.id.clone(),
+                    PathBuf::from(a.config_dir.trim()).join("projects"),
+                )
+            })
+            .collect();
+        let accounts: Vec<ui_usage::UsageAccount> = if roots.is_empty() {
+            Vec::new()
+        } else {
+            let default = ui_usage::UsageAccount {
+                name: "Predeterminada".to_string(),
+                config_dir: agents_driver::claude_account::default_config_dir(),
+                ..Default::default()
+            };
+            std::iter::once(default)
+                .chain(
+                    agents
+                        .claude_accounts
+                        .iter()
+                        .map(|a| ui_usage::UsageAccount {
+                            id: a.id.clone(),
+                            name: a.name.clone(),
+                            config_dir: Some(PathBuf::from(a.config_dir.trim())),
+                        }),
+                )
+                .collect()
+        };
+        // The weekly pill follows the account new chats use; with no extra account all count.
+        let account = (!roots.is_empty()).then(|| {
+            agents
+                .active_account()
+                .map(|a| a.id.clone())
+                .unwrap_or_default()
+        });
         if let Some(model) = &self.model {
             let live = agents.live_limits;
+            let active = account.clone().unwrap_or_default();
             model.update(cx, |m, cx| {
+                m.set_accounts(accounts, active, cx);
                 m.set_week_start(week_start, cx);
                 m.set_show_estimates(agents.show_estimates, cx);
                 for (provider, on) in [
@@ -485,14 +553,53 @@ impl UsageMonitor {
             self.show_estimates = agents.show_estimates;
             cx.notify();
         }
-        if self.week_start != week_start {
-            self.week_start = week_start;
+        let roots_changed = self.cfg.claude_accounts != roots;
+        if roots_changed {
+            self.cfg.claude_accounts = roots;
+        }
+        let numbers_changed = self.week_start != week_start || self.account != account;
+        self.week_start = week_start;
+        self.account = account;
+        if roots_changed {
+            self.reload_accounts(cx);
+        } else if numbers_changed {
             if self.in_flight {
                 self.week_dirty = true;
             } else {
                 self.start(Work::Summary, true, cx);
             }
         }
+    }
+
+    /// The set of Claude accounts changed: the watcher must cover their folders and the logs be
+    /// scanned again with the new config (the numbers follow). Waits for a running job.
+    fn reload_accounts(&mut self, cx: &mut Context<Self>) {
+        if self.in_flight {
+            self.accounts_dirty = true;
+            return;
+        }
+        self.accounts_dirty = false;
+        self.ingestor = None; // reopened with the new config by the next job
+        // (Tests of the shell must not watch or scan the developer's agent logs.)
+        #[cfg(not(test))]
+        {
+            self.in_flight = true;
+            let cfg = self.cfg.clone();
+            cx.spawn(async move |this, cx| {
+                let watcher = cx
+                    .background_executor()
+                    .spawn(async move { LogWatcher::start(&cfg) })
+                    .await;
+                let _ = this.update(cx, |m, cx| {
+                    m.watcher = Some(Arc::new(watcher));
+                    m.in_flight = false;
+                    m.start(Work::Full, true, cx);
+                });
+            })
+            .detach();
+        }
+        #[cfg(test)]
+        let _ = cx;
     }
 
     /// Window focus changed. Regaining focus ingests whatever changed while it was away.
@@ -557,16 +664,21 @@ impl UsageMonitor {
         let ingestor = self.ingestor.take();
         let (db, cfg) = (self.db.clone(), self.cfg.clone());
         let week_start = self.week_start;
+        let account = self.account.clone();
         let ingest = work != Work::Summary;
         cx.spawn(async move |this, cx| {
             let out = cx
                 .background_executor()
-                .spawn(async move { scan_job(ingestor, &db, &cfg, &work, resummarize, week_start) })
+                .spawn(async move {
+                    scan_job_for(ingestor, &db, &cfg, &work, resummarize, week_start, account)
+                })
                 .await;
             let _ = this.update(cx, |m, cx| {
                 m.in_flight = false;
                 m.apply(out, ingest, cx);
-                if std::mem::take(&mut m.week_dirty) {
+                if std::mem::take(&mut m.accounts_dirty) {
+                    m.reload_accounts(cx);
+                } else if std::mem::take(&mut m.week_dirty) {
                     m.start(Work::Summary, true, cx);
                 }
                 // A backlog (capped job): continue after a pause. Plain background timer.

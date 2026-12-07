@@ -320,6 +320,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sidebar_show_launchers_defaults_off_and_round_trips() {
+        assert!(!Config::default().sidebar.show_launchers);
+        assert!(!Config::parse(TEMPLATE).unwrap().config.sidebar.show_launchers);
+        let on = Config::parse("[sidebar]\nshow_launchers = true\n").unwrap();
+        assert!(on.warnings.is_empty(), "{:?}", on.warnings);
+        assert!(on.config.sidebar.show_launchers);
+        assert!(Config::parse("[sidebar]\nshow_launchers = \"yes\"").is_err());
+        // The layout the shell paints carries the switch.
+        assert!(Config::parse("[sidebar]\nshow_launchers = true\n")
+            .unwrap()
+            .config
+            .global_layout()
+            .sidebar
+            .show_launchers);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut c = Config::default();
+        c.sidebar.show_launchers = true;
+        c.save_to(&path).unwrap();
+        assert!(Config::load_from(&path).unwrap().config.sidebar.show_launchers);
+    }
+
+    #[test]
     fn template_equals_defaults_except_the_new_install_preset() {
         let parsed = Config::parse(TEMPLATE).unwrap();
         let mut expected = Config::default();
@@ -414,7 +437,7 @@ mod tests {
         for k in keys {
             if matches!(
                 k.as_str(),
-                "profiles" | "custom_presets" | "project_overrides"
+                "profiles" | "custom_presets" | "project_overrides" | "claude_accounts"
             ) {
                 continue;
             }
@@ -819,6 +842,35 @@ icon_style = \"neon\""
         let p = &Config::load_from(&path).unwrap().config.agents.models["opencode"];
         assert_eq!(p.pinned, ["opencode-go/glm-5.4"]);
         assert_eq!(p.default_model(), None, "clearing the default is saved");
+    }
+
+    #[test]
+    fn claude_accounts_are_saved_and_survive_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let home = std::path::Path::new("C:/Users/yo");
+        let mut cfg = Config::default();
+        let work = ClaudeAccount::new("Trabajo", home, &cfg.agents.claude_accounts);
+        cfg.agents.claude_accounts.push(work);
+        let again = ClaudeAccount::new(" trabajo ", home, &cfg.agents.claude_accounts);
+        assert_eq!(again.id, "trabajo-2", "ids stay unique");
+        cfg.agents.claude_accounts.push(again);
+        cfg.agents.active_claude_account = "trabajo-2".into();
+        assert_eq!(cfg.agents.active_account().unwrap().id, "trabajo-2");
+        // cycling: trabajo-2 -> default -> trabajo -> trabajo-2
+        assert_eq!(cfg.agents.next_account_id(), "");
+        cfg.agents.active_claude_account.clear();
+        assert_eq!(cfg.agents.next_account_id(), "trabajo");
+        cfg.agents.active_claude_account = "trabajo".into();
+        assert_eq!(cfg.agents.next_account_id(), "trabajo-2");
+        cfg.save_to(&path).unwrap();
+        let back = Config::load_from(&path).unwrap().config;
+        assert_eq!(back, cfg);
+        assert!(back.agents.claude_accounts[0].config_dir.ends_with(".claude-trabajo"));
+        // removing them empties the list in the file too
+        cfg.agents.claude_accounts.clear();
+        cfg.save_to(&path).unwrap();
+        assert!(Config::load_from(&path).unwrap().config.agents.claude_accounts.is_empty());
     }
 
     #[test]

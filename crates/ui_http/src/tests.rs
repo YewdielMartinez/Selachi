@@ -138,6 +138,54 @@ async fn an_empty_project_explains_what_to_do(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn a_postman_collection_loads_its_folders_and_environments(cx: &mut TestAppContext) {
+    let dir = project(&[
+        (
+            "demo.postman_collection.json",
+            r#"{
+              "info": { "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json", "name": "Demo" },
+              "item": [
+                {
+                  "name": "Carpeta",
+                  "item": [
+                    { "name": "Listar", "request": { "method": "GET", "url": "http://example.com/users" } }
+                  ]
+                }
+              ]
+            }"#,
+        ),
+        (
+            "dev.postman_environment.json",
+            r#"{ "name": "Dev", "values": [ { "key": "base", "value": "http://dev", "enabled": true } ] }"#,
+        ),
+    ]);
+    let (panel, vcx) = open_panel(cx, dir.path(), None);
+
+    let (postman, names, envs, vars) = panel.read_with(vcx, |panel, _| {
+        let doc = panel.state.doc().expect("collection loaded");
+        let names = doc
+            .requests()
+            .iter()
+            .map(|request| request.display_name())
+            .collect::<Vec<_>>();
+        let envs = doc
+            .envs
+            .list
+            .iter()
+            .map(|env| env.name.clone())
+            .collect::<Vec<_>>();
+        let vars = panel.state.env_vars();
+        (doc.postman, names, envs, vars)
+    });
+    assert!(postman);
+    assert_eq!(names, vec!["Carpeta / Listar".to_string()]);
+    assert!(envs.contains(&"Dev".to_string()));
+    assert_eq!(vars.len(), 1);
+    assert_eq!(vars[0].name, "base");
+    assert_eq!(vars[0].value, "http://dev");
+}
+
+#[gpui::test]
 async fn right_click_on_a_request_row_opens_its_menu_and_the_dots_button_too(
     cx: &mut TestAppContext,
 ) {
@@ -165,4 +213,42 @@ async fn right_click_on_a_request_row_opens_its_menu_and_the_dots_button_too(
     vcx.run_until_parked();
     ui_kit::motion::testing::render_frame(vcx);
     assert!(ui_kit::testing::bounds_of(vcx, "ctx-http-req-0-menu-run").is_some());
+}
+
+#[gpui::test]
+async fn a_chat_draft_loads_as_a_scratch_document_and_writes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (panel, vcx) = open_panel(cx, dir.path(), None);
+    assert!(panel.read_with(vcx, |panel, _| panel.state.doc().is_none()));
+
+    let request = http_core::from_curl(
+        "curl -X POST 'https://api.example.com/items' -H 'Content-Type: application/json' -d '{\"a\":1}'",
+    )
+    .unwrap();
+    vcx.update(|_, cx| crate::launch::load_scratch(cx, request));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let (scratch, label, method, body) = panel.read_with(vcx, |panel, _| {
+        let doc = panel.state.doc().expect("the draft loaded");
+        (
+            doc.scratch,
+            doc.path.to_string_lossy().into_owned(),
+            doc.requests()[0].method.clone(),
+            doc.requests()[0].body.clone(),
+        )
+    });
+    assert!(scratch);
+    assert_eq!(label, crate::state::SCRATCH_LABEL);
+    assert_eq!(method, "POST");
+    assert_eq!(body.as_deref(), Some("{\"a\":1}"));
+    assert_eq!(
+        panel.read_with(vcx, |panel, _| panel.state.selected()),
+        Some(0)
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "the draft never touches the disk"
+    );
 }

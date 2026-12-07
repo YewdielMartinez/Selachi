@@ -358,12 +358,21 @@ fn profiles_init_list_show_and_overwrite_protection() {
     // a dry run previews and writes nothing
     let (code, out, _) = cmd(&["init", "--dry-run"]);
     assert_eq!(code, 0);
-    assert!(out.contains("Revisor de seguridad") && out.contains("nothing was written"));
+    assert!(out.contains("Arquitecto") && out.contains("nothing was written"));
     assert!(!data.join("agents").exists());
 
     let (code, out, err) = cmd(&["init"]);
     assert_eq!(code, 0, "{out}{err}");
-    for f in ["revisor-de-seguridad", "tests", "docs", "investigador"] {
+    // the default pack is `principales`
+    for f in [
+        "lider",
+        "arquitecto",
+        "desarrollador",
+        "revisor",
+        "tester",
+        "investigador",
+        "devops",
+    ] {
         assert!(
             data.join("agents").join(format!("{f}.toml")).is_file(),
             "{f}"
@@ -377,13 +386,13 @@ fn profiles_init_list_show_and_overwrite_protection() {
         "{err}"
     );
     std::fs::write(
-        data.join("agents").join("tests.toml"),
-        "name = \"Tests\"\nagent = \"codex\"\n",
+        data.join("agents").join("tester.toml"),
+        "name = \"Tester\"\nagent = \"codex\"\n",
     )
     .unwrap();
-    assert_eq!(cmd(&["init", "--only", "tests", "--force"]).0, 0);
+    assert_eq!(cmd(&["init", "--only", "tester", "--force"]).0, 0);
     assert!(
-        std::fs::read_to_string(data.join("agents").join("tests.toml"))
+        std::fs::read_to_string(data.join("agents").join("tester.toml"))
             .unwrap()
             .contains("accept-edits")
     );
@@ -392,33 +401,39 @@ fn profiles_init_list_show_and_overwrite_protection() {
     let (code, out, _) = cmd(&["list", "--json"]);
     assert_eq!(code, 0);
     let v = json_of(&out);
-    let names: Vec<&str> = v["profiles"]
+    let mut names: Vec<&str> = v["profiles"]
         .as_array()
         .unwrap()
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
+    names.sort_unstable();
     assert_eq!(
         names,
-        ["Docs", "Investigador", "Revisor de seguridad", "Tests"]
+        [
+            "Arquitecto",
+            "Desarrollador",
+            "DevOps",
+            "Investigador",
+            "Líder",
+            "Revisor",
+            "Tester"
+        ]
     );
     let (_, text, _) = cmd(&["list"]);
     assert!(
-        text.contains("NAME") && text.contains("Revisor de seguridad"),
+        text.contains("NAME") && text.contains("Arquitecto"),
         "{text}"
     );
 
-    let (code, out, _) = cmd(&["show", "revisor de seguridad", "--json"]);
+    let (code, out, _) = cmd(&["show", "revisor", "--json"]);
     assert_eq!(code, 0);
     let p = json_of(&out);
     assert_eq!(
         (p["agent"].as_str(), p["permission"].as_str()),
         (Some("claude"), Some("read-only"))
     );
-    assert!(p["instructions"]
-        .as_str()
-        .unwrap()
-        .contains("revisor de seguridad"));
+    assert!(p["instructions"].as_str().unwrap().contains("git diff"));
     let (code, _, err) = cmd(&["show", "missing"]);
     assert_eq!(code, 1);
     assert!(err.contains("no profile named"), "{err}");
