@@ -15,15 +15,16 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement as _, Pixels, Point, Render, ScrollHandle, ScrollStrategy, SharedString,
-    Styled as _, Subscription, Task, Window, actions, canvas, div, fill, img, point, prelude::*,
-    px, size,
+    IntoElement, KeyBinding, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Point, Render,
+    ScrollStrategy, SharedString, Styled as _, Subscription, Task, Window, actions, canvas, div,
+    fill, img, list, point, prelude::*, px, size,
 };
 use theme::{Radius, Theme};
 use ui_kit::{
     EnterMode, GhostButton, Icon, IconButton, Menu, Pill, ScrollArea, ScrollAxis, Segment,
-    SegmentedControl, Spinner, TextField, TextFieldEvent, UniformListScrollHandle, VirtualList, icon,
+    SegmentedControl, Segments, Spinner, TextField, TextFieldEvent, UniformListScrollHandle,
+    VirtualList, icon,
 };
 use viewer_svc::{
     Document, Encoding, FileKind, GitBase, Hunk, Limits, MdBlock, QueryHit, QueryOutcome,
@@ -185,10 +186,27 @@ const TREE_LEVELS: [&str; 4] = ["1", "2", "3", "4"];
 /// Level the tree opens at: the root and its children (the default view).
 const DEFAULT_TREE_LEVEL: usize = 2;
 
-#[derive(Default)]
 struct MdState {
     blocks: Option<Rc<Vec<MdBlock>>>,
-    highlights: HashMap<usize, Vec<LineSpans>>,
+    /// Everything that only depends on the document, computed once when it loads.
+    plan: Option<Rc<md_view::MdPlan>>,
+    highlights: Rc<HashMap<usize, Vec<LineSpans>>>,
+    /// Copy source of the whole document (the plan hands it over when it loads).
+    segments: Option<Rc<Segments>>,
+    /// The virtual list of top-level blocks (keeps the scroll while the body repaints).
+    list: Option<ListState>,
+}
+
+impl Default for MdState {
+    fn default() -> Self {
+        Self {
+            blocks: None,
+            plan: None,
+            highlights: Rc::new(HashMap::new()),
+            segments: None,
+            list: None,
+        }
+    }
 }
 
 /// What the editor is asking the user before it saves or closes.
@@ -222,7 +240,6 @@ pub struct FileViewer {
 
     scroll: UniformListScrollHandle,
     data_scroll: UniformListScrollHandle,
-    md_scroll: ScrollHandle,
     focus: FocusHandle,
     /// The "⋯" menu of the header (file actions: browser, preview, open with) is open.
     more_open: bool,
@@ -395,7 +412,6 @@ impl FileViewer {
             image_dims: None,
             scroll: UniformListScrollHandle::new(),
             data_scroll: UniformListScrollHandle::new(),
-            md_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             more_open: false,
             sel: ui_kit::SelectionGroup::with_tab_stop(false, cx),
@@ -899,8 +915,9 @@ impl FileViewer {
             self.body = Body::Code;
             return;
         }
+        let base_dir = self.path.parent().map(Path::to_path_buf);
         self.md_task = Some(cx.spawn(async move |this, cx| {
-            let (blocks, highlights) = cx
+            let (blocks, highlights, plan) = cx
                 .background_executor()
                 .spawn(async move {
                     let blocks = viewer_svc::markdown_blocks(&doc.to_text());
@@ -908,13 +925,21 @@ impl FileViewer {
                         .into_iter()
                         .map(|(i, lang, text)| (i, crate::snippet::highlight_snippet(&lang, &text)))
                         .collect();
-                    (blocks, hl)
+                    // Segments, ordinals and image paths, away from the paint path.
+                    let plan = md_view::MdPlan::build(&blocks, base_dir);
+                    (blocks, hl, plan)
                 })
                 .await;
             this.update(cx, |this, cx| {
+                let mut plan = plan;
+                let segments = Rc::new(std::mem::take(&mut plan.segments));
+                let list = ListState::new(plan.block_count(), ListAlignment::Top, px(1200.0));
                 this.md = MdState {
                     blocks: Some(Rc::new(blocks)),
-                    highlights,
+                    plan: Some(Rc::new(plan)),
+                    highlights: Rc::new(highlights),
+                    segments: Some(segments),
+                    list: Some(list),
                 };
                 cx.notify();
             })
@@ -1975,32 +2000,44 @@ impl FileViewer {
 
     fn markdown_body(&self) -> AnyElement {
         let theme = self.theme;
-        let Some(blocks) = self.md.blocks.clone() else {
+        let (Some(blocks), Some(plan), Some(segments), Some(list_state)) = (
+            self.md.blocks.clone(),
+            self.md.plan.clone(),
+            self.md.segments.clone(),
+            self.md.list.clone(),
+        ) else {
             return self.loading_view();
         };
         let base_dir = self.path.parent().map(Path::to_path_buf);
-        let render =
-            MdRender::new(theme, base_dir, &self.md.highlights).with_group(self.sel.clone());
-        let children = md_view::render_blocks(&blocks, &render);
-        render.finish();
-        let scroller = ScrollArea::new("viewer-md", &theme)
+        let group = self.sel.clone();
+        // The copy source is the whole document; the list only paints the visible blocks.
+        group.set_source(segments);
+        let highlights = self.md.highlights.clone();
+        let body = list(
+            list_state,
+            move |ix, _, _| {
+                let Some(block) = blocks.get(ix) else {
+                    return div().into_any_element();
+                };
+                let render = MdRender::new(theme, base_dir.clone(), highlights.as_ref())
+                    .with_group(group.clone())
+                    .for_block(&plan, ix, ix.wrapping_mul(1 << 16));
+                md_view::render_block(block, &render)
+            },
+        )
+        .size_full();
+        self.sel
+            .container("viewer-md-sel", &theme)
             .size_full()
-            .track_scroll(self.md_scroll.clone())
             .child(
                 div()
-                    .w_full()
+                    .size_full()
                     .px(px(32.0))
                     .py(px(20.0))
                     .font_family(theme.typography.ui_family)
                     .text_color(theme.colors.text)
-                    .flex()
-                    .flex_col()
-                    .children(children),
-            );
-        self.sel
-            .container("viewer-md-sel", &theme)
-            .size_full()
-            .child(scroller)
+                    .child(body),
+            )
             .into_any_element()
     }
 
@@ -3224,6 +3261,12 @@ mod selection_tests {
             v.read_with(vcx, |v, _| v.selection_lines()),
             Some((1, 9)),
             "from `# Title` down to `code line`"
+        );
+        // Ctrl+A copies the whole document, including blocks the virtual list did not paint.
+        g.select_all();
+        assert_eq!(
+            g.selected_text().as_deref(),
+            Some("Title\n\nHello bold world.\n\na\nb\n\ncode line")
         );
     }
 

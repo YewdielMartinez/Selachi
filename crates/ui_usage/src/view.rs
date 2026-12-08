@@ -280,8 +280,14 @@ fn agent_card(theme: &Theme, t: &AgentTotals, show_estimates: bool) -> AnyElemen
                         theme,
                         ty.ui_size_sm,
                         format!("tokens facturables · {}", events_label(t.events)),
-                    ))
-                    .children(cache_read_note(t).map(|l| muted_text(theme, ty.ui_size_sm, l)))
+                    )
+                    .whitespace_nowrap())
+                    // Each note wraps as a whole: "no cuenta" alone on the next line read as
+                    // a separate claim.
+                    .children(
+                        cache_read_note(t)
+                            .map(|l| muted_text(theme, ty.ui_size_sm, l).whitespace_nowrap()),
+                    )
                     .children(cost_label_if(&t.cost, show_estimates).map(|l| {
                         // A cost the agent reported itself is exact: it reads as a figure,
                         // not as a muted footnote.

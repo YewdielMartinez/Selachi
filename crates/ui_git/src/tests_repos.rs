@@ -461,7 +461,9 @@ async fn a_repository_lists_its_nested_ones_and_the_host_can_restore_a_pick(
     assert_eq!(model.read_with(cx, |m, _| m.project_repos().len()), 2);
     assert_eq!(
         root_name(&model, cx),
-        tmp.path().file_name().map(|n| n.to_string_lossy().into_owned())
+        tmp.path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
     );
     let nested = tmp.path().join("vendor-lib");
     model.update(cx, |m, cx| {

@@ -7,8 +7,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use agents_driver::{AgentKind, PermissionMode};
 use chat_core::{
@@ -20,8 +21,8 @@ use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     Focusable, FontWeight, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
     MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, PathPromptOptions, Render,
-    ScrollDelta, ScrollWheelEvent, SharedString, Styled as _, Subscription, Task, Window, div, img,
-    list, prelude::*, px, relative,
+    RenderImage, ScrollDelta, ScrollWheelEvent, SharedString, Styled as _, Subscription, Task,
+    Window, div, img, list, prelude::*, px, relative,
 };
 use panel_api::WidthClass;
 use theme::{Radius, Theme};
@@ -44,6 +45,9 @@ const WELCOME_TOP_SHARE: f32 = 0.2;
 pub const READING_WIDTH_XL: f32 = 860.0;
 /// Window width from which the reading column is capped.
 pub const XL_FROM: f32 = 2560.0;
+
+/// Most decoded screenshot previews kept by a view; older ones are dropped (texture included).
+const SHOT_THUMBS_MAX: usize = 32;
 
 /// What a new thread will be created with.
 #[derive(Clone, Debug, PartialEq)]
@@ -220,6 +224,8 @@ pub struct ChatView {
     viewer_task: Option<Task<()>>,
     /// An image the UI asked to open; the next paint opens the viewer (it needs the window).
     pub(crate) pending_image: Option<PathBuf>,
+    /// Decoded previews of the screenshots the rows show, kept bounded (see [`Self::shot_thumb`]).
+    pub(crate) shot_thumbs: HashMap<PathBuf, crate::thumb::Thumb>,
     /// A "send now" was requested while the agent was busy: the id of the message it queued is sent
     /// right away on the next queue update.
     send_now_pending: bool,
@@ -320,6 +326,7 @@ impl ChatView {
             viewer_focus: cx.focus_handle(),
             viewer_task: None,
             pending_image: None,
+            shot_thumbs: HashMap::new(),
             send_now_pending: false,
             open_delegations: HashSet::new(),
             viewport_w: 1200.0,
@@ -2140,7 +2147,7 @@ impl ChatView {
             // surface, so `PrintWindow` captures it.
             let start = self.rows.len().saturating_sub(3);
             let rows: Vec<AnyElement> = (start..self.rows.len())
-                .map(|ix| self.render_static_row(ix, cx))
+                .map(|ix| self.render_static_row(ix, window, cx))
                 .collect();
             div()
                 .w(px(self.viewport_w))
@@ -2279,6 +2286,54 @@ impl ChatView {
 
     // ----- images --------------------------------------------------------------------------
 
+    /// The decoded preview of `path`, starting its decode off the UI thread the first time it is
+    /// asked for. Bounded: at [`SHOT_THUMBS_MAX`] entries an older preview is dropped, texture
+    /// included, so a long conversation of screenshots does not pin all their pixels.
+    pub(crate) fn shot_thumb(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        use crate::thumb::Thumb;
+        match self.shot_thumbs.get(path) {
+            Some(Thumb::Ready(img)) => return Some(img.clone()),
+            Some(Thumb::Loading | Thumb::Failed) => return None,
+            None => {}
+        }
+        if self.shot_thumbs.len() >= SHOT_THUMBS_MAX {
+            let victim = self
+                .shot_thumbs
+                .iter()
+                .find(|(p, t)| p.as_path() != path && matches!(t, Thumb::Ready(_)))
+                .or_else(|| self.shot_thumbs.iter().find(|(p, _)| p.as_path() != path))
+                .map(|(p, _)| p.clone());
+            if let Some(p) = victim
+                && let Some(Thumb::Ready(img)) = self.shot_thumbs.remove(&p)
+            {
+                let _ = window.drop_image(img);
+            }
+        }
+        let p = path.to_path_buf();
+        self.shot_thumbs.insert(p.clone(), Thumb::Loading);
+        cx.spawn(async move |this, cx| {
+            let thumb = cx
+                .background_executor()
+                .spawn({
+                    let p = p.clone();
+                    async move { crate::thumb::load_thumb_sized(&p, crate::thumb::SHOT_PX) }
+                })
+                .await;
+            let _ = this.update(cx, |c, cx| {
+                c.shot_thumbs
+                    .insert(p, thumb.map_or(Thumb::Failed, Thumb::Ready));
+                cx.notify();
+            });
+        })
+        .detach();
+        None
+    }
+
     /// Every image of this thread that the viewer can walk with ←/→: the composer attachments,
     /// the attachments of the sent messages and local paths used as images in Markdown.
     pub(crate) fn thread_images(&self, cx: &App) -> Vec<PathBuf> {
@@ -2304,6 +2359,10 @@ impl ChatView {
                     for p in crate::md::local_images(&parsed, &cwd) {
                         push(p);
                     }
+                }
+                // The screenshots the turn's tools wrote or read (the Images row).
+                for p in crate::rows::message_images(m) {
+                    push(p);
                 }
             }
         }

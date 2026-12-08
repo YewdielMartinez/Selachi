@@ -7,7 +7,6 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agents_driver::TaskState;
@@ -17,8 +16,8 @@ use chat_core::{ContextUsage, Plan};
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardEntry, Context, Entity, EventEmitter, Focusable,
     FontWeight, ImageFormat, IntoElement, KeystrokeEvent, ObjectFit, ParentElement as _,
-    PathPromptOptions, Render, RenderImage, ScrollHandle, SharedString, Styled as _, Subscription,
-    Window, div, img, prelude::*, px, relative,
+    PathPromptOptions, Render, ScrollHandle, SharedString, Styled as _, Subscription, Window, div,
+    img, prelude::*, px, relative,
 };
 use theme::{Radius, Theme};
 use ui_kit::{
@@ -33,6 +32,7 @@ use crate::options::{
     AgentOption, PERMISSION_ORDER, ago_label, effort_label, efforts_for, is_dangerous, model_label,
     model_name, permission_hint, permission_label, picker_groups,
 };
+use crate::thumb::Thumb;
 use crate::util::{file_name, format_tokens, format_window, tail_path};
 use crate::widgets::{file_chip, menu_row, menu_row_with_trail};
 
@@ -47,14 +47,6 @@ const SLASH_MAX_H: f32 = 360.0;
 
 /// How many entries one page key moves in the `/` and `@` lists.
 const LIST_PAGE: usize = 8;
-
-/// The thumbnail of an attached image (see [`crate::thumb`]).
-enum Thumb {
-    Loading,
-    Ready(Arc<RenderImage>),
-    /// Not decodable: the chip shows a plain square.
-    Failed,
-}
 
 /// Everything the composer displays, pushed by the owner.
 #[derive(Clone, Debug, PartialEq)]

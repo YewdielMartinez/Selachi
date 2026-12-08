@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use agents_driver::ToolKind;
@@ -33,6 +33,8 @@ pub enum RowKey {
     Error,
     /// The card of a usage limit (replaces the error row of the turn that hit it).
     Limit,
+    /// The images an assistant message produced or mentioned (screenshots in a temp folder).
+    Shots(u32),
 }
 
 /// One line of an "Explored" group.
@@ -108,6 +110,11 @@ pub enum RowKind {
     /// A usage limit ended the turn: the card with the agents that can take over.
     Limit {
         card: LimitCard,
+    },
+    /// Local images the turn's tools wrote or read, or its text named by absolute path: an
+    /// agent's screenshot in `%TEMP%` is otherwise a path nobody can open from the chat.
+    Images {
+        paths: Vec<PathBuf>,
     },
 }
 
@@ -487,6 +494,16 @@ fn message_rows(m: &Message) -> Vec<Rc<ChatRow>> {
                 };
                 out.extend(row);
             }
+            let shots = message_images(m);
+            if !shots.is_empty() {
+                let mut h = DefaultHasher::new();
+                shots.hash(&mut h);
+                out.push(ChatRow::new(
+                    RowKey::Shots(seq),
+                    h.finish(),
+                    RowKind::Images { paths: shots },
+                ));
+            }
             if !m.streaming && (m.cost.is_some() || m.usage.is_some()) {
                 let tokens = m.usage.map_or(0, |u| u.total());
                 let mut h = DefaultHasher::new();
@@ -503,6 +520,81 @@ fn message_rows(m: &Message) -> Vec<Rc<ChatRow>> {
                     },
                 ));
             }
+        }
+    }
+    out
+}
+
+/// An absolute image path in `raw` (`C:\x.png`, `/c/x.png` from Git Bash), when the file exists.
+fn existing_image(raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim().trim_matches(['"', '\'']);
+    let path = match raw.as_bytes() {
+        // Git Bash spells `C:\x` as `/c/x`.
+        [b'/', d, b'/', ..] if cfg!(windows) && d.is_ascii_alphabetic() => {
+            PathBuf::from(format!("{}:{}", (*d as char).to_ascii_uppercase(), &raw[2..]))
+        }
+        _ => PathBuf::from(raw),
+    };
+    (path.is_absolute() && crate::composer::is_image_path(&path) && path.is_file()).then_some(path)
+}
+
+/// Image paths named in `text`: the whole string first (a `file_path` value may hold spaces),
+/// then every path-looking word.
+fn images_in(text: &str, out: &mut Vec<PathBuf>) {
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if text.len() < 1024
+        && !text.contains('\n')
+        && let Some(p) = existing_image(text)
+    {
+        push(p);
+        return;
+    }
+    for r in crate::tint::find_paths(text) {
+        // `![alt](path)` is already shown by the Markdown row.
+        if text[..r.range.start].ends_with("](") {
+            continue;
+        }
+        if crate::composer::is_image_path(Path::new(&r.path))
+            && let Some(p) = existing_image(&r.path)
+        {
+            push(p);
+        }
+    }
+}
+
+fn value_images(v: &Value, out: &mut Vec<PathBuf>) {
+    match v {
+        Value::String(s) => images_in(s, out),
+        Value::Array(a) => a.iter().for_each(|v| value_images(v, out)),
+        Value::Object(o) => o.values().for_each(|v| value_images(v, out)),
+        _ => {}
+    }
+}
+
+fn run_images(r: &ToolRun, out: &mut Vec<PathBuf>) {
+    value_images(&r.input, out);
+    images_in(&r.title, out);
+    if let Some(s) = &r.summary {
+        images_in(s, out);
+    }
+}
+
+/// Existing local images an assistant message's tools and text point at, in order, once each.
+pub fn message_images(m: &Message) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if m.role != Role::Assistant {
+        return out;
+    }
+    for b in &m.blocks {
+        match b {
+            Block::Text { text } => images_in(text, &mut out),
+            Block::Command(r) | Block::Tool(r) => run_images(r, &mut out),
+            Block::Explored(g) => g.runs.iter().for_each(|r| run_images(r, &mut out)),
+            _ => {}
         }
     }
     out
@@ -646,6 +738,7 @@ mod tests {
                 RowKind::Working => "working",
                 RowKind::Error { .. } => "error",
                 RowKind::Limit { .. } => "limit",
+                RowKind::Images { .. } => "images",
             })
             .collect()
     }
@@ -779,6 +872,72 @@ mod tests {
         let c = cost.expect("cost");
         assert!((c.usd - 0.12).abs() < 1e-9);
         assert_eq!(c.source, chat_core::CostSource::Reported);
+    }
+
+    #[test]
+    fn images_written_or_read_by_tools_get_a_shots_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("shot.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]))
+            .save(&shot)
+            .unwrap();
+        let spaced = dir.path().join("a b.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([4, 5, 6, 255]))
+            .save(&spaced)
+            .unwrap();
+        let missing = dir.path().join("gone.png");
+        let mut s = state();
+        s.begin_user_message("mira la captura", vec![], None, 1);
+        s.apply(
+            call(
+                "a",
+                ToolKind::Command,
+                "captura",
+                json!({"command": format!("npx playwright screenshot > {}", shot.display())}),
+            ),
+            2,
+        );
+        s.apply(
+            call(
+                "b",
+                ToolKind::Read,
+                "leer",
+                json!({"file_path": spaced.display().to_string()}),
+            ),
+            3,
+        );
+        s.apply(
+            AgentEvent::Text {
+                text: format!(
+                    "listo {}, nada en {} y ![x]({})",
+                    shot.display(),
+                    missing.display(),
+                    spaced.display()
+                ),
+                delta: false,
+            },
+            4,
+        );
+        let assistant = s
+            .messages
+            .iter()
+            .find(|m| m.role == Role::Assistant)
+            .expect("assistant message");
+        // In order, once each; the missing file and the Markdown image are not added.
+        assert_eq!(message_images(assistant), vec![shot.clone(), spaced.clone()]);
+        let rows = build_rows(&s, &mut RowCache::default());
+        assert_eq!(
+            kinds(&rows).iter().filter(|k| **k == "images").count(),
+            1
+        );
+        let paths = rows
+            .iter()
+            .find_map(|r| match &r.kind {
+                RowKind::Images { paths } => Some(paths),
+                _ => None,
+            })
+            .expect("a shots row");
+        assert_eq!(paths, &vec![shot, spaced]);
     }
 
     #[test]

@@ -150,7 +150,9 @@ impl StatusBar {
         on_click: impl Fn(&mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.procs_sub = Some(cx.observe(&procs, |_, _, cx| cx.notify()));
+        // Only the orphan count is painted: the 2 s process samples must not repaint the bar.
+        self.procs_sub =
+            Some(cx.subscribe(&procs, |_, _, _: &ui_procs::SummaryChanged, cx| cx.notify()));
         self.procs = Some(procs);
         self.on_orphans = Some(Rc::new(on_click));
         cx.notify();
@@ -585,7 +587,11 @@ impl Render for StatusBar {
         let ty = self.theme.typography;
         let (full_fits, usage_fits, ram_fits) =
             visible_pieces(f32::from(window.viewport_size().width));
-        let git = self.git.as_ref().and_then(|g| g.read(cx).info().cloned());
+        // The pill straight from the monitor: cloning `GitInfo` copied up to 5000 file marks.
+        let git = self
+            .git
+            .as_ref()
+            .and_then(|g| g.read(cx).info().map(|i| self.git_pill(i)));
         let usage = self.usage.read(cx).info().cloned();
         let show_estimates = self.usage.read(cx).show_estimates();
         let orphans = self.orphan_pill(cx);
@@ -621,7 +627,7 @@ impl Render for StatusBar {
                         .text_color(self.theme.colors.muted)
                         .child("Sin datos de uso todavía")
                 }))
-                .children(git.map(|g| self.git_pill(&g)))
+                .children(git)
                 .children(pr)
                 .children(orphans)
                 .children(attention)
@@ -646,7 +652,7 @@ impl Render for StatusBar {
             .font_family(ty.ui_family)
             .text_size(px(ty.ui_size_sm))
             .children(account_compact)
-            .children(git.map(|g| self.git_pill(&g)))
+            .children(git)
             .children(pr_compact)
             .children(orphans_compact)
             .children(attention_compact)

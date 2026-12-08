@@ -1808,8 +1808,9 @@ impl Render for FileTreePanel {
                             }),
                     )
                     .child(
-                        GhostButton::new("tree-refresh", &theme, "↻")
-                            .icon(Icon::Update)
+                        ui_kit::IconButton::new("tree-refresh", &theme, Icon::Update)
+                            .size(28.0)
+                            .icon_size(14.0)
                             .tooltip("Actualizar (F5)")
                             .on_click(move |_, _, cx| {
                                 refresh_now.update(cx, |panel, cx| panel.refresh(cx));

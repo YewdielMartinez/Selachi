@@ -954,7 +954,7 @@ async fn the_file_menu_adds_to_gitignore_and_asks_before_untracking(cx: &mut Tes
     model.update(vcx, |m, cx| m.refresh(false, cx));
     vcx.run_until_parked();
     right_click(vcx, "untracked-row-new.rs");
-    ui_kit::testing::click_id(vcx, "git-ctx-untracked-new.rs-menu-git-ignore-file");
+    ui_kit::testing::click_id(vcx, "git-file-ctx-menu-git-ignore-file");
     vcx.run_until_parked();
     let ignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
     assert_eq!(ignore, "/new.rs\n");
@@ -974,7 +974,7 @@ async fn the_file_menu_adds_to_gitignore_and_asks_before_untracking(cx: &mut Tes
 
     // A tracked file asks first; "Añadir y dejar de seguir" runs add + untrack and keeps it on disk.
     right_click(vcx, "changes-row-a.txt");
-    ui_kit::testing::click_id(vcx, "git-ctx-changes-a.txt-menu-git-ignore-file");
+    ui_kit::testing::click_id(vcx, "git-file-ctx-menu-git-ignore-file");
     vcx.run_until_parked();
     let pending = model.read_with(vcx, |m, _| m.gitignore_confirm().cloned());
     assert!(pending.is_some(), "a tracked file opens the confirmation");
@@ -992,6 +992,34 @@ async fn the_file_menu_adds_to_gitignore_and_asks_before_untracking(cx: &mut Tes
         .output()
         .unwrap();
     assert!(!tracked.status.success(), "a.txt is no longer tracked");
+}
+
+#[gpui::test]
+async fn a_long_section_is_virtual_and_its_rows_share_one_menu(cx: &mut TestAppContext) {
+    use gpui::Modifiers;
+    use ui_kit::testing::bounds_of;
+
+    let (dir, model, _panel, vcx) = commit_window(cx, false);
+    for i in 0..30 {
+        std::fs::write(dir.path().join(format!("f{i:02}.rs")), "x
+").unwrap();
+    }
+    model.update(vcx, |m, cx| m.refresh(false, cx));
+    vcx.run_until_parked();
+    assert!(bounds_of(vcx, "untracked-row-f00.rs").is_some(), "the first rows are built");
+    assert!(
+        bounds_of(vcx, "untracked-row-f29.rs").is_none(),
+        "rows below the list's window are not built"
+    );
+    let row = bounds_of(vcx, "untracked-row-f01.rs").expect("the row is on screen");
+    vcx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    vcx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    vcx.run_until_parked();
+    ui_kit::testing::click_id(vcx, "git-file-ctx-menu-git-ignore-file");
+    vcx.run_until_parked();
+    let ignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+    assert_eq!(ignore, "/f01.rs
+", "the menu acts on the row it opened on");
 }
 
 // ---------------------------------------------------------------------------------------------

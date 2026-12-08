@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use chat_core::{ApprovalDecision, ApprovalState, CostSource, ToolClass, ToolStatus};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, FontWeight, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::*, px, relative,
+    AnyElement, App, ClickEvent, Context, FontWeight, IntoElement, ObjectFit, ParentElement as _,
+    SharedString, Styled as _, Window, div, img, prelude::*, px, relative,
 };
 use theme::Radius;
 use ui_kit::{
@@ -41,7 +41,7 @@ impl ChatView {
         self.frame_rows.insert(row.key.clone());
         let expanded = self.expanded.contains(&row.key);
         let last = ix + 1 == self.rows.len();
-        let body = self.row_body(&row, expanded, cx);
+        let body = self.row_body(&row, expanded, window, cx);
         let id = row_id(&row.key);
         let bar = self.message_bar(&row, id, window, cx);
         let hoverable = matches!(row.kind, RowKind::Text { .. } | RowKind::User { .. });
@@ -123,13 +123,18 @@ impl ChatView {
 
     /// [`Self::render_row`] without the virtualized list or the hover bar: demos paint every row
     /// in one scroll column so a screenshot captures the conversation.
-    pub(crate) fn render_static_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_static_row(
+        &mut self,
+        ix: usize,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(row) = self.rows.get(ix).cloned() else {
             return div().into_any_element();
         };
         self.frame_rows.insert(row.key.clone());
         let expanded = self.expanded.contains(&row.key);
-        let body = self.row_body(&row, expanded, cx);
+        let body = self.row_body(&row, expanded, window, cx);
         let id = row_id(&row.key);
         let hoverable = matches!(row.kind, RowKind::Text { .. } | RowKind::User { .. });
         let selection_bar = hoverable
@@ -177,6 +182,7 @@ impl ChatView {
         &mut self,
         row: &Rc<ChatRow>,
         expanded: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
@@ -973,6 +979,68 @@ impl ChatView {
                         .min_w_0()
                         .child(SharedString::from(text.clone())),
                 )
+                .into_any_element(),
+            RowKind::Images { paths } => div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .py(px(6.0))
+                .children(paths.iter().map(|p| {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let open = p.clone();
+                    let mut h = DefaultHasher::new();
+                    p.hash(&mut h);
+                    let thumb = self.shot_thumb(p, window, cx);
+                    div()
+                        .id(("shot", h.finish()))
+                        .w(px(168.0))
+                        .h(px(120.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .cursor_pointer()
+                        .tooltip(Tooltip::text(&t, p.display().to_string()))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.pending_image = Some(open.clone());
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(96.0))
+                                .rounded(px(Radius::SM))
+                                .overflow_hidden()
+                                .bg(c.surface_2)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(match &thumb {
+                                    Some(ready) => img(ready.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element(),
+                                    None => file_glyph(&name, c.muted),
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(18.0))
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(ty.ui_size_xs))
+                                .text_color(c.muted)
+                                .child(SharedString::from(name)),
+                        )
+                }))
                 .into_any_element(),
             RowKind::Footer { cost, tokens } => {
                 let mut parts = Vec::new();

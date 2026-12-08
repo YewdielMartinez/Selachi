@@ -65,7 +65,10 @@ impl GitPanel {
             .icon(Icon::GitBranch)
             .when(!compact, |p| p.label(truncate_middle(&name, 20)))
             .active(self.repo_open)
-            .tooltip(format!("Repositorio: {name} ({} en la carpeta)", list.len()))
+            .tooltip(format!(
+                "Repositorio: {name} ({} en la carpeta)",
+                list.len()
+            ))
             .child(icon(Icon::ChevronDown, 16.0, c.muted))
             .on_click({
                 let this = this.clone();

@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, FontStyle, FontWeight, HighlightStyle, InteractiveText, IntoElement,
@@ -15,7 +15,7 @@ use ui_kit::{Gap, Icon, Segments, SelectableText, SelectionGroup, icon};
 use viewer_svc::{MdAlign, MdBlock, MdInline, MdListItem, MdTable};
 
 use crate::md_inline::{FlatInline, InlineStyle, flatten, is_openable};
-use crate::spans::{LineSpans, overlay};
+use crate::spans::{LineSpans, overlay, prepare_line};
 use crate::syntax::{color_for, is_italic};
 
 /// Everything block rendering needs besides the blocks.
@@ -33,6 +33,18 @@ pub struct MdRender<'a> {
     /// Text of every selectable segment in document order (the group's copy source).
     segs: RefCell<Segments>,
     gap: Cell<Gap>,
+    /// Building the [`MdPlan`]: resolve images and record segment text, but paint nothing.
+    planning: Cell<bool>,
+    /// First segment / code block / image of the block being rendered ([`Self::for_block`]).
+    seg_base: usize,
+    seg_local: Cell<usize>,
+    preplanned: bool,
+    image_base: usize,
+    next_image: Cell<usize>,
+    /// Resolved image paths of the plan, looked up (never touched on disk) when rendering a block.
+    image_paths: Option<&'a [Option<PathBuf>]>,
+    /// Images resolved by the planning pass, in document order.
+    images: RefCell<Vec<Option<PathBuf>>>,
 }
 
 impl<'a> MdRender<'a> {
@@ -51,6 +63,14 @@ impl<'a> MdRender<'a> {
             group: None,
             segs: RefCell::new(Segments::new()),
             gap: Cell::new(Gap::Block),
+            planning: Cell::new(false),
+            seg_base: 0,
+            seg_local: Cell::new(0),
+            preplanned: false,
+            image_base: 0,
+            next_image: Cell::new(0),
+            image_paths: None,
+            images: RefCell::new(Vec::new()),
         }
     }
 
@@ -60,17 +80,55 @@ impl<'a> MdRender<'a> {
         self
     }
 
-    /// Hands the text of the rendered segments to the group (copy source for `Ctrl+C`).
-    pub fn finish(&self) {
-        if let Some(g) = &self.group {
-            g.set_segments(self.segs.take());
-        }
+    /// Renders one top-level block of an already planned document: the segment, code and image
+    /// ordinals continue from `plan`, so no per-frame text collection or disk hit happens.
+    pub fn for_block(
+        mut self,
+        plan: &'a MdPlan,
+        block: usize,
+        id_seed: usize,
+    ) -> Self {
+        self.seg_base = plan.seg_base[block];
+        self.seg_local = Cell::new(0);
+        self.preplanned = true;
+        self.next_code = Cell::new(plan.code_base[block]);
+        self.image_base = plan.image_base[block];
+        self.next_image = Cell::new(self.image_base);
+        self.image_paths = Some(&plan.images);
+        self.next_id = Cell::new(id_seed);
+        self
+    }
+
+    /// The dry pass that builds an [`MdPlan`]: records segment text and resolves image paths once.
+    fn planning(mut self) -> Self {
+        self.planning = Cell::new(true);
+        self
     }
 
     fn seg(&self, text: &str) -> Option<usize> {
-        self.group.as_ref()?;
+        if self.preplanned {
+            let i = self.seg_local.get();
+            self.seg_local.set(i + 1);
+            return Some(self.seg_base + i);
+        }
+        if self.group.is_none() && !self.planning.get() {
+            return None;
+        }
         let gap = self.gap.replace(Gap::Line);
         Some(self.segs.borrow_mut().push(text.to_owned(), gap))
+    }
+
+    /// Resolved path of `src` (relative to the document): from the plan when rendering a block,
+    /// else resolved now and recorded for the plan.
+    fn image(&self, src: &str) -> Option<PathBuf> {
+        let ix = self.next_image.get();
+        self.next_image.set(ix + 1);
+        if let Some(paths) = self.image_paths {
+            return paths.get(ix).cloned().flatten();
+        }
+        let resolved = resolve_image(src, self.base_dir.as_deref());
+        self.images.borrow_mut().push(resolved.clone());
+        resolved
     }
 
     fn block_start(&self) {
@@ -85,6 +143,67 @@ impl<'a> MdRender<'a> {
         i
     }
 }
+
+/// Per-document data computed once, when the markdown loads: the copy source of the selection,
+/// where every top-level block starts (segments, highlighted code, images), and the resolved
+/// image paths. Rendering a block only needs its row of this plan, so scrolling neither rebuilds
+/// the whole document nor touches the disk for the images.
+pub struct MdPlan {
+    /// Every selectable segment of the document, in order (what `Ctrl+C` / `Ctrl+A` copy).
+    pub segments: Segments,
+    /// First segment of each top-level block.
+    pub seg_base: Vec<usize>,
+    /// First highlighted code block of each top-level block.
+    pub code_base: Vec<usize>,
+    /// First image of each top-level block.
+    pub image_base: Vec<usize>,
+    /// Resolved path of every image, in document order.
+    pub images: Vec<Option<PathBuf>>,
+}
+
+impl MdPlan {
+    /// Walks the document once: segments, ordinals and image paths, without painting.
+    pub fn build(blocks: &[MdBlock], base_dir: Option<PathBuf>) -> Self {
+        let empty = HashMap::new();
+        let r = MdRender::new(Theme::dark(), base_dir, &empty).planning();
+        let mut seg_base = Vec::with_capacity(blocks.len());
+        let mut code_base = Vec::with_capacity(blocks.len());
+        let mut image_base = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            seg_base.push(r.segs.borrow().len());
+            code_base.push(r.next_code.get());
+            image_base.push(r.next_image.get());
+            drop(render_block(block, &r));
+        }
+        Self {
+            segments: r.segs.into_inner(),
+            seg_base,
+            code_base,
+            image_base,
+            images: r.images.into_inner(),
+        }
+    }
+
+    /// Number of top-level blocks (the count of the virtual list).
+    pub fn block_count(&self) -> usize {
+        self.seg_base.len()
+    }
+}
+
+/// Resolves the path of an image: absolute as is, relative to `base_dir`; only existing files.
+pub fn resolve_image(src: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
+    if src.contains("://") {
+        return None;
+    }
+    let p = PathBuf::from(src);
+    let resolved = if p.is_absolute() {
+        Some(p)
+    } else {
+        base_dir.map(|d| d.join(&p))
+    };
+    resolved.filter(|p| p.is_file())
+}
+
 /// Ordinals are assigned in document order, depth first; the viewer uses this to know which
 /// code blocks to highlight in the background.
 pub fn code_blocks(blocks: &[MdBlock]) -> Vec<(usize, String, String)> {
@@ -150,6 +269,10 @@ fn inline_styles(
 /// Inline content as one text element (links are clickable).
 fn inline_el(inlines: &[MdInline], r: &MdRender<'_>) -> AnyElement {
     let flat = flatten(inlines);
+    if r.planning.get() {
+        r.seg(&flat.text);
+        return div().into_any_element();
+    }
     let styles = inline_styles(&flat, &r.theme);
     if let (Some(group), Some(seg)) = (&r.group, r.seg(&flat.text)) {
         return SelectableText::new(group, seg, SharedString::from(flat.text.clone()))
@@ -181,7 +304,8 @@ fn heading_size(level: u8) -> f32 {
     }
 }
 
-fn render_block(block: &MdBlock, r: &MdRender<'_>) -> AnyElement {
+/// Paints one top-level block (a virtual-list row) with the precomputed [`MdPlan`].
+pub fn render_block(block: &MdBlock, r: &MdRender<'_>) -> AnyElement {
     let theme = r.theme;
     let c = theme.colors;
     r.block_start();
@@ -264,6 +388,13 @@ fn code_block(lang: Option<&str>, text: &str, r: &MdRender<'_>) -> AnyElement {
     let c = theme.colors;
     let ordinal = r.next_code.get();
     r.next_code.set(ordinal + 1);
+    if r.planning.get() {
+        for line in text.trim_end_matches('\n').split('\n') {
+            let prepared = prepare_line(line, &[], crate::spans::MAX_LINE_BYTES);
+            r.seg(&prepared.text);
+        }
+        return div().into_any_element();
+    }
     let spans = r.highlights.get(&ordinal);
     let lines: Vec<AnyElement> = text
         .trim_end_matches('\n')
@@ -430,18 +561,7 @@ fn table(t: &MdTable, r: &MdRender<'_>) -> AnyElement {
 
 fn image_block(src: &str, alt: &str, r: &MdRender<'_>) -> AnyElement {
     let c = r.theme.colors;
-    let local = if src.contains("://") {
-        None
-    } else {
-        let p = PathBuf::from(src);
-        let resolved = if p.is_absolute() {
-            Some(p)
-        } else {
-            r.base_dir.as_ref().map(|d| d.join(&p))
-        };
-        resolved.filter(|p| p.is_file())
-    };
-    match local {
+    match r.image(src) {
         Some(path) => div()
             .my(px(8.0))
             .child(
@@ -479,5 +599,44 @@ mod tests {
         assert!(heading_size(1) > heading_size(2));
         assert!(heading_size(2) > heading_size(3));
         assert_eq!(heading_size(6), heading_size(5));
+    }
+
+    #[test]
+    fn images_are_resolved_by_the_plan_not_by_the_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pic.png");
+        std::fs::write(&path, b"png").unwrap();
+        let blocks = markdown_blocks("![alt](pic.png)");
+
+        let plan = MdPlan::build(&blocks, Some(dir.path().to_path_buf()));
+        assert_eq!(plan.images, vec![Some(path.clone())]);
+
+        // Once planned, the file disappearing must not go back to the disk: no `base_dir` at all.
+        std::fs::remove_file(&path).unwrap();
+        let highlights = HashMap::new();
+        let r = MdRender::new(Theme::dark(), None, &highlights).for_block(&plan, 0, 0);
+        assert_eq!(r.image("pic.png"), Some(path));
+    }
+
+    #[test]
+    fn the_plan_splits_the_document_into_top_level_blocks() {
+        let blocks = markdown_blocks("# T\n\npara *x*\n\n- a\n- b\n\n```\ncode\n```\n");
+        let plan = MdPlan::build(&blocks, None);
+        assert_eq!(plan.block_count(), blocks.len());
+        assert_eq!(plan.seg_base[0], 0);
+        assert_eq!(plan.segments.len(), 5, "title, paragraph, two items, one code line");
+
+        let highlights = HashMap::new();
+        for (ix, block) in blocks.iter().enumerate() {
+            let r = MdRender::new(Theme::dark(), None, &highlights).for_block(&plan, ix, 0);
+            drop(render_block(block, &r));
+            let next = plan.seg_base.get(ix + 1).copied().unwrap_or(plan.segments.len());
+            assert_eq!(
+                plan.seg_base[ix] + r.seg_local.get(),
+                next,
+                "block {ix} covers its planned segments"
+            );
+            assert!(r.segs.borrow().is_empty(), "a preplanned block collects nothing");
+        }
     }
 }

@@ -13,16 +13,31 @@ use gpui::RenderImage;
 /// Long edge of a thumbnail (shown at 28 px; 64 keeps it sharp at 2x scale).
 pub(crate) const THUMB_PX: u32 = 64;
 
+/// Long edge of an image preview in the conversation (a 168 x 96 tile).
+pub(crate) const SHOT_PX: u32 = 256;
+
+/// A thumbnail being decoded, ready, or not decodable (the tile shows a plain square).
+pub(crate) enum Thumb {
+    Loading,
+    Ready(Arc<RenderImage>),
+    Failed,
+}
+
 /// The decoded, downscaled thumbnail of the image at `path` in gpui's pixel order (BGRA), or
 /// `None` when the file cannot be decoded.
 pub(crate) fn load_thumb(path: &Path) -> Option<Arc<RenderImage>> {
+    load_thumb_sized(path, THUMB_PX)
+}
+
+/// [`load_thumb`] with a long edge of at most `max` pixels.
+pub(crate) fn load_thumb_sized(path: &Path, max: u32) -> Option<Arc<RenderImage>> {
     let decoded = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?
         .decode()
         .ok()?;
-    let mut small = decoded.thumbnail(THUMB_PX, THUMB_PX).into_rgba8();
+    let mut small = decoded.thumbnail(max, max).into_rgba8();
     drop(decoded);
     // gpui paints BGRA.
     for px in small.as_chunks_mut::<4>().0 {

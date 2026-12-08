@@ -13,6 +13,7 @@ use gpui::{ClipboardItem, Entity, Modifiers, MouseButton, TestAppContext, Visual
 use ui_kit::testing;
 
 use super::*;
+use term_core::encode_key;
 
 /// `SELACHI_SHELL` overrides every profile (a developer switch): tests of profiles need it unset.
 fn shell_override_set() -> bool {

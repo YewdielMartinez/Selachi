@@ -50,7 +50,10 @@ impl GitModel {
     /// the next time `project` becomes the panel's root (or right away when it is the current one
     /// and nothing was picked yet).
     pub fn remember_repo(&mut self, project: PathBuf, repo: PathBuf, cx: &mut Context<Self>) {
-        let current = self.host_root.as_deref().is_some_and(|h| data::same_path(h, &project));
+        let current = self
+            .host_root
+            .as_deref()
+            .is_some_and(|h| data::same_path(h, &project));
         self.project.picked.insert(project, repo.clone());
         if current && self.override_root.is_none() {
             self.override_root = Some(repo);

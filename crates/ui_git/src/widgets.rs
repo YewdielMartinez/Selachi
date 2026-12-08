@@ -3,10 +3,12 @@
 //! No dividers (DESIGN.md): groups are separated by tone and spacing. The only accent is the
 //! focus ring, the dirty dot and the cursor; the single `accent_strong` button is "Commit".
 
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, App, ClickEvent, Entity, FontWeight, HighlightStyle, Hsla, IntoElement,
-    ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, StyledText, Window, div,
-    prelude::*, px,
+    MouseButton, ParentElement, Pixels, Point, Rgba, SharedString, StatefulInteractiveElement,
+    Styled, StyledText, Window, div, prelude::*, px,
 };
 use theme::{Radius, Theme, rgb};
 use ui_kit::{
@@ -30,6 +32,9 @@ const DIFF_MAX_VISIBLE: usize = 14;
 const REVIEW_MAX: usize = 6;
 
 pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// A right press on a row: opens the list's shared menu at that point (window coordinates).
+pub type OnMenu = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App) + 'static>;
 
 /// A terminal palette slot: only for syntax colors; status colors are theme roles.
 fn ansi(theme: &Theme, i: usize) -> Rgba {
@@ -272,7 +277,8 @@ pub fn hover_only(button: AnyElement, group: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-/// One file of the Changes list. `on_open` toggles its diff; `action` is the `+` / `−` button.
+/// One file of the Changes list. `on_open` toggles its diff; `action` is the `+` / `−` button;
+/// `on_menu` opens the list's shared right-click menu (one menu per list, not one per row).
 #[allow(clippy::too_many_arguments)] // every argument is a distinct paint input of one row
 pub fn file_row(
     theme: &Theme,
@@ -283,6 +289,7 @@ pub fn file_row(
     budget: usize,
     on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     action: Option<AnyElement>,
+    on_menu: Option<OnMenu>,
 ) -> gpui::Div {
     let c = theme.colors;
     let row_selector = id.to_string();
@@ -307,7 +314,21 @@ pub fn file_row(
             d.when_some(counts_text(theme, row), |d, t| d.child(t))
         })
         .on_click(move |e, w, cx| on_open(e, w, cx));
+    // `main` blocks the mouse for the row behind it, so both take the right press.
+    let menu_main = on_menu.clone();
+    let main = main.when_some(menu_main, |d, f| {
+        d.on_mouse_down(MouseButton::Right, move |e, w, cx| {
+            cx.stop_propagation();
+            f(e.position, w, cx);
+        })
+    });
     div()
+        .when_some(on_menu, |d, f| {
+            d.on_mouse_down(MouseButton::Right, move |e, w, cx| {
+                cx.stop_propagation();
+                f(e.position, w, cx);
+            })
+        })
         .group("git-file-row")
         .w_full()
         .h(px(28.0))
