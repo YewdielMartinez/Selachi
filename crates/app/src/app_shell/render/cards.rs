@@ -6,6 +6,14 @@ use crate::app_shell::layout::{BOTTOM_HOST_MAX, BOTTOM_HOST_MIN, SIDEBAR_HOST_MA
 use crate::titlebar::window_controls;
 use ui_kit::{Align, Button, Card, Icon, IconButton, Positioned, ResizablePane, icon};
 
+/// What picking a tab of a host strip does: the Main area's «Terminal» pseudo-tab brings the panes
+/// back, a panel tab activates that panel. Only panel tabs are closable.
+#[derive(Clone)]
+enum HostTabPick {
+    Panel(PanelId),
+    Terminal,
+}
+
 impl AppShell {
     /// The header bar shared by the right card and the Sidebar / Main / Bottom hosts: title and
     /// icon (when known), a spacer, and the window controls on the right when this zone is the
@@ -274,7 +282,9 @@ impl AppShell {
         header.child(close).child(move_btn)
     }
 
-    /// The tab strip shown when several panels share a host.
+    /// The tab strip shown when several panels share a host. Every tab carries its own close mark
+    /// (visible on the active tab or while hovering it) and closes on a middle click, so the user
+    /// can drop a panel without going through the header's X.
     fn panel_host_tabs(
         &self,
         zone: PanelZone,
@@ -284,9 +294,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
-        let change_ids = ids;
-        let tab_shell = cx.entity();
-        div()
+        let shell = cx.entity();
+        let key = format!("host-tab-{}", zone_key(zone));
+        let mut row = div()
             .id(ElementId::Name(
                 format!("host-tabs-{}", zone_key(zone)).into(),
             ))
@@ -295,20 +305,25 @@ impl AppShell {
             .pb(px(4.0))
             .flex_none()
             .overflow_hidden()
-            .child(
-                ui_kit::Tabs::new(format!("host-tabs-{}", zone_key(zone)), &theme, items)
-                    .compact(true)
-                    .selected(active_ix)
-                    .on_change(move |ix, window, cx| {
-                        if let Some(id) = change_ids.get(ix) {
-                            let id = id.clone();
-                            tab_shell.update(cx, |s, cx| {
-                                s.activate_hosted_panel(zone, &id, window, cx)
-                            });
-                        }
-                    }),
-            )
-            .into_any_element()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(theme.typography.ui_size_sm));
+        for (ix, (id, item)) in ids.into_iter().zip(items).enumerate() {
+            row = row.child(host_tab_el(
+                &theme,
+                zone,
+                &key,
+                ix,
+                HostTabPick::Panel(id),
+                item.label,
+                item.icon,
+                ix == active_ix,
+                shell.clone(),
+            ));
+        }
+        row.into_any_element()
     }
 
     /// The active panel's view (or the "Panel no disponible" stand-in).
@@ -369,30 +384,7 @@ impl AppShell {
                 .map(|p| (p.title(), p.icon()))
         };
 
-        let mut items: Vec<ui_kit::TabItem> = Vec::with_capacity(ids.len() + 1);
-        items.push(ui_kit::TabItem::new("Terminal").icon(Icon::Terminal));
-        for id in &ids {
-            let (title, ic) = info_of(id)
-                .map(|(t, i)| (t, Some(i)))
-                .unwrap_or_else(|| (SharedString::from(id.as_str().to_owned()), None));
-            let mut item = ui_kit::TabItem::new(title);
-            if let Some(i) = ic {
-                item = item.icon(i);
-            }
-            items.push(item);
-        }
-        let selected = if show_terminal {
-            0
-        } else {
-            active
-                .as_ref()
-                .and_then(|a| ids.iter().position(|i| i == a))
-                .map(|ix| ix + 1)
-                .unwrap_or(0)
-        };
-        let tab_ids = ids;
-        let tab_shell = shell;
-        let strip = div()
+        let mut strip = div()
             .id("main-zone-strip")
             .debug_selector(|| "main-zone-strip".to_string())
             .flex_none()
@@ -402,25 +394,38 @@ impl AppShell {
             .rounded(px(Radius::MD))
             .mb(px(4.0))
             .overflow_hidden()
-            .child(
-                ui_kit::Tabs::new("main-zone-tabs", &theme, items)
-                    .compact(true)
-                    .selected(selected)
-                    .on_change(move |ix, window, cx| {
-                        let id = if ix == 0 {
-                            None
-                        } else {
-                            tab_ids.get(ix - 1).cloned()
-                        };
-                        tab_shell.update(cx, |s, cx| match id {
-                            Some(id) => s.activate_hosted_panel(PanelZone::Main, &id, window, cx),
-                            None => {
-                                s.panel_hosts.set_show_terminal(PanelZone::Main, true);
-                                s.refresh(cx);
-                            }
-                        });
-                    }),
-            );
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(theme.typography.ui_size_sm));
+        strip = strip.child(host_tab_el(
+            &theme,
+            PanelZone::Main,
+            "main-zone-tab",
+            0,
+            HostTabPick::Terminal,
+            SharedString::from("Terminal"),
+            Some(Icon::Terminal),
+            show_terminal,
+            shell.clone(),
+        ));
+        for (ix, id) in ids.iter().enumerate() {
+            let (title, ic) = info_of(id)
+                .map(|(t, i)| (t, Some(i)))
+                .unwrap_or_else(|| (SharedString::from(id.as_str().to_owned()), None));
+            strip = strip.child(host_tab_el(
+                &theme,
+                PanelZone::Main,
+                "main-zone-tab",
+                ix + 1,
+                HostTabPick::Panel(id.clone()),
+                title,
+                ic,
+                !show_terminal && active.as_ref() == Some(id),
+                shell.clone(),
+            ));
+        }
 
         let content: AnyElement = if show_terminal {
             panes
@@ -729,4 +734,125 @@ impl AppShell {
                     ),
             )
     }
+}
+
+/// One tab of a host strip: icon, label and, for a panel, its own close mark (shown on the active
+/// tab or while hovering it) plus a middle-click that also closes it. `key` namespaces the element
+/// ids of the strip (one per zone, plus the Main area's outer strip).
+#[allow(clippy::too_many_arguments)]
+fn host_tab_el(
+    theme: &Theme,
+    zone: PanelZone,
+    key: &str,
+    ix: usize,
+    pick: HostTabPick,
+    title: SharedString,
+    ic: Option<Icon>,
+    active: bool,
+    shell: Entity<AppShell>,
+) -> AnyElement {
+    let c = theme.colors;
+    let ty = theme.typography;
+    let fg = if active {
+        theme.on_selected()
+    } else {
+        c.muted
+    };
+    let label = match &pick {
+        HostTabPick::Panel(id) => id.as_str().to_owned(),
+        HostTabPick::Terminal => "terminal".to_owned(),
+    };
+    let group = SharedString::from(format!("{key}-hover-{ix}"));
+    let mut el = div()
+        .id(ElementId::Name(format!("{key}-{ix}").into()))
+        .debug_selector({
+            let selector = format!("{key}-{label}");
+            move || selector
+        })
+        .group(group.clone())
+        .relative()
+        .h(px(28.0))
+        .flex()
+        .flex_shrink()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .rounded_full()
+        .cursor_pointer()
+        .text_size(px(ty.ui_size_sm))
+        .text_color(fg)
+        .whitespace_nowrap()
+        .when(active, |d| d.bg(theme.selected_fill()))
+        .when(!active, |d| {
+            d.hover(move |s| s.bg(c.surface_2))
+                .active(move |s| s.bg(c.surface_3))
+        });
+    if let Some(ic) = ic {
+        el = el.child(icon(ic, 16.0, fg));
+    }
+    el = el.child(
+        div()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .child(title),
+    );
+    match pick {
+        HostTabPick::Terminal => {
+            el = el.on_click(move |_, _, cx| {
+                shell.update(cx, |s, cx| {
+                    s.panel_hosts.set_show_terminal(PanelZone::Main, true);
+                    s.refresh(cx);
+                });
+            });
+        }
+        HostTabPick::Panel(id) => {
+            let close = div()
+                .id(ElementId::Name(format!("{key}-close-{ix}").into()))
+                .debug_selector({
+                    let selector = format!("{key}-close-{label}");
+                    move || selector
+                })
+                .size(px(18.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(Radius::CHIP))
+                .cursor_pointer()
+                // Only the active tab shows the mark at rest; hovering the tab reveals it too.
+                .opacity(if active { 1.0 } else { 0.0 })
+                .group_hover(group, |s| s.opacity(1.0))
+                .hover(move |s| s.bg(c.surface_4))
+                .tooltip(ui_kit::Tooltip::text(theme, "Cerrar la pestaña"))
+                .on_click({
+                    let shell = shell.clone();
+                    let id = id.clone();
+                    move |_, _, cx| {
+                        cx.stop_propagation();
+                        shell.update(cx, |s, cx| s.close_panel_in(zone, &id, cx));
+                    }
+                })
+                .child(icon(Icon::Close, 10.0, c.muted));
+            let mid_shell = shell.clone();
+            let mid_id = id.clone();
+            let sel_shell = shell;
+            let sel_id = id;
+            el = el
+                .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                    mid_shell.update(cx, |s, cx| s.close_panel_in(zone, &mid_id, cx));
+                })
+                .on_click(move |_, window, cx| {
+                    sel_shell.update(cx, |s, cx| {
+                        s.activate_hosted_panel(zone, &sel_id, window, cx)
+                    });
+                })
+                .child(close);
+        }
+    }
+    el.into_any_element()
 }

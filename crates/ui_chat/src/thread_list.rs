@@ -1123,7 +1123,7 @@ impl ThreadListView {
                     .id(("thr", id.0 as usize))
                     .debug_selector(move || format!("thr-row-{}", id.0))
                     .relative()
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .w_full()
                     .h(px(40.0))
                     .px(px(10.0))
@@ -1781,6 +1781,7 @@ mod tests {
     use super::*;
     use agents_driver::{AgentKind, PermissionMode};
     use chat_core::{DeletePreview, WorktreePreview};
+    use gpui::{TestAppContext, VisualTestContext};
 
     fn rec(id: i64, status: ThreadStatus, project: &str, updated: i64) -> ThreadRecord {
         ThreadRecord {
@@ -2041,5 +2042,181 @@ mod tests {
         assert!(!d.has_worktree());
         assert_eq!(d.options(), DeleteOptions::default());
         assert!(d.lines().iter().any(|l| l.contains("ya no existe")));
+    }
+
+    /// Opens the list with `n` settled threads, all in one project, so nothing collapses and the
+    /// rows overflow a short window.
+    fn scroll_host(
+        cx: &mut TestAppContext,
+        n: usize,
+        height: f32,
+    ) -> (
+        tempfile::TempDir,
+        Entity<ThreadListView>,
+        &mut VisualTestContext,
+    ) {
+        cx.update(crate::init);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let store = chat_core::ChatStore::builder()
+            .path(dir.path().join("chat.db"))
+            .factory(std::sync::Arc::new(crate::fake::FactoryHandle(
+                crate::fake::FakeFactory::silent(),
+            )))
+            .open()
+            .unwrap();
+        for _ in 0..n {
+            let mut spec = chat_core::ThreadSpec::new(project.clone(), AgentKind::ClaudeCode);
+            spec.permission = PermissionMode::Ask;
+            store.create_thread(spec).unwrap();
+        }
+        let hub = cx.update(|cx| ChatHub::create(store, Theme::dark(), cx));
+        let (view, vcx) = cx.add_window_view(move |_, cx| {
+            ThreadListView::new(hub, Theme::dark(), WidthClass::Regular, cx)
+        });
+        vcx.simulate_resize(gpui::size(px(320.0), px(height)));
+        view.update(vcx, |v, cx| v.set_group_mode(GroupMode::Project, cx));
+        for _ in 0..20 {
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        }
+        (dir, view, vcx)
+    }
+
+    fn thread_ids(items: &[ListItem]) -> Vec<ThreadId> {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                ListItem::Thread(t) | ListItem::Nested(t, _) => Some(t.id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The rows used to have `.occlude()`, which sets `HitboxBehavior::BlockMouse`: it hides the
+    /// scroll viewport from the hit test, so a wheel over a row did nothing (the list looked
+    /// clipped under the "Archivadas" footer and only the scrollbar itself scrolled). With
+    /// `.block_mouse_except_scroll()` the wheel over a row reaches the list.
+    #[gpui::test]
+    fn thread_rows_let_the_wheel_scroll_the_list_to_the_end(cx: &mut TestAppContext) {
+        let _r = ui_kit::motion::testing::reduced_motion_override(true);
+        let n = 40;
+        let (_dir, view, vcx) = scroll_host(cx, n, 420.0);
+        let ids = view.read_with(vcx, |v, _| thread_ids(v.items()));
+        assert_eq!(ids.len(), n, "all threads are listed");
+        let footer = ui_kit::testing::bounds_of(vcx, "threads-archived").expect("footer painted");
+        let first = ui_kit::testing::bounds_of(vcx, &format!("thr-row-{}", ids[0].0))
+            .expect("first row painted");
+        let last_before = ui_kit::testing::bounds_of(vcx, &format!("thr-row-{}", ids[n - 1].0))
+            .expect("last row painted");
+
+        // Wheel with the pointer over a row (not over the thin scrollbar rail).
+        let over_row = first.center();
+        for _ in 0..(n * 4) {
+            ui_kit::testing::wheel_at(vcx, over_row, -50.0);
+        }
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+
+        let first_after = ui_kit::testing::bounds_of(vcx, &format!("thr-row-{}", ids[0].0))
+            .expect("first row still painted");
+        assert!(
+            f32::from(first_after.origin.y) < f32::from(first.origin.y) - 100.0,
+            "the wheel over a row must scroll the list: {first:?} -> {first_after:?}"
+        );
+        // The last row is reachable and fully above the "Archivadas" footer (nothing cut under it).
+        let last = ui_kit::testing::bounds_of(vcx, &format!("thr-row-{}", ids[n - 1].0))
+            .expect("last row painted after scrolling");
+        assert!(
+            f32::from(last.origin.y) < f32::from(last_before.origin.y),
+            "the list scrolled the last row up into view: {last_before:?} -> {last:?}"
+        );
+        assert!(
+            last.bottom() <= footer.top() + px(0.5),
+            "the last row must not be cut under the footer: row {last:?}, footer {footer:?}"
+        );
+    }
+
+    /// A re-render (a hover change notifies the view) rebuilds the list but must keep the scroll
+    /// offset: the `ScrollHandle` lives in keyed window state, not in the frame.
+    #[gpui::test]
+    fn scrolling_then_hovering_does_not_reset_the_thread_list_offset(cx: &mut TestAppContext) {
+        let _r = ui_kit::motion::testing::reduced_motion_override(true);
+        let n = 40;
+        let (_dir, view, vcx) = scroll_host(cx, n, 420.0);
+        let ids = view.read_with(vcx, |v, _| thread_ids(v.items()));
+        let first = ui_kit::testing::bounds_of(vcx, &format!("thr-row-{}", ids[0].0))
+            .expect("first row painted");
+        for _ in 0..(n * 4) {
+            ui_kit::testing::wheel_at(vcx, first.center(), -50.0);
+        }
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let last_id = ids[n - 1].0;
+        let before_hover = ui_kit::testing::bounds_of(vcx, &format!("thr-row-{last_id}"))
+            .expect("last row painted");
+        // Move the pointer over that row: `on_hover` sets `hovered` and calls `cx.notify()`.
+        vcx.simulate_mouse_move(before_hover.center(), None, gpui::Modifiers::none());
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let after_hover = ui_kit::testing::bounds_of(vcx, &format!("thr-row-{last_id}"))
+            .expect("last row still painted");
+        assert_eq!(
+            f32::from(before_hover.origin.y),
+            f32::from(after_hover.origin.y),
+            "a re-render must not reset the scroll offset"
+        );
+    }
+
+    /// The archived list ("archived-list") must scroll too: its rows close to the footer with the
+    /// same panel layout.
+    #[gpui::test]
+    fn archived_list_scrolls_with_the_wheel(cx: &mut TestAppContext) {
+        let _r = ui_kit::motion::testing::reduced_motion_override(true);
+        let n = 40;
+        let (_dir, view, vcx) = scroll_host(cx, n, 420.0);
+        let hub = view.read_with(vcx, |v, _| v.hub.clone());
+        let to_archive = view.read_with(vcx, |v, _| {
+            thread_ids(v.items()).into_iter().take(30).collect::<Vec<_>>()
+        });
+        for id in to_archive {
+            vcx.update(|_, cx| hub.update(cx, |h, cx| h.archive_thread(id, cx)));
+        }
+        view.update(vcx, |v, cx| v.refresh_archived(cx, true));
+        for _ in 0..40 {
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        }
+        let ids = view.read_with(vcx, |v, _| {
+            v.archived
+                .as_ref()
+                .map(|l| l.iter().map(|t| t.id).collect::<Vec<_>>())
+                .unwrap_or_default()
+        });
+        assert!(ids.len() > 10, "archived threads loaded ({} found)", ids.len());
+        let first =
+            ui_kit::testing::bounds_of(vcx, &format!("archived-restore-{}", ids[0].0))
+                .expect("first archived row painted");
+        let last_id = ids.last().copied().unwrap().0;
+        let last_before = ui_kit::testing::bounds_of(vcx, &format!("archived-restore-{last_id}"))
+            .expect("last archived row painted");
+        for _ in 0..(ids.len() * 8) {
+            ui_kit::testing::wheel_at(vcx, first.center(), -50.0);
+        }
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let last_after = ui_kit::testing::bounds_of(vcx, &format!("archived-restore-{last_id}"))
+            .expect("last archived row still painted");
+        assert!(
+            f32::from(last_after.origin.y) < f32::from(last_before.origin.y),
+            "the wheel over an archived row must scroll the list: {last_before:?} -> {last_after:?}"
+        );
+        assert!(
+            last_after.bottom() <= px(420.0),
+            "the archived list scrolls to the end: {last_after:?}"
+        );
     }
 }

@@ -462,6 +462,20 @@ fn code_block(lang: Option<&str>, text: &str, r: &MdRender<'_>) -> AnyElement {
         .into_any_element()
 }
 
+/// One row of the markdown virtual list: a top-level block inside a full-width flex column. Laid
+/// out bare (as a list row is), a block whose root is a flex box (lists, tables, code, quotes,
+/// rules) sizes to its max-content width — overflowing the viewport and getting clipped, or
+/// shrinking and wrapping its columns badly. The flex column stretches it, reproducing the old
+/// single-flow layout (`flex().flex_col().children(blocks)`).
+pub fn block_row(block: &MdBlock, r: &MdRender<'_>) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(render_block(block, r))
+        .into_any_element()
+}
+
 fn list_item(ordered: bool, number: u64, item: &MdListItem, r: &MdRender<'_>) -> AnyElement {
     let c = r.theme.colors;
     let marker: AnyElement = match item.checked {
@@ -638,5 +652,73 @@ mod tests {
             );
             assert!(r.segs.borrow().is_empty(), "a preplanned block collects nothing");
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use gpui::{AvailableSpace, Context, Render, TestAppContext, Window, size};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use viewer_svc::MdInline;
+
+    fn avail(w: f32) -> gpui::Size<AvailableSpace> {
+        size(AvailableSpace::Definite(px(w)), AvailableSpace::MinContent)
+    }
+
+    /// A flex-root block laid out bare (as the virtual list does): it sizes to its max-content
+    /// width instead of the viewport — the regression this view had.
+    fn flex_block() -> MdBlock {
+        MdBlock::Table(MdTable {
+            aligns: vec![MdAlign::None, MdAlign::None],
+            header: vec![
+                vec![MdInline::Text("ElementId".into())],
+                vec![MdInline::Text("MSI".into())],
+            ],
+            rows: vec![vec![
+                vec![MdInline::Text("Identidad estable".into())],
+                vec![MdInline::Text("123".into())],
+            ]],
+        })
+    }
+
+    struct Probe {
+        out: Rc<RefCell<Vec<(String, f32)>>>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let highlights = HashMap::new();
+            let theme = Theme::dark();
+            let consts = 400.0;
+            let mut record = |name: &str, el: &mut AnyElement| {
+                let s = el.layout_as_root(avail(consts), window, cx);
+                self.out
+                    .borrow_mut()
+                    .push((name.to_string(), f32::from(s.width)));
+            };
+            let mut raw = render_block(&flex_block(), &MdRender::new(theme, None, &highlights));
+            record("raw", &mut raw);
+            let mut row = block_row(&flex_block(), &MdRender::new(theme, None, &highlights));
+            record("row", &mut row);
+            div()
+        }
+    }
+
+    #[gpui::test]
+    async fn a_row_stretches_flex_blocks_to_the_viewport_width(cx: &mut TestAppContext) {
+        let out = Rc::new(RefCell::new(Vec::new()));
+        let sink = out.clone();
+        let (_v, vcx) = ui_kit::testing::open_window(cx, move |_, _| Probe { out: sink });
+        vcx.update(|_, _| {});
+        let done = out.borrow().clone();
+        let width = |name: &str| done.iter().find(|(n, _)| n == name).map(|(_, w)| *w);
+        assert_ne!(
+            width("raw"),
+            Some(400.0),
+            "a bare flex block does not fill the viewport"
+        );
+        assert_eq!(width("row"), Some(400.0), "the row fills the viewport");
     }
 }

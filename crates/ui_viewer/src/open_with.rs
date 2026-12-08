@@ -15,6 +15,7 @@ use theme::{Mode, Theme};
 use ui_kit::{Icon, MenuItem};
 
 use crate::event::ViewerEvent;
+use crate::reveal::reveal_in_explorer;
 
 /// One entry of the file menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,7 +352,7 @@ pub fn file_menu_items<T>(path: &Path, theme: Theme, this: &Entity<T>) -> Vec<Me
 where
     T: EventEmitter<ViewerEvent> + 'static,
 {
-    actions_for(path)
+    let mut items: Vec<MenuItem> = actions_for(path)
         .into_iter()
         .map(|action| {
             let this = this.clone();
@@ -364,12 +365,68 @@ where
                     }
                 })
         })
-        .collect()
+        .collect();
+    // Reveal the open file in Windows Explorer (works for every body: text, image, binary/hex…).
+    let reveal_this = this.clone();
+    let reveal_path = path.to_path_buf();
+    items.push(
+        MenuItem::action("open-reveal", "Mostrar en el explorador")
+            .icon(Icon::Folder)
+            .on_select(move |_, cx| {
+                let this = reveal_this.clone();
+                let path = reveal_path.clone();
+                // Spawn off the UI thread; `explorer.exe` never blocks the frame.
+                cx.spawn(async move |cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { reveal_in_explorer(&path, false) })
+                        .await;
+                    if let Err(e) = result {
+                        this.update(cx, |_, cx| {
+                            cx.emit(ViewerEvent::Hint {
+                                message: format!("No se pudo abrir el Explorador de archivos: {e}"),
+                            })
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
+            }),
+    );
+    items
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::ViewerEvent;
+    use gpui::AppContext as _;
+
+    /// Minimal host for the menu: only needs to be able to receive `ViewerEvent`s.
+    struct Sink;
+    impl EventEmitter<ViewerEvent> for Sink {}
+
+    #[gpui::test]
+    async fn the_menu_offers_reveal_in_explorer(cx: &mut gpui::TestAppContext) {
+        let sink = cx.update(|cx| cx.new(|_| Sink));
+        let items = file_menu_items(Path::new(r"C:\proj\README.md"), Theme::dark(), &sink);
+        let ids: Vec<&str> = items
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Action(a) => Some(a.id.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert!(ids.contains(&"open-reveal"), "{ids:?}");
+        let reveal = items
+            .iter()
+            .find_map(|i| match i {
+                MenuItem::Action(a) if a.id.as_ref() == "open-reveal" => Some(a),
+                _ => None,
+            })
+            .expect("the reveal item is present");
+        assert_eq!(reveal.label.as_ref(), "Mostrar en el explorador");
+    }
 
     #[test]
     fn file_urls_encode_spaces_accents_and_reserved_bytes() {

@@ -2022,7 +2022,10 @@ impl FileViewer {
                 let render = MdRender::new(theme, base_dir.clone(), highlights.as_ref())
                     .with_group(group.clone())
                     .for_block(&plan, ix, ix.wrapping_mul(1 << 16));
-                md_view::render_block(block, &render)
+                // A list row is laid out as a root: wrap the block in a full-width flex column so
+                // flex-root blocks (lists, tables, code) stretch to the viewport instead of
+                // shrinking/growing to their max-content width.
+                md_view::block_row(block, &render)
             },
         )
         .size_full();

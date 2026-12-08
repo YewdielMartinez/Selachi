@@ -145,7 +145,10 @@ impl PanelHosts {
         host.panels.iter().find(|p| &p.id == id)?.view.clone()
     }
 
-    /// Removes a panel; `true` when it was there. The active index follows the list.
+    /// Removes a panel; `true` when it was there. The view (`AnyView`) and its subscriptions drop
+    /// with the entry, so closing a panel frees its entity. The active index follows the list: a
+    /// tab closed before the front one keeps that same panel in front instead of skipping to the
+    /// next one.
     pub(crate) fn remove(&self, zone: PanelZone, id: &PanelId) -> bool {
         let Some(host) = self.host(zone) else {
             return false;
@@ -155,8 +158,13 @@ impl PanelHosts {
             return false;
         };
         host.panels.remove(ix);
-        host.active = host.active.min(host.panels.len().saturating_sub(1));
+        if ix < host.active {
+            host.active -= 1;
+        } else {
+            host.active = host.active.min(host.panels.len().saturating_sub(1));
+        }
         if host.panels.is_empty() {
+            host.active = 0;
             host.show_terminal = true;
         }
         true

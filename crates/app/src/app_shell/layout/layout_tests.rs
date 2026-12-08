@@ -2,6 +2,9 @@
 //! assertions are about the host geometry (bounds, tabs, move, close, restore), not about any real
 //! panel's contents.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
     AnyView, App, Context as GpuiContext, Entity, EventEmitter, FocusHandle, Render,
     TestAppContext, VisualTestContext, Window, div,
@@ -109,6 +112,63 @@ impl PanelProvider for ProbePanel {
     }
 }
 
+/// A view that tells the test when it is dropped, so a close that leaks its entity shows up.
+struct DropView {
+    id: &'static str,
+    focus: FocusHandle,
+    drops: Rc<Cell<u32>>,
+}
+
+impl Drop for DropView {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+impl Render for DropView {
+    fn render(&mut self, _: &mut Window, _: &mut GpuiContext<Self>) -> impl IntoElement {
+        div()
+            .id(self.id)
+            .debug_selector(|| format!("probe-view-{}", self.id))
+            .size_full()
+            .track_focus(&self.focus)
+            .child(div().p(px(8.0)).child("drop"))
+    }
+}
+
+struct DropPanel {
+    id: &'static str,
+    drops: Rc<Cell<u32>>,
+}
+
+impl PanelProvider for DropPanel {
+    fn id(&self) -> PanelId {
+        PanelId::new(self.id)
+    }
+
+    fn title(&self) -> SharedString {
+        SharedString::from(self.id)
+    }
+
+    fn icon(&self) -> ui_kit::Icon {
+        ui_kit::Icon::Layers
+    }
+
+    fn allowed_zones(&self) -> &'static [PanelZone] {
+        &[PanelZone::Sidebar, PanelZone::Main, PanelZone::Bottom, PanelZone::Right]
+    }
+
+    fn build(&self, _ctx: PanelCtx, _window: &mut Window, cx: &mut App) -> AnyView {
+        let drops = self.drops.clone();
+        cx.new(move |cx| DropView {
+            id: self.id,
+            focus: cx.focus_handle(),
+            drops,
+        })
+        .into()
+    }
+}
+
 fn isolate_data_dir() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -125,6 +185,14 @@ fn isolate_data_dir() {
 
 /// A shell in the «Orquestador» layout (sidebar docked) with three probe providers and one tab.
 fn rig(cx: &mut TestAppContext) -> (Entity<AppShell>, &mut VisualTestContext) {
+    rig_with(cx, |_| {})
+}
+
+/// [`rig`] plus extra providers, so a test can register a panel of its own.
+fn rig_with(
+    cx: &mut TestAppContext,
+    extra: impl FnOnce(&mut PanelRegistry),
+) -> (Entity<AppShell>, &mut VisualTestContext) {
     isolate_data_dir();
     cx.update(|cx| {
         crate::keybindings::bind_static(cx);
@@ -133,6 +201,7 @@ fn rig(cx: &mut TestAppContext) -> (Entity<AppShell>, &mut VisualTestContext) {
         for id in ["probe-sidebar", "probe-a", "probe-b", "probe-c"] {
             registry.register(ProbePanel { id });
         }
+        extra(&mut registry);
         cx.set_global(registry);
         let services = Services::new(cx);
         cx.set_global(services);
@@ -141,6 +210,9 @@ fn rig(cx: &mut TestAppContext) -> (Entity<AppShell>, &mut VisualTestContext) {
     config
         .layout
         .select_preset(store::BuiltinPreset::Orquestador.into());
+    // No zone transitions: the painted frame is the settled layout, so the bounds assertions are
+    // about the fix, not about a mid-animation snapshot.
+    config.layout.overrides.reduced_motion = Some(true);
     let boot = ConfigBoot {
         config: Arc::new(config),
         watcher: None,
@@ -268,6 +340,136 @@ fn several_panels_in_one_zone_get_tabs(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     assert!(probe_bounds(vcx, "probe-a").is_some());
     assert!(probe_bounds(vcx, "probe-b").is_none());
+}
+
+#[gpui::test]
+fn a_tab_close_mark_removes_only_that_panel_and_frees_its_view(cx: &mut TestAppContext) {
+    let drops = Rc::new(Cell::new(0u32));
+    let counter = drops.clone();
+    let (shell, vcx) = rig_with(cx, move |registry| {
+        registry.register(DropPanel {
+            id: "probe-drop",
+            drops: counter,
+        });
+    });
+    open(&shell, vcx, "probe-drop", PanelZone::Bottom);
+    open(&shell, vcx, "probe-b", PanelZone::Bottom);
+    assert_eq!(
+        hosted_ids(&shell, vcx, PanelZone::Bottom),
+        vec!["probe-drop", "probe-b"]
+    );
+
+    // The close mark of the panel that is not in front.
+    let close = testing::bounds_of(vcx, "host-tab-bottom-close-probe-drop")
+        .expect("the non-front tab has a close mark");
+    testing::click_at(vcx, close.center());
+    vcx.run_until_parked();
+
+    assert_eq!(hosted_ids(&shell, vcx, PanelZone::Bottom), vec!["probe-b"]);
+    let active = vcx.update(|_, cx| {
+        shell
+            .read(cx)
+            .panel_hosts
+            .active_id(PanelZone::Bottom)
+            .map(|i| i.as_str().to_string())
+    });
+    assert_eq!(active.as_deref(), Some("probe-b"), "the front tab is unchanged");
+    assert!(probe_bounds(vcx, "probe-b").is_some(), "the front panel stays");
+    assert!(probe_bounds(vcx, "probe-drop").is_none());
+    assert_eq!(drops.get(), 1, "the closed tab's view is released");
+}
+
+#[gpui::test]
+fn a_middle_click_on_a_tab_closes_it(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig(cx);
+    open(&shell, vcx, "probe-a", PanelZone::Bottom);
+    open(&shell, vcx, "probe-b", PanelZone::Bottom);
+    let tab = testing::bounds_of(vcx, "host-tab-bottom-probe-a")
+        .expect("the sidebar tab is painted");
+    let position = tab.center();
+    vcx.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Middle,
+        position,
+        modifiers: gpui::Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    vcx.simulate_event(gpui::MouseUpEvent {
+        button: gpui::MouseButton::Middle,
+        position,
+        modifiers: gpui::Modifiers::none(),
+        click_count: 1,
+    });
+    vcx.run_until_parked();
+    assert_eq!(hosted_ids(&shell, vcx, PanelZone::Bottom), vec!["probe-b"]);
+}
+
+#[gpui::test]
+fn closing_a_tab_before_the_front_one_keeps_the_same_panel_in_front(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig(cx);
+    open(&shell, vcx, "probe-a", PanelZone::Bottom);
+    open(&shell, vcx, "probe-b", PanelZone::Bottom);
+    open(&shell, vcx, "probe-c", PanelZone::Bottom);
+    vcx.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.activate_hosted_panel(PanelZone::Bottom, &PanelId::new("probe-b"), window, cx)
+        });
+    });
+    vcx.run_until_parked();
+
+    // Closing the first tab (before the front one) must not shift the front to `probe-c`.
+    vcx.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.close_panel_in(PanelZone::Bottom, &PanelId::new("probe-a"), cx)
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        hosted_ids(&shell, vcx, PanelZone::Bottom),
+        vec!["probe-b", "probe-c"]
+    );
+    let active = vcx.update(|_, cx| {
+        shell
+            .read(cx)
+            .panel_hosts
+            .active_id(PanelZone::Bottom)
+            .map(|i| i.as_str().to_string())
+    });
+    assert_eq!(active.as_deref(), Some("probe-b"), "the front tab is unchanged");
+    assert!(
+        probe_bounds(vcx, "probe-b").is_some(),
+        "probe-b is still the front panel"
+    );
+    assert!(probe_bounds(vcx, "probe-a").is_none());
+    assert!(probe_bounds(vcx, "probe-c").is_none());
+}
+
+#[gpui::test]
+fn closing_a_panel_drops_its_view_entity(cx: &mut TestAppContext) {
+    let drops = Rc::new(Cell::new(0u32));
+    let counter = drops.clone();
+    let (shell, vcx) = rig_with(cx, move |registry| {
+        registry.register(DropPanel {
+            id: "probe-drop",
+            drops: counter,
+        });
+    });
+    open(&shell, vcx, "probe-drop", PanelZone::Bottom);
+    assert_eq!(hosted_ids(&shell, vcx, PanelZone::Bottom), vec!["probe-drop"]);
+    assert_eq!(drops.get(), 0, "the open panel keeps its view alive");
+
+    vcx.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            s.close_panel_in(PanelZone::Bottom, &PanelId::new("probe-drop"), cx)
+        });
+    });
+    vcx.run_until_parked();
+
+    assert!(hosted_ids(&shell, vcx, PanelZone::Bottom).is_empty());
+    assert_eq!(drops.get(), 1, "closing the panel drops its view entity");
 }
 
 #[gpui::test]
