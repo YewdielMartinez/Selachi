@@ -432,7 +432,7 @@ impl AppShell {
                 .into_iter()
                 .find(|i| i.id.as_u64().to_string() == *n)
                 .and_then(|i| i.cwd.or(i.project_root)),
-            NodeKey::External { .. } | NodeKey::Team(_) => None,
+            NodeKey::External { .. } | NodeKey::Team(_) | NodeKey::SubAgent { .. } => None,
         }
     }
 

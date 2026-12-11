@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agents_driver::TaskState;
@@ -14,8 +15,8 @@ use agents_driver::{AgentKind, CommandOrigin, CommandSource, PermissionMode, Sla
 use chat_core::budget::{self, Advice};
 use chat_core::{ContextUsage, Plan};
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardEntry, Context, Entity, EventEmitter, Focusable,
-    FontWeight, ImageFormat, IntoElement, KeystrokeEvent, ObjectFit, ParentElement as _,
+    AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter,
+    Focusable, FontWeight, ImageFormat, IntoElement, KeystrokeEvent, ObjectFit, ParentElement as _,
     PathPromptOptions, Render, ScrollHandle, SharedString, Styled as _, Subscription, Window, div,
     img, prelude::*, px, relative,
 };
@@ -141,8 +142,7 @@ impl Default for ComposerState {
 
 /// What the round button does right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ButtonMode {
-    /// A turn is running and there is nothing to send: interrupt it.
+pub enum ButtonMode {    /// A turn is running and there is nothing to send: interrupt it.
     Stop,
     /// A turn is running and there is a message: add it to the queue.
     Queue,
@@ -213,6 +213,13 @@ pub enum ComposerEvent {
     NewLike,
 }
 
+/// The event a send/send-now/schedule will emit once ambient mentions are resolved.
+enum Emit {
+    Send { attachments: Vec<PathBuf> },
+    SendNow { attachments: Vec<PathBuf> },
+    Schedule { at_ms: i64 },
+}
+
 /// The handoff text of a pending agent switch.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Preview {
@@ -238,6 +245,10 @@ pub enum Popup {
     Info,
     /// The "Programar envío" popover (date/time shortcuts + a free-form time field).
     Schedule,
+    /// The instruction files that apply to the project ("Reglas: N" chip).
+    Rules,
+    /// "Enviar a varios…": the agent picks of the comparison.
+    Compare,
 }
 
 /// The "create a skill" dialog (`+ Agregar skill…` in the `/` palette): a name, a description and
@@ -255,7 +266,16 @@ struct SkillForm {
 struct Slash {
     query: crate::slash::SlashQuery,
     items: Vec<agents_driver::SlashCommand>,
+    /// The templates that match the same query (the fixed "Plantillas" section).
+    templates: Vec<crate::templates::Template>,
     selected: usize,
+}
+
+/// The Skills catalog dialog ("Ver todas las skills…" in the `/` palette).
+#[derive(Clone, Debug, Default)]
+struct CatalogForm {
+    /// Focus the search field on the next paint.
+    focus_pending: bool,
 }
 
 struct Mention {
@@ -287,6 +307,9 @@ const COMPACT_BELOW: f32 = 480.0;
 
 mod info;
 mod skill;
+mod catalog;
+mod context;
+mod voice;
 
 pub struct Composer {
     hub: Entity<ChatHub>,
@@ -319,6 +342,16 @@ pub struct Composer {
     /// The `@` list: wheel/scroll state and whether the selected row must be revealed next frame.
     mention_scroll: ScrollHandle,
     mention_reveal: bool,
+    /// Recent commits for the `@git` submenu (loaded in the background, never on a render).
+    git_log: Option<Arc<Vec<git_svc::Commit>>>,
+    /// The project the `git_log` was loaded for.
+    git_log_root: Option<PathBuf>,
+    /// Instruction files ("Reglas: N") already scanned for the project.
+    rules: Option<Arc<Vec<context::RuleFile>>>,
+    /// The project whose rules are loaded (or loading).
+    rules_root: Option<PathBuf>,
+    /// A hint shown above the field when an ambient mention could not be expanded.
+    notice: Option<SharedString>,
     slash: Option<Slash>,
     /// The `/` list: wheel/scroll state and whether the selected row must be revealed next frame.
     slash_scroll: ScrollHandle,
@@ -338,10 +371,27 @@ pub struct Composer {
     skill_name: Entity<TextField>,
     skill_desc: Entity<TextField>,
     skill_body: Entity<TextArea>,
+    /// The Skills catalog dialog, its search field and the "skills are being loaded" guard.
+    catalog: Option<CatalogForm>,
+    catalog_search: Entity<TextField>,
+    /// Prompt templates: the built-ins plus the project/user `.md` files, and the project they
+    /// were loaded for (`None` = the user folder only).
+    templates: Vec<crate::templates::Template>,
+    templates_loaded: bool,
+    templates_loading: bool,
+    templates_root: Option<PathBuf>,
+    /// The open template form (one field per placeholder of the chosen template).
+    template_form: Option<TemplateForm>,
+    /// Live dictation, if any (see [`voice`]).
+    voice: Option<voice::Dictation<voice::WindowsRecognizer>>,
+    /// Interim dictation text, shown greyed above the field.
+    voice_interim: Option<SharedString>,
     /// Own width (the chat column), not the window's: compact pills below it.
     measured: ui_kit::MeasuredWidth,
     /// The composer width the field was laid out with (see `redraw_if_resized`).
     laid_out_w: Rc<Cell<f32>>,
+    /// Agents picked in "Enviar a varios…" (2–4; see [`Popup::Compare`]).
+    compare_pick: Vec<AgentKind>,
     _subs: Vec<Subscription>,
 }
 
@@ -349,6 +399,19 @@ pub struct Composer {
 struct SecretPrompt {
     text: String,
     findings: Vec<secrets_core::Finding>,
+}
+
+/// The "use a template" form: one field per `{placeholder}` of the chosen template. File
+/// placeholders suggest project files (the same search the `@` picker uses).
+struct TemplateForm {
+    template: crate::templates::Template,
+    fields: Vec<(crate::templates::Placeholder, Entity<TextField>)>,
+    /// Project files for the file placeholders (loaded in the background; `None` while loading).
+    files: Option<Arc<Vec<String>>>,
+    /// The first field takes the focus on the next paint.
+    focus_pending: bool,
+    /// Why the form could not be applied (a field is empty).
+    error: Option<SharedString>,
 }
 
 /// Bit of an advice kind in `Composer::advice_closed`.
@@ -400,6 +463,11 @@ impl Composer {
                 .bare()
                 .lines(3, 8)
                 .placeholder("Instrucciones que seguirá el agente…")
+        });
+        let catalog_search = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("Buscar skill…")
         });
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&field, |this, _f, ev: &TextFieldEvent, cx| {
@@ -455,6 +523,11 @@ impl Composer {
             }),
         );
         subs.push(cx.subscribe(&hub, |_, _hub, _: &crate::hub::ModelsReady, cx| cx.notify()));
+        subs.push(cx.subscribe(&catalog_search, |this, _f, ev: &TextFieldEvent, cx| match ev {
+            TextFieldEvent::Changed => cx.notify(),
+            TextFieldEvent::Cancel => this.close_catalog_dialog(cx),
+            _ => {}
+        }));
         subs.push(cx.subscribe(&hub, |this, _hub, ev: &FilesReady, cx| {
             if this.mention.is_some()
                 && this.state.project_root.as_deref() == Some(ev.root.as_path())
@@ -509,6 +582,11 @@ impl Composer {
             mention: None,
             mention_scroll: ScrollHandle::new(),
             mention_reveal: false,
+            git_log: None,
+            git_log_root: None,
+            rules: None,
+            rules_root: None,
+            notice: None,
             slash: None,
             slash_scroll: ScrollHandle::new(),
             slash_reveal: false,
@@ -522,8 +600,18 @@ impl Composer {
             skill_name,
             skill_desc,
             skill_body,
+            catalog: None,
+            catalog_search,
+            templates: crate::templates::builtins(),
+            templates_loaded: false,
+            templates_loading: false,
+            templates_root: None,
+            template_form: None,
+            voice: None,
+            voice_interim: None,
             measured: ui_kit::MeasuredWidth::new(COMPACT_BELOW),
             laid_out_w: Rc::new(Cell::new(0.0)),
+            compare_pick: Vec::new(),
             _subs: subs,
         }
     }
@@ -550,8 +638,91 @@ impl Composer {
             }
         }
         self.state = state;
+        self.sync_project_context(cx);
+        self.ensure_templates(cx);
         self.refresh_advice(cx);
         true
+    }
+
+    /// Loads (once per project change) the instruction files and the recent commits the `@` popup
+    /// and the "Reglas" chip use. Background only; a cached scan is taken right away.
+    fn sync_project_context(&mut self, cx: &mut Context<Self>) {
+        let root = self.state.project_root.clone();
+        if self.rules_root != root {
+            self.rules_root = root.clone();
+            self.rules = None;
+            self.git_log = None;
+            self.git_log_root = root.clone();
+        }
+        let Some(root) = root else { return };
+        // Take an already scanned list (another composer may have just finished it), else start
+        // the one background scan for this project.
+        if self.rules.is_none() {
+            if let Some(cached) = context::rules_for(&root) {
+                self.rules = Some(cached);
+                return;
+            }
+            if !context::begin_rules_scan(&root) {
+                return;
+            }
+            cx.spawn(async move |this, cx| {
+                let scan = root.clone();
+                let rules = cx
+                    .background_executor()
+                    .spawn(async move { context::scan_rules(&scan) })
+                    .await;
+                context::store_rules(&root, rules.clone());
+                let _ = this.update(cx, |c, cx| {
+                    if c.rules_root.as_deref() == Some(root.as_path()) {
+                        c.rules = Some(Arc::new(rules));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Makes sure the recent commits for the `@git` submenu are being loaded (cached or once).
+    fn ensure_git_log(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.state.project_root.clone() else {
+            return;
+        };
+        if self.git_log_root.as_deref() == Some(root.as_path()) && self.git_log.is_some() {
+            return;
+        }
+        if let Some(cached) = context::git_log_for(&root) {
+            self.git_log = Some(cached);
+            self.git_log_root = Some(root);
+            return;
+        }
+        if !context::begin_git_log(&root) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let scan = root.clone();
+            let log = cx
+                .background_executor()
+                .spawn(async move { context::scan_git_log(&scan) })
+                .await;
+            context::store_git_log(&root, log.clone());
+            let _ = this.update(cx, |c, cx| {
+                if c.state.project_root.as_deref() == Some(root.as_path()) {
+                    c.git_log = Some(Arc::new(log));
+                    c.git_log_root = Some(root);
+                    // The `@git` submenu is open on the old (empty) list: fill it in place.
+                    let git_open = c
+                        .mention
+                        .as_ref()
+                        .is_some_and(|m| m.query.query.to_ascii_lowercase().starts_with("git"));
+                    if git_open {
+                        c.refresh_mention(cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -563,6 +734,7 @@ impl Composer {
         self.skill_name.update(cx, |f, cx| f.set_theme(theme, cx));
         self.skill_desc.update(cx, |f, cx| f.set_theme(theme, cx));
         self.skill_body.update(cx, |f, cx| f.set_theme(theme, cx));
+        self.catalog_search.update(cx, |f, cx| f.set_theme(theme, cx));
         cx.notify();
     }
 
@@ -575,6 +747,13 @@ impl Composer {
     }
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        // A welcome chip is not a prompt: it is the invisible marker of a template and opens its
+        // placeholder form instead of writing anything.
+        if let Some(template) = crate::templates::template_for_chip(text) {
+            self.field.update(cx, |f, cx| f.set_text("", cx));
+            self.open_template(template, cx);
+            return;
+        }
         self.field.update(cx, |f, cx| f.set_text(text, cx));
         self.refresh_slash(cx);
         if self.slash.is_none() {
@@ -920,6 +1099,169 @@ impl Composer {
         !self.field.read(cx).is_blank() || !self.attachments.is_empty()
     }
 
+    /// The skills the field cites that the composer can name (leading and later), one use per
+    /// skill: from the disk index, else from what the agent reported (plugin skills included).
+    pub(crate) fn cited_skills(&self, cx: &App) -> Vec<crate::slash::SkillUse> {
+        let text = self.field.read(cx).text().to_string();
+        if crate::slash::skill_tokens(&text).is_empty() {
+            return Vec::new();
+        }
+        let index = crate::slash::index_for(self.state.project_root.as_deref());
+        let uses = crate::slash::skill_uses(&text, &index, &[&self.state.commands]);
+        crate::slash::unique_skill_uses(uses)
+    }
+
+    /// Takes every `/name` of the skill `name` out of the field (the chip's x).
+    pub fn remove_skill(&mut self, name: &str, cx: &mut Context<Self>) {
+        let text = self.field.read(cx).text().to_string();
+        let index = crate::slash::index_for(self.state.project_root.as_deref());
+        let ranges: Vec<std::ops::Range<usize>> =
+            crate::slash::skill_uses(&text, &index, &[&self.state.commands])
+                .into_iter()
+                .filter(|u| u.entry.name.eq_ignore_ascii_case(name))
+                .map(|u| u.range)
+                .collect();
+        if ranges.is_empty() {
+            return;
+        }
+        let edited = crate::slash::remove_skill_tokens(&text, &ranges);
+        self.field.update(cx, |f, cx| f.set_text(&edited, cx));
+        cx.notify();
+    }
+
+    /// One removable pill for each skill cited in the field, so the composer shows every skill the
+    /// message will load (the field itself cannot style a range). Nothing when none is known.
+    fn skill_chips(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let uses = self.cited_skills(cx);
+        if uses.is_empty() {
+            return None;
+        }
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let children: Vec<AnyElement> = uses
+            .into_iter()
+            .map(|use_| {
+                let entry = use_.entry;
+                let name = entry.name.clone();
+                let badge = entry.scope_badge();
+                let path = entry.path.display().to_string();
+                let has_path = !entry.path.as_os_str().is_empty();
+                let tip = if entry.description.trim().is_empty() {
+                    if has_path { path.clone() } else { format!("Skill de {badge}") }
+                } else {
+                    entry.description
+                };
+                let open = path;
+                let remove = name.clone();
+                let body = div()
+                    .id(SharedString::from(format!("composer-skill-{name}")))
+                    .h_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(has_path, |d| d.cursor_pointer())
+                    .tooltip(Tooltip::text(&t, tip))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if open.is_empty() {
+                            return;
+                        }
+                        this.hub.update(cx, |h, cx| {
+                            h.emit_event(
+                                ChatEvent::OpenPath {
+                                    path: open.clone(),
+                                    line: None,
+                                },
+                                cx,
+                            )
+                        });
+                    }))
+                    .child(icon(Icon::Sparkle, 14.0, c.accent))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(260.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_color(c.text)
+                            .child(SharedString::from(name.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(c.muted)
+                            .child(SharedString::from(badge)),
+                    );
+                let x = div()
+                    .id(SharedString::from(format!("composer-skill-x-{name}")))
+                    .flex_none()
+                    .size(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(Radius::PILL))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(c.surface_2))
+                    .tooltip(Tooltip::text(&t, "Quitar la skill del mensaje"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.remove_skill(&remove, cx)
+                    }))
+                    .child(icon(Icon::Close, 12.0, c.muted));
+                div()
+                    .h(px(26.0))
+                    .max_w_full()
+                    .min_w_0()
+                    .pl(px(8.0))
+                    .pr(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(Radius::PILL))
+                    .bg(c.surface_3)
+                    .border_1()
+                    .border_color(c.accent)
+                    .text_size(px(ty.ui_size_sm))
+                    .child(body)
+                    .child(x)
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .pb(px(8.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(c.muted)
+                        .child("Skills"),
+                )
+                .children(children)
+                .into_any_element(),
+        )
+    }
+
+    /// Makes sure the project's skills are being scanned once the field cites one, so the chips
+    /// (and the send line) can resolve their names. Guarded: it never scans twice nor on a render.
+    fn ensure_skills_for_tokens(&mut self, cx: &mut Context<Self>) {
+        let text = self.field.read(cx).text().to_string();
+        if crate::slash::skill_tokens(&text).is_empty() {
+            return;
+        }
+        self.spawn_skill_load(self.state.project_root.clone(), false, cx);
+    }
+
     pub fn button_mode(&self, cx: &App) -> ButtonMode {
         button_mode(self.state.working, self.has_content(cx))
     }
@@ -947,6 +1289,7 @@ impl Composer {
 
     /// The confirmed send: clears the field and emits [`ComposerEvent::Send`].
     fn force_send(&mut self, text: String, cx: &mut Context<Self>) {
+        let text = crate::slash::prepare_message(&text, self.state.project_root.as_deref());
         let attachments = std::mem::take(&mut self.attachments);
         self.pasted.clear();
         self.field.update(cx, |f, cx| {
@@ -957,8 +1300,45 @@ impl Composer {
         self.slash = None;
         self.popup = None;
         self.secret_prompt = None;
-        cx.emit(ComposerEvent::Send { text, attachments });
+        self.dispatch(text, Emit::Send { attachments }, cx);
+    }
+
+    /// What the composer delivers once an ambient mention (`@git`, `@web`, …) has been expanded.
+    fn dispatch(&mut self, text: String, emit: Emit, cx: &mut Context<Self>) {
+        self.notice = None;
+        if !context::has_ambient(&text) {
+            self.deliver(emit, text, cx);
+            cx.notify();
+            return;
+        }
+        // Git, HTTP and the terminal snapshot are read on the background executor; the field was
+        // already cleared, so the message leaves once the expansion is ready (or with its tokens
+        // kept and a hint when it could not be read).
+        let root = self.state.project_root.clone();
+        cx.spawn(async move |this, cx| {
+            let (expanded, hints) = cx
+                .background_executor()
+                .spawn(async move { context::resolve(&text, root.as_deref()) })
+                .await;
+            let _ = this.update(cx, |c, cx| {
+                if let Some(hint) = hints.into_iter().next() {
+                    c.notice = Some(SharedString::from(hint));
+                }
+                c.deliver(emit, expanded, cx);
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
+    }
+
+    fn deliver(&mut self, emit: Emit, text: String, cx: &mut Context<Self>) {
+        let event = match emit {
+            Emit::Send { attachments } => ComposerEvent::Send { text, attachments },
+            Emit::SendNow { attachments } => ComposerEvent::SendNow { text, attachments },
+            Emit::Schedule { at_ms } => ComposerEvent::Schedule { text, at_ms },
+        };
+        cx.emit(event);
     }
 
     /// "Enviar igualmente": sends the held message despite the secret warning.
@@ -1012,6 +1392,7 @@ impl Composer {
     }
 
     fn force_send_now(&mut self, text: String, cx: &mut Context<Self>) {
+        let text = crate::slash::prepare_message(&text, self.state.project_root.as_deref());
         let attachments = std::mem::take(&mut self.attachments);
         self.pasted.clear();
         self.field.update(cx, |f, cx| {
@@ -1022,8 +1403,221 @@ impl Composer {
         self.slash = None;
         self.popup = None;
         self.secret_prompt = None;
-        cx.emit(ComposerEvent::SendNow { text, attachments });
+        self.dispatch(text, Emit::SendNow { attachments }, cx);
+    }
+
+    // ----- Enviar a varios (comparar agentes) ---------------------------------------------
+
+    /// Opens/closes the "Enviar a varios…" agent picker (seeded with the first two installed
+    /// agents when nothing is selected yet).
+    fn toggle_compare_menu(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.popup, Some(Popup::Compare)) {
+            self.popup = None;
+            cx.notify();
+            return;
+        }
+        if self.compare_pick.is_empty() {
+            self.compare_pick = self
+                .state
+                .agents
+                .iter()
+                .filter(|a| a.available)
+                .map(|a| a.kind.clone())
+                .take(2)
+                .collect();
+        }
+        self.popup = Some(Popup::Compare);
         cx.notify();
+    }
+
+    fn toggle_compare_pick(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
+        if let Some(ix) = self.compare_pick.iter().position(|k| *k == kind) {
+            self.compare_pick.remove(ix);
+        } else if self.compare_pick.len() < crate::columns::MAX_COLUMNS {
+            self.compare_pick.push(kind);
+        } else {
+            self.notice = Some(SharedString::from(format!(
+                "Como máximo {} agentes a la vez.",
+                crate::columns::MAX_COLUMNS
+            )));
+        }
+        cx.notify();
+    }
+
+    /// "Comparar": the same prompt (and attachments) to each picked agent, one worktree each.
+    fn send_to_many(&mut self, cx: &mut Context<Self>) {
+        let raw = self.text(cx).trim().to_string();
+        if raw.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        let Some(project) = self.state.project_root.clone() else {
+            self.notice = Some("El hilo no tiene un proyecto.".into());
+            cx.notify();
+            return;
+        };
+        let Some(host) = self.state.hygiene.thread else {
+            self.notice = Some("Abre un hilo para comparar agentes.".into());
+            cx.notify();
+            return;
+        };
+        if !scan_message(&raw, &self.attachments).is_empty() {
+            self.notice =
+                Some("El mensaje parece llevar un secreto: revísalo antes de enviarlo a varios agentes.".into());
+            cx.notify();
+            return;
+        }
+        let mut starts = Vec::new();
+        for kind in &self.compare_pick {
+            let available = self
+                .state
+                .agents
+                .iter()
+                .any(|a| a.kind == *kind && a.available);
+            if !available {
+                continue;
+            }
+            // The current agent keeps the model/effort picked here; the others use their default.
+            let same = *kind == self.state.agent;
+            starts.push(crate::options::ChatStart {
+                agent: kind.clone(),
+                model: same.then(|| self.state.model.clone()).flatten(),
+                effort: same.then(|| self.state.effort.clone()).flatten(),
+                permission: self.state.permission,
+            });
+        }
+        if starts.len() < crate::compare::MIN_AGENTS {
+            self.notice = Some("Elige al menos dos agentes.".into());
+            cx.notify();
+            return;
+        }
+        let prompt = crate::slash::prepare_message(&raw, Some(&project));
+        let spec = crate::compare::CompareSpec {
+            project,
+            prompt,
+            attachments: self.attachments.clone(),
+            starts,
+        };
+        if !self.hub.update(cx, |h, cx| h.start_compare(spec, Some(host), cx)) {
+            return;
+        }
+        self.attachments.clear();
+        self.pasted.clear();
+        self.field.update(cx, |f, cx| {
+            f.take_text(cx);
+            f.set_capture_nav(false);
+        });
+        self.mention = None;
+        self.slash = None;
+        self.popup = None;
+        self.secret_prompt = None;
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// The "Enviar a varios…" button and its agent picker, next to the send button.
+    fn compare_entry(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let open = matches!(self.popup, Some(Popup::Compare));
+        let can = self.has_content(cx) && self.state.hygiene.thread.is_some();
+        let button = IconButton::new("cmp-many", &t, Icon::Users)
+            .size(if compact { 26.0 } else { 30.0 })
+            .icon_size(15.0)
+            .tooltip(if can {
+                "Enviar a varios agentes…"
+            } else {
+                "Abre un hilo para enviar el mensaje a varios agentes"
+            })
+            .disabled(!can)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_compare_menu(cx)));
+        if !open {
+            return button.into_any_element();
+        }
+        let rows: Vec<AnyElement> = self
+            .state
+            .agents
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let kind = a.kind.clone();
+                let selected = self.compare_pick.contains(&kind);
+                let hint: Option<SharedString> = if !a.available {
+                    Some("No instalado".into())
+                } else {
+                    None
+                };
+                menu_row(
+                    ("cmp-many", i),
+                    &t,
+                    Some(ui_kit::agent_icon(a.mark(), 16.0, c.muted).into_any_element()),
+                    a.label.clone(),
+                    hint,
+                    selected,
+                    a.available,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_compare_pick(kind.clone(), cx)
+                    }),
+                )
+                .block_mouse_except_scroll()
+                .into_any_element()
+            })
+            .collect();
+        let count = self.compare_pick.len();
+        let ready = count >= crate::compare::MIN_AGENTS && self.has_content(cx);
+        let footer = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(6.0))
+            .pt(px(6.0))
+            .pb(px(2.0))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child(SharedString::from(format!("{count} de {}", crate::columns::MAX_COLUMNS))),
+            )
+            .child(
+                Button::primary("cmp-many-go", &t, "Comparar")
+                    .disabled(!ready)
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.send_to_many(cx)),
+                    ),
+            );
+        let this = cx.entity();
+        Popover::new("cmp-many-pop", &t)
+            .open(true)
+            .placement(Placement::TopEnd)
+            .width(280.0)
+            .padding(6.0)
+            .on_dismiss(move |_, cx| {
+                this.update(cx, |c, cx| {
+                    if matches!(c.popup, Some(Popup::Compare)) {
+                        c.popup = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .trigger(button)
+            .child(
+                div()
+                    .px(px(6.0))
+                    .pb(px(4.0))
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child("El mismo mensaje, un worktree por agente"),
+            )
+            .child(
+                ScrollArea::new("cmp-many-scroll", &t)
+                    .max_h(px(260.0))
+                    .children(rows),
+            )
+            .child(footer)
+            .into_any_element()
     }
 
     /// Schedules the current text for `at_ms` (a quick shortcut or a parsed expression).
@@ -1032,6 +1626,7 @@ impl Composer {
         if text.is_empty() {
             return;
         }
+        let text = crate::slash::prepare_message(&text, self.state.project_root.as_deref());
         self.popup = None;
         self.mention = None;
         self.slash = None;
@@ -1042,8 +1637,7 @@ impl Composer {
             f.set_capture_nav(false);
         });
         self.schedule_field.update(cx, |f, cx| f.set_text("", cx));
-        cx.emit(ComposerEvent::Schedule { text, at_ms });
-        cx.notify();
+        self.dispatch(text, Emit::Schedule { at_ms }, cx);
     }
 
     /// Parses a free-form expression ("14:30", "en 30 min", "mañana 9:00") and schedules. An
@@ -1066,6 +1660,7 @@ impl Composer {
                     self.refresh_mention(cx);
                 }
                 self.refresh_advice(cx);
+                self.ensure_skills_for_tokens(cx);
             }
             TextFieldEvent::Submit => {
                 if self.slash_pending_choice(cx) {
@@ -1077,7 +1672,9 @@ impl Composer {
                 }
             }
             TextFieldEvent::Cancel => {
-                if self.mention.is_some() || self.slash.is_some() || self.popup.is_some() {
+                if self.voice_recording() {
+                    self.stop_voice(cx);
+                } else if self.mention.is_some() || self.slash.is_some() || self.popup.is_some() {
                     self.mention = None;
                     self.slash = None;
                     self.popup = None;
@@ -1089,18 +1686,26 @@ impl Composer {
             }
             TextFieldEvent::Nav(nav) => {
                 if let Some(sl) = &self.slash {
-                    let n = crate::slash::palette_entries(&sl.items).len();
+                    let n = crate::slash::palette_entries(
+                        &sl.items,
+                        sl.templates.len(),
+                        sl.query.leading,
+                    )
+                    .len();
                     match nav {
                         Nav::Up | Nav::Down => {
-                            if let Some(sl) = &mut self.slash {
-                                sl.selected = if nav == Nav::Up {
-                                    (sl.selected + n - 1) % n
-                                } else {
-                                    (sl.selected + 1) % n
-                                };
+                            // The mid-message palette can be empty (no skill matches).
+                            if n > 0 {
+                                if let Some(sl) = &mut self.slash {
+                                    sl.selected = if nav == Nav::Up {
+                                        (sl.selected + n - 1) % n
+                                    } else {
+                                        (sl.selected + 1) % n
+                                    };
+                                }
+                                self.slash_reveal = true;
+                                cx.notify();
                             }
-                            self.slash_reveal = true;
-                            cx.notify();
                         }
                         Nav::Tab => self.accept_slash(None, cx),
                     }
@@ -1145,7 +1750,8 @@ impl Composer {
     /// Returns whether it moved the highlight.
     fn move_list(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         if let Some(target) = self.slash.as_ref().and_then(|s| {
-            let len = crate::slash::palette_entries(&s.items).len();
+            let len = crate::slash::palette_entries(&s.items, s.templates.len(), s.query.leading)
+                .len();
             Self::list_target(key, len, s.selected.min(len.saturating_sub(1)))
         }) {
             if let Some(sl) = &mut self.slash {
@@ -1170,7 +1776,9 @@ impl Composer {
         false
     }
 
-    /// Recomputes the slash palette: the message starts with `/` and the caret is in that word.
+    /// Recomputes the slash palette: a `/` starts a word, the caret is in that word. At the start
+    /// of the message every command is offered; after whitespace, only skills (the agents only
+    /// run a command when it starts the message).
     fn refresh_slash(&mut self, cx: &mut Context<Self>) {
         let (text, caret) = {
             let f = self.field.read(cx);
@@ -1183,13 +1791,32 @@ impl Composer {
             }
             return;
         };
+        // The palette is the only place that re-reads the skills from disk (the project may have
+        // new ones since the last time it was opened).
+        let opening = self.slash.is_none();
         self.close_mention(cx);
-        let items = crate::slash::filter_commands(&self.state.commands, &q.query, SLASH_ROWS);
+        if opening {
+            self.spawn_skill_load(self.state.project_root.clone(), true, cx);
+            self.ensure_templates(cx);
+        }
+        let (items, templates) = if q.leading {
+            (
+                crate::slash::filter_commands(&self.state.commands, &q.query, SLASH_ROWS),
+                crate::templates::filter(&self.templates, &q.query),
+            )
+        } else {
+            (
+                crate::slash::filter_skills_only(&self.state.commands, &q.query, SLASH_ROWS),
+                Vec::new(),
+            )
+        };
+        let total =
+            crate::slash::palette_entries(&items, templates.len(), q.leading).len();
         // A new token or a new filter starts at the top (and scrolled to the top); only a redraw
         // with the same query keeps the highlight where it was.
         let (selected, reset) = match &self.slash {
             Some(s) if s.query.range.start == q.range.start && s.query.query == q.query => {
-                (s.selected.min(items.len().saturating_sub(1)), false)
+                (s.selected.min(total.saturating_sub(1)), false)
             }
             _ => (0, true),
         };
@@ -1201,6 +1828,7 @@ impl Composer {
         self.slash = Some(Slash {
             query: q,
             items,
+            templates,
             selected,
         });
         self.field.update(cx, |f, _| f.set_capture_nav(capture));
@@ -1211,9 +1839,11 @@ impl Composer {
     /// exactly that command (then it runs). The fixed "add skill" row is always a choice.
     fn slash_pending_choice(&self, cx: &App) -> bool {
         let Some(sl) = &self.slash else { return false };
-        let entries = crate::slash::palette_entries(&sl.items);
+        let entries = crate::slash::palette_entries(&sl.items, sl.templates.len(), sl.query.leading);
         match entries.get(sl.selected) {
             Some(crate::slash::PaletteEntry::AddSkill) => true,
+            Some(crate::slash::PaletteEntry::Catalog) => true,
+            Some(crate::slash::PaletteEntry::Template(_)) => true,
             Some(crate::slash::PaletteEntry::Command(i)) => {
                 let Some(cmd) = sl.items.get(*i) else {
                     return false;
@@ -1229,13 +1859,28 @@ impl Composer {
     /// highlighted one) in place of the `/query`. The fixed "add skill" entry opens the dialog.
     pub fn accept_slash(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         let Some(sl) = self.slash.take() else { return };
-        let entries = crate::slash::palette_entries(&sl.items);
+        let entries = crate::slash::palette_entries(&sl.items, sl.templates.len(), sl.query.leading);
         let Some(entry) = entries.get(index.unwrap_or(sl.selected)).copied() else {
             return;
         };
         let cmd = match entry {
             crate::slash::PaletteEntry::AddSkill => {
                 self.open_skill_dialog(cx);
+                return;
+            }
+            crate::slash::PaletteEntry::Catalog => {
+                self.open_catalog_dialog(cx);
+                return;
+            }
+            crate::slash::PaletteEntry::Template(i) => {
+                if let Some(template) = sl.templates.get(i).cloned() {
+                    // Remove the `/token` from the field: the form is what the user sees now.
+                    self.field.update(cx, |f, cx| {
+                        f.set_capture_nav(false);
+                        f.replace_range(sl.query.range.clone(), "", cx);
+                    });
+                    self.open_template(template, cx);
+                }
                 return;
             }
             crate::slash::PaletteEntry::Command(i) => match sl.items.get(i) {
@@ -1273,6 +1918,272 @@ impl Composer {
         if self.skill_form.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Starts (background) the scan of the project's skills. `force` rescans a cached list, which
+    /// only the `/` palette does (see [`crate::slash`]): typing and rendering never touch the disk.
+    fn spawn_skill_load(&mut self, root: Option<PathBuf>, force: bool, cx: &mut Context<Self>) {
+        // Without a project the user's and the plugins' skills are still scanned.
+        if !crate::slash::begin_load(root.as_deref(), force) {
+            return;
+        }
+        let account = self.state.account.clone();
+        let home = crate::slash::home_dir();
+        cx.spawn(async move |this, cx| {
+            let scan_root = root.clone();
+            let index = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::slash::SkillIndex::scan(
+                        scan_root.as_deref(),
+                        home.as_deref(),
+                        account.as_deref().map(Path::new),
+                    )
+                })
+                .await;
+            crate::slash::store_index(root.as_deref(), index);
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Opens the Skills catalog (from the fixed "Ver todas las skills…" row).
+    pub fn open_catalog_dialog(&mut self, cx: &mut Context<Self>) {
+        self.popup = None;
+        self.slash = None;
+        self.field.update(cx, |f, _| f.set_capture_nav(false));
+        self.catalog_search.update(cx, |f, cx| f.set_text("", cx));
+        self.catalog = Some(CatalogForm {
+            focus_pending: true,
+        });
+        self.spawn_skill_load(self.state.project_root.clone(), false, cx);
+        cx.notify();
+    }
+
+    fn close_catalog_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.catalog.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Makes sure the project and user templates are being loaded (once per project; the
+    /// built-ins are always there, so the palette is usable even before the disk answers).
+    fn ensure_templates(&mut self, cx: &mut Context<Self>) {
+        let root = self.state.project_root.clone();
+        if self.templates_loading || (self.templates_loaded && self.templates_root == root) {
+            return;
+        }
+        self.templates_loading = true;
+        let user = store::paths::app_data_dir_path()
+            .ok()
+            .map(|dir| dir.join("templates"));
+        cx.spawn(async move |this, cx| {
+            let scan_root = root.clone();
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::templates::load_all(scan_root.as_deref(), user.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, move |c, cx| {
+                let mut all = crate::templates::builtins();
+                all.extend(loaded);
+                c.templates = all;
+                c.templates_loaded = true;
+                c.templates_loading = false;
+                c.templates_root = root;
+                if c.slash.is_some() {
+                    c.refresh_slash(cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the placeholder form of `template` (never sends: it only fills the composer).
+    pub fn open_template(&mut self, template: crate::templates::Template, cx: &mut Context<Self>) {
+        self.popup = None;
+        self.slash = None;
+        self.field.update(cx, |f, _| f.set_capture_nav(false));
+        let theme = self.theme;
+        let placeholders = crate::templates::placeholders(&template.body);
+        let mut fields = Vec::with_capacity(placeholders.len());
+        for placeholder in &placeholders {
+            let label = placeholder.label.clone();
+            let field = cx.new(|cx| TextField::new(theme, cx).bare().placeholder(label));
+            let sub = cx.subscribe(&field, |_, _f, _ev: &TextFieldEvent, cx| cx.notify());
+            self._subs.push(sub);
+            fields.push((placeholder.clone(), field));
+        }
+        let wants_files = placeholders.iter().any(|p| p.is_file);
+        self.template_form = Some(TemplateForm {
+            template,
+            fields,
+            files: None,
+            focus_pending: true,
+            error: None,
+        });
+        if wants_files
+            && let Some(root) = self.state.project_root.clone()
+        {
+            cx.spawn(async move |this, cx| {
+                let files = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::mentions::walk_files(&root, crate::mentions::MAX_FILES)
+                    })
+                    .await;
+                let _ = this.update(cx, |c, cx| {
+                    if let Some(form) = &mut c.template_form {
+                        form.files = Some(Arc::new(files));
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_template(&mut self, cx: &mut Context<Self>) {
+        if self.template_form.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// "Rellenar": fills the composer with the template body (empty fields keep the form open).
+    pub(crate) fn apply_template(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.template_form else {
+            return;
+        };
+        let mut values = Vec::with_capacity(form.fields.len());
+        let mut missing = false;
+        for (placeholder, field) in &form.fields {
+            let value = field.read(cx).text().trim().to_string();
+            if value.is_empty() {
+                missing = true;
+            }
+            values.push((placeholder.label.clone(), value));
+        }
+        if missing {
+            if let Some(form) = &mut self.template_form {
+                form.error = Some("Completa todos los campos".into());
+            }
+            cx.notify();
+            return;
+        }
+        let body = crate::templates::fill(&form.template.body, &values);
+        self.template_form = None;
+        self.set_text(&body, cx);
+        self.refocus_field = true;
+        cx.notify();
+    }
+
+    /// A file placeholder was resolved: put the (project-relative) path in its field.
+    pub(crate) fn pick_template_file(
+        &mut self,
+        field: &Entity<TextField>,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        field.update(cx, |f, cx| f.set_text(path, cx));
+        if let Some(form) = &mut self.template_form {
+            form.error = None;
+        }
+        cx.notify();
+    }
+
+    /// "Guardar como plantilla": writes the current text as a new `.md` in the project (or the
+    /// user folder). The title comes from the first line.
+    pub(crate) fn save_current_as_template(&mut self, cx: &mut Context<Self>) {
+        let body = self.text(cx);
+        if body.trim().is_empty() {
+            self.notice = Some("Escribe algo antes de guardarlo como plantilla".into());
+            cx.notify();
+            return;
+        }
+        self.popup = None;
+        let title = crate::templates::title_from_body(&body);
+        let project = self.state.project_root.clone();
+        let user_dir = store::paths::app_data_dir_path()
+            .ok()
+            .map(|dir| dir.join("templates"));
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let dir = crate::templates::project_templates_dir(project.as_deref())
+                        .or(user_dir);
+                    match dir {
+                        Some(dir) => {
+                            crate::templates::save_template(&dir, &title, None, &body)
+                                .map_err(|e| e.to_string())
+                        }
+                        None => Err("no hay una carpeta donde guardar la plantilla".to_string()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, move |c, cx| {
+                c.notice = Some(match saved {
+                    Ok(path) => format!(
+                        "Plantilla guardada en {}",
+                        crate::util::tail_path(&path, 4)
+                    )
+                    .into(),
+                    Err(e) => format!("No se pudo guardar la plantilla: {e}").into(),
+                });
+                c.reload_templates(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Re-reads the template folders after a save (background).
+    fn reload_templates(&mut self, cx: &mut Context<Self>) {
+        self.templates_loaded = false;
+        self.ensure_templates(cx);
+    }
+
+    /// "Usar" in the catalog: puts `/name ` in the composer and closes the dialog.
+    fn use_skill(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.catalog = None;
+        self.set_text(&format!("/{name} "), cx);
+        self.refocus_field = true;
+        cx.notify();
+    }
+
+    /// "Abrir SKILL.md" in the catalog: opens the file in the viewer.
+    fn open_skill_md(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.catalog = None;
+        let path = path.display().to_string();
+        self.hub.update(cx, |h, cx| {
+            h.emit_event(
+                crate::hub::ChatEvent::OpenPath { path, line: None },
+                cx,
+            )
+        });
+        cx.notify();
+    }
+
+    /// "Copiar nombre" in the catalog.
+    fn copy_skill_name(&mut self, name: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(name.to_string()));
+    }
+
+    /// The catalog's list for the typed search (only the cached index: no disk here).
+    fn catalog_entries(&self, cx: &App) -> Vec<crate::slash::SkillEntry> {
+        let index = crate::slash::index_for(self.state.project_root.as_deref());
+        let query = self.catalog_search.read(cx).text().to_string();
+        crate::slash::filter_skills(&index, &query, 200)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_count(&self, cx: &App) -> usize {
+        self.catalog_entries(cx).len()
     }
 
     fn clear_skill_error(&mut self, cx: &mut Context<Self>) {
@@ -1446,18 +2357,51 @@ impl Composer {
             self.close_mention(cx);
             return;
         };
-        let Some(root) = self.state.project_root.clone() else {
-            self.close_mention(cx);
-            return;
-        };
-        let files = self.hub.read(cx).files_for(&root);
-        let items = match files {
-            Some(f) => filter_files(&f, &q.query, MENTION_ROWS),
-            None => {
-                self.hub.update(cx, |h, cx| h.load_files(root, cx));
-                Vec::new()
+        // `@skill:name` lists skills instead of files, so a skill can be cited anywhere.
+        let lower = q.query.to_ascii_lowercase();
+        if lower.starts_with("skill:") {
+            self.spawn_skill_load(self.state.project_root.clone(), false, cx);
+            let index = crate::slash::index_for(self.state.project_root.as_deref());
+            let items = crate::slash::skill_mentions(&index, &q.query[6..], MENTION_ROWS);
+            let (selected, reset) = match &self.mention {
+                Some(m) if m.query.range.start == q.range.start && m.query.query == q.query => {
+                    (m.selected.min(items.len().saturating_sub(1)), false)
+                }
+                _ => (0, true),
+            };
+            if reset {
+                self.mention_scroll
+                    .set_offset(gpui::point(px(0.0), px(0.0)));
+                self.mention_reveal = false;
             }
-        };
+            self.mention = Some(Mention {
+                query: q,
+                items,
+                selected,
+            });
+            self.field.update(cx, |f, _| f.set_capture_nav(true));
+            cx.notify();
+            return;
+        }
+        // Ambient context (`@git`, `@terminal`, `@error`, `@web`) first, then project files. The
+        // git submenu needs the recent commits, which are loaded in the background (never here).
+        let git_open = lower.starts_with("git") && !lower.contains(':');
+        if git_open {
+            self.ensure_git_log(cx);
+        }
+        let mut items = context::mention_items(
+            &q.query,
+            self.git_log.as_ref().map(|log| log.as_slice()),
+        );
+        if let Some(root) = self.state.project_root.clone() {
+            let files = self.hub.read(cx).files_for(&root);
+            match files {
+                Some(f) => items.extend(filter_files(&f, &q.query, MENTION_ROWS)),
+                None => {
+                    self.hub.update(cx, |h, cx| h.load_files(root, cx));
+                }
+            }
+        }
         let (selected, reset) = match &self.mention {
             Some(m) if m.query.range.start == q.range.start && m.query.query == q.query => {
                 (m.selected.min(items.len().saturating_sub(1)), false)
@@ -1486,12 +2430,34 @@ impl Composer {
         }
     }
 
-    /// Inserts the chosen path (`index`, or the highlighted one) in place of the `@query`.
+    /// Inserts the chosen path (`index`, or the highlighted one) in place of the `@query`. A
+    /// `skill:<name>` entry becomes `@skill:<name>` (expanded to its path when the message is sent).
     pub fn accept_mention(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         let Some(m) = self.mention.take() else { return };
         let ix = index.unwrap_or(m.selected);
-        let Some(path) = m.items.get(ix) else { return };
-        let insert = format!("{} ", crate::mentions::format_mention(path));
+        let Some(item) = m.items.get(ix) else { return };
+        // The ambient submenu root (`git`) stays open so its options can be picked next.
+        if item == "ctx:git" {
+            self.field.update(cx, |f, cx| {
+                f.set_capture_nav(true);
+                f.replace_range(m.query.range.clone(), "@git", cx);
+            });
+            self.mention = None;
+            self.refresh_mention(cx);
+            return;
+        }
+        let insert = if item.starts_with("skill:") || item.starts_with("git:") {
+            format!("@{item} ")
+        } else if let Some(rest) = item.strip_prefix("ctx:") {
+            match rest {
+                "terminal" => "@terminal ".to_string(),
+                "error" => "@error ".to_string(),
+                "web" => "@web:".to_string(),
+                _ => return,
+            }
+        } else {
+            format!("{} ", crate::mentions::format_mention(item))
+        };
         self.field.update(cx, |f, cx| {
             f.set_capture_nav(false);
             f.replace_range(m.query.range.clone(), &insert, cx);
@@ -1966,6 +2932,66 @@ fn chevron(theme: &Theme) -> AnyElement {
     icon(Icon::ChevronDown, 14.0, theme.colors.muted).into_any_element()
 }
 
+/// The glyph, label and hint of an ambient `@` entry (`ctx:*` / `git:*`), or `None` for a file.
+fn ambient_mention_row(
+    item: &str,
+    log: Option<&[git_svc::Commit]>,
+    theme: &Theme,
+) -> Option<(AnyElement, SharedString, Option<SharedString>)> {
+    let c = theme.colors;
+    let mk = |kind: Icon, label: String, hint: Option<String>| {
+        (
+            icon(kind, 16.0, c.muted).into_any_element(),
+            SharedString::from(label),
+            hint.map(SharedString::from),
+        )
+    };
+    match item {
+        "ctx:git" => Some(mk(
+            Icon::GitBranch,
+            "Cambios sin commit (diff)".to_string(),
+            Some("git".to_string()),
+        )),
+        "ctx:terminal" => Some(mk(
+            Icon::Terminal,
+            "Salida del último comando".to_string(),
+            Some("terminal".to_string()),
+        )),
+        "ctx:error" => Some(mk(
+            Icon::Alert,
+            "Último error".to_string(),
+            Some("error".to_string()),
+        )),
+        "ctx:web" => Some(mk(
+            Icon::ArrowUpRight,
+            "Página web".to_string(),
+            Some("web:<url>".to_string()),
+        )),
+        "git:diff" => Some(mk(
+            Icon::GitBranch,
+            "Cambios sin commit (diff)".to_string(),
+            None,
+        )),
+        "git:last" => Some(mk(Icon::GitBranch, "Último commit".to_string(), None)),
+        _ => {
+            let rest = item.strip_prefix("git:")?;
+            let commit = log.and_then(|l| {
+                l.iter()
+                    .find(|c| c.short_hash == rest || c.hash == rest)
+            });
+            let label = match commit {
+                Some(cmt) => format!("{} · {}", cmt.short_hash, cmt.subject),
+                None => rest.to_string(),
+            };
+            Some(mk(
+                Icon::GitBranch,
+                label,
+                Some(format!("commit {rest}")),
+            ))
+        }
+    }
+}
+
 impl Composer {
     /// The hint that applies now (paste, attachments, new task), unless the user closed it.
     fn refresh_advice(&mut self, cx: &mut Context<Self>) {
@@ -2137,6 +3163,47 @@ impl Composer {
             );
         }
         Some(col.into_any_element())
+    }
+
+    /// A one-line hint above the field: an ambient mention (`@git`, `@web`, …) was sent without
+    /// expanding because it could not be read. Dismissable.
+    fn notice_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let text = self.notice.clone()?;
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .font_family(ty.ui_family)
+                .text_size(px(ty.ui_size_sm))
+                .text_color(c.muted)
+                .child(icon(Icon::Alert, 14.0, c.warning))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(text),
+                )
+                .child(
+                    IconButton::new("cmp-notice-x", &t, Icon::Close)
+                        .size(18.0)
+                        .icon_size(10.0)
+                        .tooltip("Cerrar")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The warning above the field when the message matched the secret scanner: one line, the
@@ -2367,11 +3434,18 @@ impl Composer {
         let t = self.theme;
         let c = t.colors;
         if m.items.is_empty() {
-            let loading = self
-                .state
-                .project_root
-                .as_ref()
-                .is_some_and(|r| self.hub.read(cx).files_for(r).is_none());
+            let skills = m.query.query.to_ascii_lowercase().starts_with("skill:");
+            let loading = !skills
+                && self
+                    .state
+                    .project_root
+                    .as_ref()
+                    .is_some_and(|r| self.hub.read(cx).files_for(r).is_none());
+            let empty = if skills {
+                "Sin skills que coincidan"
+            } else {
+                "Sin coincidencias"
+            };
             return Some(
                 div()
                     .absolute()
@@ -2391,35 +3465,51 @@ impl Composer {
                             .px(px(10.0))
                             .py(px(8.0))
                             .text_color(c.muted)
-                            .child(if loading {
-                                "Buscando archivos…"
-                            } else {
-                                "Sin coincidencias"
-                            }),
+                            .child(if loading { "Buscando archivos…" } else { empty }),
                     )
                     .into_any_element(),
             );
         }
         let mut rows: Vec<AnyElement> = Vec::with_capacity(m.items.len());
         let mut selected_child = None;
-        for (i, path) in m.items.iter().enumerate() {
-            let name = file_name(path).to_string();
-            let dir = path
-                .strip_suffix(name.as_str())
-                .unwrap_or("")
-                .trim_end_matches('/')
-                .to_string();
-            let lead = crate::widgets::file_glyph(&name, c.muted);
-            let hint = (!dir.is_empty()).then(|| SharedString::from(dir));
+        let index = crate::slash::index_for(self.state.project_root.as_deref());
+        for (i, item) in m.items.iter().enumerate() {
+            let (lead, label, hint) = if let Some(name) = item.strip_prefix("skill:") {
+                let entry = index.get(name);
+                (
+                    icon(Icon::Sparkle, 16.0, c.accent).into_any_element(),
+                    SharedString::from(name.to_string()),
+                    entry
+                        .map(|e| e.description.clone())
+                        .filter(|d| !d.trim().is_empty())
+                        .map(SharedString::from),
+                )
+            } else if let Some(row) =
+                ambient_mention_row(item, self.git_log.as_ref().map(|l| l.as_slice()), &t)
+            {
+                row
+            } else {
+                let name = file_name(item).to_string();
+                let dir = item
+                    .strip_suffix(name.as_str())
+                    .unwrap_or("")
+                    .trim_end_matches('/')
+                    .to_string();
+                (
+                    crate::widgets::file_glyph(&name, c.muted),
+                    SharedString::from(name),
+                    (!dir.is_empty()).then(|| SharedString::from(dir)),
+                )
+            };
             if i == m.selected {
                 selected_child = Some(rows.len());
             }
             rows.push(
                 menu_row(
-                    SharedString::from(format!("mention-{path}")),
+                    SharedString::from(format!("mention-{item}")),
                     &t,
                     Some(lead),
-                    name,
+                    label,
                     hint,
                     i == m.selected,
                     true,
@@ -3395,6 +4485,16 @@ impl Composer {
                 }),
             ))
             .child(menu_row(
+                "plus-save-template",
+                &t,
+                Some(icon(Icon::Note, 16.0, c.muted).into_any_element()),
+                "Guardar como plantilla…",
+                Some("Guarda el texto actual en .selachi/templates".into()),
+                false,
+                !self.field.read(cx).is_blank(),
+                cx.listener(|this, _: &ClickEvent, _, cx| this.save_current_as_template(cx)),
+            ))
+            .child(menu_row(
                 "plus-new-like",
                 &t,
                 Some(icon(Icon::Chat, 16.0, c.muted).into_any_element()),
@@ -3646,6 +4746,23 @@ impl Render for Composer {
         if focus_skill {
             self.skill_name.read(cx).focus(window);
         }
+        let focus_catalog = self
+            .catalog
+            .as_mut()
+            .is_some_and(|f| std::mem::take(&mut f.focus_pending));
+        if focus_catalog {
+            self.catalog_search.read(cx).focus(window);
+        }
+        let focus_template = self.template_form.as_mut().and_then(|f| {
+            if std::mem::take(&mut f.focus_pending) {
+                f.fields.first().map(|(_, field)| field.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(field) = focus_template {
+            field.read(cx).focus(window);
+        }
         let mode = self.button_mode(cx);
         let popup = self.popup.clone();
         self.sync_thumbs(window, cx);
@@ -3806,6 +4923,11 @@ impl Render for Composer {
                     .justify_end()
                     .gap(px(2.0))
                     .children(group_plus)
+                    // The mic joins the pills only when there is room; in a narrow composer an
+                    // extra control would push the wrap to another row (Esc stops the dictation).
+                    .when(!compact, |d| {
+                        d.child(voice::mic_button(self, self.voice_recording(), cx))
+                    })
                     .children(context_meter(
                         &t,
                         self.state.context,
@@ -3813,6 +4935,7 @@ impl Render for Composer {
                         self.compact_note(),
                     ))
                     .children(self.compact_chip())
+                    .children(self.rules_chip(matches!(popup, Some(Popup::Rules)), cx))
                     .child(self.info_popover(matches!(popup, Some(Popup::Info)), cx))
                     .child(self.permission_popover(matches!(popup, Some(Popup::Permission)), cx))
                     .children(self.account_popover(matches!(popup, Some(Popup::Account)), cx))
@@ -3822,6 +4945,7 @@ impl Render for Composer {
                     .when(self.state.can_schedule, |d| {
                         d.child(self.schedule_popover(matches!(popup, Some(Popup::Schedule)), cx))
                     })
+                    .child(self.compare_entry(compact, cx))
                     .child(div().w(px(6.0)).h(px(1.0)))
                     .child(self.round_button(mode, cx)),
             );
@@ -3840,7 +4964,10 @@ impl Render for Composer {
             .flex_col()
             .gap(px(8.0))
             .children(chips)
+            .children(self.skill_chips(cx))
             .children(self.advice_bar(cx))
+            .children(self.voice_bar(cx))
+            .children(self.notice_bar(cx))
             .children(self.secret_bar(cx))
             .child(
                 div()
@@ -3907,6 +5034,8 @@ impl Render for Composer {
             .filter(|p| !p.items.is_empty())
             .map(|p| self.plan_bar(&p, cx));
         let skill_dialog = self.skill_dialog(cx);
+        let catalog_dialog = self.catalog_dialog(cx);
+        let template_dialog = self.template_dialog(cx);
 
         div()
             .relative()
@@ -3923,6 +5052,128 @@ impl Render for Composer {
             .child(card)
             .children(path_line)
             .children(skill_dialog)
+            .children(catalog_dialog)
+            .children(template_dialog)
+    }
+}
+
+impl Composer {
+    /// The modal that asks for a template's placeholders (a file placeholder suggests the project
+    /// files through the same search the `@` picker uses). "Rellenar" only fills the composer.
+    fn template_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let form = self.template_form.as_ref()?;
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let title = form.template.title.clone();
+        let icon_kind = form.template.icon;
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .text_color(c.text)
+            .font_family(ty.ui_family);
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon(icon_kind, 16.0, c.accent))
+                .child(
+                    div()
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(c.muted)
+                        .child(SharedString::from(
+                            "Rellena los campos: el texto se pone en el compositor y no se envía.",
+                        )),
+                ),
+        );
+        for (ix, (placeholder, field)) in form.fields.iter().enumerate() {
+            let mut column = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(c.muted)
+                        .child(SharedString::from(placeholder.label.clone())),
+                )
+                .child(field.clone());
+            if placeholder.is_file {
+                let query = field.read(cx).text().to_string();
+                let matches = form
+                    .files
+                    .as_deref()
+                    .map(|files| crate::mentions::filter_files(files, &query, 4))
+                    .unwrap_or_default();
+                for (n, path) in matches.into_iter().enumerate() {
+                    let field = field.clone();
+                    let label = path.clone();
+                    column = column.child(menu_row(
+                        SharedString::from(format!("tpl-file-{ix}-{n}")),
+                        &t,
+                        Some(icon(Icon::Files, 14.0, c.muted).into_any_element()),
+                        label,
+                        None,
+                        false,
+                        true,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.pick_template_file(&field, &path, cx)
+                        }),
+                    ));
+                }
+            }
+            body = body.child(column);
+        }
+        if let Some(error) = &form.error {
+            body = body.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(Radius::CONTROL))
+                    .bg(c.surface_2)
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.error)
+                    .child(error.clone()),
+            );
+        }
+
+        let footer = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                GhostButton::new("tpl-cancel", &t, "Cancelar")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_template(cx))),
+            )
+            .child(
+                Button::primary("tpl-apply", &t, "Rellenar")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.apply_template(cx))),
+            );
+
+        Some(
+            Dialog::new("template-dialog", &t)
+                .open(true)
+                .width(560.0)
+                .title(title)
+                .description("Plantilla")
+                .on_close({
+                    let entity = cx.entity();
+                    move |_window, cx| {
+                        entity.update(cx, |c, cx| c.close_template(cx));
+                    }
+                })
+                .child(body)
+                .footer(footer)
+                .into_any_element(),
+        )
     }
 }
 
@@ -4212,6 +5463,80 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_plugin_skill_in_multi_line_text_shows_a_chip_and_x_removes_it(cx: &mut TestAppContext) {
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        c.update(vcx, |c, cx| {
+            let skill = SlashCommand {
+                source: CommandSource::Plugin("dotnet".into()),
+                ..SlashCommand::new("dotnet:dotnet-pinvoke", "p/invoke", CommandOrigin::Skill)
+            };
+            c.set_state(
+                ComposerState {
+                    commands: vec![skill],
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.set_text("asa
+/dotnet:dotnet-pinvoke
+/dot", cx);
+        });
+        vcx.run_until_parked();
+        let names = c.read_with(vcx, |c, cx| {
+            c.cited_skills(cx).into_iter().map(|u| u.entry.name).collect::<Vec<_>>()
+        });
+        assert_eq!(names, vec!["dotnet:dotnet-pinvoke".to_string()]);
+        c.update(vcx, |c, cx| c.remove_skill("dotnet:dotnet-pinvoke", cx));
+        assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "asa
+/dot");
+        assert!(c.read_with(vcx, |c, cx| c.cited_skills(cx).is_empty()));
+    }
+
+    #[gpui::test]
+    fn a_slash_after_whitespace_offers_only_skills(cx: &mut TestAppContext) {
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        c.update(vcx, |c, cx| {
+            let skill = |name: &str| SlashCommand {
+                source: CommandSource::Project,
+                ..SlashCommand::new(name, "una skill", CommandOrigin::Skill)
+            };
+            c.set_state(
+                ComposerState {
+                    commands: vec![
+                        SlashCommand::new("compact", "compacta", CommandOrigin::Builtin),
+                        skill("deploy"),
+                        skill("dotnet:csharp-scripts"),
+                    ],
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.set_text("revisa /dot", cx);
+        });
+        vcx.run_until_parked();
+        let (names, _) = c.read_with(vcx, |c, _| c.slash_state()).expect("open");
+        assert_eq!(
+            names,
+            vec!["dotnet:csharp-scripts".to_string()],
+            "only skills, filtered by the second word"
+        );
+        // A word with no matching skill leaves an empty (but open) palette without panicking.
+        c.update(vcx, |c, cx| {
+            c.set_text("revisa /zzz", cx);
+            c.on_field(TextFieldEvent::Nav(Nav::Down), cx);
+            c.on_field(TextFieldEvent::Nav(Nav::Up), cx);
+        });
+        vcx.run_until_parked();
+        let (names, _) = c.read_with(vcx, |c, _| c.slash_state()).expect("open");
+        assert!(names.is_empty());
+        // The start of the message still offers every section.
+        c.update(vcx, |c, cx| c.set_text("/co", cx));
+        vcx.run_until_parked();
+        let (names, _) = c.read_with(vcx, |c, _| c.slash_state()).expect("open");
+        assert!(names.contains(&"compact".to_string()), "{names:?}");
+    }
+
+    #[gpui::test]
     fn the_add_skill_row_is_always_in_the_slash_menu(cx: &mut TestAppContext) {
         use ui_kit::testing::{bounds_of, click_id};
 
@@ -4279,6 +5604,95 @@ mod tests {
         let before = handle.offset().y;
         wheel_down(vcx, &handle);
         assert!(handle.offset().y != before, "the wheel moves the menu");
+    }
+
+    /// A temp repository with a `pdf` skill under the project.
+    fn skill_project() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        let folder = root.path().join(".claude").join("skills").join("pdf");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("SKILL.md"),
+            "---\nname: pdf\ndescription: Lee y revisa PDFs\n---\n",
+        )
+        .unwrap();
+        let path = root.path().to_path_buf();
+        (root, path)
+    }
+
+    #[gpui::test]
+    fn the_catalog_lists_and_filters_the_cached_skills(cx: &mut TestAppContext) {
+        use ui_kit::testing::click_id;
+
+        let (_dir, c, vcx) = setup_composer_at_bottom(cx);
+        let (root, path) = skill_project();
+        let index = crate::slash::SkillIndex::scan(Some(&path), None, None);
+        crate::slash::put_index(Some(&path), index);
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    project_root: Some(path.clone()),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+            c.open_catalog_dialog(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(c.read_with(vcx, |c, cx| c.catalog_count(cx)), 1);
+        // The search narrows the list.
+        c.update(vcx, |c, cx| {
+            c.catalog_search.update(cx, |f, cx| f.set_text("zzz", cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(c.read_with(vcx, |c, cx| c.catalog_count(cx)), 0);
+        c.update(vcx, |c, cx| {
+            c.catalog_search.update(cx, |f, cx| f.set_text("pdf", cx));
+        });
+        vcx.run_until_parked();
+        // "Usar" inserts `/name ` and closes the dialog.
+        click_id(vcx, "catalog-use-pdf");
+        assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "/pdf ");
+        assert!(c.read_with(vcx, |c, _| c.catalog.is_none()));
+        let _ = root;
+    }
+
+    #[gpui::test]
+    fn at_skill_lists_skills_and_expands_to_the_skill_md_on_send(cx: &mut TestAppContext) {
+        use ui_kit::testing::{press, type_text};
+
+        let (_dir, c, vcx, events) = setup_composer(cx);
+        let (root, path) = skill_project();
+        let index = crate::slash::SkillIndex::scan(Some(&path), None, None);
+        crate::slash::put_index(Some(&path), index);
+        c.update(vcx, |c, cx| {
+            c.set_state(
+                ComposerState {
+                    project_root: Some(path.clone()),
+                    ..ComposerState::default()
+                },
+                cx,
+            );
+        });
+        type_text(vcx, "@skill:pdf");
+        let (items, selected) = c.read_with(vcx, |c, _| c.mention_state().map(|(i, s)| (i.to_vec(), s))).expect("the skill picker opened");
+        assert_eq!(items, vec!["skill:pdf".to_string()]);
+        assert_eq!(selected, 0);
+        press(vcx, "tab");
+        assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "@skill:pdf ");
+        c.update(vcx, |c, cx| c.set_text("@skill:pdf revisa esto", cx));
+        press(vcx, "enter");
+        let sent = events.borrow().clone();
+        let text = match sent.as_slice() {
+            [ComposerEvent::Send { text, .. }] => text.clone(),
+            other => panic!("expected one send, got {other:?}"),
+        };
+        assert!(
+            text.contains("SKILL.md") && !text.contains("@skill:pdf"),
+            "the mention expanded to the SKILL.md path: {text:?}"
+        );
+        drop(root);
     }
 
     #[gpui::test]

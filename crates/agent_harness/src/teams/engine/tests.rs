@@ -611,6 +611,26 @@
     }
 
     #[test]
+    fn role_prompts_state_the_limits_that_are_enforced_and_omit_the_unknown() {
+        let team = team_of(
+            "broadcast",
+            "",
+            vec![
+                role("a", "timeout=\"20m\"\n"),
+                role("b", ""),
+            ],
+            None,
+        );
+        let timed = role_prompt(&team.team, &team.roles[0], "t", None, Some(50));
+        assert!(timed.contains("## Límites de esta ejecución"), "{timed}");
+        assert!(timed.contains("Tiempo máximo: 20 minutos"), "{timed}");
+        assert!(timed.contains("Presupuesto de tokens: 50"), "{timed}");
+        assert!(timed.contains("deja el trabajo en un estado coherente"), "{timed}");
+        let bare = role_prompt(&team.team, &team.roles[1], "t", None, None);
+        assert!(!bare.contains("Límites de esta ejecución"), "{bare}");
+    }
+
+    #[test]
     fn dry_specs_show_each_roles_prompt_and_limits_without_running() {
         let r = Scripted::new(|_| ok("x"));
         let team = team_of(
@@ -630,6 +650,13 @@
         assert!(specs[1].1.prompt.contains("cuando termine"));
         assert_eq!(specs[2].0.phase, Phase::Synthesis);
         assert_eq!(specs[0].1.budget_tokens, Some(300));
+        // the prompt says the limit the harness enforces for that role
+        assert!(
+            specs[0].1.prompt.contains("Presupuesto de tokens: 300"),
+            "{}",
+            specs[0].1.prompt
+        );
+        assert!(!specs[0].1.prompt.contains("Tiempo máximo"));
         let req = spec_to_request(&specs[0].1);
         assert_eq!(
             (req.permission, req.worktree, req.agent.as_str()),

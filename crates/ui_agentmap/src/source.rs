@@ -5,8 +5,8 @@
 //! thread.
 
 use chat_core::{
-    ApprovalState, Archived, Block, ChatStore, Role, ThreadFilter, ThreadId, ThreadRecord,
-    ThreadUpdate,
+    ApprovalState, Archived, Block, ChatStore, Role, SubAgentNode, ThreadFilter, ThreadId,
+    ThreadRecord, ThreadUpdate,
 };
 use futures::channel::mpsc::UnboundedReceiver;
 
@@ -35,6 +35,12 @@ pub trait SessionSource: Send + Sync + 'static {
     /// What a running thread is doing right now, for the line under its name in the tree. Cheap.
     fn live_hint(&self, _id: ThreadId) -> LiveHint {
         LiveHint::None
+    }
+
+    /// The Claude sub-agents the live thread has spawned (empty when the thread is not loaded in
+    /// memory: nothing is read from disk for this).
+    fn subagents(&self, _id: ThreadId) -> Vec<SubAgentNode> {
+        Vec::new()
     }
 
     /// Stream of "something changed in a thread" (the store's own). `None` when the source has no
@@ -120,6 +126,13 @@ impl SessionSource for ChatStoreSource {
             return LiveHint::None;
         };
         rt.with_state(|s| live_hint(&s.messages))
+    }
+
+    fn subagents(&self, id: ThreadId) -> Vec<SubAgentNode> {
+        let Some(rt) = self.store.loaded(id) else {
+            return Vec::new();
+        };
+        rt.with_state(|s| s.subagents.nodes().to_vec())
     }
 
     fn updates(&self) -> Option<UnboundedReceiver<ThreadUpdate>> {

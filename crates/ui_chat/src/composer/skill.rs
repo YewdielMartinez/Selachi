@@ -6,7 +6,7 @@ use super::*;
 
 impl Composer {
     /// A small muted field label.
-    fn skill_label(&self, text: &str) -> gpui::Div {
+    pub(super) fn skill_label(&self, text: &str) -> gpui::Div {
         let t = self.theme;
         div()
             .flex_none()

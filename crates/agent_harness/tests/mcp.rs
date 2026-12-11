@@ -213,7 +213,8 @@ fn legacy_handshake_and_tool_list() {
     assert!(init["instructions"]
         .as_str()
         .unwrap()
-        .contains("never secrets"));
+        .contains("contain no secrets"));
+    assert!(init["instructions"].as_str().unwrap().contains("pays off"));
 
     let list = m.rpc("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
@@ -236,7 +237,9 @@ fn legacy_handshake_and_tool_list() {
             "run_plan",
             "plan_status",
             "cancel_plan",
-            "list_plans"
+            "list_plans",
+            "report_problem",
+            "list_problems"
         ]
     );
     for t in tools {
@@ -267,6 +270,43 @@ fn legacy_handshake_and_tool_list() {
 }
 
 #[test]
+fn report_and_list_problems_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = data_dir(&dir);
+    let mut m = Mcp::start(&data, Opts::default());
+    m.initialize();
+    let r = m.call(
+        "report_problem",
+        json!({"text": "falta el archivo config.toml en el proyecto", "run_id": "42"}),
+    );
+    assert!(!is_err(&r), "{r}");
+    assert_eq!(r["structuredContent"]["problem"]["run_id"], "42");
+    assert!(r["structuredContent"]["problem"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("config.toml"));
+    // a second one without a run id; the list shows both, newest first
+    let r2 = m.call(
+        "report_problem",
+        json!({"text": "la credencial de CI falla"}),
+    );
+    assert!(!is_err(&r2), "{r2}");
+    let list = m.call("list_problems", json!({"limit": 10}));
+    assert!(!is_err(&list), "{list}");
+    let problems = list["structuredContent"]["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 2, "{list}");
+    assert_eq!(problems[0]["text"], "la credencial de CI falla");
+    assert_eq!(problems[1]["run_id"], "42");
+    assert!(text_of(&list).contains("config.toml"));
+    // empty text is refused by the schema and nothing is written
+    let bad = m.call("report_problem", json!({"text": "   "}));
+    assert!(is_err(&bad), "{bad}");
+    // it lives next to the run records, one JSON line per report
+    let store = std::fs::read_to_string(data.join("agent-runs").join("problems.jsonl")).unwrap();
+    assert_eq!(store.lines().count(), 2, "{store}");
+}
+
+#[test]
 fn modern_discover_and_version_errors() {
     let dir = tempfile::tempdir().unwrap();
     let mut m = Mcp::start(&data_dir(&dir), Opts::default());
@@ -282,7 +322,7 @@ fn modern_discover_and_version_errors() {
 
     let l = m.rpc("tools/list", meta("2026-07-28"));
     assert_eq!(l["result"]["resultType"], "complete");
-    assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 18);
 
     let bad = m.rpc("tools/list", meta("1900-01-01"));
     assert_eq!(bad["error"]["code"], -32022);
@@ -360,7 +400,7 @@ fn partial_lines_crlf_and_blank_lines() {
     );
     m.wait_for("101", |v| v["id"] == 101);
     let l = m.wait_for("102", |v| v["id"] == 102);
-    assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 18);
     // a UTF-8 BOM and multibyte text survive
     m.write_raw("\u{feff}".as_bytes());
     let r = m.call("agent_status", json!({"run_id": "ñandú-✓"}));
@@ -391,11 +431,16 @@ fn large_payloads_in_and_out_and_oversized_messages_are_survivable() {
         json!({"agent": "codex", "prompt": prompt, "cwd": repo}),
     );
     assert!(!is_err(&r), "{r}");
+    // the delegated prompt is the optional-section request and the task header before the task
+    let expected = n
+        + agent_harness::problems::instruction_block().chars().count()
+        + 2
+        + "=== TASK ===\n".chars().count();
     assert!(
         r["structuredContent"]["summary"]
             .as_str()
             .unwrap()
-            .contains(&format!("prompt_len={n}")),
+            .contains(&format!("prompt_len={expected}")),
         "{r}"
     );
 
@@ -560,6 +605,45 @@ fn run_agent_blocking_then_status_and_result() {
     assert!(is_err(&e) && text_of(&e).contains("no run 99999"), "{e}");
     let e = m.call("agent_status", json!({"run_id": "..\\evil"}));
     assert!(is_err(&e) && text_of(&e).contains("not a run id"), "{e}");
+}
+
+#[test]
+fn a_run_that_reports_environment_problems_surfaces_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "proj");
+    let data = data_dir(&dir);
+    let mut m = Mcp::start(
+        &data,
+        Opts {
+            script: Some(json!({
+                "reply": "hecho\n\n## Problemas del entorno\n- falta el archivo config.toml\n- la credencial de CI falla\n"
+            })),
+            ..Opts::default()
+        },
+    );
+    m.initialize();
+    let r = m.call(
+        "run_agent",
+        json!({"agent": "codex", "prompt": "hazlo", "cwd": repo}),
+    );
+    assert!(!is_err(&r), "{r}");
+    let id = r["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // the request reached the delegated agent
+    let rec = Registry::new(&data).load(&id).unwrap();
+    assert!(rec
+        .final_prompt
+        .unwrap()
+        .contains("## Problemas del entorno"));
+    // and the result carries what the agent reported, taken from its own output
+    let res = m.call("agent_result", json!({"run_id": id}));
+    let problems = res["structuredContent"]["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 2, "{res}");
+    assert_eq!(problems[0]["text"], "falta el archivo config.toml");
+    assert_eq!(problems[0]["agent"], "codex");
+    assert!(text_of(&res).contains("Problemas del entorno"));
 }
 
 #[test]
@@ -950,7 +1034,7 @@ fn cancelled_notification_stops_the_run_and_the_response() {
             .as_array()
             .unwrap()
             .len(),
-        16
+        18
     );
     m.notify(
         "notifications/cancelled",
@@ -1652,4 +1736,42 @@ fn cancelling_a_team_cancels_every_role() {
     }
     let again = m.call("cancel_team", json!({"team_run_id": id}));
     assert_eq!(again["structuredContent"]["outcome"], "already_finished");
+}
+
+#[test]
+fn status_and_result_return_the_transcript_only_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path(), "proj");
+    let mut m = Mcp::start(
+        &data_dir(&dir),
+        Opts {
+            script: Some(json!({"reply": "the answer is 42", "usage": [100, 50]})),
+            ..Opts::default()
+        },
+    );
+    m.initialize();
+    let r = m.call(
+        "run_agent",
+        json!({"agent": "codex", "prompt": "what is the answer?", "cwd": repo}),
+    );
+    let id = r["structuredContent"]["run_id"].as_str().unwrap().to_string();
+    let plain = m.call("agent_status", json!({"run_id": id}));
+    assert!(plain["structuredContent"].get("transcript").is_none());
+    for tool in ["agent_status", "agent_result"] {
+        let r = m.call(tool, json!({"run_id": id, "events": 50}));
+        assert!(!is_err(&r), "{r}");
+        let t = &r["structuredContent"]["transcript"];
+        assert!(t["total"].as_u64().unwrap() >= 2, "{r}");
+        assert!(
+            r["structuredContent"]["transcript_text"]
+                .as_str()
+                .unwrap()
+                .contains("the answer is 42"),
+            "{r}"
+        );
+    }
+    let one = m.call("agent_status", json!({"run_id": id, "events": 1}));
+    assert_eq!(one["structuredContent"]["transcript"]["returned"], 1);
+    let bad = m.call("agent_status", json!({"run_id": id, "events": 0}));
+    assert!(is_err(&bad), "{bad}");
 }

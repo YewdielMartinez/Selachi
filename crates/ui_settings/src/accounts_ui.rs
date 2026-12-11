@@ -82,7 +82,23 @@ impl SettingsView {
                 Some(
                     "Sin cuenta elegida, Claude usa ~/.claude. Las cuentas de abajo tienen su propia carpeta (credenciales, ajustes e historial). La activa es la de los chats nuevos; también se cambia desde la barra inferior.".into(),
                 ),
-                self.account_button(cx, "acct-use-default", active.is_empty(), String::new()),
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(self.account_button(
+                        cx,
+                        "acct-use-default",
+                        active.is_empty(),
+                        String::new(),
+                    ))
+                    .child(
+                        GhostButton::new("acct-login-default", &t, "Iniciar sesión").on_click(
+                            cx.listener(|_, _, _, cx| {
+                                cx.emit(SettingsEvent::LoginClaudeAccount { id: String::new() })
+                            }),
+                        ),
+                    ),
                 None,
             )
             .into_any_element(),
@@ -129,7 +145,7 @@ impl SettingsView {
                     &t,
                     narrow,
                     "Carpeta",
-                    Some("CLAUDE_CONFIG_DIR de esta cuenta. «Iniciar sesión» abre una terminal con ella.".into()),
+                    Some("CLAUDE_CONFIG_DIR de esta cuenta. «Iniciar sesión» abre un diálogo con el enlace para entrar en el navegador.".into()),
                     dir,
                     None,
                 )

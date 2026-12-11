@@ -8,23 +8,153 @@ use std::rc::Rc;
 use chat_core::{ApprovalDecision, ApprovalState, CostSource, ToolClass, ToolStatus};
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, IntoElement, ObjectFit, ParentElement as _,
-    SharedString, Styled as _, Window, div, img, prelude::*, px, relative,
+    SharedString, Styled as _, Window, canvas, div, img, prelude::*, px, relative,
 };
-use theme::Radius;
+use theme::{Radius, Theme};
 use ui_kit::{
     Button, ContextMenu, Gap, Icon, ScrollArea, Segments, SelectableText, Spinner, Tooltip, icon,
 };
 
 use crate::chat_view::ChatView;
 use crate::copy::CopyKind;
+use crate::hub::RewindConfirm;
 use crate::rows::{ChatRow, RowKey, RowKind, approval_outcome};
 use crate::util::{file_name, format_cost, format_duration_ms, format_tokens};
 use crate::widgets::{file_chip, file_glyph, tool_line, working_bars};
+
+/// A compact skill chip: the skill icon and its name (a message chip, the palette's catalog, the
+/// composer's "skills in this message" row).
+pub(crate) fn skill_pill(theme: &Theme, name: &str) -> gpui::Div {
+    let c = theme.colors;
+    let ty = theme.typography;
+    div()
+        .h(px(24.0))
+        .max_w_full()
+        .min_w_0()
+        .px(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(Radius::PILL))
+        .bg(c.surface_3)
+        .text_size(px(ty.ui_size_sm))
+        .text_color(c.text)
+        .child(icon(Icon::Sparkle, 14.0, c.accent))
+        .child(
+            div()
+                .min_w_0()
+                .max_w(px(280.0))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(SharedString::from(name.to_string())),
+        )
+}
+
+/// How long after pressing send a new user row still counts as "the message just sent".
+const SEND_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The entrance of the user bubble that was just sent (motion-kit's chat new-message pose, 0.7 s;
+/// no animation under reduced motion). It exists only while it runs: nothing repaints at rest.
+#[derive(Clone, Debug)]
+pub(crate) struct SendAnim {
+    pub(crate) key: RowKey,
+    pub(crate) start: std::time::Instant,
+}
+
+impl SendAnim {
+    pub(crate) fn pose(&self, at: std::time::Instant) -> ui_kit::chat::BubblePose {
+        ui_kit::chat::bubble_pose_at(Some(self.start), 0, at)
+    }
+}
+
+/// Rise of the entering bubble at the start of the animation, in px.
+const SEND_RISE: f32 = 24.0;
 
 pub(crate) fn row_id(key: &RowKey) -> usize {
     let mut h = DefaultHasher::new();
     key.hash(&mut h);
     h.finish() as usize
+}
+
+impl ChatView {
+    /// After a rows update: when the user just sent a message and a new user row appeared, that
+    /// row animates in. Rows that were already there (history, a thread switch) never do.
+    pub(crate) fn start_send_anim(&mut self, new_keys: &[(RowKey, u64)]) {
+        let Some(mark) = self.send_mark else { return };
+        let now = ui_kit::motion::now();
+        if now.saturating_duration_since(mark) > SEND_WINDOW {
+            self.send_mark = None;
+            return;
+        }
+        let fresh = new_keys
+            .iter()
+            .rev()
+            .map(|(k, _)| k)
+            .find(|k| matches!(k, RowKey::User(_)) && !self.keys.iter().any(|(o, _)| o == *k));
+        if let Some(key) = fresh {
+            self.send_mark = None;
+            if !ui_kit::reduced_motion() && !self.keys.is_empty() {
+                self.send_anim = Some(SendAnim {
+                    key: key.clone(),
+                    start: now,
+                });
+            }
+        }
+    }
+
+    /// Wraps the sent user bubble in its entrance (fade + rise) while it runs, asking for the next
+    /// frame; once it ends the animation is dropped and nothing is requested again.
+    fn animate_sent(&mut self, key: &RowKey, body: AnyElement, window: &mut Window) -> AnyElement {
+        let Some(anim) = self.send_anim.as_ref().filter(|a| &a.key == key) else {
+            return body;
+        };
+        let pose = anim.pose(ui_kit::motion::now());
+        if !pose.running {
+            self.send_anim = None;
+            return body;
+        }
+        window.request_animation_frame();
+        div()
+            .w_full()
+            .min_w_0()
+            .relative()
+            .top(px(SEND_RISE * (1.0 - pose.scale) * 2.0))
+            .opacity(pose.opacity)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// Starts (once) the background scan of the project's skills so message chips can show names,
+    /// descriptions and the `SKILL.md` path. Never scans on the render path.
+    fn ensure_skills(&mut self, cx: &mut Context<Self>) {
+        let root = self.cwd();
+        if root.as_os_str().is_empty() {
+            return;
+        }
+        let account = self.hub.read(cx).active_account_dir();
+        let home = crate::slash::home_dir();
+        if !crate::slash::begin_load(Some(&root), false) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let scan_root = root.clone();
+            let index = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::slash::SkillIndex::scan(
+                        Some(&scan_root),
+                        home.as_deref(),
+                        account.as_deref().map(std::path::Path::new),
+                    )
+                })
+                .await;
+            crate::slash::store_index(Some(&root), index);
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
 }
 
 impl ChatView {
@@ -42,8 +172,10 @@ impl ChatView {
         let expanded = self.expanded.contains(&row.key);
         let last = ix + 1 == self.rows.len();
         let body = self.row_body(&row, expanded, window, cx);
+        let body = self.animate_sent(&row.key, body, window);
         let id = row_id(&row.key);
         let bar = self.message_bar(&row, id, window, cx);
+        let history = self.history_bar(&row, id, window, cx);
         let hoverable = matches!(row.kind, RowKind::Text { .. } | RowKind::User { .. });
         let selection_bar = hoverable
             .then(|| self.selection_bar(&row.key, id, cx))
@@ -76,12 +208,12 @@ impl ChatView {
             .min_w_0()
             // While a selection drag is active the probe is left out: the pointer does not move
             // the hover state (or notify the view) until the button is released.
-            .when(hoverable && !selecting, |d| {
-                d.child(self.hover_probe(&key, cx))
-            })
+            .when(!selecting, |d| d.child(self.hover_probe(&key, cx)))
             .child(body)
+            .children(self.rewind_panel(&row, id, cx))
             .children(selection_bar)
             .children(bar)
+            .children(history)
             // A right press rebuilds this frame, so the menu sees the selection as it is now (the
             // selection engine does not notify the view).
             .when(hoverable, |d| {
@@ -196,11 +328,84 @@ impl ChatView {
             Some(Box::new(f))
         };
         match &row.kind {
-            RowKind::User { text, attachments } => {
+            RowKind::User {
+                text, attachments, ..
+            } => {
                 let cwd = self.cwd();
                 let paths = self.paths.clone();
                 let group = self.group_for(&key, 0, CopyKind::Text, cx);
-                let text_el = crate::md::render_plain_selectable(text, t, id, &group, &cwd, &paths);
+                // Every known `/name` (the leading one and any later ones) becomes a chip; the
+                // rest of the message stays as typed. The "Usa también las skills" line the
+                // composer appends on send is hidden: its content is already shown as chips.
+                let text = crate::slash::strip_extra_skills_line(text);
+                if !crate::slash::skill_tokens(text).is_empty() {
+                    self.ensure_skills(cx);
+                }
+                let uses = crate::slash::skill_uses(
+                    text,
+                    &crate::slash::index_for(Some(&cwd)),
+                    &[&self.meta.info.commands, &self.discovered],
+                );
+                let ranges: Vec<std::ops::Range<usize>> =
+                    uses.iter().map(|use_| use_.range.clone()).collect();
+                let shown = crate::slash::strip_skill_tokens(text, &ranges);
+                let text_el = crate::md::render_plain_selectable_hl(
+                    &shown,
+                    t,
+                    id,
+                    &group,
+                    &cwd,
+                    &paths,
+                    self.find_highlight(),
+                );
+                let chip_list: Vec<AnyElement> = crate::slash::unique_skill_uses(uses)
+                    .into_iter()
+                    .map(|use_| {
+                        let entry = &use_.entry;
+                        let path = entry.path.display().to_string();
+                        let tip = if entry.description.trim().is_empty() {
+                            if path.is_empty() {
+                                format!("Skill de {}", entry.scope_badge())
+                            } else {
+                                path.clone()
+                            }
+                        } else {
+                            entry.description.clone()
+                        };
+                        let name = entry.name.clone();
+                        let chip_id = SharedString::from(format!("user-skill-{id}-{name}"));
+                        skill_pill(&t, &name)
+                            .id(chip_id)
+                            .cursor_pointer()
+                            .tooltip(Tooltip::text(&t, tip))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if path.is_empty() {
+                                    return;
+                                }
+                                this.hub.update(cx, |h, cx| {
+                                    h.emit_event(
+                                        crate::hub::ChatEvent::OpenPath {
+                                            path: path.clone(),
+                                            line: None,
+                                        },
+                                        cx,
+                                    )
+                                });
+                            }))
+                            .into_any_element()
+                    })
+                    .collect();
+                let chips = (!chip_list.is_empty()).then(|| {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .children(chip_list)
+                });
                 div()
                     .w_full()
                     .min_w_0()
@@ -208,6 +413,7 @@ impl ChatView {
                     .pb(px(6.0))
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .justify_end()
                     .child(
                         div()
@@ -226,6 +432,7 @@ impl ChatView {
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
+                            .children(chips)
                             .child(div().w_full().min_w_0().child(text_el))
                             .when(!attachments.is_empty(), |d| {
                                 d.child(
@@ -319,7 +526,7 @@ impl ChatView {
                     .min_w_0()
                     .py(px(2.0))
                     .font_family(ty.ui_family)
-                    .child(crate::md::render_md_selectable_in(
+                    .child(crate::md::render_md_selectable_in_hl(
                         body.parsed(),
                         t,
                         id,
@@ -327,6 +534,7 @@ impl ChatView {
                         &cwd,
                         &paths,
                         run,
+                        self.find_highlight(),
                     ))
                     .when(!md_images.is_empty(), |d| {
                         d.child(
@@ -848,12 +1056,69 @@ impl ChatView {
                     })
                     .into_any_element()
             }
+            RowKind::Skill { name } => {
+                let cwd = self.cwd();
+                self.ensure_skills(cx);
+                let entry = crate::slash::index_for(Some(&cwd)).get(name).cloned();
+                let tip = entry
+                    .as_ref()
+                    .map(|e| e.description.clone())
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| "Skill del agente · clic para abrir su SKILL.md".to_string());
+                let known = entry.as_ref().map(|e| e.path.clone());
+                let fallback = name.clone();
+                let resolve_cwd = cwd;
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .py(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(px(ty.ui_size_md))
+                    .text_color(c.muted)
+                    .child(div().flex_none().child("Skill"))
+                    .child(
+                        skill_pill(&t, name)
+                            .id(("skill-chip", id))
+                            .cursor_pointer()
+                            .tooltip(Tooltip::text(&t, tip))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let found = known.clone().or_else(|| {
+                                    crate::slash::resolve_skill_path(
+                                        Some(&resolve_cwd),
+                                        &fallback,
+                                    )
+                                });
+                                if let Some(path) = found {
+                                    this.hub.update(cx, |h, cx| {
+                                        h.emit_event(
+                                            crate::hub::ChatEvent::OpenPath {
+                                                path: path.display().to_string(),
+                                                line: None,
+                                            },
+                                            cx,
+                                        )
+                                    });
+                                }
+                            })),
+                    )
+                    .into_any_element()
+            }
             RowKind::Approval {
                 request_id,
                 tool,
                 detail,
                 state,
             } => {
+                // Structured questionnaires (Claude `AskUserQuestion`) have their own card.
+                if crate::questions::is_question_tool(tool)
+                    && let Some(el) =
+                        self.question_card(&row.key, request_id, detail, *state, window, cx)
+                {
+                    return el;
+                }
                 if *state == ApprovalState::Pending {
                     let (a, d, s) = (request_id.clone(), request_id.clone(), request_id.clone());
                     div()
@@ -1042,6 +1307,20 @@ impl ChatView {
                         )
                 }))
                 .into_any_element(),
+            RowKind::Plan { body, version } => self.plan_artifact_el(
+                &row.key,
+                body.text(),
+                *version,
+                expanded,
+                window,
+                cx,
+            ),
+            RowKind::Todos { items, latest } => {
+                self.todos_artifact_el(&row.key, items, *latest, window, cx)
+            }
+            RowKind::TurnSummary { summary } => {
+                self.turn_summary_el(&row.key, summary, expanded, window, cx)
+            }
             RowKind::Footer { cost, tokens } => {
                 let mut parts = Vec::new();
                 let mut tip = Vec::new();
@@ -1109,5 +1388,328 @@ impl ChatView {
                 )))
                 .into_any_element(),
         }
+    }
+
+    /// The "Restaurar" / "Bifurcar" actions of a hovered message bar. "Restaurar" is only offered
+    /// on user messages and, without a checkpoint, is disabled with the reason in its tooltip.
+    pub(crate) fn history_actions(
+        &mut self,
+        row: &ChatRow,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = self.theme;
+        let mut out = Vec::new();
+        let Some(seq) = row.key.seq() else {
+            return out;
+        };
+        if matches!(row.kind, RowKind::User { .. }) {
+            let has_checkpoint = matches!(&row.kind, RowKind::User { checkpoint: Some(_), .. });
+            let pending = self.hub.read(cx).rewind_confirm(self.thread_id(), seq).is_some();
+            if !pending {
+                let mut button = Button::ghost(format!("rewind-{id}"), &t, "Restaurar")
+                    .icon(Icon::History)
+                    .tooltip(
+                        "Restaurar hasta aquí: descarta los mensajes posteriores y vuelve los \
+                         archivos a este punto",
+                    );
+                if has_checkpoint {
+                    button = button
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.request_rewind(seq, cx)
+                        }));
+                } else {
+                    button = button.disabled(true).tooltip(
+                        "Este mensaje no tiene checkpoint de archivos: no se puede restaurar el \
+                         proyecto a este punto",
+                    );
+                }
+                out.push(button.into_any_element());
+            }
+        }
+        out.push(
+            Button::ghost(format!("fork-{id}"), &t, "Bifurcar")
+                .icon(Icon::GitBranch)
+                .tooltip(
+                    "Bifurcar desde aquí: crea un hilo nuevo con la conversación hasta este mensaje",
+                )
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.start_fork(seq, cx)),
+                )
+                .into_any_element(),
+        );
+        out
+    }
+
+    /// The floating history bar of a row that does not get the message bar (tool, thinking,
+    /// checkpoint, system rows...): only "Bifurcar", shown while the row is hovered.
+    fn history_bar(
+        &mut self,
+        row: &Rc<ChatRow>,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if matches!(row.kind, RowKind::Text { .. } | RowKind::User { .. }) {
+            return None;
+        }
+        row.key.seq()?;
+        let key = row.key.clone();
+        let visible = self.hover_row.as_ref() == Some(&key)
+            || self
+                .bar_focus
+                .get(&key)
+                .is_some_and(|h| h.contains_focused(window, cx));
+        if !visible {
+            return None;
+        }
+        self.bar_built = Some(key.clone());
+        let actions = self.history_actions(row, id, cx);
+        if actions.is_empty() {
+            return None;
+        }
+        let t = self.theme;
+        let c = t.colors;
+        let zone = self.bar_zone.clone();
+        let zone_key = key;
+        Some(
+            div()
+                .id(("history-bar", id))
+                .absolute()
+                .top(px(-8.0))
+                .right(px(4.0))
+                .p(px(2.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .rounded(px(Radius::SM))
+                .bg(c.surface_2)
+                .border_1()
+                .border_color(c.outline_soft)
+                .occlude()
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            *zone.borrow_mut() = Some((zone_key, bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .children(actions)
+                .into_any_element(),
+        )
+    }
+
+    /// The confirmation card under the user message a rewind points at. Nothing is dropped until
+    /// its "Restaurar" button is pressed.
+    fn rewind_panel(
+        &mut self,
+        row: &ChatRow,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !matches!(row.kind, RowKind::User { .. }) {
+            return None;
+        }
+        let seq = row.key.seq()?;
+        let thread = self.thread_id()?;
+        let confirm = self.hub.read(cx).rewind_confirm(Some(thread), seq).cloned()?;
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let ok = confirm.clone();
+        let n = confirm.discarded;
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .pt(px(4.0))
+                .child(
+                    div()
+                        .max_w(relative(0.82))
+                        .min_w_0()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .rounded(px(Radius::MD))
+                        .border_1()
+                        .border_color(c.outline_soft)
+                        .bg(c.surface_1)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.text)
+                                .child("Restaurar hasta aquí"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ty.ui_size_md))
+                                .line_height(relative(1.5))
+                                .text_color(c.muted)
+                                .child(SharedString::from(format!(
+                                    "Se descartarán {n} mensajes y los cambios de archivos \
+                                     posteriores. El mensaje volverá al cuadro de texto para \
+                                     editarlo."
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    Button::action(format!("rewind-ok-{id}"), &t, "Restaurar")
+                                        .icon(Icon::History)
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.confirm_rewind(ok.clone(), cx)
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    Button::ghost(format!("rewind-cancel-{id}"), &t, "Cancelar")
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.hub.update(cx, |h, cx| h.cancel_rewind(cx));
+                                                cx.notify();
+                                            },
+                                        )),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// "Restaurar" was clicked: remember what the confirmation says and show it under the row.
+    fn request_rewind(&mut self, seq: u32, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread_id() else {
+            return;
+        };
+        let Some(rt) = self.runtime() else {
+            return;
+        };
+        let (prompt, attachments, discarded) = rt.with_state(|st| {
+            match st.messages.get(seq as usize) {
+                Some(m) => (
+                    m.plain_text(),
+                    m.attachments.clone(),
+                    st.messages.len() - seq as usize,
+                ),
+                None => (String::new(), Vec::new(), 0),
+            }
+        });
+        if prompt.trim().is_empty() && attachments.is_empty() {
+            return;
+        }
+        self.hub.update(cx, |h, cx| {
+            h.request_rewind(
+                RewindConfirm {
+                    thread,
+                    seq,
+                    prompt,
+                    attachments,
+                    discarded,
+                },
+                cx,
+            )
+        });
+        cx.notify();
+    }
+
+    /// The user confirmed the rewind: the runtime restores the files and truncates the thread; the
+    /// message goes back to the composer.
+    fn confirm_rewind(&mut self, confirm: RewindConfirm, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime().cloned() else {
+            return;
+        };
+        match rt.rewind_to(confirm.seq) {
+            Ok(point) => {
+                self.hub.update(cx, |h, cx| h.cancel_rewind(cx));
+                let (text, attachments) = (point.prompt, point.attachments);
+                self.composer().clone().update(cx, |c, cx| {
+                    c.set_text(&text, cx);
+                    if !attachments.is_empty() {
+                        c.add_attachments(attachments, cx);
+                    }
+                });
+                self.show_toast(
+                    format!("Hilo rebobinado: {} mensajes descartados", point.discarded),
+                    false,
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(e) => self.show_toast(format!("No se pudo rebobinar: {e}"), true, cx),
+        }
+    }
+
+    /// "Bifurcar desde aquí": creates the fork off the UI thread (a worktree may be created) and
+    /// asks the host to open it. The original thread is untouched.
+    fn start_fork(&mut self, seq: u32, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread_id() else {
+            return;
+        };
+        let store = self.hub.read(cx).store().clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { store.fork_thread(thread, seq) })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(rec) => view.hub.update(cx, |h, cx| {
+                    h.emit_event(crate::hub::ChatEvent::OpenThread(rec.id), cx)
+                }),
+                Err(e) => view.show_toast(format!("No se pudo bifurcar: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod send_anim_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn anim() -> (SendAnim, Instant) {
+        let start = Instant::now();
+        (
+            SendAnim {
+                key: RowKey::User(1),
+                start,
+            },
+            start,
+        )
+    }
+
+    #[test]
+    fn the_sent_bubble_enters_then_rests() {
+        let _r = ui_kit::motion::testing::reduced_motion_override(false);
+        let (a, start) = anim();
+        let first = a.pose(start + Duration::from_millis(1));
+        assert!(first.running && first.opacity < 0.5, "starts hidden and running");
+        let mid = a.pose(start + Duration::from_millis(300));
+        assert!(mid.running && mid.opacity > first.opacity);
+        let end = a.pose(start + Duration::from_millis(800));
+        assert!(!end.running, "ends: no more frames are needed");
+        assert_eq!((end.scale, end.opacity), (1.0, 1.0));
+    }
+
+    #[test]
+    fn reduced_motion_skips_the_animation() {
+        let _r = ui_kit::motion::testing::reduced_motion_override(true);
+        let (a, start) = anim();
+        assert!(!a.pose(start + Duration::from_millis(1)).running);
     }
 }

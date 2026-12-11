@@ -399,7 +399,7 @@ timeout = \"15m\"",
         assert!(out.contains("=== CONTEXT FILE: falta.md ===\n[no existe"));
         assert!(out.contains("=== OUTPUT FORMAT ===\nReply with ONLY one valid JSON document"));
         // codex cannot enforce the tool lists: advisory block; claude gets none
-        assert!(out.contains("=== TOOL POLICY (advisory) ===") && out.contains("Never use: Bash."));
+        assert!(out.contains("=== TOOL POLICY (advisory) ===") && out.contains("Avoid: Bash."));
         let claude = Profile {
             agent: "claude".into(),
             ..p
@@ -407,11 +407,11 @@ timeout = \"15m\"",
         assert!(!final_prompt(&claude, "t", &[]).contains("TOOL POLICY"));
         assert!(out.trim_end().ends_with("=== TASK ===\nRevisa auth"));
         assert!(!out.contains("sk-ant-api03"), "{out}");
-        // nothing to add: the prompt is the task itself
-        assert_eq!(
-            final_prompt(&Profile::default(), "solo la tarea", &[]),
-            "solo la tarea"
-        );
+        // nothing else to add: only the optional problem-report request wraps the task
+        let bare = final_prompt(&Profile::default(), "solo la tarea", &[]);
+        assert!(bare.contains(PROBLEMS_BLOCK), "{bare}");
+        assert!(bare.ends_with("=== TASK ===
+solo la tarea"), "{bare}");
     }
 
     #[test]

@@ -550,6 +550,22 @@ fn the_right_zone_hosts_several_panels_with_tabs(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_panel_close_sits_left_of_the_window_controls_in_the_right_host(cx: &mut TestAppContext) {
+    let (shell, vcx) = rig(cx);
+    // A panel docked on the right (no right sidebar) puts the window controls at the far edge of
+    // the right host: the panel's own close button must come before them, not after.
+    open(&shell, vcx, "probe-a", PanelZone::Right);
+    let panel_close = testing::bounds_of(vcx, "panel-close-right")
+        .expect("the right host paints its panel close");
+    let window_close =
+        testing::bounds_of(vcx, "ctl-close").expect("the right host paints the window controls");
+    assert!(
+        panel_close.origin.x < window_close.origin.x,
+        "the panel close ({panel_close:?}) sits left of the window close ({window_close:?})"
+    );
+}
+
+#[gpui::test]
 fn dragging_the_body_split_keeps_the_right_panel_painted(cx: &mut TestAppContext) {
     let (shell, vcx) = rig(cx);
     open(&shell, vcx, "probe-b", PanelZone::Right);

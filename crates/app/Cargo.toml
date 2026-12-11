@@ -33,6 +33,7 @@ ui_chat = { version = "0.1.0", path = "../ui_chat" }
 ui_doctor = { path = "../ui_doctor" }
 ui_git = { path = "../ui_git" }
 ui_layout = { version = "0.1.0", path = "../ui_layout" }
+ui_mcp = { path = "../ui_mcp" }
 ui_onboarding = { path = "../ui_onboarding" }
 ui_palette = { version = "0.1.0", path = "../ui_palette" }
 ui_procs = { path = "../ui_procs" }

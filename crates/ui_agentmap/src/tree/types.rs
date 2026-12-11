@@ -24,6 +24,11 @@ pub enum NodeKey {
     },
     /// A team run (`<team run id>`) or one of its roles that never ran (`<team run id>/<role>`).
     Team(String),
+    /// A Claude sub-agent (a `Task` / `Agent` call, `id` = its `tool_use` id) of a chat thread.
+    SubAgent {
+        thread: ThreadId,
+        id: String,
+    },
 }
 
 impl NodeKey {
@@ -31,7 +36,10 @@ impl NodeKey {
     pub fn run_id(&self) -> Option<String> {
         match self {
             NodeKey::Thread(t) => Some(t.0.to_string()),
-            NodeKey::Tab(_) | NodeKey::External { .. } | NodeKey::Team(_) => None,
+            NodeKey::Tab(_)
+            | NodeKey::External { .. }
+            | NodeKey::Team(_)
+            | NodeKey::SubAgent { .. } => None,
         }
     }
 
@@ -42,6 +50,7 @@ impl NodeKey {
             NodeKey::Tab(s) => format!("b:{s}"),
             NodeKey::External { pid, started_ms } => format!("e:{pid}:{started_ms}"),
             NodeKey::Team(s) => format!("g:{s}"),
+            NodeKey::SubAgent { thread, id } => format!("s:{}:{id}", thread.0),
         }
     }
 
@@ -49,7 +58,10 @@ impl NodeKey {
     pub fn external_pid(&self) -> Option<u32> {
         match self {
             NodeKey::External { pid, .. } => Some(*pid),
-            NodeKey::Thread(_) | NodeKey::Tab(_) | NodeKey::Team(_) => None,
+            NodeKey::Thread(_)
+            | NodeKey::Tab(_)
+            | NodeKey::Team(_)
+            | NodeKey::SubAgent { .. } => None,
         }
     }
 }
@@ -152,6 +164,8 @@ pub enum NodeKind {
     Team(Box<crate::teams::TeamInfo>),
     /// A role of a team run that has no run of its own (skipped, pending, refused).
     TeamRole(Box<crate::teams::TeamEntryInfo>),
+    /// A Claude sub-agent of a chat thread (snapshot of what the thread state holds).
+    SubAgent(Box<chat_core::SubAgentNode>),
 }
 
 /// What a node is doing, merged from the registry (what the harness knows) and the thread (what
@@ -330,7 +344,19 @@ impl MapNode {
     pub fn external(&self) -> Option<&ExternalProc> {
         match &self.kind {
             NodeKind::External(ext) => Some(ext),
-            NodeKind::Thread | NodeKind::Tab | NodeKind::Team(_) | NodeKind::TeamRole(_) => None,
+            NodeKind::Thread
+            | NodeKind::Tab
+            | NodeKind::Team(_)
+            | NodeKind::TeamRole(_)
+            | NodeKind::SubAgent(_) => None,
+        }
+    }
+
+    /// The Claude sub-agent this node stands for.
+    pub fn subagent(&self) -> Option<&chat_core::SubAgentNode> {
+        match &self.kind {
+            NodeKind::SubAgent(s) => Some(s),
+            _ => None,
         }
     }
 

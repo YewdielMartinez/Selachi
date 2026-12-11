@@ -106,6 +106,23 @@ impl HttpPanel {
                 }))
                 .into_any_element()
         };
+        let imports = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                Button::ghost("http-import", theme, "Importar")
+                    .size(ButtonSize::Sm)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_import(cx))),
+            )
+            .child(
+                Button::ghost("http-import-paste", theme, "Pegar")
+                    .size(ButtonSize::Sm)
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.import_clipboard(cx)),
+                    ),
+            );
         let label = div()
             .flex_none()
             .whitespace_nowrap()
@@ -128,7 +145,14 @@ impl HttpPanel {
                         .child(label)
                         .child(div().flex_1().min_w(px(0.)).child(self.env_select.clone())),
                 )
-                .child(div().flex().flex_row().child(action))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.))
+                        .child(action)
+                        .child(imports),
+                )
                 .into_any_element()
         } else {
             div()
@@ -140,6 +164,7 @@ impl HttpPanel {
                 .child(label)
                 .child(div().flex_1().min_w(px(0.)).child(self.env_select.clone()))
                 .child(action)
+                .child(imports)
                 .into_any_element()
         }
     }

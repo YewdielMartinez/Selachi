@@ -847,7 +847,7 @@ impl AppShell {
 
 /// A full-window scrim with `content` centred. A click on the scrim runs `on_backdrop`; `Esc`
 /// (while focus is inside) runs `on_key`.
-fn overlay(
+pub(super) fn overlay(
     id: &'static str,
     scrim: theme::Rgba,
     on_backdrop: impl Fn(&mut Window, &mut App) + 'static,

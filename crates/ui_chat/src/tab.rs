@@ -18,12 +18,18 @@ use theme::Theme;
 use ui_kit::{Icon, RowStatus};
 
 use crate::chat_view::{ChatView, ChatViewEvent};
+use crate::columns::ColumnsView;
+use crate::compare::{CompareOutcome, CompareView};
 use crate::hub::ChatHub;
 use crate::options::{agent_name, model_effort_label, model_label};
 
 pub struct ChatTab {
     hub: Entity<ChatHub>,
     view: Entity<ChatView>,
+    /// The "Vista en columnas" page shown instead of `view` (2–4 conversations side by side).
+    columns: Option<Entity<ColumnsView>>,
+    /// The "Comparar agentes" page shown instead of `view` (same prompt sent to several agents).
+    compare: Option<Entity<CompareView>>,
     thread: Option<ThreadId>,
     thread_sub: Option<Subscription>,
     /// Opaque tag of a draft started for a task (see [`ChatEvent::ThreadStarted`]).
@@ -101,10 +107,21 @@ impl ChatTab {
                     this.listen(id, cx);
                 }
                 let me = cx.entity().downgrade();
-                this.hub.update(cx, |h, _| h.register_tab(id, me));
+                this.hub.update(cx, |h, _| h.register_tab(id, me.clone()));
+                this.hub.update(cx, |h, _| h.register_active_tab(me));
                 if let Some(origin) = this.origin.take() {
                     this.hub
                         .update(cx, |h, cx| h.note_thread_started(id, origin, cx));
+                }
+                // "Abrir al lado" with no chat open waited for this tab: open it in columns.
+                if this.columns.is_none()
+                    && let Some(ids) = this.hub.update(cx, |h, _| h.take_pending_columns(id))
+                {
+                    let (store, theme) = {
+                        let h = this.hub.read(cx);
+                        (h.store().clone(), h.theme())
+                    };
+                    this.enter_columns(ids, store, theme, cx);
                 }
                 cx.emit(TabEvent::TitleChanged);
                 cx.emit(TabEvent::StatusChanged);
@@ -114,6 +131,8 @@ impl ChatTab {
         Self {
             hub,
             view,
+            columns: None,
+            compare: None,
             thread: None,
             thread_sub: None,
             origin,
@@ -147,6 +166,121 @@ impl ChatTab {
         self.thread
     }
 
+    /// The threads the tab shows right now: the columns page's threads, else its own thread.
+    pub(crate) fn deck_threads(&self, cx: &App) -> Vec<ThreadId> {
+        match &self.columns {
+            Some(cols) => cols.read(cx).threads(),
+            None => self.thread.into_iter().collect(),
+        }
+    }
+
+    /// The project of the conversation (the columns page is remembered per project).
+    fn project_of(&self, cx: &App) -> Option<PathBuf> {
+        self.view
+            .read(cx)
+            .record()
+            .map(|r| r.project_root.clone())
+            .or_else(|| self.view.read(cx).draft_spec().and_then(|s| s.project.clone()))
+    }
+
+    /// A columns page says which threads it now shows: remember them for the project.
+    pub(crate) fn note_columns_changed(
+        &mut self,
+        project: Option<PathBuf>,
+        ids: Vec<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
+        let project = project.or_else(|| self.project_of(cx));
+        self.hub.update(cx, |h, _| h.set_columns(project, ids));
+    }
+
+    /// "Abrir al lado": adds `id` beside this conversation, entering columns mode when needed.
+    /// Called from the hub (which also remembers the set), so it never reads the hub here.
+    pub(crate) fn open_beside(
+        &mut self,
+        id: ThreadId,
+        store: ChatStore,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cols) = self.columns.clone() {
+            cols.update(cx, |c, cx| {
+                c.add(id, store, theme, false, cx);
+            });
+            cx.notify();
+            return;
+        }
+        let mut ids: Vec<ThreadId> = Vec::with_capacity(2);
+        if let Some(anchor) = self.thread {
+            ids.push(anchor);
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+        self.enter_columns(ids, store, theme, cx);
+    }
+
+    /// Enters (or replaces) the "Vista en columnas" page for `ids`.
+    pub(crate) fn enter_columns(
+        &mut self,
+        ids: Vec<ThreadId>,
+        store: ChatStore,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project_of(cx);
+        let reuse = self.thread.map(|id| (id, self.view.clone()));
+        let tab = cx.entity().downgrade();
+        let hub = self.hub.clone();
+        let view = cx.new(|cx| {
+            ColumnsView::new(hub, theme, store, project, &ids, reuse, tab, true, true, cx)
+        });
+        if let Some(old) = self.compare.take() {
+            old.update(cx, |c, cx| c.release(cx));
+        }
+        self.columns = Some(view);
+        cx.emit(TabEvent::TitleChanged);
+        cx.emit(TabEvent::StatusChanged);
+        cx.notify();
+    }
+
+    /// Shows the "Comparar agentes" page for an already started comparison.
+    pub(crate) fn show_compare(
+        &mut self,
+        project: PathBuf,
+        prompt: String,
+        outcome: CompareOutcome,
+        store: ChatStore,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = cx.entity().downgrade();
+        let hub = self.hub.clone();
+        let view = cx.new(|cx| {
+            CompareView::new(hub, theme, store, project, prompt, outcome, tab, cx)
+        });
+        if let Some(old) = self.columns.take() {
+            old.update(cx, |c, cx| c.release(cx));
+        }
+        self.compare = Some(view);
+        cx.emit(TabEvent::TitleChanged);
+        cx.emit(TabEvent::StatusChanged);
+        cx.notify();
+    }
+
+    /// Back to the single conversation: drops whichever page replaced it.
+    pub(crate) fn exit_deck(&mut self, cx: &mut Context<Self>) {
+        if let Some(cols) = self.columns.take() {
+            cols.update(cx, |c, cx| c.release(cx));
+        }
+        if let Some(cmp) = self.compare.take() {
+            cmp.update(cx, |c, cx| c.release(cx));
+        }
+        cx.emit(TabEvent::TitleChanged);
+        cx.emit(TabEvent::StatusChanged);
+        cx.notify();
+    }
+
     /// Live metadata: the open runtime's record, else the hub's list entry.
     fn record(&self, cx: &App) -> Option<ThreadRecord> {
         let v = self.view.read(cx);
@@ -161,6 +295,9 @@ impl ChatTab {
 
 impl TabModel for ChatTab {
     fn title(&self, cx: &App) -> SharedString {
+        if self.compare.is_some() {
+            return "Comparar agentes".into();
+        }
         match self.record(cx) {
             Some(r) => r.display_title().to_string().into(),
             None => UNTITLED.into(),
@@ -168,6 +305,12 @@ impl TabModel for ChatTab {
     }
 
     fn icon(&self, cx: &App) -> TabIcon {
+        if self.compare.is_some() {
+            return TabIcon::Kind(Icon::Layers);
+        }
+        if self.columns.is_some() {
+            return TabIcon::Kind(Icon::Layout);
+        }
         match self.record(cx) {
             Some(r) => TabIcon::Brand(agent_name(&r.agent).into()),
             None => match self.view.read(cx).draft_spec() {
@@ -237,6 +380,12 @@ impl TabModel for ChatTab {
     }
 
     fn content(&self, _cx: &App) -> AnyView {
+        if let Some(cmp) = &self.compare {
+            return cmp.clone().into();
+        }
+        if let Some(cols) = &self.columns {
+            return cols.clone().into();
+        }
         self.view.clone().into()
     }
 
@@ -250,6 +399,12 @@ impl TabModel for ChatTab {
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
+        if let Some(cols) = self.columns.take() {
+            cols.update(cx, |c, cx| c.release(cx));
+        }
+        if let Some(cmp) = self.compare.take() {
+            cmp.update(cx, |c, cx| c.release(cx));
+        }
         self.view.update(cx, |v, _| v.release());
         self.thread_sub = None;
         if let Some(id) = self.thread {
@@ -262,10 +417,20 @@ impl TabModel for ChatTab {
     }
 
     fn focus(&self, window: &mut Window, cx: &App) {
-        window.focus(&self.view.read(cx).focus_handle(cx));
+        if let Some(cols) = &self.columns {
+            cols.read(cx).focus(window, cx);
+        } else if self.compare.is_none() {
+            window.focus(&self.view.read(cx).focus_handle(cx));
+        }
     }
 
     fn theme_changed(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.view.update(cx, |v, cx| v.set_theme(theme, cx));
+        if let Some(cols) = &self.columns {
+            cols.update(cx, |c, cx| c.set_theme(theme, cx));
+        }
+        if let Some(cmp) = &self.compare {
+            cmp.update(cx, |c, cx| c.set_theme(theme, cx));
+        }
     }
 }

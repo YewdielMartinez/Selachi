@@ -142,6 +142,21 @@ pub(super) fn permission_response(id: &str, req: &PendingRequest, decision: Appr
     })
 }
 
+/// The `control_response` answering an `AskUserQuestion`: the SDK contract is `allow` plus
+/// `updatedInput` with an `answers` object (question text -> chosen label(s); a `multiSelect`
+/// answer joins its labels with `", "`, and "Otra respuesta…" is the user's own text).
+pub(super) fn answer_response(id: &str, req: &PendingRequest, answers: &Value) -> Value {
+    let mut input = req.input.clone();
+    if let Value::Object(map) = &mut input {
+        map.insert("answers".into(), answers.clone());
+    }
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": id,
+            "response": { "behavior": "allow", "updatedInput": input } }
+    })
+}
+
 fn wait_exit(child: &Mutex<Child>, grace: Duration) -> Option<i32> {
     let deadline = Instant::now() + grace;
     loop {
@@ -195,6 +210,17 @@ impl AgentDriver for ClaudeDriver {
             .remove(id)
             .ok_or_else(|| DriverError::Protocol(format!("unknown approval id {id}")))?;
         self.write_json(&permission_response(id, &req, decision))?;
+        self.emit(AgentEvent::Status(AgentStatus::Working));
+        Ok(())
+    }
+
+    fn answer(&mut self, id: &str, answers: &Value) -> Result<()> {
+        let req = self
+            .pending
+            .lock()
+            .remove(id)
+            .ok_or_else(|| DriverError::Protocol(format!("unknown question id {id}")))?;
+        self.write_json(&answer_response(id, &req, answers))?;
         self.emit(AgentEvent::Status(AgentStatus::Working));
         Ok(())
     }

@@ -36,20 +36,24 @@
 //! | `loop_detected` | `kind` = `command_failing` \| `tool_repeated` \| `file_read_repeated`, `detail` (what looped), `count` (how many times when it fired); written once per signature by the loop watchdog |
 //! | `follow_up` | `reason` = `background` \| `denial`, `text`: the automatic message the harness sent after a turn that ended early (a command still running, or a refused request the agent had not been told about) |
 //! | `follow_up` | `reason` = `background` \| `denial`, `text`: the automatic message the harness sent after a turn that ended early (a command still running, or a refused request the agent had not been told about) |
-//! | `truncated` | `limit_bytes`: written once when the file reached 5 MB |
+//! | `tool_input` | `id` (of the `tool_start` before it), `args`: the tool call's arguments as compact JSON, redacted and trimmed to 600 characters; only for tools that are not commands / reads / edits (those say it in `command` / `path`) |
+//! | `truncated` | `limit_bytes`: written once when the file reached its cap (2 MB) |
+//! | `gap` | `dropped`: events left out between the head of the log and its tail (see "Size cap"); written once, at the end of the run |
 //!
 //! Every string goes through `store::redact` before it is written. Readers must ignore unknown
 //! fields and unknown `type`s (the format grows by adding fields / kinds).
 //!
-//! # Size cap
+//! # Size cap (head + tail)
 //!
-//! The file never grows past 5 MB (+ a small margin for the last events). When the next line would
-//! cross 5 MB one `truncated` event is written and from then on only `status`, `tool_end` and
-//! `approval` events are appended (`message_delta`, `tool_start` and `file_edit` are dropped); past
-//! 6 MB only `status` events are kept. Each line is written with a single `write` call, so a reader
-//! tailing the file never sees half a line from this writer.
+//! The file keeps the head of the run up to 2 MB. When the next line would cross 2 MB one `truncated`
+//! event is written; from then on `status`, `tool_end` and `approval` events are still appended live
+//! (until 3 MB, then only `status`), while `message_delta`, `tool_start`, `tool_input` and `file_edit`
+//! events go to a bounded in-memory tail (the last 256 KB). When the run ends the tail is written
+//! after a `gap` event, so a finished run reads: head, `truncated`, ..., `gap`, tail, final `status`.
+//! Each line is written with a single `write` call, so a reader tailing the file never sees half a line
+//! from this writer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -59,10 +63,14 @@ use chat_core::{Block, Role, ThreadState, ThreadStatus, ToolClass, ToolRun, Tool
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The file stops taking deltas at this size.
-pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// The file stops taking deltas at this size (the rest goes to the in-memory tail).
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Past this size only `status` events are written.
-pub const HARD_CAP_BYTES: u64 = 6 * 1024 * 1024;
+pub const HARD_CAP_BYTES: u64 = 3 * 1024 * 1024;
+/// Bytes of the most recent dropped events kept to be written when the run ends.
+pub const TAIL_BUDGET_BYTES: u64 = 256 * 1024;
+/// Longest `tool_input.args` (characters).
+pub const MAX_ARGS_CHARS: usize = 600;
 /// Longest `output_tail` (bytes).
 pub const MAX_TAIL_BYTES: usize = 4096;
 /// Minimum spacing between two `message_delta` lines.
@@ -144,6 +152,15 @@ pub enum EventBody {
     Truncated {
         limit_bytes: u64,
     },
+    /// Arguments of a generic tool call (right after its `tool_start`), redacted and trimmed.
+    ToolInput {
+        id: String,
+        args: String,
+    },
+    /// Events omitted between the head and the tail of a capped log.
+    Gap {
+        dropped: u64,
+    },
     /// The harness sent the agent another message after a turn that ended early (`background`: a
     /// command was still running; `denial`: a request was refused and the agent was told why).
     FollowUp {
@@ -196,6 +213,7 @@ impl RunEvent {
         match self.body {
             EventBody::Status { .. }
             | EventBody::Truncated { .. }
+            | EventBody::Gap { .. }
             | EventBody::LoopDetected { .. } => 0,
             EventBody::ToolEnd { .. } | EventBody::Approval { .. } => 1,
             _ => 2,
@@ -216,6 +234,12 @@ pub struct EventLog {
     bytes: u64,
     truncated: bool,
     max_bytes: u64,
+    /// Most recent dropped lines (bounded by `tail_budget`), written by [`EventLog::flush_tail`].
+    tail: VecDeque<String>,
+    tail_bytes: u64,
+    tail_budget: u64,
+    /// Events dropped for good since the cap (evicted from `tail`, or never kept).
+    dropped: u64,
 }
 
 impl EventLog {
@@ -247,6 +271,10 @@ impl EventLog {
             bytes,
             truncated: bytes >= max_bytes,
             max_bytes,
+            tail: VecDeque::new(),
+            tail_bytes: 0,
+            tail_budget: TAIL_BUDGET_BYTES,
+            dropped: 0,
         }
     }
 
@@ -284,10 +312,51 @@ impl EventLog {
             );
             self.write_line(&mark);
         }
-        if self.truncated && (tier == 2 || (tier == 1 && self.bytes + size > hard)) {
+        if self.truncated && tier == 2 {
+            self.keep_in_tail(line, size);
+            return false;
+        }
+        if self.truncated && tier == 1 && self.bytes + size > hard {
+            self.dropped += 1;
             return false;
         }
         self.write_line(ev)
+    }
+
+    fn keep_in_tail(&mut self, line: String, size: u64) {
+        self.tail.push_back(line);
+        self.tail_bytes += size;
+        while self.tail_bytes > self.tail_budget && self.tail.len() > 1 {
+            if let Some(old) = self.tail.pop_front() {
+                self.tail_bytes -= old.len() as u64;
+                self.dropped += 1;
+            }
+        }
+    }
+
+    /// Writes the kept tail after a `gap` event (the run is ending). Nothing happens when nothing
+    /// was dropped.
+    pub fn flush_tail(&mut self) {
+        if self.tail.is_empty() && self.dropped == 0 {
+            return;
+        }
+        let t = chat_core::now_ms();
+        self.write_line(&RunEvent::new(
+            t,
+            EventBody::Gap {
+                dropped: self.dropped,
+            },
+        ));
+        for line in std::mem::take(&mut self.tail) {
+            let Some(file) = self.file.as_mut() else {
+                break;
+            };
+            if file.write_all(line.as_bytes()).is_ok() {
+                self.bytes += line.len() as u64;
+            }
+        }
+        self.tail_bytes = 0;
+        self.dropped = 0;
     }
 
     fn write_line(&mut self, ev: &RunEvent) -> bool {
@@ -492,6 +561,8 @@ impl Recorder {
     /// The final run status (`done`, `error`, `cancelled`, `timed_out`, `budget_exceeded`).
     pub fn finish(&mut self, status: &str) {
         self.flush_text(true);
+        self.commit();
+        self.log.flush_tail();
         if self.last_status.as_deref() != Some(status) {
             self.push(EventBody::Status {
                 status: status.to_string(),
@@ -551,6 +622,17 @@ impl Recorder {
                     title: Some(cap(&red(&run.title), MAX_TITLE_CHARS)).filter(|t| !t.is_empty()),
                 },
             );
+            if kind == EventToolKind::Other {
+                if let Some(args) = tool_args(&run.input) {
+                    self.push_at(
+                        run.started_ms,
+                        EventBody::ToolInput {
+                            id: run.id.clone(),
+                            args,
+                        },
+                    );
+                }
+            }
             self.tools.entry(run.id.clone()).or_default().started = true;
         }
         if !mark.ended && run.status != ToolStatus::Running {
@@ -656,6 +738,21 @@ fn describe(run: &ToolRun, roots: &[PathBuf]) -> (EventToolKind, Option<String>,
         }
         _ => (EventToolKind::Other, None, None),
     }
+}
+
+/// A tool call's arguments as one redacted, trimmed line of JSON; `None` when there are none.
+fn tool_args(input: &Value) -> Option<String> {
+    let empty = match input {
+        Value::Null => true,
+        Value::Object(o) => o.is_empty(),
+        Value::String(s) => s.trim().is_empty(),
+        _ => false,
+    };
+    if empty {
+        return None;
+    }
+    let text = serde_json::to_string(input).ok()?;
+    Some(cap(&red(&text), MAX_ARGS_CHARS))
 }
 
 fn command_text(v: &Value) -> Option<String> {
@@ -1031,6 +1128,63 @@ mod tests {
         assert!(text.lines().all(|l| RunEvent::parse_line(l).is_some()));
         // the cap held (one line of margin)
         assert!(log.bytes() < 2000 + 600, "{}", log.bytes());
+    }
+
+    #[test]
+    fn a_capped_log_keeps_head_and_tail_around_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.events.jsonl");
+        let mut log = EventLog::open_at(path.clone(), 1500);
+        log.tail_budget = 700;
+        for i in 0..40 {
+            log.append(&RunEvent::new(
+                i,
+                EventBody::MessageDelta {
+                    text: format!("{i:02}{}", "x".repeat(200)),
+                },
+            ));
+        }
+        log.append(&RunEvent::new(
+            50,
+            EventBody::Status {
+                status: "done".into(),
+            },
+        ));
+        log.flush_tail();
+        let evs = RunEvent::parse_all(&std::fs::read_to_string(&path).unwrap());
+        let texts: Vec<&str> = evs
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::MessageDelta { text } => Some(&text[..2]),
+                _ => None,
+            })
+            .collect();
+        // the first deltas (head) and the last ones (tail) survive, the middle does not
+        assert_eq!(texts.first(), Some(&"00"));
+        assert_eq!(texts.last(), Some(&"39"));
+        assert!(texts.len() < 40);
+        let gap = evs
+            .iter()
+            .position(|e| matches!(e.body, EventBody::Gap { dropped } if dropped > 0))
+            .expect("gap");
+        let after = evs.len() - gap - 1;
+        assert!((1..=4).contains(&after), "{after}");
+        // flushing twice writes nothing more
+        let n = evs.len();
+        log.flush_tail();
+        let again = RunEvent::parse_all(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(again.len(), n);
+    }
+
+    #[test]
+    fn tool_args_are_redacted_trimmed_and_skipped_when_empty() {
+        assert_eq!(tool_args(&json!({})), None);
+        assert_eq!(tool_args(&Value::Null), None);
+        let a =
+            tool_args(&json!({"q": "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"})).unwrap();
+        assert!(!a.contains("abcdefghijklmnop"), "{a}");
+        let long = tool_args(&json!({"q": "z".repeat(5000)})).unwrap();
+        assert!(long.chars().count() <= MAX_ARGS_CHARS + 1);
     }
 
     fn state() -> ThreadState {

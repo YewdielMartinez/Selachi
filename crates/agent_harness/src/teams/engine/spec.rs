@@ -24,9 +24,48 @@ fn or_default(s: &str, default: &'static str) -> String {
     }
 }
 
-/// The prompt a role gets: its role and focus, how to report, the task, and `extra` (what a reviewer
-/// reviews, what the synthesis merges).
-pub fn role_prompt(team: &Team, role: &Role, task: &str, extra: Option<&str>) -> String {
+/// A duration in words: «20 minutos», «90 segundos», «2 min 30 s».
+fn duration_words(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} minutos", secs / 60)
+    } else if secs > 60 {
+        format!("{} min {} s", secs / 60, secs % 60)
+    } else {
+        format!("{secs} segundos")
+    }
+}
+
+/// The short block a prompt gets with the limits the harness enforces for that run. Empty when
+/// neither value is known (the lines that are unknown are left out; the hard limits stay as backstops).
+fn limits_block(timeout: Option<Duration>, budget_tokens: Option<u64>) -> String {
+    if timeout.is_none() && budget_tokens.is_none() {
+        return String::new();
+    }
+    let mut s = String::from("\n## Límites de esta ejecución\n");
+    if let Some(t) = timeout {
+        s.push_str(&format!("- Tiempo máximo: {}.\n", duration_words(t)));
+    }
+    if let Some(b) = budget_tokens {
+        s.push_str(&format!("- Presupuesto de tokens: {b}.\n"));
+    }
+    s.push_str(
+        "Usa los recursos que la tarea necesite; si el tiempo se acaba, deja el trabajo en un estado \
+         coherente y di qué falta.\n",
+    );
+    s
+}
+
+/// The prompt a role gets: its role and focus, how to report, the task, the limits this run enforces
+/// and `extra` (what a reviewer reviews, what the synthesis merges). `budget_tokens` is what
+/// [`allocate_budget`] gave the role, when the team has a budget.
+pub fn role_prompt(
+    team: &Team,
+    role: &Role,
+    task: &str,
+    extra: Option<&str>,
+    budget_tokens: Option<u64>,
+) -> String {
     let mut s = format!(
         "Eres «{}» en el equipo «{}». Respondes desde tu rol; otros roles cubren el resto.\n\n## Tu rol\n{}\n\n## Formato del informe\n{}\n\n## Tarea\n{}\n",
         role.label,
@@ -38,6 +77,7 @@ pub fn role_prompt(team: &Team, role: &Role, task: &str, extra: Option<&str>) ->
         ),
         task.trim()
     );
+    s.push_str(&limits_block(role.timeout, budget_tokens));
     if let Some(x) = extra.map(str::trim).filter(|x| !x.is_empty()) {
         s.push('\n');
         s.push_str(x);
@@ -78,7 +118,8 @@ pub fn review_extra(
         _ => s.push_str("\n(El ejecutor no dejó cambios en el diff.)\n"),
     }
     s.push_str(
-        "\nRevisa este cambio desde tu rol: no lo reescribas, informa de lo que encuentres.",
+        "\nRevisa este cambio desde tu rol; el ejecutor ya lo hizo, así que informa de lo que \
+         encuentres en vez de reescribirlo.\n",
     );
     s
 }
@@ -124,7 +165,7 @@ pub fn synthesis_prompt(team_name: &str, task: &str, entries: &[&RoleEntry]) -> 
 1. **Conflictos**: dónde los informes se contradicen o se pisan, quién dice qué y qué postura es la más sólida.\n\
 2. **Prioridades**: los hallazgos sin duplicados, ordenados por severidad e impacto.\n\
 3. **Qué aplicar**: la lista concreta y ordenada de cambios a hacer, y lo que se descarta y por qué.\n\
-No inventes hallazgos que ningún rol haya reportado.",
+Cada hallazgo debe venir de un informe; no añadas ninguno que ningún rol haya reportado.",
     );
     s
 }
@@ -282,7 +323,7 @@ pub fn dry_specs(
             let spec = role_spec(&SpecInput {
                 team: &team.team,
                 role,
-                prompt: role_prompt(&team.team, role, &req.task, extra.as_deref()),
+                prompt: role_prompt(&team.team, role, &req.task, extra.as_deref(), role_budget),
                 cwd: &req.cwd,
                 cap,
                 profile_permission,

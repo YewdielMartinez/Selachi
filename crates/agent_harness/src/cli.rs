@@ -12,6 +12,7 @@
 //! selachi-agent team list|show|dry-run|run|init|status|result|cancel ...   (see [`crate::teams::cli`])
 //! selachi-agent plan validate|run|start|status|list|cancel|apply ...   (see [`crate::plan::cli`])
 //! selachi-agent stats [--days N] [--json]   (see [`crate::stats`])
+//! selachi-agent problems [--limit N] [--run ID] [--json]   (see [`crate::problems`])
 //! selachi-agent status <run_id> [--json]
 //! selachi-agent result <run_id> [--json]
 //! selachi-agent cancel <run_id> [--json]
@@ -66,8 +67,10 @@ USAGE
   selachi-agent plan cancel   <id> [--json]
   selachi-agent plan apply    <id> [--dry-run] [--yes] [--json]
   selachi-agent stats  [--days N] [--json]   (success rate, tokens and cost per profile/agent/model)
+  selachi-agent problems [--limit N] [--run ID] [--json]   (problem reports from delegated runs)
   selachi-agent status <run_id> [--json]
   selachi-agent result <run_id> [--json]
+  selachi-agent show   <run_id> [--follow] [--no-prompt] [--json]   (the prompt sent and what the agent did: messages, tools, commands)
   selachi-agent cancel <run_id> [--json]
   selachi-agent diff   <run_id> [--stat]
   selachi-agent apply  <run_id> [--dry-run] [--yes] [--json]
@@ -584,6 +587,14 @@ pub fn run_cli(args: &[String]) -> i32 {
     if let Some(("stats", rest)) = args.split_first().map(|(a, r)| (a.as_str(), r)) {
         return crate::stats::stats_cli(rest);
     }
+    // `show` reads the prompt and the events log of a run; it owns its flags (`--follow`).
+    if let Some(("show", rest)) = args.split_first().map(|(a, r)| (a.as_str(), r)) {
+        return crate::transcript::show_cli(rest);
+    }
+    // `problems` owns its own flags too (`--limit`, `--run`, `--json`); it only reads the store.
+    if let Some(("problems", rest)) = args.split_first().map(|(a, r)| (a.as_str(), r)) {
+        return crate::problems::problems_cli(rest);
+    }
     let cmd = match parse(args) {
         Ok(c) => c,
         Err(e) => {
@@ -674,6 +685,15 @@ fn execute(cmd: Command) -> Result<i32, String> {
             req.approvals = a.approvals;
             req.allowed_commands = a.allowed_commands;
             let result = h.run(req);
+            // delegated agents cannot call MCP tools: keep any `## Problemas del entorno` they wrote
+            if let Some(id) = result.run_id.as_deref() {
+                crate::problems::capture_run(
+                    h.data_dir(),
+                    id,
+                    result.agent.as_deref(),
+                    &result.summary,
+                );
+            }
             // not println!: when the caller (the MCP server) is gone the run is already saved, and a
             // closed pipe must not turn into a panic
             let mut out = std::io::stdout();
@@ -713,6 +733,14 @@ fn execute(cmd: Command) -> Result<i32, String> {
             c.wait_for_background = a.wait_for_background;
             c.cancel_previous = a.cancel_previous;
             let result = h.continue_run(c)?;
+            if let Some(id) = result.run_id.as_deref() {
+                crate::problems::capture_run(
+                    h.data_dir(),
+                    id,
+                    result.agent.as_deref(),
+                    &result.summary,
+                );
+            }
             let mut out = std::io::stdout();
             let _ = if a.json {
                 writeln!(out, "{}", result.to_json())

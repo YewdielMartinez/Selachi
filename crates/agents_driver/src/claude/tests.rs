@@ -1,6 +1,6 @@
     use super::*;
     use super::args::control_body;
-    use super::driver::permission_response;
+    use super::driver::{answer_response, permission_response};
     use serde_json::json;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
@@ -151,6 +151,29 @@
                     "behavior":"allow","destination":"session"}]
             })
         );
+    }
+
+    #[test]
+    fn answer_response_puts_the_answers_in_updated_input() {
+        let req = PendingRequest {
+            tool: "AskUserQuestion".into(),
+            input: json!({"questions":[{"question":"¿Framework?","header":"Stack",
+                "options":[{"label":"React","description":""},{"label":"Vue","description":""}],
+                "multiSelect":false}]}),
+        };
+        let r = answer_response("r7", &req, &json!({"¿Framework?": "React"}));
+        assert_eq!(r["type"], "control_response");
+        assert_eq!(r["response"]["request_id"], "r7");
+        assert_eq!(r["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            r["response"]["response"]["updatedInput"]["answers"]["¿Framework?"],
+            "React"
+        );
+        assert_eq!(
+            r["response"]["response"]["updatedInput"]["questions"][0]["header"],
+            "Stack"
+        );
+        assert!(r["response"]["response"].get("updatedPermissions").is_none());
     }
 
     #[test]
@@ -397,4 +420,51 @@
             .any(|w| w == ["--effort", "xhigh"]));
         cfg.effort = Some("turbo".into());
         assert!(!build_args(&cfg).contains(&"--effort".to_string()));
+    }
+
+    /// Hand-written from the documented SDK message shapes (NOT a live recording): a Task call, its
+    /// sub-agent's tools (one repeated message id), a nested Agent call and the closing summaries.
+    #[test]
+    fn subagent_stream_carries_the_parent_tool_use_id() {
+        let ev = parse_fixture("claude_subagent_synthetic.jsonl");
+        let sub: Vec<(&str, &SubAgentEvent)> = ev
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::SubAgent { parent_id, event } => Some((parent_id.as_str(), event)),
+                _ => None,
+            })
+            .collect();
+        // the plain events are still there (the transcript keeps its rows)
+        assert!(ev.iter().any(|e| matches!(e,
+            AgentEvent::ToolCall { id, kind: ToolKind::Task, .. } if id == "toolu_task1")));
+        assert!(ev.iter().any(|e| matches!(e,
+            AgentEvent::ToolCall { id, .. } if id == "toolu_r1")));
+        // the main thread's own Task call is not a sub-agent event
+        assert!(!sub.iter().any(|(_, e)| matches!(e,
+            SubAgentEvent::ToolCall { id, .. } if id == "toolu_task1")));
+        assert!(sub.iter().any(|(p, e)| *p == "toolu_task1"
+            && matches!(e, SubAgentEvent::ToolCall { id, name, title, .. }
+                if id == "toolu_r1" && name == "Read" && title == "src/parser.rs")));
+        // nested: the Agent call is a tool call of task1, and its Bash belongs to task2
+        assert!(sub.iter().any(|(p, e)| *p == "toolu_task1"
+            && matches!(e, SubAgentEvent::ToolCall { id, kind: ToolKind::Task, .. } if id == "toolu_task2")));
+        assert!(sub.iter().any(|(p, e)| *p == "toolu_task2"
+            && matches!(e, SubAgentEvent::ToolCall { name, title, .. }
+                if name == "Bash" && title == "cargo test")));
+        // usage once per message id (s1 has two content blocks)
+        let usages = sub
+            .iter()
+            .filter(|(p, e)| *p == "toolu_task1" && matches!(e, SubAgentEvent::Usage { .. }))
+            .count();
+        assert_eq!(usages, 2); // s1 once + s2 once
+        assert!(sub.iter().any(|(_, e)| matches!(e,
+            SubAgentEvent::Text { text } if text == "Voy a leer el archivo.")));
+        assert!(sub.iter().any(|(p, e)| *p == "toolu_task1"
+            && matches!(e, SubAgentEvent::ToolResult { id, ok: true, .. } if id == "toolu_r1")));
+        // the closing summary is addressed to the Task call that finished
+        assert!(sub.iter().any(|(p, e)| *p == "toolu_task1"
+            && matches!(e, SubAgentEvent::Totals { tokens: Some(5200), duration_ms: Some(12000), tool_uses: Some(3), result: Some(r) }
+                if r == "El parser falla en la linea 12.")));
+        assert!(sub.iter().any(|(p, e)| *p == "toolu_task2"
+            && matches!(e, SubAgentEvent::Totals { tokens: Some(900), .. })));
     }

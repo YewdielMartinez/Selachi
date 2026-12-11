@@ -3614,6 +3614,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcp_svc"
+version = "0.1.0"
+dependencies = [
+ "agents_driver",
+ "http_core",
+ "proc_svc",
+ "serde_json",
+ "tempfile",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5425,6 +5437,7 @@ dependencies = [
  "ui_kit",
  "ui_launcher",
  "ui_layout",
+ "ui_mcp",
  "ui_notes",
  "ui_onboarding",
  "ui_palette",
@@ -6749,6 +6762,7 @@ dependencies = [
  "chat_core",
  "chrono",
  "futures",
+ "git_svc",
  "gpui",
  "ignore",
  "image",
@@ -6759,9 +6773,11 @@ dependencies = [
  "serde_json",
  "store",
  "tempfile",
+ "term_core",
  "theme",
  "ui_kit",
  "ui_viewer",
+ "ureq",
  "viewer_svc",
  "windows 0.61.3",
 ]
@@ -6855,6 +6871,18 @@ dependencies = [
  "store",
  "theme",
  "toml 0.8.23",
+ "ui_kit",
+]
+
+[[package]]
+name = "ui_mcp"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "mcp_svc",
+ "panel_api",
+ "tempfile",
+ "theme",
  "ui_kit",
 ]
 

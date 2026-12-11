@@ -29,6 +29,7 @@ pub(crate) fn node_id_string(prefix: &str, key: &NodeKey) -> String {
         NodeKey::Tab(s) => format!("tab-{s}"),
         NodeKey::External { pid, started_ms } => format!("ext-{pid}-{started_ms}"),
         NodeKey::Team(s) => format!("team-{}", s.replace('/', "-")),
+        NodeKey::SubAgent { thread, id } => format!("sub-{}-{id}", thread.0),
     };
     format!("{prefix}-{tail}")
 }
@@ -184,6 +185,11 @@ fn tree_row(
     };
 
     let external = node.is_external();
+    // the type of a Claude sub-agent (`Explore`): a badge next to the title
+    let subtype = node
+        .subagent()
+        .and_then(|s| s.subagent_type.clone())
+        .filter(|t| !t.is_empty());
     let title = div()
         .flex_1()
         .min_w(px(0.0))
@@ -206,6 +212,7 @@ fn tree_row(
             if external {
                 sub.push("Fuera de Selachi".to_string());
             }
+            sub.extend(subtype);
             sub.extend(m.iter().take(3).flatten().cloned());
             // A running node shows what it is doing instead of its metrics.
             let (sub_text, sub_color) = match live {
@@ -240,7 +247,8 @@ fn tree_row(
                     .items_center()
                     .gap(px(6.0))
                     .child(title)
-                    .when(external, |d| d.child(external_badge(theme))),
+                    .when(external, |d| d.child(external_badge(theme)))
+                    .children(subtype.map(|t| model_chip(theme, t, 120.0))),
             );
             if let Some(l) = live {
                 body = body.child(
@@ -477,7 +485,7 @@ impl AgentMapView {
                 .filter_map(ListRow::node)
                 .filter_map(|n| {
                     let key = &forest.nodes[n].key;
-                    m.live_line(key).map(|l| (key.clone(), l.to_string()))
+                    m.live_text(key).map(|l| (key.clone(), l))
                 })
                 .collect()
         };

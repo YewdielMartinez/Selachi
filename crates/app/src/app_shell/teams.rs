@@ -352,8 +352,8 @@ mod tests {
         let ui = ui_roles.iter().find(|u| u.name == r.name).unwrap();
         for extra in [None, Some("## Extra\ntexto")] {
             assert_eq!(
-                role_prompt(&team, r, "  tarea  ", extra),
-                ui_settings::team_role_prompt(&team.name, ui, "  tarea  ", extra)
+                role_prompt(&team, r, "  tarea  ", extra, Some(120)),
+                ui_settings::team_role_prompt(&team.name, ui, "  tarea  ", extra, Some(120))
             );
         }
     }

@@ -1,11 +1,15 @@
 //! The thread list: right click and the `⋯` button open the same menu, and rows that leave glide
 //! and fade (reflow) without asking for frames at rest.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::*;
 use gpui::{Modifiers, MouseButton, px, size};
 use panel_api::WidthClass;
 use ui_kit::testing::{bounds_of, click_id};
 
+use crate::hub::ChatEvent;
 use crate::thread_list::{ItemKey, ThreadListView};
 
 fn listed(
@@ -100,6 +104,61 @@ fn gpui_close(vcx: &mut VisualTestContext) {
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
     ui_kit::motion::testing::render_frame(vcx);
+}
+
+/// The «Historial» lists a thread whose tab was closed and a click on its row reopens it through
+/// the same `ChatEvent::OpenThread` path as the sidebar rows.
+#[gpui::test]
+fn history_lists_a_closed_thread_and_a_row_click_reopens_it(cx: &mut TestAppContext) {
+    let _r = ui_kit::motion::testing::reduced_motion_override(true);
+    let e = env(cx, FakeFactory::silent());
+    let id = e
+        .store
+        .create_thread(ThreadSpec::new(e.project(), AgentKind::ClaudeCode))
+        .unwrap()
+        .id;
+    let hub = e.hub;
+    // Closing a tab of the thread is what feeds the "reopen last closed" stack.
+    hub.update(cx, |h, _| h.unregister_tab(id));
+    assert_eq!(cx.update(|cx| hub.read(cx).last_closed()), Some(id));
+
+    let events = Rc::new(RefCell::new(Vec::<ChatEvent>::new()));
+    let log = events.clone();
+    let sub = cx.update(|cx| {
+        cx.subscribe(&hub, move |_, ev: &ChatEvent, _| {
+            log.borrow_mut().push(ev.clone())
+        })
+    });
+    std::mem::forget(sub);
+
+    let hub2 = hub;
+    let (view, vcx) = cx.add_window_view(move |_, cx| {
+        ThreadListView::new(hub2, Theme::dark(), WidthClass::Regular, cx)
+    });
+    vcx.simulate_resize(size(px(340.0), px(600.0)));
+    view.update(vcx, |v, cx| v.open_history(cx));
+    settle(vcx, "historial listed the closed thread", |vcx| {
+        view.read_with(vcx, |v, _| {
+            v.history_hits()
+                .is_some_and(|l| l.iter().any(|h| h.thread.id == id))
+        })
+    });
+    ui_kit::motion::testing::render_frame(vcx);
+
+    let row = bounds_of(vcx, &format!("hist-row-{}", id.0)).expect("history row painted");
+    vcx.simulate_click(row.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        events
+            .borrow()
+            .iter()
+            .any(|ev| matches!(ev, ChatEvent::OpenThread(t) if *t == id)),
+        "the row click reopens the thread"
+    );
+    assert!(
+        view.read_with(vcx, |v, _| v.is_history_open()),
+        "the historial stays open behind the reopened chat"
+    );
 }
 
 #[gpui::test]

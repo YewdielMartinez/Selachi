@@ -122,13 +122,13 @@ pub enum ChatViewEvent {
 
 /// The slice of `ThreadState` the view shows besides the rows.
 #[derive(Clone, Debug, Default)]
-struct Meta {
+pub(crate) struct Meta {
     status: ThreadStatus,
     model: Option<String>,
     context: Option<ContextUsage>,
     plan: Option<Plan>,
     /// Commands, MCP servers, modes and caps the live agent reported.
-    info: chat_core::AgentInfo,
+    pub(crate) info: chat_core::AgentInfo,
     /// Tokens of the last turn and of the thread, for the composer's hygiene (chip, info).
     last_turn: Option<chat_core::TurnTokens>,
     totals: chat_core::UsageTotals,
@@ -145,14 +145,14 @@ pub struct ChatView {
     pub(crate) hub: Entity<ChatHub>,
     pub(crate) theme: Theme,
     mode: ViewMode,
-    runtime: Option<ThreadRuntime>,
-    record: Option<ThreadRecord>,
-    meta: Meta,
+    pub(crate) runtime: Option<ThreadRuntime>,
+    pub(crate) record: Option<ThreadRecord>,
+    pub(crate) meta: Meta,
     composer: Entity<Composer>,
     pub(crate) rows: Vec<Rc<ChatRow>>,
-    keys: Vec<(RowKey, u64)>,
+    pub(crate) keys: Vec<(RowKey, u64)>,
     cache: RowCache,
-    list: ListState,
+    pub(crate) list: ListState,
     /// Demos only: paint every row in one scroll column instead of the virtualized `list` (its
     /// separate scroll surface is not captured by `PrintWindow` in every driver). Never on in the
     /// app.
@@ -163,7 +163,7 @@ pub struct ChatView {
     snap_bottom: bool,
     cstate_dirty: bool,
     /// Commands found on disk for the agent and folder of this view (until the agent reports its own).
-    discovered: Vec<agents_driver::SlashCommand>,
+    pub(crate) discovered: Vec<agents_driver::SlashCommand>,
     disc_key: Option<(AgentKind, PathBuf, Option<String>)>,
     title_edit: Option<Entity<ui_kit::TextField>>,
     title_subs: Vec<Subscription>,
@@ -176,6 +176,14 @@ pub struct ChatView {
     notice: Option<String>,
     /// Pending schedules for this thread (the "1 programado · 14:30" chip), soonest first.
     scheduled: Vec<store::Schedule>,
+    /// Local "¿En qué me quedé?" summary per loaded thread id (`None` = nothing to resume).
+    resume_cache: HashMap<ThreadId, Option<Rc<chat_core::resume::ResumeSummary>>>,
+    /// Threads whose resume card was dismissed, or that already ran in this view.
+    pub(crate) resume_hidden: HashSet<ThreadId>,
+    /// The card body is folded to its header.
+    pub(crate) resume_collapsed: bool,
+    /// The last request is expanded past its preview.
+    pub(crate) resume_expanded: bool,
     /// `detected_ms` of the limit the host was last asked about (one lookup per limit).
     limit_asked: Option<i64>,
     /// When the message of the limit was scheduled for the reset (unix ms).
@@ -190,6 +198,11 @@ pub struct ChatView {
     pub(crate) paths: Rc<crate::md::PathCache>,
     /// Rows the list asked for since the last `render` (see [`Self::prune_selections`]).
     pub(crate) frame_rows: HashSet<RowKey>,
+    /// When the user last sent a message from the composer: the next new user row is the one
+    /// that animates in (expires, so a thread switch never animates old history).
+    pub(crate) send_mark: Option<std::time::Instant>,
+    /// The user bubble that is animating in (motion-kit's new-message entrance), while it runs.
+    pub(crate) send_anim: Option<crate::row_view::SendAnim>,
     pub(crate) hover_row: Option<RowKey>,
     /// Where the bar of `hover_row` is painted (filled by the bar while it is built).
     pub(crate) bar_zone: BarZone,
@@ -200,6 +213,8 @@ pub struct ChatView {
     pub(crate) selecting: bool,
     /// Focus scope of each bar that was built: focus inside it keeps it open.
     pub(crate) bar_focus: HashMap<RowKey, gpui::FocusHandle>,
+    /// Structured `AskUserQuestion` cards, by approval row (one per open questionnaire).
+    pub(crate) qcards: HashMap<RowKey, crate::questions::QuestionCard>,
     /// The row whose action bar was built in the last frame.
     pub(crate) bar_built: Option<RowKey>,
     /// A demo asked for a `⋯` menu: the bar or the header opens it once its button is placed.
@@ -240,6 +255,12 @@ pub struct ChatView {
     window_w: f32,
     measured: ui_kit::MeasuredWidth,
     reading_width: Option<Option<f32>>,
+    /// "Buscar en el hilo" (`Ctrl+F`) state and its input field (see `find_bar`).
+    pub(crate) find: crate::find_bar::FindState,
+    pub(crate) find_field: Option<Entity<ui_kit::TextField>>,
+    pub(crate) find_subs: Vec<Subscription>,
+    /// The "Compactar" suggestion was already offered (it shows once).
+    pub(crate) compact_suggested: bool,
     thread_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
@@ -301,6 +322,10 @@ impl ChatView {
             thread_account: None,
             notice: None,
             scheduled: Vec::new(),
+            resume_cache: HashMap::new(),
+            resume_hidden: HashSet::new(),
+            resume_collapsed: false,
+            resume_expanded: false,
             limit_asked: None,
             limit_scheduled: None,
             near_limit: None,
@@ -308,11 +333,14 @@ impl ChatView {
             selections: HashMap::new(),
             paths: Rc::new(crate::md::PathCache::new()),
             frame_rows: HashSet::new(),
+            send_mark: None,
+            send_anim: None,
             hover_row: None,
             bar_zone: Rc::new(RefCell::new(None)),
             hover_leave: None,
             selecting: false,
             bar_focus: HashMap::new(),
+            qcards: HashMap::new(),
             bar_built: None,
             menu: None,
             msg_menus: HashMap::new(),
@@ -334,6 +362,10 @@ impl ChatView {
             window_w: 1200.0,
             measured: ui_kit::MeasuredWidth::with_breaks(&[WidthClass::COMPACT_BELOW_PX, 640.0]),
             reading_width: None,
+            find: crate::find_bar::FindState::default(),
+            find_field: None,
+            find_subs: Vec::new(),
+            compact_suggested: false,
             thread_sub: None,
             _subs: subs,
         }
@@ -424,6 +456,11 @@ impl ChatView {
 
     pub fn runtime(&self) -> Option<&ThreadRuntime> {
         self.runtime.as_ref()
+    }
+
+    /// The last turn's context occupancy, for the header meter (see `context_meter`).
+    pub(crate) fn context_usage(&self) -> Option<ContextUsage> {
+        self.meta.context
     }
 
     pub fn thread_id(&self) -> Option<ThreadId> {
@@ -673,6 +710,8 @@ impl ChatView {
         self.rows.clear();
         self.keys.clear();
         self.list.reset(0);
+        self.close_find(cx);
+        self.compact_suggested = false;
         self.synced_rev = u64::MAX;
         self.dirty = true;
         self.cstate_dirty = true;
@@ -686,6 +725,15 @@ impl ChatView {
                 }
             }),
         );
+        // A thread that is already working has nothing to "resume"; hide it for this view.
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.with_state(|st| st.status.is_busy()))
+        {
+            self.resume_hidden.insert(id);
+        }
+        self.load_resume_summary(cx);
         self.refresh_branch(cx);
         // A limit that ended a turn before this view existed still needs its alternatives.
         self.announce_limit(cx);
@@ -704,12 +752,73 @@ impl ChatView {
         self.selections.clear();
         self.menu = None;
         self.msg_menus.clear();
+        self.qcards.clear();
         self.thread_sub = None;
+        self.find.reset();
+        self.find_subs.clear();
+        self.find_field = None;
         self.title_edit = None;
         self.title_subs.clear();
     }
 
+    /// Computes the "¿En qué me quedé?" summary of a restored thread once, off the UI thread, and
+    /// caches it per thread id.
+    fn load_resume_summary(&mut self, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime.clone() else { return };
+        let id = rt.id();
+        if self.resume_cache.contains_key(&id) {
+            return;
+        }
+        let task = cx.background_spawn(async move {
+            rt.with_state(|st| chat_core::resume::resume_summary(&st.messages, st.plan.as_ref()))
+        });
+        cx.spawn(async move |this, cx| {
+            let summary = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.resume_cache.insert(id, summary.map(Rc::new));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The resume card of an idle thread with something to tell (never while the agent runs).
+    fn resume_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.thread_id()?;
+        if self.meta.status.is_busy() || self.resume_hidden.contains(&id) {
+            return None;
+        }
+        let summary = self.resume_cache.get(&id)?.as_ref()?.clone();
+        Some(self.resume_card_el(&summary, cx))
+    }
+
+    /// Tests: whether the resume card would be painted.
+    #[cfg(test)]
+    pub(crate) fn resume_visible(&self) -> bool {
+        let Some(id) = self.thread_id() else {
+            return false;
+        };
+        !self.meta.status.is_busy()
+            && !self.resume_hidden.contains(&id)
+            && self
+                .resume_cache
+                .get(&id)
+                .is_some_and(|s| s.is_some())
+    }
+
+    /// The user continued in this thread (sent a message, prefill, or dismissed the card).
+    fn hide_resume(&mut self) {
+        if let Some(id) = self.thread_id() {
+            self.resume_hidden.insert(id);
+        }
+    }
+
     fn on_update(&mut self, u: &ThreadUpdate, cx: &mut Context<Self>) {
+        if u.changed.status && u.status.is_busy() {
+            // The agent is running: the "where did I stop" card belongs to idle threads only, and
+            // it does not come back for this view once the thread has moved on.
+            self.resume_hidden.insert(u.thread_id);
+        }
         if u.changed.list {
             self.dirty = true;
         }
@@ -886,8 +995,11 @@ impl ChatView {
                 if let Some(sp) = diff_rows(&self.keys, &new_keys) {
                     self.list.splice(sp.old, sp.new_len);
                 }
+                self.start_send_anim(&new_keys);
                 self.rows = rows;
                 self.keys = new_keys;
+                // The conversation changed: refresh the open find bar against the new text.
+                self.find_refresh();
                 if std::mem::take(&mut self.snap_bottom) {
                     // Jump to the end and follow it again.
                     self.list.reset(self.rows.len());
@@ -1021,8 +1133,16 @@ impl ChatView {
         cx.notify();
     }
 
-    fn set_notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+    pub(crate) fn set_notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.notice = Some(text.into());
+        cx.notify();
+    }
+
+    /// Re-measures the list item of `key` (the card of a structured question changed).
+    pub(crate) fn refresh_row(&mut self, key: &RowKey, cx: &mut Context<Self>) {
+        if let Some(ix) = self.keys.iter().position(|(k, _)| k == key) {
+            self.list.splice(ix..ix + 1, 1);
+        }
         cx.notify();
     }
 
@@ -1043,6 +1163,7 @@ impl ChatView {
     /// Sends a message right away: when the agent is busy, it is queued and immediately promoted
     /// with `send_queued_now` (which interrupts the current turn); otherwise it is a normal send.
     pub fn send_now(&mut self, text: String, attachments: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.hide_resume();
         let Some(rt) = self.runtime.clone() else {
             self.send(text, attachments, cx);
             return;
@@ -1069,6 +1190,9 @@ impl ChatView {
         self.notice = None;
         if self.handle_slash(&text, cx) {
             return;
+        }
+        if !text.trim().is_empty() || !attachments.is_empty() {
+            self.hide_resume();
         }
         if let Some(rt) = self.runtime.clone() {
             self.snap_bottom = true;
@@ -1217,8 +1341,14 @@ impl ChatView {
 
     fn on_composer(&mut self, ev: ComposerEvent, cx: &mut Context<Self>) {
         match ev {
-            ComposerEvent::Send { text, attachments } => self.send(text, attachments, cx),
-            ComposerEvent::SendNow { text, attachments } => self.send_now(text, attachments, cx),
+            ComposerEvent::Send { text, attachments } => {
+                self.send_mark = Some(ui_kit::motion::now());
+                self.send(text, attachments, cx)
+            }
+            ComposerEvent::SendNow { text, attachments } => {
+                self.send_mark = Some(ui_kit::motion::now());
+                self.send_now(text, attachments, cx)
+            }
             ComposerEvent::OpenImage(path) => {
                 self.pending_image = Some(path);
                 cx.notify();
@@ -1458,7 +1588,7 @@ impl ChatView {
 
     // ----- rendering -----------------------------------------------------------------------
 
-    fn column(&self, content: impl IntoElement) -> impl IntoElement {
+    pub(crate) fn column(&self, content: impl IntoElement) -> impl IntoElement {
         let max = self.column_max();
         div()
             .w_full()
@@ -1570,6 +1700,7 @@ impl ChatView {
                 }))
             })
             .child(div().flex_1())
+            .children(self.context_meter())
             .children(cost.map(|(text, tip)| {
                 div()
                     .id("chat-cost")
@@ -2131,6 +2262,10 @@ impl ChatView {
         let t = self.theme;
         let c = t.colors;
         let header = self.header(window, cx);
+        let find_bar = self
+            .find
+            .open
+            .then(|| self.render_find_bar(cx));
         let deleg = self.delegation_block(cx);
         let body: AnyElement = if self.rows.is_empty() {
             div()
@@ -2175,6 +2310,7 @@ impl ChatView {
             .size_full()
             .into_any_element()
         };
+        let compact_hint = self.compact_suggestion(cx);
         let composer = div().w_full().flex_none().pt(px(8.0)).pb(px(14.0)).child(
             self.column(
                 div()
@@ -2183,6 +2319,7 @@ impl ChatView {
                     .flex()
                     .flex_col()
                     .children(deleg)
+                    .children(compact_hint)
                     .children(self.notice_line(cx))
                     .children(self.toast_line())
                     .children(self.queue_card(cx))
@@ -2191,6 +2328,15 @@ impl ChatView {
                     .child(self.composer.clone()),
             ),
         );
+        let resume = self.resume_card(cx);
+        let resume = resume.map(|card| {
+            div()
+                .w_full()
+                .flex_none()
+                .pt(px(10.0))
+                .child(self.column(card))
+                .into_any_element()
+        });
         div()
             .w(px(self.viewport_w.max(1.0)))
             .h_full()
@@ -2198,6 +2344,23 @@ impl ChatView {
             .flex()
             .flex_col()
             .child(header)
+            .children(find_bar)
+            .child({
+                let cost = self.cost_label(cx);
+                crate::status_bar::thread_bar(
+                    crate::status_bar::BarData {
+                        theme: self.theme,
+                        thread: self.thread_id().map(|t| t.0),
+                        branch: self.branch.clone(),
+                        worktree: self.record.as_ref().and_then(|r| r.worktree_path.clone()),
+                        cwd: self.cwd(),
+                        updated_ms: self.record.as_ref().map_or(0, |r| r.updated_ms),
+                        created_ms: self.record.as_ref().map_or(0, |r| r.created_ms),
+                        cost,
+                    },
+                    cx,
+                )
+            })
             .child(
                 div()
                     .debug_selector(|| "thread-body".to_string())
@@ -2206,7 +2369,18 @@ impl ChatView {
                     .min_w_0()
                     .min_h_0()
                     .relative()
-                    .child(body)
+                    .flex()
+                    .flex_col()
+                    .children(resume)
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .relative()
+                            .child(body),
+                    )
                     .child({
                         let this = cx.entity();
                         ui_kit::DropZone::new("thread-drop", &t, "Soltar para mencionar en el chat")
@@ -3013,6 +3187,13 @@ impl Render for ChatView {
         self.prune_selections(window, cx);
         self.viewport_w = self.measured.width().unwrap_or(self.window_w);
         self.laid_out_w.set(self.viewport_w);
+        // `Esc` inside the find field asks for the close: do it with the window at hand so the
+        // focus returns to the composer.
+        if std::mem::take(&mut self.find.pending_close) {
+            self.close_find(cx);
+            let handle = self.composer.read(cx).field().read(cx).focus_handle(cx);
+            window.focus(&handle);
+        }
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
@@ -3052,6 +3233,10 @@ impl Render for ChatView {
             .min_w_0()
             .overflow_hidden()
             .relative()
+            .key_context(crate::find_bar::KEY_CONTEXT)
+            .on_action(cx.listener(
+                |this, _: &crate::FindInThread, window, cx| this.open_find(window, cx),
+            ))
             .font_family(ty.ui_family)
             .text_color(c.text)
             .line_height(relative(1.4))

@@ -44,6 +44,8 @@ impl ThreadState {
             auto_compact_off: false,
             queue: Vec::new(),
             queue_paused: false,
+            reseed_pending: false,
+            subagents: super::SubAgents::default(),
             agent,
             pricing,
             policy,
@@ -83,22 +85,78 @@ impl ThreadState {
         st.session_id = record.agent_session_id.clone();
         st.title_set = title_set;
         st.plan = plan;
-        for m in &messages {
+        st.messages = messages;
+        st.recompute_usage();
+        st
+    }
+
+    /// Recompute the thread totals from the messages it keeps (after loading or a rewind).
+    pub(super) fn recompute_usage(&mut self) {
+        let mut usage = UsageTotals::default();
+        for m in &self.messages {
             if let Some(u) = m.usage {
-                st.usage.input += u.input;
-                st.usage.output += u.output;
-                st.usage.cache_create += u.cache_create;
-                st.usage.cache_read += u.cache_read;
+                usage.input += u.input;
+                usage.output += u.output;
+                usage.cache_create += u.cache_create;
+                usage.cache_read += u.cache_read;
             }
             if let Some(c) = m.cost {
                 match c.source {
-                    CostSource::Reported => st.usage.cost_reported_usd += c.usd,
-                    CostSource::Estimated => st.usage.cost_estimated_usd += c.usd,
+                    CostSource::Reported => usage.cost_reported_usd += c.usd,
+                    CostSource::Estimated => usage.cost_estimated_usd += c.usd,
                 }
             }
         }
-        st.messages = messages;
-        st
+        self.usage = usage;
+        self.claude_last_total = 0.0;
+        self.context = None;
+    }
+
+    /// Rewind the conversation to `seq`: drop that message and everything after it (the next
+    /// message the user sends takes its place), forget the session and ask for a seed with the
+    /// surviving history on the next turn. Returns the records the runtime must persist.
+    pub fn truncate_from(&mut self, seq: u32) -> Effects {
+        let mut fx = Effects::default();
+        self.open = None;
+        self.stream = None;
+        self.tool_index.clear();
+        let keep = (seq as usize).min(self.messages.len());
+        if keep < self.messages.len() {
+            self.messages.truncate(keep);
+            fx.changed.messages = true;
+            fx.persist.push(Persist::Truncate(seq));
+        }
+        self.error = None;
+        self.limit = None;
+        self.stop_reason = None;
+        self.policy_denials.clear();
+        self.policy_denied_total = 0;
+        self.session_id = None;
+        self.recompute_usage();
+        fx.changed.usage = true;
+        let reseed = !self.messages.is_empty();
+        if self.reseed_pending != reseed {
+            self.reseed_pending = reseed;
+            fx.persist.push(Persist::Reseed(reseed));
+        }
+        if self.status != ThreadStatus::Idle {
+            self.status = ThreadStatus::Idle;
+            fx.changed.status = true;
+            fx.persist.push(Persist::Status(ThreadStatus::Idle));
+        }
+        fx.changed.list = true;
+        self.bump(&fx);
+        fx
+    }
+
+    /// The seed prompt was delivered to a fresh agent session: no seeding is owed any more.
+    pub fn clear_reseed(&mut self) -> Effects {
+        let mut fx = Effects::default();
+        if self.reseed_pending {
+            self.reseed_pending = false;
+            fx.persist.push(Persist::Reseed(false));
+        }
+        fx
     }
 
     pub fn agent(&self) -> &AgentKind {

@@ -16,13 +16,15 @@ enum HostTabPick {
 
 impl AppShell {
     /// The header bar shared by the right card and the Sidebar / Main / Bottom hosts: title and
-    /// icon (when known), a spacer, and the window controls on the right when this zone is the
-    /// outermost one. Callers append their own buttons after it.
+    /// icon (when known), a spacer, the caller's own buttons (`actions`) and, always last, the
+    /// window controls on the right when this zone is the outermost one. A thin separator keeps
+    /// the panel's buttons distinct from the window controls.
     fn panel_header(
         &self,
         title: Option<(SharedString, Icon)>,
         window: &Window,
         with_controls: bool,
+        actions: Vec<AnyElement>,
     ) -> Div {
         let c = self.theme.colors;
         let ty = self.theme.typography;
@@ -51,7 +53,22 @@ impl AppShell {
             );
         }
         header = header.child(div().flex_1());
+        let has_actions = !actions.is_empty();
+        for action in actions {
+            header = header.child(action);
+        }
         if with_controls {
+            // The panel's own buttons sit before the window controls, with a hairline between
+            // them so the panel close is not confused with the far-right window close.
+            if has_actions {
+                header = header.child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(14.0))
+                        .flex_none()
+                        .bg(c.outline_soft),
+                );
+            }
             header = header.child(window_controls(&self.theme, window.is_maximized()));
         }
         header
@@ -84,7 +101,7 @@ impl AppShell {
                 .and_then(|reg| reg.get(&r.id))
                 .map(|p| (p.title(), p.icon()))
         });
-        let header = self.panel_header(registry_info, window, with_controls);
+        let header = self.panel_header(registry_info, window, with_controls, Vec::new());
         let is_tree = self
             .right
             .as_ref()
@@ -234,7 +251,8 @@ impl AppShell {
     }
 
 
-    /// The shared header of a panel host plus its close / move buttons.
+    /// The shared header of a panel host plus its move / close buttons. The panel's own buttons
+    /// come before the window controls (`panel_header` always paints the controls last).
     #[allow(clippy::too_many_arguments)]
     fn panel_host_header(
         &self,
@@ -247,39 +265,58 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = self.theme;
-        let header = self.panel_header(Some((title, icon)), window, with_controls);
-
-        let close_shell = cx.entity();
-        let close_id = active.clone();
-        let close = IconButton::new(
-            format!("panel-close-{}", zone_key(zone)),
-            &theme,
-            Icon::Close,
-        )
-        .size(24.0)
-        .icon_size(12.0)
-        .tooltip("Cerrar el panel")
-        .on_click(move |_, _, cx| {
-            close_shell.update(cx, |s, cx| s.close_panel_in(zone, &close_id, cx));
-        });
 
         let move_shell = cx.entity();
         let move_id = active.clone();
-        let move_btn = IconButton::new(
-            format!("panel-move-{}", zone_key(zone)),
-            &theme,
-            Icon::Layers,
+        let move_btn: AnyElement = div()
+            .flex_none()
+            .debug_selector(|| format!("panel-move-{}", zone_key(zone)))
+            .child(
+                IconButton::new(
+                    format!("panel-move-{}", zone_key(zone)),
+                    &theme,
+                    Icon::Layers,
+                )
+                .size(24.0)
+                .icon_size(14.0)
+                .tooltip("Mover a…")
+                .on_click(move |e, window, cx| {
+                    let anchor = Bounds::new(e.position(), gpui::size(px(0.0), px(0.0)));
+                    move_shell.update(cx, |s, cx| {
+                        s.open_panel_move_menu(move_id.clone(), zone, anchor, window, cx)
+                    });
+                }),
+            )
+            .into_any_element();
+
+        let close_shell = cx.entity();
+        let close_id = active.clone();
+        let close: AnyElement = div()
+            .flex_none()
+            .debug_selector(|| format!("panel-close-{}", zone_key(zone)))
+            .child(
+                IconButton::new(
+                    format!("panel-close-{}", zone_key(zone)),
+                    &theme,
+                    Icon::Close,
+                )
+                .size(24.0)
+                .icon_size(12.0)
+                .tooltip("Cerrar el panel")
+                .on_click(move |_, _, cx| {
+                    close_shell.update(cx, |s, cx| {
+                        s.close_panel_in(zone, &close_id, cx)
+                    });
+                }),
+            )
+            .into_any_element();
+
+        self.panel_header(
+            Some((title, icon)),
+            window,
+            with_controls,
+            vec![move_btn, close],
         )
-        .size(24.0)
-        .icon_size(14.0)
-        .tooltip("Mover a…")
-        .on_click(move |e, window, cx| {
-            let anchor = Bounds::new(e.position(), gpui::size(px(0.0), px(0.0)));
-            move_shell.update(cx, |s, cx| {
-                s.open_panel_move_menu(move_id.clone(), zone, anchor, window, cx)
-            });
-        });
-        header.child(close).child(move_btn)
     }
 
     /// The tab strip shown when several panels share a host. Every tab carries its own close mark

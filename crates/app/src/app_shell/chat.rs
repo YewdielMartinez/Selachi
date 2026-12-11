@@ -19,7 +19,7 @@ use theme::Radius;
 use ui_chat::copy::CopySettings;
 use ui_chat::{ChatEvent, ChatHub, ChatTab};
 use ui_kit::{Button, Card, Icon};
-use ui_review::{AttentionItem, AttentionKind, FocusTarget};
+use ui_review::{AttentionItem, AttentionKind, FocusTarget, InboxMeta};
 
 use super::{AppShell, ChatHostEvent, RestoreConfirm};
 use crate::chat_host::{self, ChatIntent};
@@ -352,42 +352,28 @@ impl AppShell {
             .detach();
     }
 
-    /// "Iniciar sesión" of an account (Ajustes > Agentes): a terminal whose environment points
-    /// Claude Code at the account's folder, running `claude` (a folder without credentials asks
-    /// for the login by itself; `/login` switches it later).
+    /// "Iniciar sesión" of an account (Ajustes > Agentes, `id` empty = the default one): the
+    /// account dialog, which drives `claude auth login` and shows the link to open. Before, this
+    /// typed `claude` into a terminal tab and left the user to find `/login` inside the TUI.
     pub(super) fn login_claude_account(
         &mut self,
         id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(account) = self
+        let account = self
             .config
             .agents
             .claude_accounts
             .iter()
             .find(|a| a.id == id)
-            .cloned()
-        else {
-            return;
-        };
-        let dir = std::path::PathBuf::from(&account.config_dir);
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.show_hint(Hint::text(format!("No se pudo crear la carpeta: {e}")), cx);
+            .cloned();
+        if let Some(a) = account.as_ref().filter(|a| a.share_settings) {
+            self.share_account_settings(a, cx);
+        } else if account.is_none() && !id.is_empty() {
             return;
         }
-        if account.share_settings {
-            self.share_account_settings(&account, cx);
-        }
-        let home = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or(dir);
-        let env = vec![(
-            agents_driver::proc::CLAUDE_CONFIG_DIR.to_string(),
-            account.config_dir.clone(),
-        )];
-        self.open_env_tab(home, env, window, cx);
-        self.type_in_active_as("claude", true, term_core::CommandOrigin::Agent, cx);
+        self.open_account_dialog(Some(id.to_string()), window, cx);
     }
 
     /// The model picker changed a pin, the default or the recents of an agent: keep it in the config
@@ -872,17 +858,41 @@ impl AppShell {
             return;
         };
         let state = tab.read(cx).view().read(cx).runtime().map(|rt| {
-            let approval = rt.with_state(|s| {
-                s.pending_approvals()
+            let record = rt.record();
+            let (approval, rate_limited, last_line) = rt.with_state(|s| {
+                let approval = s
+                    .pending_approvals()
                     .first()
-                    .map(|a| (a.tool.clone(), a.detail.clone()))
+                    .map(|a| (a.tool.clone(), a.detail.clone()));
+                // A usage window ran out: the thread is not "working" on anything.
+                let rate_limited = s.limit.is_some();
+                // Last line of the newest assistant text, for the inbox row.
+                let last_line = s
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == chat_core::Role::Assistant)
+                    .and_then(|m| {
+                        m.blocks.iter().rev().find_map(|b| match b {
+                            chat_core::Block::Text { text } => text
+                                .lines()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .map(|l| l.trim().to_string()),
+                            _ => None,
+                        })
+                    });
+                (approval, rate_limited, last_line)
             });
-            (rt.record(), approval)
+            (record, approval, rate_limited, last_line)
         });
-        let Some((record, approval)) = state else {
+        let Some((record, approval, rate_limited, last_line)) = state else {
             return;
         };
-        let Some(kind) = chat_host::attention_for(record.status, approval) else {
+        let done_unread = record.status == chat_core::ThreadStatus::Done;
+        let Some(kind) =
+            chat_host::attention_for_thread(record.status, approval, rate_limited, done_unread)
+        else {
             self.chat.update(cx, |c, _| c.set_attention(thread, None));
             self.remove_chat_attention(thread, cx);
             return;
@@ -898,15 +908,34 @@ impl AppShell {
             .update(cx, |c, _| c.set_attention(thread, Some(kind.clone())));
         let agent = chat_core::agent_label(&record.agent);
         if let Some(attention) = cx.try_global::<Services>().and_then(|s| s.attention()) {
+            let id = format!("chat-{}", thread.0);
+            let project = record
+                .project_root
+                .file_name()
+                .map(|n| SharedString::from(n.to_string_lossy().into_owned()));
+            let last_line = last_line.map(SharedString::from);
+            // Reading the item (Marcar leído) survives later updates of the same attention.
+            let unread = attention.read(cx).is_unread(&id);
             let item = AttentionItem {
-                id: format!("chat-{}", thread.0).into(),
+                id: id.clone().into(),
                 owner_label: format!("{} · {}", record.display_title(), agent).into(),
                 agent: Some(ui_review::agent_label(&record.agent)),
                 kind: kind.clone(),
                 since: Instant::now(),
                 focus_target: FocusTarget::new(tab_id.as_u64().to_string()),
             };
-            attention.update(cx, |m, cx| m.upsert(item, cx));
+            attention.update(cx, |m, cx| {
+                m.set_meta(
+                    &id,
+                    InboxMeta {
+                        project,
+                        last_line,
+                        unread,
+                    },
+                    cx,
+                );
+                m.upsert(item, cx);
+            });
         }
         if changed && !notify::window_active() {
             // What the agent wants to run may carry secrets: through the redactor like the rest.
@@ -923,6 +952,83 @@ impl AppShell {
                 &detail,
             );
         }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Inbox quick actions (ui_review::InboxAction)
+    // ------------------------------------------------------------------------------------
+
+    /// The thread an inbox item belongs to: chat items use the `chat-<thread id>` id the host
+    /// already feeds the queue with.
+    fn inbox_thread(id: &str) -> Option<ThreadId> {
+        id.strip_prefix("chat-")
+            .and_then(|n| n.parse::<i64>().ok())
+            .map(ThreadId)
+    }
+
+    /// The open `ChatView` of `thread`, when its tab is open.
+    fn chat_view_of(
+        &self,
+        thread: ThreadId,
+        cx: &gpui::App,
+    ) -> Option<gpui::Entity<ui_chat::ChatView>> {
+        self.chat_tab_of(thread, cx)
+            .map(|(_, tab)| tab.read(cx).view().clone())
+    }
+
+    /// `Aprobar` / `Rechazar` from the inbox: answers the thread's first pending approval with the
+    /// same `ApprovalDecision` the chat's own buttons use. The thread update removes the item.
+    fn inbox_decide(
+        &mut self,
+        id: &str,
+        decision: chat_core::ApprovalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = Self::inbox_thread(id) else {
+            return;
+        };
+        let Some(view) = self.chat_view_of(thread, cx) else {
+            return;
+        };
+        view.update(cx, |view, cx| {
+            let request = view.runtime().and_then(|rt| {
+                rt.with_state(|s| {
+                    s.pending_approvals()
+                        .first()
+                        .map(|a| a.request_id.clone())
+                })
+            });
+            if let Some(request) = request {
+                view.approve(&request, decision, cx);
+            }
+        });
+    }
+
+    /// What the inbox's quick actions ask of the chat: the same APIs its own buttons call.
+    pub(super) fn on_inbox_action(
+        &mut self,
+        action: ui_review::InboxAction,
+        cx: &mut Context<Self>,
+    ) {
+        use ui_review::InboxAction;
+        match action {
+            InboxAction::Approve(id) => {
+                self.inbox_decide(&id, chat_core::ApprovalDecision::Allow, cx)
+            }
+            InboxAction::Reject(id) => {
+                self.inbox_decide(&id, chat_core::ApprovalDecision::Deny, cx)
+            }
+            InboxAction::Reply { id, text } => {
+                let Some(thread) = Self::inbox_thread(&id) else {
+                    return;
+                };
+                if let Some(view) = self.chat_view_of(thread, cx) {
+                    view.update(cx, |view, cx| view.send(text, Vec::new(), cx));
+                }
+            }
+            InboxAction::MarkRead(_) => {}
+        }
+        self.refresh(cx);
     }
 
     // ------------------------------------------------------------------------------------

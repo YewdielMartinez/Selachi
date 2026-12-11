@@ -114,13 +114,25 @@ impl Composer {
                     let d = cmd.description.lines().next().unwrap_or("");
                     SharedString::from(d.to_string())
                 });
-                let lead = div()
-                    .w(px(66.0))
-                    .flex_none()
-                    .text_size(px(ty.ui_size_sm))
-                    .text_color(c.muted)
-                    .child(SharedString::from(tag))
-                    .into_any_element();
+                // Skills wear the skill icon (like their chips); commands name their kind.
+                let lead = if section == crate::slash::Section::Skills {
+                    div()
+                        .w(px(66.0))
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(icon(Icon::Sparkle, 16.0, c.accent))
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(66.0))
+                        .flex_none()
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(c.muted)
+                        .child(SharedString::from(tag))
+                        .into_any_element()
+                };
                 // Skills carry their origin (Proyecto / Usuario / plugin) as a discrete tag on the
                 // right; commands and MCP prompts do not need it.
                 let trail = (section == crate::slash::Section::Skills).then(|| {
@@ -157,8 +169,9 @@ impl Composer {
                 );
                 entry_ix += 1;
             }
-            // The fixed "add skill" row closes the Skills section, before MCP.
-            if section == crate::slash::Section::Skills {
+            // The fixed "add skill" row closes the Skills section, before MCP. The mid-message
+            // palette (skills only) has no fixed rows.
+            if section == crate::slash::Section::Skills && sl.query.leading {
                 let lead = div()
                     .w(px(66.0))
                     .flex_none()
@@ -185,6 +198,92 @@ impl Composer {
                     )
                     .block_mouse_except_scroll()
                     .debug_selector(|| "slash-add-skill".to_string())
+                    .into_any_element(),
+                );
+                entry_ix += 1;
+                let lead = div()
+                    .w(px(66.0))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(icon(Icon::Sparkle, 16.0, c.accent))
+                    .into_any_element();
+                if entry_ix == sl.selected {
+                    selected_child = Some(rows.len());
+                }
+                rows.push(
+                    menu_row(
+                        "slash-catalog",
+                        &t,
+                        Some(lead),
+                        "Ver todas las skills…",
+                        Some(SharedString::from(
+                            "Busca entre las skills del proyecto, tu usuario y los plugins",
+                        )),
+                        entry_ix == sl.selected,
+                        true,
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.open_catalog_dialog(cx)),
+                    )
+                    .block_mouse_except_scroll()
+                    .debug_selector(|| "slash-catalog".to_string())
+                    .into_any_element(),
+                );
+                entry_ix += 1;
+            }
+        }
+        if !sl.templates.is_empty() {
+            rows.push(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.0))
+                    .pt(px(6.0))
+                    .pb(px(2.0))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child(SharedString::from(format!(
+                        "{} · {}",
+                        crate::slash::template_section_label(),
+                        sl.templates.len()
+                    )))
+                    .into_any_element(),
+            );
+            for (ix, template) in sl.templates.iter().enumerate() {
+                if entry_ix == sl.selected {
+                    selected_child = Some(rows.len());
+                }
+                let lead = div()
+                    .w(px(66.0))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(icon(template.icon, 16.0, c.muted))
+                    .into_any_element();
+                let hint = template
+                    .body
+                    .lines()
+                    .next()
+                    .map(|line| SharedString::from(line.to_string()));
+                rows.push(
+                    menu_row(
+                        SharedString::from(format!("slash-template-{ix}")),
+                        &t,
+                        Some(lead),
+                        template.title.clone(),
+                        hint,
+                        entry_ix == sl.selected,
+                        true,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.accept_slash(Some(entry_ix), cx)
+                        }),
+                    )
+                    .block_mouse_except_scroll()
                     .into_any_element(),
                 );
                 entry_ix += 1;
@@ -535,5 +634,61 @@ impl Composer {
                 .child(sections),
         )
         .into_any_element()
+    }
+
+    /// The "Reglas: N" chip and its popover: the instruction files that exist for the project
+    /// (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/*`, `.github/copilot-instructions.md`
+    /// and `~/.claude/CLAUDE.md`). Clicking one opens it in the viewer. Hidden when none exist.
+    pub(super) fn rules_chip(&self, open: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let files = self.rules.as_ref()?;
+        if files.is_empty() {
+            return None;
+        }
+        let t = self.theme;
+        let c = t.colors;
+        let this = cx.entity();
+        let pill = Pill::compact("cmp-rules", &t)
+            .label(format!("Reglas: {}", files.len()))
+            .active(open)
+            .tooltip("Instrucciones que se aplican a este proyecto")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.toggle_popup(Popup::Rules, cx)
+            }));
+        let rows: Vec<AnyElement> = files
+            .iter()
+            .enumerate()
+            .map(|(i, rule)| {
+                let path = rule.path.clone();
+                let hub = self.hub.clone();
+                menu_row(
+                    ("rule", i),
+                    &t,
+                    Some(icon(Icon::Note, 16.0, c.muted).into_any_element()),
+                    rule.label.clone(),
+                    Some(SharedString::from(rule.scope_label())),
+                    false,
+                    true,
+                    cx.listener(move |_this, _: &ClickEvent, _, cx| {
+                        let path = path.display().to_string();
+                        hub.update(cx, |h, cx| {
+                            h.emit_event(ChatEvent::OpenPath { path, line: None }, cx)
+                        });
+                    }),
+                )
+                .block_mouse_except_scroll()
+                .into_any_element()
+            })
+            .collect();
+        Some(
+            Popover::new("cmp-rules-pop", &t)
+                .open(open)
+                .placement(Placement::TopEnd)
+                .width(320.0)
+                .padding(6.0)
+                .on_dismiss(move |_, cx| this.update(cx, |c, cx| c.close_popup(cx)))
+                .trigger(pill)
+                .children(rows)
+                .into_any_element(),
+        )
     }
 }

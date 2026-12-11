@@ -53,7 +53,11 @@ pub enum LogEvent {
         kind: String,
         command: Option<String>,
         path: Option<String>,
+        /// The agent's label of the call (generic tools show it as their row).
+        title: Option<String>,
     },
+    /// The arguments of a generic tool call (follows its `ToolStart`).
+    ToolInput { t: i64, id: String, args: String },
     /// A tool ended.
     ToolEnd {
         t: i64,
@@ -94,6 +98,7 @@ impl LogEvent {
         match self {
             LogEvent::MessageDelta { t, .. }
             | LogEvent::ToolStart { t, .. }
+            | LogEvent::ToolInput { t, .. }
             | LogEvent::ToolEnd { t, .. }
             | LogEvent::FileEdit { t, .. }
             | LogEvent::Approval { t, .. }
@@ -114,12 +119,19 @@ impl LogEvent {
                 kind,
                 command,
                 path,
+                title,
             } => LogEvent::ToolStart {
                 t,
                 id,
                 kind,
                 command: ro(command),
                 path,
+                title: ro(title),
+            },
+            LogEvent::ToolInput { t, id, args } => LogEvent::ToolInput {
+                t,
+                id,
+                args: r(args),
             },
             LogEvent::ToolEnd {
                 t,
@@ -236,6 +248,12 @@ pub fn parse_value(v: &Value) -> Option<LogEvent> {
             kind: small(v, &["kind"]).unwrap_or_default().to_ascii_lowercase(),
             command: small(v, &["command", "cmd"]),
             path: small(v, &["path", "file"]),
+            title: small(v, &["title"]),
+        }),
+        "tool_input" => Some(LogEvent::ToolInput {
+            t,
+            id: nonblank(text_of(v, &["id", "tool_id"]))?,
+            args: nonblank(text_of(v, &["args", "input"]))?,
         }),
         "tool_end" => Some(LogEvent::ToolEnd {
             t,
@@ -561,4 +579,20 @@ not json at all
         };
         assert!(!o.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{o}");
     }
+    #[test]
+    fn tool_titles_and_inputs_parse_and_are_redacted() {
+        let ev = parse_text(
+            r#"{"t":1,"type":"tool_start","id":"w","kind":"other","title":"WebSearch"}
+{"t":2,"type":"tool_input","id":"w","args":"{\"k\":\"sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\"}"}
+{"t":3,"type":"gap","dropped":4}
+{"t":4,"type":"tool_input","id":"w"}"#,
+        );
+        assert_eq!(ev.len(), 2, "unknown types and empty inputs are ignored");
+        assert!(matches!(&ev[0], LogEvent::ToolStart { title: Some(t), .. } if t == "WebSearch"));
+        let LogEvent::ToolInput { args, .. } = ev[1].clone().redacted() else {
+            panic!()
+        };
+        assert!(!args.contains("abcdefghijklmnop"), "{args}");
+    }
+
 }

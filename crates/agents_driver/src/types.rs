@@ -327,6 +327,42 @@ pub enum ControlRequest {
     SetMode(String),
 }
 
+/// What one sub-agent did (see [`AgentEvent::SubAgent`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SubAgentEvent {
+    ToolCall {
+        id: String,
+        kind: ToolKind,
+        /// The Claude tool name (`Read`, `Bash`, `Task`...).
+        name: String,
+        title: String,
+        input_json: serde_json::Value,
+    },
+    ToolResult {
+        id: String,
+        ok: bool,
+        summary: String,
+    },
+    /// A complete text message of the sub-agent.
+    Text { text: String },
+    /// Usage of one sub-agent API message (already de-duplicated per message).
+    Usage {
+        model: Option<String>,
+        input: u64,
+        output: u64,
+        cache_create: u64,
+        cache_read: u64,
+    },
+    /// The closing summary the CLI attaches to the result of the `Task` call itself
+    /// (`tool_use_result`): totals and the full final message. `parent_id` is the Task call.
+    Totals {
+        tokens: Option<u64>,
+        duration_ms: Option<u64>,
+        tool_uses: Option<u32>,
+        result: Option<String>,
+    },
+}
+
 /// Normalized event stream, identical for every backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentEvent {
@@ -356,6 +392,14 @@ pub enum AgentEvent {
     },
     Plan {
         tasks: Vec<(String, TaskState)>,
+    },
+    /// Something a Claude sub-agent (a `Task` / `Agent` tool call) did. `parent_id` is the
+    /// `tool_use` id of that call (the stream's `parent_tool_use_id`). Sent **in addition to** the
+    /// plain `ToolCall` / `ToolResult` the transcript already gets, so the agent map can tell which
+    /// sub-agent each tool call belongs to.
+    SubAgent {
+        parent_id: String,
+        event: SubAgentEvent,
     },
     /// Answer with [`AgentDriver::approve`] using `id`.
     ApprovalRequest {
@@ -467,6 +511,15 @@ pub trait AgentDriver: Send {
     /// crate overrides it with the protocol-native grant.
     fn approve_with(&mut self, id: &str, decision: ApprovalDecision) -> Result<()> {
         self.approve(id, decision.allows())
+    }
+    /// Answers a structured question request (Claude Code `AskUserQuestion`). `answers` maps the
+    /// question text to the chosen label(s) or the user's own text. Default: `Unsupported` (the
+    /// agent asks questions as plain text or its driver has no such channel).
+    fn answer(&mut self, id: &str, answers: &serde_json::Value) -> Result<()> {
+        let _ = (id, answers);
+        Err(DriverError::Unsupported(
+            "this agent does not support structured questions".into(),
+        ))
     }
     /// Pid of the agent process, when there is one (the root to attribute / track). Default
     /// `None`; every driver in this crate returns `Some`.

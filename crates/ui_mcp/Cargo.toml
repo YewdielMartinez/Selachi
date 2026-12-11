@@ -1,0 +1,20 @@
+[package]
+name = "ui_mcp"
+version = "0.1.0"
+edition = "2024"
+description = "Selachi MCP panel: the configured MCP servers, their status, an on-demand inspection and the tools each one exposes"
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui.workspace = true
+mcp_svc = { path = "../mcp_svc" }
+panel_api = { version = "0.1.0", path = "../panel_api" }
+theme = { version = "0.1.0", path = "../theme" }
+ui_kit = { version = "0.1.0", path = "../ui_kit" }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+ui_kit = { version = "0.1.0", path = "../ui_kit", features = ["test-support"] }

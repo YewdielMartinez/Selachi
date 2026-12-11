@@ -9,14 +9,15 @@ use agents_svc::PricingTable;
 use futures::channel::mpsc::UnboundedReceiver;
 use parking_lot::Mutex;
 
-use crate::db::{default_db_path, ChatDb, NewThread};
+use crate::db::{default_db_path, ChatDb, NewThread, ThreadSearchHit};
 use crate::error::{ChatError, Result};
 use crate::hooks::{DefaultDriverFactory, DriverFactory, ProcessHooks};
 use crate::model::{
-    now_ms, path_key, Archived, ThreadFilter, ThreadGroups, ThreadId, ThreadLink, ThreadRecord,
-    ThreadSpec, ThreadStatus,
+    now_ms, path_key, Archived, ForkOrigin, ThreadFilter, ThreadGroups, ThreadId, ThreadLink,
+    ThreadRecord, ThreadSpec, ThreadStatus,
 };
-use crate::runtime::{Shared, ThreadRuntime, ThreadUpdate};
+use crate::rewind::{fork_title, rewind_point, RewindPoint};
+use crate::runtime::{decode_messages, Shared, ThreadRuntime, ThreadUpdate};
 use crate::state::{Changed, CostPolicy};
 
 /// Configure and open a [`ChatStore`].
@@ -311,6 +312,22 @@ impl ChatStore {
         Ok(ThreadGroups::from_threads(&self.list_threads(filter)?))
     }
 
+    /// Threads whose title or message text matches `query` (empty = every thread, up to `limit`),
+    /// newest first, with their message count. Archived threads are included. Open threads report
+    /// their live status.
+    pub fn search_threads(&self, query: &str, limit: usize) -> Result<Vec<ThreadSearchHit>> {
+        let mut hits = self.inner.shared.db.search_threads(query, limit)?;
+        {
+            let rts = self.inner.runtimes.lock();
+            for hit in &mut hits {
+                if let Some(rt) = rts.get(&hit.thread.id) {
+                    hit.thread = rt.record();
+                }
+            }
+        }
+        Ok(hits)
+    }
+
     // ----- open / close ----------------------------------------------------
 
     /// The live runtime of a thread, loading its messages from the database the first time.
@@ -331,6 +348,17 @@ impl ChatStore {
         let rt = ThreadRuntime::load(self.inner.shared.clone(), rec)?;
         rts.insert(id, rt.clone());
         Ok(rt)
+    }
+
+    /// The runtime of a thread **only if it is already in memory** (never reads the database).
+    /// What a passive observer (the agent map) uses: a thread nobody opened has no live state.
+    pub fn loaded(&self, id: ThreadId) -> Option<ThreadRuntime> {
+        self.inner
+            .runtimes
+            .lock()
+            .get(&id)
+            .filter(|rt| !rt.is_closed())
+            .cloned()
     }
 
     /// Close the runtime of a thread (stops its agent). The thread stays in the database.
@@ -415,6 +443,87 @@ impl ChatStore {
             .map_or(ThreadStatus::Idle, |t| t.status);
         self.announce(id, status);
         Ok(())
+    }
+
+    // ----- fork / rewind ---------------------------------------------------
+
+    /// Where a thread was forked from (`None`: not a fork).
+    pub fn fork_origin(&self, id: ThreadId) -> Result<Option<ForkOrigin>> {
+        self.inner.shared.db.get_fork_origin(id)
+    }
+
+    /// "Bifurcar desde aquí": create a new thread with the history of `source` up to `seq`
+    /// (inclusive). The original is untouched. Same project, agent, model, effort, permission and
+    /// Claude account; when the source runs in a worktree the fork gets its own one (`fork_title`
+    /// names it). The fork gets no agent session, so its first turn seeds the agent with the
+    /// copied history.
+    pub fn fork_thread(&self, source: ThreadId, seq: u32) -> Result<ThreadRecord> {
+        let rec = self
+            .get_thread(source)?
+            .ok_or_else(|| ChatError::NotFound(format!("thread {source}")))?;
+        self.inner.shared.db.flush()?;
+        let stored = self.inner.shared.db.load_messages(source)?;
+        let copied: Vec<crate::db::StoredMessage> =
+            stored.into_iter().filter(|m| m.seq <= seq).collect();
+        let Some(last) = copied.last() else {
+            return Err(ChatError::Invalid(format!(
+                "el hilo no tiene mensajes hasta {seq}"
+            )));
+        };
+        if last.seq != seq {
+            return Err(ChatError::NotFound(format!("mensaje {seq}")));
+        }
+        let mut spec = ThreadSpec::new(rec.project_root.clone(), rec.agent.clone());
+        spec.title = Some(fork_title(&rec));
+        spec.model = rec.model.clone();
+        spec.effort = rec.effort.clone();
+        spec.permission = rec.permission;
+        spec.config_dir = self.thread_config_dir(source);
+        spec.use_worktree = rec.worktree_path.is_some();
+        spec.checkpoint_before_turn = rec.checkpoint_before_turn;
+        spec.fork = Some(ForkOrigin {
+            thread: source,
+            seq,
+        });
+        let fork = self.create_thread(spec)?;
+        for m in &copied {
+            let mut message = crate::state::message_from_row(
+                m.seq,
+                m.role,
+                m.created_ms,
+                &m.content_json,
+                m.usage_json.as_deref(),
+                m.cost_usd,
+                m.cost_source.as_deref(),
+            );
+            // The source checkpoints belong to its worktree: the fork takes its own before each
+            // turn instead of pointing at refs it cannot restore.
+            message.checkpoint = None;
+            self.inner
+                .shared
+                .db
+                .upsert_message(fork.id, crate::state::message_write(&message))?;
+        }
+        self.inner.shared.db.set_reseed_pending(fork.id, true)?;
+        self.inner.shared.db.flush()?;
+        self.get_thread(fork.id)?
+            .ok_or_else(|| ChatError::NotFound(format!("thread {}", fork.id)))
+    }
+
+    /// What "Restaurar hasta aquí" at `seq` would do (the prompt, its checkpoint and how many
+    /// messages would be dropped). `NotFound` when `seq` is not a user message of `id`.
+    pub fn rewind_target(&self, id: ThreadId, seq: u32) -> Result<RewindPoint> {
+        if let Some(rt) = self.inner.runtimes.lock().get(&id) {
+            if rt.status().is_busy() {
+                return Err(ChatError::Invalid(
+                    "no se puede rebobinar mientras el agente trabaja; interrúmpelo primero".into(),
+                ));
+            }
+        }
+        self.inner.shared.db.flush()?;
+        let messages = decode_messages(self.inner.shared.db.load_messages(id)?);
+        rewind_point(&messages, seq)
+            .ok_or_else(|| ChatError::NotFound(format!("mensaje de usuario {seq}")))
     }
 
     // ----- delete ----------------------------------------------------------

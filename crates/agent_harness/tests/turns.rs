@@ -305,7 +305,12 @@ fn only_agy_gets_the_preamble_and_a_profile_can_turn_it_off() {
     let h = s.harness(caller(Permission::ReadOnly), DelegationConfig::default());
     let r = h.run(RunRequest::new("codex", "hola", &repo));
     assert_eq!(r.status, RunStatus::Done);
-    assert_eq!(s.factory.sent()[0], "hola", "codex gets the task untouched");
+    let sent = s.factory.sent();
+    assert!(
+        sent[0].contains("## Problemas del entorno") && sent[0].ends_with("hola"),
+        "{}",
+        sent[0]
+    );
 
     let s = setup(|_, _, _| vec![working(), text(REPORT), done()]);
     let repo = init_repo(s.dir.path(), "proj");
@@ -321,7 +326,7 @@ fn only_agy_gets_the_preamble_and_a_profile_can_turn_it_off() {
     req.profile = Some("Quiet".into());
     let r = h.run(req);
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
-    assert_eq!(s.factory.sent()[0], "hola");
+    assert!(s.factory.sent()[0].ends_with("hola"));
 }
 
 // ---------------------------------------------------------------------------

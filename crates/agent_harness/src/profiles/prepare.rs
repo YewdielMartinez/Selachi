@@ -586,15 +586,15 @@ fn advisory_tool_policy(profile: &Profile) -> Option<String> {
     if profile.allowed_tools.is_empty() && profile.denied_tools.is_empty() {
         return None;
     }
-    let mut s = String::from("This is not enforced by the runtime, so respect it yourself.");
+    let mut s = String::from("Advisory only: the runtime does not enforce this list.");
     if !profile.allowed_tools.is_empty() {
         s.push_str(&format!(
-            " Use only these tools: {}.",
+            " Prefer these tools: {}.",
             profile.allowed_tools.join(", ")
         ));
     }
     if !profile.denied_tools.is_empty() {
-        s.push_str(&format!(" Never use: {}.", profile.denied_tools.join(", ")));
+        s.push_str(&format!(" Avoid: {}.", profile.denied_tools.join(", ")));
     }
     Some(s)
 }
@@ -724,7 +724,16 @@ impl Harness {
 
         let (final_raw, context, effort, model, tools_enforced, output_format) = match &profile {
             None => (
-                with_preamble(req.prompt.clone(), &req.prompt),
+                // the optional problem-report request goes after the preamble and before the task,
+                // so the task stays last
+                with_preamble(
+                    format!(
+                        "{}\n\n=== TASK ===\n{}",
+                        crate::problems::instruction_block(),
+                        req.prompt
+                    ),
+                    &req.prompt,
+                ),
                 Vec::new(),
                 req.effort.clone(),
                 req.model.clone(),
@@ -758,7 +767,8 @@ impl Harness {
                 let advisory = (has_tools && !is_claude)
                     .then(|| advisory_tool_policy(p))
                     .flatten();
-                let additions = instruction_additions(p);
+                let mut additions = instruction_additions(p);
+                additions.push(crate::problems::instruction_block().to_string());
                 let final_raw = build_final_prompt(
                     p,
                     &context,

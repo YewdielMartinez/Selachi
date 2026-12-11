@@ -208,13 +208,35 @@ pub fn attention_for(
     }
 }
 
+/// Like [`attention_for`] but also knows whether a usage window ran out and whether a finished
+/// turn is still unread (the inbox shows those; the plain queue did not).
+pub fn attention_for_thread(
+    status: ThreadStatus,
+    approval: Option<(String, String)>,
+    rate_limited: bool,
+    done_unread: bool,
+) -> Option<AttentionKind> {
+    if approval.is_none() {
+        if rate_limited {
+            return Some(AttentionKind::RateLimited);
+        }
+        if status == ThreadStatus::Done && done_unread {
+            return Some(AttentionKind::FinishedUnread);
+        }
+    }
+    attention_for(status, approval)
+}
+
 /// Title and first line of the toast of an attention kind (`agent`: "Claude Code").
 pub fn toast_title(kind: &AttentionKind, agent: &str) -> String {
     match kind {
         AttentionKind::Approval { .. } => format!("{agent} pide tu aprobación"),
         AttentionKind::WaitingInput => format!("{agent} espera tu respuesta"),
         AttentionKind::AgentError => format!("{agent} terminó con un error"),
-        AttentionKind::Failed { .. } | AttentionKind::LongCommandDone => {
+        AttentionKind::Failed { .. }
+        | AttentionKind::LongCommandDone
+        | AttentionKind::FinishedUnread
+        | AttentionKind::RateLimited => {
             format!("{agent} necesita tu atención")
         }
     }
@@ -847,6 +869,24 @@ mod tests {
         let k = attention_for(S::WaitingForInput, Some(("Bash".into(), "ls".into())));
         assert_eq!(
             k,
+            Some(AttentionKind::Approval {
+                tool: "Bash".into(),
+                detail: "ls".into()
+            })
+        );
+        // The inbox adds the two reasons the queue did not have.
+        assert_eq!(
+            attention_for_thread(S::Working, None, true, false),
+            Some(AttentionKind::RateLimited)
+        );
+        assert_eq!(
+            attention_for_thread(S::Done, None, false, true),
+            Some(AttentionKind::FinishedUnread)
+        );
+        assert_eq!(attention_for_thread(S::Done, None, false, false), None);
+        // An approval still wins over a limit.
+        assert_eq!(
+            attention_for_thread(S::Error, Some(("Bash".into(), "ls".into())), true, false),
             Some(AttentionKind::Approval {
                 tool: "Bash".into(),
                 detail: "ls".into()

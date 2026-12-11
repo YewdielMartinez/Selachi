@@ -20,6 +20,7 @@ pub mod client;
 pub mod curl;
 pub mod env;
 pub mod history;
+pub mod import;
 pub mod parse;
 pub mod postman;
 pub mod vars;
@@ -32,6 +33,7 @@ pub use env::{
     load_project_environments, looks_secret, save_environment, save_postman_env, save_rest_env,
 };
 pub use history::{History, HistoryEntry, history_path};
+pub use import::{Format, Imported, import_text, to_http};
 pub use parse::{HttpFile, Request, Var, parse, rewrite_globals};
 pub use postman::{
     looks_like_collection_prefix, parse_collection, save_collection_variables,

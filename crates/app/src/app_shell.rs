@@ -78,6 +78,7 @@ use crate::titlebar::TITLEBAR_H;
 use crate::titlebar_view::{TitleBarEvent, TitleBarView};
 use crate::usage_monitor::UsageMonitor;
 
+mod account_dialog;
 mod agentmap;
 mod chat;
 mod chrome;
@@ -378,6 +379,8 @@ struct Prompts {
     apply: Option<agentmap::ApplyPrompt>,
     /// The "Nueva pestaña" menu (Terminal / Chat) and its focus (keys `T`, `C`, Enter, Esc).
     new_tab_menu: bool,
+    /// The Claude account dialog (sign in / sign out), when open.
+    account: Option<account_dialog::AccountDialog>,
     /// Inline hint above the status bar, and the one-shot timer that dismisses it.
     hint: Option<Hint>,
     hint_task: Option<Task<()>>,
@@ -724,7 +727,7 @@ impl AppShell {
                     cx,
                 );
             });
-            let (pick, manage) = (cx.weak_entity(), cx.weak_entity());
+            let (pick, manage, login) = (cx.weak_entity(), cx.weak_entity(), cx.weak_entity());
             status.update(cx, |s, _| {
                 s.set_on_account(
                     move |id, _, cx| {
@@ -737,6 +740,11 @@ impl AppShell {
                             .ok();
                     },
                 );
+                s.set_on_login(move |window, cx| {
+                    login
+                        .update(cx, |shell, cx| shell.open_account_dialog(None, window, cx))
+                        .ok();
+                });
             });
             let mut paths = vec![];
             if let Ok(p) = store::paths::state_db_path() {
@@ -955,6 +963,7 @@ impl AppShell {
                 restore: None,
                 apply: None,
                 new_tab_menu: false,
+                account: None,
                 hint: None,
                 hint_task: None,
             },

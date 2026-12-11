@@ -14,13 +14,15 @@ use std::sync::Arc;
 use agents_driver::{AgentKind, DetectedAgent, PermissionMode};
 use chat_core::{
     Archived, ChatStore, DeleteOptions, DeletePreview, DeleteReport, ThreadFilter, ThreadId,
-    ThreadRecord, ThreadUpdate, now_ms,
+    ThreadRecord, ThreadSearchHit, ThreadUpdate, now_ms,
 };
 use futures::StreamExt as _;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task, WeakEntity};
 use panel_api::TabHandle;
 use theme::Theme;
 
+use crate::columns::MAX_COLUMNS;
+use crate::compare::CompareSpec;
 use crate::copy::CopySettings;
 use crate::lineage::DelegationRun;
 use crate::mentions::{MAX_FILES, walk_files};
@@ -36,6 +38,19 @@ pub struct DraftPrefill {
     pub model: Option<String>,
     pub text: String,
     pub attachments: Vec<PathBuf>,
+}
+
+/// "Restaurar hasta aquí" waiting for the user's confirmation. Nothing is dropped and no file is
+/// touched until the confirm button of the row is pressed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RewindConfirm {
+    pub thread: ThreadId,
+    /// The user message the thread is rewound to.
+    pub seq: u32,
+    pub prompt: String,
+    pub attachments: Vec<PathBuf>,
+    /// Messages that will be dropped (that user message and everything after it).
+    pub discarded: usize,
 }
 
 /// What the chat UI asks the host to do. Subscribe once: `cx.subscribe(&hub, |_, ev: &ChatEvent, cx| ...)`.
@@ -217,7 +232,13 @@ pub struct ChatHub {
     refreshing: bool,
     refresh_pending: bool,
     active: Option<ThreadId>,
+    /// "Restaurar hasta aquí" waiting for confirmation (one at a time).
+    rewind: Option<RewindConfirm>,
     tabs: HashMap<ThreadId, WeakEntity<ChatTab>>,
+    /// Threads whose tab was closed, newest last (ctrl-shift-t reopens the last one). Bounded.
+    recently_closed: Vec<ThreadId>,
+    /// Threads whose tab is being closed on purpose (archive/delete): do not remember them.
+    suppress_recent: std::collections::HashSet<ThreadId>,
     agents: Vec<AgentOption>,
     projects: Vec<PathBuf>,
     default_project: Option<PathBuf>,
@@ -251,6 +272,13 @@ pub struct ChatHub {
     /// `[[agents.claude_accounts]]` and the one new Claude chats use (`active_claude_account`).
     claude_accounts: Vec<store::ClaudeAccount>,
     active_claude_account: String,
+    /// Threads shown side by side per project ([`path_key`]), in memory only for now.
+    columns: HashMap<String, Vec<ThreadId>>,
+    /// Threads whose "Abrir al lado" is waiting for their tab to finish loading, with the page to
+    /// open (the project's remembered columns plus the clicked thread).
+    pending_columns: HashMap<ThreadId, Vec<ThreadId>>,
+    /// The chat tab in front (the host of "Abrir al lado" and "Comparar agentes").
+    active_tab: Option<WeakEntity<ChatTab>>,
     error: Option<String>,
     _pump: Task<()>,
 }
@@ -350,7 +378,10 @@ impl ChatHub {
             refreshing: false,
             refresh_pending: false,
             active: None,
+            rewind: None,
             tabs: HashMap::new(),
+            recently_closed: Vec::new(),
+            suppress_recent: std::collections::HashSet::new(),
             agents: default_agents(),
             projects: Vec::new(),
             default_project: None,
@@ -374,6 +405,9 @@ impl ChatHub {
             compact: HashMap::new(),
             claude_accounts: Vec::new(),
             active_claude_account: String::new(),
+            columns: HashMap::new(),
+            pending_columns: HashMap::new(),
+            active_tab: None,
             error: None,
             _pump: pump,
         };
@@ -672,6 +706,143 @@ impl ChatHub {
         TabHandle::new(tab)
     }
 
+    /// The threads shown side by side in `project` (in memory; empty when none).
+    pub fn columns_for(&self, project: Option<&Path>) -> Vec<ThreadId> {
+        project
+            .and_then(|p| self.columns.get(&path_key(p)).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Remembers, in memory, which threads `project` shows side by side (capped, deduplicated).
+    pub(crate) fn set_columns(&mut self, project: Option<PathBuf>, ids: Vec<ThreadId>) {
+        let Some(project) = project else {
+            return;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let ids: Vec<ThreadId> = ids
+            .into_iter()
+            .filter(|id| seen.insert(*id))
+            .take(MAX_COLUMNS)
+            .collect();
+        let key = path_key(&project);
+        if ids.is_empty() {
+            self.columns.remove(&key);
+        } else {
+            self.columns.insert(key, ids);
+        }
+    }
+
+    /// Forgets `id` from every columns page and from the pending "Abrir al lado" pages.
+    fn forget_from_columns(&mut self, id: ThreadId) {
+        self.pending_columns.remove(&id);
+        for ids in self.pending_columns.values_mut() {
+            ids.retain(|x| *x != id);
+        }
+        self.pending_columns.retain(|_, ids| !ids.is_empty());
+        for ids in self.columns.values_mut() {
+            ids.retain(|x| *x != id);
+        }
+        self.columns.retain(|_, ids| !ids.is_empty());
+    }
+
+    /// The tab a new column or a comparison joins: the one of `hint` (a thread id) when given,
+    /// else the front chat, else the last bound one, else any open chat tab.
+    fn host_tab(&self, hint: Option<ThreadId>) -> Option<Entity<ChatTab>> {
+        let tab_of = |id: ThreadId| self.tabs.get(&id).and_then(WeakEntity::upgrade);
+        hint.and_then(tab_of)
+            .or_else(|| self.active.and_then(tab_of))
+            .or_else(|| self.active_tab.as_ref().and_then(WeakEntity::upgrade))
+            .or_else(|| self.tabs.values().find_map(WeakEntity::upgrade))
+    }
+
+    /// The chat tab in front changed (the shell focuses it): the host of the next "Abrir al lado".
+    pub(crate) fn register_active_tab(&mut self, tab: WeakEntity<ChatTab>) {
+        self.active_tab = Some(tab);
+    }
+
+    /// "Abrir al lado" on a thread row: adds `id` as a column of the chat in front (or opens it in
+    /// columns mode when no chat is open yet). Returns the tab handle when one was already open.
+    pub fn open_beside(&mut self, id: ThreadId, cx: &mut Context<Self>) -> Option<TabHandle> {
+        let project = self.thread(id).map(|t| t.project_root.clone());
+        if let Some(tab) = self.host_tab(self.active) {
+            let store = self.store.clone();
+            let theme = self.theme;
+            tab.update(cx, |t, cx| t.open_beside(id, store, theme, cx));
+            let ids = tab.read(cx).deck_threads(cx);
+            self.set_columns(project, ids);
+            self.set_active_thread(Some(id), cx);
+            if let Some(anchor) = tab.read(cx).thread_id() {
+                self.emit_event(ChatEvent::OpenThread(anchor), cx);
+            }
+            return Some(TabHandle::new(tab));
+        }
+        // No chat open: open this one in columns mode, continuing the project's remembered page
+        // (the clicked thread first). It joins on the first bind.
+        let mut ids = self.columns_for(project.as_deref());
+        ids.retain(|x| *x == id || self.thread(*x).is_some());
+        ids.retain(|x| *x != id);
+        ids.insert(0, id);
+        ids.truncate(MAX_COLUMNS);
+        self.pending_columns.insert(id, ids.clone());
+        self.set_columns(project, ids);
+        self.set_active_thread(Some(id), cx);
+        self.emit_event(ChatEvent::OpenThread(id), cx);
+        None
+    }
+
+    /// The tab of `id` finished binding: which columns should it open ("Abrir al lado" with no
+    /// chat open)? Consumes the pending request.
+    pub(crate) fn take_pending_columns(&mut self, id: ThreadId) -> Option<Vec<ThreadId>> {
+        self.pending_columns.remove(&id)
+    }
+
+    /// "Enviar a varios…": creates one worktree-backed thread per agent, sends `spec.prompt` to
+    /// each and shows the comparison in the tab of `host` (the chat the composer belongs to).
+    /// Returns `false` when it cannot start (bad spec or no chat tab to host the comparison).
+    pub fn start_compare(
+        &mut self,
+        spec: CompareSpec,
+        host: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Err(e) = spec.validate() {
+            self.report_error("no se puede comparar", e, cx);
+            return false;
+        }
+        let Some(tab) = self.host_tab(host) else {
+            self.report_error(
+                "no se puede comparar",
+                "abre un chat para ver la comparación",
+                cx,
+            );
+            return false;
+        };
+        let project = spec.project.clone();
+        let prompt = spec.prompt.clone();
+        let store = self.store.clone();
+        let tab = tab.downgrade();
+        let task = cx.background_spawn(async move { crate::compare::prepare_runs(&store, &spec) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |hub, cx| match res {
+                Ok(outcome) => {
+                    let ids = outcome.threads();
+                    hub.set_columns(Some(project.clone()), ids);
+                    hub.refresh(cx);
+                    let (store, theme) = (hub.store.clone(), hub.theme);
+                    if let Some(tab) = tab.upgrade() {
+                        tab.update(cx, |t, cx| {
+                            t.show_compare(project, prompt, outcome, store, theme, cx)
+                        });
+                    }
+                }
+                Err(e) => hub.report_error("no se pudo comparar agentes", e, cx),
+            });
+        })
+        .detach();
+        true
+    }
+
     /// A tab showing the "¿Qué construimos?" screen. It becomes a thread on the first message.
     pub fn new_thread_tab(
         &mut self,
@@ -949,6 +1120,57 @@ impl ChatHub {
 
     pub(crate) fn unregister_tab(&mut self, id: ThreadId) {
         self.tabs.remove(&id);
+        // Archive/delete close the tab too, but they are not the "last closed" the user means.
+        if self.suppress_recent.remove(&id) {
+            self.recently_closed.retain(|x| *x != id);
+            return;
+        }
+        self.remember_closed(id);
+    }
+
+    /// Pushes `id` on top of the recently-closed stack (deduplicated, newest last, capped).
+    fn remember_closed(&mut self, id: ThreadId) {
+        const MAX: usize = 20;
+        self.recently_closed.retain(|x| *x != id);
+        self.recently_closed.push(id);
+        if self.recently_closed.len() > MAX {
+            self.recently_closed.remove(0);
+        }
+    }
+
+    /// The threads whose tab was closed recently, oldest first (newest last).
+    pub fn recently_closed(&self) -> &[ThreadId] {
+        &self.recently_closed
+    }
+
+    /// The last closed thread, without reopening it.
+    pub fn last_closed(&self) -> Option<ThreadId> {
+        self.recently_closed.last().copied()
+    }
+
+    /// Pops the last closed thread (for the push/pop behavior of the stack).
+    pub fn pop_closed(&mut self) -> Option<ThreadId> {
+        self.recently_closed.pop()
+    }
+
+    /// Reopens the last closed thread: sets it active and asks the host to open its tab (the same
+    /// [`ChatEvent::OpenThread`] path as a row click). `None` when nothing was closed.
+    pub fn reopen_last_closed(&mut self, cx: &mut Context<Self>) -> Option<ThreadId> {
+        let id = self.recently_closed.pop()?;
+        self.set_active_thread(Some(id), cx);
+        self.emit_event(ChatEvent::OpenThread(id), cx);
+        Some(id)
+    }
+
+    /// Searches every thread (title and message text) in the background. Empty = all (limit 200).
+    pub fn search_threads(
+        &self,
+        query: String,
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) -> Task<chat_core::Result<Vec<ThreadSearchHit>>> {
+        let store = self.store.clone();
+        cx.background_spawn(async move { store.search_threads(&query, limit) })
     }
 
     /// The alternatives the host found for a usage limit of `thread`.
@@ -970,6 +1192,26 @@ impl ChatHub {
     /// Emits a [`ChatEvent`] to the host.
     pub fn emit_event(&mut self, ev: ChatEvent, cx: &mut Context<Self>) {
         cx.emit(ev);
+    }
+
+    /// Asks for confirmation before rewinding `thread` to the user message `seq`.
+    pub fn request_rewind(&mut self, confirm: RewindConfirm, cx: &mut Context<Self>) {
+        self.rewind = Some(confirm);
+        cx.notify();
+    }
+
+    /// Forgets the pending rewind (cancel, or already done).
+    pub fn cancel_rewind(&mut self, cx: &mut Context<Self>) {
+        if self.rewind.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The pending rewind of `thread` at `seq`, if that is the one waiting for confirmation.
+    pub fn rewind_confirm(&self, thread: Option<ThreadId>, seq: u32) -> Option<&RewindConfirm> {
+        self.rewind
+            .as_ref()
+            .filter(|r| Some(r.thread) == thread && r.seq == seq)
     }
 
     /// Tells every chat view that the schedule list changed (their chip re-reads it). The app
@@ -1122,7 +1364,15 @@ impl ChatHub {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |hub, cx| match res {
-                Ok(()) => cx.emit(ChatEvent::ThreadRemoved(id)),
+                Ok(()) => {
+                    // The host closes the tab of a removed thread; that is not a "close" to undo.
+                    if hub.tabs.contains_key(&id) {
+                        hub.suppress_recent.insert(id);
+                    }
+                    hub.recently_closed.retain(|x| *x != id);
+                    hub.forget_from_columns(id);
+                    cx.emit(ChatEvent::ThreadRemoved(id));
+                }
                 Err(e) => hub.report_error("no se pudo archivar", e, cx),
             });
         })
@@ -1229,6 +1479,9 @@ impl ChatHub {
             let _ = this.update(cx, |hub, cx| match &res {
                 Ok(_) => {
                     hub.tabs.remove(&id);
+                    hub.recently_closed.retain(|x| *x != id);
+                    hub.suppress_recent.remove(&id);
+                    hub.forget_from_columns(id);
                     cx.emit(ChatEvent::ThreadRemoved(id));
                 }
                 Err(e) => hub.report_error("no se pudo eliminar el hilo", e, cx),
@@ -1302,5 +1555,126 @@ impl ChatHub {
     /// Forgets the listed files of `root` (after the agent changed the tree).
     pub fn invalidate_files(&mut self, root: &Path) {
         self.files.remove(&path_key(root));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{FactoryHandle, FakeFactory};
+
+    fn hub(cx: &mut gpui::TestAppContext) -> Entity<ChatHub> {
+        cx.update(crate::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::builder()
+            .path(dir.path().join("chat.db"))
+            .factory(Arc::new(FactoryHandle(FakeFactory::silent())))
+            .open()
+            .unwrap();
+        std::mem::forget(dir);
+        cx.update(|cx| ChatHub::create(store, Theme::dark(), cx))
+    }
+
+    /// Closing tabs pushes onto the stack (newest last, deduplicated); reopening pops it.
+    #[gpui::test]
+    fn closing_tabs_feeds_the_recently_closed_stack(cx: &mut gpui::TestAppContext) {
+        let hub = hub(cx);
+        let (a, b) = (ThreadId(1), ThreadId(2));
+        hub.update(cx, |h, _| {
+            h.unregister_tab(a);
+            h.unregister_tab(b);
+            h.unregister_tab(a);
+        });
+        assert_eq!(
+            cx.update(|cx| hub.read(cx).recently_closed().to_vec()),
+            vec![b, a],
+            "no duplicates and newest last"
+        );
+        assert_eq!(
+            hub.update(cx, |h, cx| h.reopen_last_closed(cx)),
+            Some(a)
+        );
+        assert_eq!(cx.update(|cx| hub.read(cx).last_closed()), Some(b));
+    }
+
+    #[gpui::test]
+    fn a_pending_rewind_is_scoped_to_its_thread_and_message(cx: &mut gpui::TestAppContext) {
+        let hub = hub(cx);
+        let confirm = RewindConfirm {
+            thread: ThreadId(3),
+            seq: 4,
+            prompt: "arregla el parser".into(),
+            attachments: Vec::new(),
+            discarded: 2,
+        };
+        hub.update(cx, |h, cx| h.request_rewind(confirm.clone(), cx));
+        assert_eq!(
+            cx.update(|cx| hub.read(cx).rewind_confirm(Some(ThreadId(3)), 4).cloned()),
+            Some(confirm.clone())
+        );
+        assert!(
+            cx.update(|cx| hub.read(cx).rewind_confirm(Some(ThreadId(3)), 5).cloned())
+                .is_none(),
+            "another message has no pending rewind"
+        );
+        assert!(
+            cx.update(|cx| hub.read(cx).rewind_confirm(Some(ThreadId(9)), 4).cloned())
+                .is_none(),
+            "another thread has no pending rewind"
+        );
+        hub.update(cx, |h, cx| h.cancel_rewind(cx));
+        assert!(
+            cx.update(|cx| hub.read(cx).rewind_confirm(Some(ThreadId(3)), 4).cloned())
+                .is_none()
+        );
+    }
+
+    /// "Abrir al lado" with no chat open waits for the thread's tab to bind, then consumes it once.
+    #[gpui::test]
+    fn opening_beside_without_an_open_chat_waits_for_the_tab(cx: &mut gpui::TestAppContext) {
+        let hub = hub(cx);
+        let id = ThreadId(4);
+        let handle = hub.update(cx, |h, cx| h.open_beside(id, cx));
+        assert!(handle.is_none(), "no chat open: nothing to add the column to");
+        assert_eq!(
+            hub.update(cx, |h, _| h.take_pending_columns(id)),
+            Some(vec![id]),
+            "the tab joining later consumes the request"
+        );
+        assert_eq!(
+            hub.update(cx, |h, _| h.take_pending_columns(id)),
+            None,
+            "the request is consumed only once"
+        );
+    }
+
+    /// The columns set is remembered per project, deduplicated and capped at four.
+    #[gpui::test]
+    fn columns_are_remembered_per_project_and_capped(cx: &mut gpui::TestAppContext) {
+        let hub = hub(cx);
+        let project = PathBuf::from("C:/proyectos/uno");
+        let ids = vec![
+            ThreadId(1),
+            ThreadId(1),
+            ThreadId(2),
+            ThreadId(3),
+            ThreadId(4),
+            ThreadId(5),
+        ];
+        hub.update(cx, |h, _| h.set_columns(Some(project.clone()), ids));
+        let stored = cx.update(|cx| hub.read(cx).columns_for(Some(project.as_path())));
+        assert_eq!(stored, vec![ThreadId(1), ThreadId(2), ThreadId(3), ThreadId(4)]);
+        assert_eq!(stored.len(), MAX_COLUMNS);
+        assert!(
+            cx.update(|cx| hub.read(cx).columns_for(Some(Path::new("C:/otro"))))
+                .is_empty(),
+            "another project has its own page"
+        );
+        hub.update(cx, |h, _| h.set_columns(Some(project.clone()), Vec::new()));
+        assert!(
+            cx.update(|cx| hub.read(cx).columns_for(Some(project.as_path())))
+                .is_empty(),
+            "an empty page is forgotten"
+        );
     }
 }

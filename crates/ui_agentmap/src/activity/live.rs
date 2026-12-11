@@ -132,6 +132,7 @@ impl LiveTrack {
                 self.open.retain(|(i, _)| i != id);
             }
             LogEvent::FileEdit { .. } => self.last = LastKind::Tool,
+            LogEvent::ToolInput { .. } => {}
             LogEvent::Approval {
                 request,
                 decision,

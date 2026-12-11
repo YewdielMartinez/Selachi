@@ -158,6 +158,17 @@ pub fn metrics(node: &MapNode, now_ms: i64) -> [Option<String>; 4] {
             None,
         ];
     }
+    if let Some(sub) = node.subagent() {
+        // the tokens stay in the kind so the session totals do not count them twice
+        return [
+            Some(fmt::duration_ms(sub.elapsed_ms(now_ms))),
+            Some(sub.total_tokens())
+                .filter(|t| *t > 0)
+                .map(fmt::tokens),
+            None,
+            None,
+        ];
+    }
     [
         node.duration_ms(now_ms).map(fmt::duration_ms),
         node.tokens.filter(|t| *t > 0).map(fmt::tokens),

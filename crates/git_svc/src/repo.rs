@@ -18,6 +18,23 @@ pub struct Repo {
     pub(crate) common_dir: PathBuf,
 }
 
+/// Exact argv of `git merge --no-edit <branch>` (pure: the status bar shows it before running).
+pub fn merge_argv(branch: &str) -> Vec<String> {
+    vec![
+        "git".to_owned(),
+        "merge".to_owned(),
+        "--no-edit".to_owned(),
+        branch.to_owned(),
+    ]
+}
+
+/// [`Repo::merge_branch`] for a directory (discovers the repository). Blocking.
+pub fn merge_branch(dir: &Path, branch: &str) -> Result<String> {
+    let repo = Repo::discover(dir)?
+        .ok_or_else(|| Error::InvalidArgument(format!("{} is not a git repository", dir.display())))?;
+    repo.merge_branch(branch)
+}
+
 impl Repo {
     /// Find the repository containing `path` (a directory, or a file inside one).
     /// `Ok(None)` when `path` is not inside a work tree (including bare repos).
@@ -141,6 +158,68 @@ impl Repo {
             &["diff", "--stat", "--no-color", "--cached"]
         };
         Ok(run_git_ok(&self.root, args)?.stdout_string())
+    }
+
+    /// Unified diff of every uncommitted change (staged and unstaged) against HEAD. On an unborn
+    /// branch it diffs what is staged against the empty tree.
+    pub fn diff_head(&self) -> Result<String> {
+        let args: &[&str] = if self.has_head() {
+            &["diff", "--no-color", "--no-ext-diff", "HEAD"]
+        } else {
+            &["diff", "--no-color", "--no-ext-diff", "--cached"]
+        };
+        Ok(run_git_ok(&self.root, args)?.stdout_string())
+    }
+
+    /// `git show` of `rev`: the commit header, the diffstat and the patch, as one fenced-ready
+    /// text. `rev` is passed as an argument (never a shell), but callers should still pass a hash
+    /// from [`Repo::recent_commits`].
+    pub fn commit_show(&self, rev: &str) -> Result<String> {
+        let raw = run_git_ok(
+            &self.root,
+            &[
+                "show",
+                "--no-color",
+                "--no-ext-diff",
+                "--stat",
+                "--format=commit %H%nAutor: %an%nFecha: %ad%n%n%s",
+                rev,
+                "--",
+            ],
+        )?;
+        Ok(raw.stdout_string())
+    }
+
+    /// Lines added / removed relative to HEAD (staged + unstaged, no untracked). Used by the
+    /// chat status bar; blocking, call it from the background executor.
+    pub fn working_tree_stat(&self) -> Result<crate::WorkingTreeStat> {
+        let args: &[&str] = if self.has_head() {
+            &["diff", "--numstat", "-z", "--no-color", "HEAD"]
+        } else {
+            &["diff", "--numstat", "-z", "--no-color", "--cached"]
+        };
+        let raw = run_git_ok(&self.root, args)?;
+        Ok(crate::summarize_numstat(&raw.stdout))
+    }
+
+    /// Does the repository have at least one remote configured? (`git remote`.)
+    pub fn has_remote(&self) -> Result<bool> {
+        let raw = run_git_ok(&self.root, &["remote"])?;
+        Ok(!raw.stdout_string().trim().is_empty())
+    }
+
+    /// `git merge --no-edit <branch>` in this work tree: the base branch must be checked out here
+    /// and clean enough for git to proceed. Returns git's stdout (or the error). Blocking.
+    pub fn merge_branch(&self, branch: &str) -> Result<String> {
+        let b = branch.trim();
+        if b.is_empty() || b.starts_with('-') || b.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(Error::InvalidArgument(format!(
+                "{branch:?} is not a valid branch to merge"
+            )));
+        }
+        let raw = run_git_ok(&self.root, &crate::merge_argv(b)[1..])?;
+        Ok(raw.stdout_string())
     }
 
     /// Run an action non-interactively and capture its output. A non-zero exit is reported in

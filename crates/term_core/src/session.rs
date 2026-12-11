@@ -28,6 +28,11 @@ use crate::snapshot::{Snapshot, build_snapshot_into};
 /// Characters that end a word on double click.
 const SEMANTIC_ESCAPE_CHARS: &str = ",│`|\"' ()[]{}<>\t";
 
+/// Most bytes of a finished block published to [`crate::context`] (the chat trims it further).
+const SNAPSHOT_MAX_BYTES: usize = 48 * 1024;
+/// Most output lines read for that snapshot (the tail), bounding the work on the PTY thread.
+const SNAPSHOT_MAX_LINES: u64 = 1_500;
+
 /// How much text a selection grows by.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SelectionKind {
@@ -267,6 +272,16 @@ impl Shared {
         }
         let events = self.tracker().on_osc(term, event, Clock::now());
         for event in events {
+            // Publish the finished block for the chat's `@terminal` / `@error` mentions (bounded:
+            // only the tail of a huge output is copied). Deliberately before the `block-events`
+            // gate: the snapshot exists whether or not the feature is on.
+            if let BlockEvent::Finished { id, .. } = &event
+                && let Some(snapshot) = self
+                    .tracker()
+                    .snapshot(term, *id, SNAPSHOT_MAX_BYTES, SNAPSHOT_MAX_LINES)
+            {
+                crate::context::publish(snapshot);
+            }
             match event {
                 #[cfg(feature = "block-events")]
                 BlockEvent::Started(id) => self.emit(SessionEvent::BlockStarted(id)),

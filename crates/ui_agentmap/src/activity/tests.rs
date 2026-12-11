@@ -691,3 +691,29 @@
         assert_eq!(short("  \nprimera línea\nsegunda", 40), "primera línea");
         assert_eq!(short("abcdefghij", 5), "abcd…");
     }
+
+    #[test]
+    fn generic_tool_calls_become_rows_with_their_arguments_and_result() {
+        let l = log(&format!(
+            r#"{{"t":{a},"type":"tool_start","id":"w1","kind":"other","title":"WebSearch"}}
+{{"t":{b},"type":"tool_input","id":"w1","args":"{{\"query\":\"rust\"}}"}}
+{{"t":{c},"type":"tool_end","id":"w1","ok":true,"duration_ms":900,"output_tail":"3 resultados"}}
+{{"t":{d},"type":"tool_start","id":"e1","kind":"edit","path":"a.rs","title":"a.rs"}}
+{{"t":{e},"type":"tool_end","id":"e1","ok":true,"duration_ms":5}}
+"#,
+            a = T0,
+            b = T0 + 10,
+            c = T0 + 900,
+            d = T0 + 1_000,
+            e = T0 + 1_005
+        ));
+        let ev = log_events(&l, Some(T0), true);
+        // the edit has its own `file_edit` row (not in this log): only the generic tool shows here
+        assert_eq!(ev.len(), 1, "{ev:#?}");
+        let ActivityKind::Command(c) = &ev[0].kind else {
+            panic!()
+        };
+        assert_eq!(c.command, r#"WebSearch  {"query":"rust"}"#);
+        assert_eq!((c.status, c.duration_ms), (CommandStatus::Ok, Some(900)));
+        assert_eq!(c.output, "3 resultados");
+    }

@@ -96,8 +96,16 @@ pub fn call(ctx: &Ctx, name: &str, args: Value, state: &CallState) -> Option<Too
         ),
         "list_profiles" => list_profiles(&h, s("cwd").as_deref()),
         "run_agent" => run_agent(&h, &args, state),
-        "agent_status" => status(&h, &s("run_id").unwrap_or_default()),
-        "agent_result" => result(&h, &s("run_id").unwrap_or_default()),
+        "agent_status" => with_transcript(
+            &h,
+            &args,
+            status(&h, &s("run_id").unwrap_or_default()),
+        ),
+        "agent_result" => with_transcript(
+            &h,
+            &args,
+            result(&h, &s("run_id").unwrap_or_default()),
+        ),
         "cancel_agent" => cancel(&h, &s("run_id").unwrap_or_default()),
         "get_diff" => diff(&h, &s("run_id").unwrap_or_default(), b("stat")),
         "apply_changes" => apply_changes(&h, &s("run_id").unwrap_or_default()),
@@ -109,6 +117,8 @@ pub fn call(ctx: &Ctx, name: &str, args: Value, state: &CallState) -> Option<Too
         "plan_status" => plan_status(&h, &s("plan_id").unwrap_or_default()),
         "cancel_plan" => cancel_plan(&h, &s("plan_id").unwrap_or_default()),
         "list_plans" => list_plans(&h),
+        "report_problem" => report_problem(&h, &args),
+        "list_problems" => list_problems(&h, &args),
         _ => return None,
     })
 }
@@ -308,6 +318,31 @@ fn run_agent(h: &Harness, args: &Value, state: &CallState) -> ToolOutput {
     }
 }
 
+/// Adds the latest `events` events of the run's transcript when the caller asked for them.
+fn with_transcript(h: &Harness, args: &Value, mut o: ToolOutput) -> ToolOutput {
+    let Some(n) = args.get("events").and_then(Value::as_u64) else {
+        return o;
+    };
+    let Some(id) = args.get("run_id").and_then(Value::as_str) else {
+        return o;
+    };
+    if o.is_error {
+        return o;
+    }
+    let (value, text) = crate::transcript::latest_json(&h.registry().events_file(id), n as usize);
+    if let Some(obj) = o.structured.as_object_mut() {
+        obj.insert("transcript".into(), value);
+        obj.insert("transcript_text".into(), Value::String(text.clone()));
+    }
+    if !text.trim().is_empty() {
+        o.text.push_str("
+Transcript (latest events):
+");
+        o.text.push_str(&text);
+    }
+    o
+}
+
 fn status(h: &Harness, id: &str) -> ToolOutput {
     match h.status(id) {
         Ok(s) => ToolOutput::ok(s.to_text(), to_value(&s)),
@@ -330,11 +365,29 @@ fn result(h: &Harness, id: &str) -> ToolOutput {
         // the result of a finished run is information, not a tool failure: only `run_agent` marks a
         // non-"done" outcome as an error
         Ok(r) => {
+            // the delegated agent cannot call Selachi tools: keep what it reported in its final text
+            crate::problems::capture_run(h.data_dir(), id, r.agent.as_deref(), &r.summary);
             let mut o = run_output(&r);
             o.is_error = false;
+            let entries = crate::problems::for_run(h.data_dir(), id);
+            attach_problems(&mut o, &entries);
             o
         }
         Err(e) => ToolOutput::error(e),
+    }
+}
+
+/// Adds `problems` to the structured result and to the text, when there are any.
+fn attach_problems(o: &mut ToolOutput, entries: &[crate::problems::ProblemReport]) {
+    if entries.is_empty() {
+        return;
+    }
+    if let Some(v) = crate::problems::as_json(entries) {
+        if let Some(obj) = o.structured.as_object_mut() {
+            obj.insert("problems".into(), v);
+        }
+        o.text.push_str("\nProblemas del entorno:\n");
+        o.text.push_str(&crate::problems::to_text(entries));
     }
 }
 
@@ -674,7 +727,32 @@ fn team_output(rec: &crate::teams::TeamRecord, info_only: bool) -> ToolOutput {
 
 fn team_status(h: &Harness, id: &str) -> ToolOutput {
     match h.registry().load_team(id) {
-        Ok(rec) => team_output(&rec, true),
+        Ok(rec) => {
+            let run_ids: Vec<String> = rec
+                .entries
+                .iter()
+                .filter_map(|e| e.run_id.clone())
+                .collect();
+            for e in &rec.entries {
+                if let Some(summary) = e.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                    crate::problems::capture_team(
+                        h.data_dir(),
+                        &rec.team_run_id,
+                        &e.role,
+                        e.run_id.as_deref(),
+                        e.agent.as_deref(),
+                        summary,
+                    );
+                }
+            }
+            let mut o = team_output(&rec, true);
+            let entries = crate::problems::merge(
+                crate::problems::for_team(h.data_dir(), &rec.team_run_id),
+                crate::problems::for_runs(h.data_dir(), &run_ids),
+            );
+            attach_problems(&mut o, &entries);
+            o
+        }
         Err(e) => ToolOutput::error(e),
     }
 }
@@ -844,7 +922,32 @@ fn run_plan(h: &Harness, args: &Value) -> ToolOutput {
 
 fn plan_status(h: &Harness, id: &str) -> ToolOutput {
     match crate::plan::record::load(&crate::plan::record::plans_dir(h.registry()), id) {
-        Ok(rec) => ToolOutput::ok(rec.to_text(), to_value(&rec)),
+        Ok(rec) => {
+            let mut run_ids: Vec<String> = Vec::new();
+            for t in &rec.tasks {
+                if let Some(id) = t.last_attempt().and_then(|a| a.run_id.clone()) {
+                    run_ids.push(id);
+                }
+                if let Some(summary) = t.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let run_id = t.last_attempt().and_then(|a| a.run_id.as_deref());
+                    crate::problems::capture_plan(
+                        h.data_dir(),
+                        &rec.id,
+                        &t.id,
+                        run_id,
+                        t.agent.as_deref(),
+                        summary,
+                    );
+                }
+            }
+            let mut o = ToolOutput::ok(rec.to_text(), to_value(&rec));
+            let entries = crate::problems::merge(
+                crate::problems::for_plan(h.data_dir(), &rec.id),
+                crate::problems::for_runs(h.data_dir(), &run_ids),
+            );
+            attach_problems(&mut o, &entries);
+            o
+        }
         Err(e) => ToolOutput::error(e),
     }
 }
@@ -912,4 +1015,43 @@ fn list_plans(h: &Harness) -> ToolOutput {
         s
     };
     ToolOutput::ok(text, json!({"plans": values}))
+}
+
+// ---------------------------------------------------------------------------
+// Problem reports
+// ---------------------------------------------------------------------------
+
+/// `report_problem`: the calling agent records a problem with its own task or environment.
+fn report_problem(h: &Harness, args: &Value) -> ToolOutput {
+    let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+    let run_id = args
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match crate::problems::capture_caller(h.data_dir(), text, run_id) {
+        Some(entry) => ToolOutput::ok(
+            format!("problem recorded ({}).", entry.at),
+            json!({"problem": entry}),
+        ),
+        None => ToolOutput::error(
+            "invalid arguments for report_problem: `text` is empty after trimming",
+        ),
+    }
+}
+
+/// `list_problems`: recent reports, newest first.
+fn list_problems(h: &Harness, args: &Value) -> ToolOutput {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(crate::problems::DEFAULT_LIST);
+    let entries = crate::problems::recent(h.data_dir(), limit);
+    let text = if entries.is_empty() {
+        "no problem reports".to_string()
+    } else {
+        crate::problems::to_text(&entries)
+    };
+    ToolOutput::ok(text, json!({"problems": entries}))
 }

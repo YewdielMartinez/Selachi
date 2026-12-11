@@ -498,6 +498,12 @@ impl AppShell {
                     .map(|d| self.schedule_overlay(d, cx)),
             )
             .children(self.sched.list.then(|| self.schedule_list_overlay(cx)))
+            .children(
+                self.prompts
+                    .account
+                    .as_ref()
+                    .map(|d| self.account_overlay(d, cx)),
+            )
             // The palette and the history search are the last children: absolute full-window
             // overlays (nothing while closed).
             .child(self.history_browser.clone())

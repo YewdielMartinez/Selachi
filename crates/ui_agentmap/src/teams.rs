@@ -333,7 +333,7 @@ fn placeholder_key(id: &str, role: &str) -> NodeKey {
     NodeKey::Team(format!("{id}/{role}"))
 }
 
-fn blank(key: NodeKey, kind: NodeKind, title: String, status: NodeStatus) -> MapNode {
+pub(crate) fn blank(key: NodeKey, kind: NodeKind, title: String, status: NodeStatus) -> MapNode {
     MapNode {
         key,
         kind,
@@ -456,7 +456,7 @@ impl Forest {
     }
 
     /// Depths and the order of the roots after nodes moved.
-    fn relayout(&mut self) {
+    pub(crate) fn relayout(&mut self) {
         // an orchestrator left with nothing under it is not worth a row (it only existed for the runs)
         let empty: Vec<usize> = self
             .roots

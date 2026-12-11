@@ -12,6 +12,7 @@ agents_driver = { version = "0.1.0", path = "../agents_driver" }
 chat_core = { version = "0.1.0", path = "../chat_core" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures.workspace = true
+git_svc = { version = "0.1.0", path = "../git_svc" }
 gpui.workspace = true
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg", "gif", "webp"] }
@@ -20,17 +21,24 @@ panel_api = { version = "0.1.0", path = "../panel_api" }
 secrets_core = { version = "0.1.0", path = "../secrets_core" }
 serde_json = "1"
 store = { version = "0.0.1", path = "../store" }
+term_core = { version = "0.1.0", path = "../term_core" }
 theme = { version = "0.1.0", path = "../theme" }
 ui_kit = { version = "0.1.0", path = "../ui_kit" }
 ui_viewer = { version = "0.1.0", path = "../ui_viewer" }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 viewer_svc = { version = "0.1.0", path = "../viewer_svc" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
+    "Foundation",
+    "Globalization",
+    "Media_SpeechRecognition",
     "Win32_Foundation",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_WinRT",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
 ] }
 

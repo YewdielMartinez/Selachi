@@ -86,12 +86,13 @@ pub struct StatusBar {
     pr: Option<Entity<ui_git::GitModel>>,
     pr_sub: Option<Subscription>,
     on_attention: Option<OrphanClick>,
-    /// Claude accounts `(id, name)` and the active id; the pill is hidden while there are none.
+    /// Claude accounts `(id, name)` and the active id; the pill always shows (the default account is implicit).
     accounts: Vec<(String, String)>,
     active_account: String,
     account_menu: bool,
     on_account: Option<AccountPick>,
     on_manage_accounts: Option<OrphanClick>,
+    on_login: Option<OrphanClick>,
     /// Git monitor of the active tab.
     git: Option<Entity<GitMonitor>>,
     git_sub: Option<Subscription>,
@@ -134,6 +135,7 @@ impl StatusBar {
             account_menu: false,
             on_account: None,
             on_manage_accounts: None,
+            on_login: None,
             git: None,
             git_sub: None,
             usage,
@@ -211,11 +213,13 @@ impl StatusBar {
         self.on_manage_accounts = Some(Rc::new(manage));
     }
 
+    /// "Iniciar sesión / cambiar de cuenta…" of the pill's menu opens the account dialog.
+    pub fn set_on_login(&mut self, login: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_login = Some(Rc::new(login));
+    }
+
     /// The active Claude account with the menu to switch it; the first pill of the bar.
     fn account_pill(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if self.accounts.is_empty() {
-            return None;
-        }
         let t = self.theme;
         let this = cx.entity();
         let name = self
@@ -256,6 +260,26 @@ impl StatusBar {
                 .into_any_element(),
             );
         }
+        let login = self.on_login.clone();
+        rows.push(
+            ui_chat::menu_row(
+                "account-login",
+                &t,
+                None,
+                "Iniciar sesión / cambiar de cuenta…",
+                None,
+                false,
+                true,
+                cx.listener(move |this, _, window, cx| {
+                    this.account_menu = false;
+                    if let Some(f) = &login {
+                        f(window, cx);
+                    }
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+        );
         let manage = self.on_manage_accounts.clone();
         rows.push(
             ui_chat::menu_row(

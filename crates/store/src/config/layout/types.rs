@@ -31,6 +31,8 @@ pub mod panel_ids {
     pub const NOTES: &str = "notes";
     /// The install diagnostics panel (`ui_doctor`).
     pub const DOCTOR: &str = "doctor";
+    /// The MCP explorer panel (`ui_mcp`).
+    pub const MCP: &str = "mcp";
     /// The chat panel and its thread list (`ui_chat`).
     pub const CHAT: &str = "chat";
     /// The settings screen (`ui_settings`).

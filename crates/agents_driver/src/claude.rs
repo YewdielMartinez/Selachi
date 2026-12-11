@@ -42,10 +42,13 @@
 //! real `claude.exe` the shim points to (falling back to std's `.cmd` handling) and
 //! always spawns with `CREATE_NO_WINDOW`.
 //!
-//! # TODO
+//! # Structured questions
 //!
-//! `AskUserQuestion` arrives as a `can_use_tool` request; `approve(true)` echoes the
-//! input without `answers`, so questions cannot be answered yet.
+//! `AskUserQuestion` also arrives as a `can_use_tool` request, but its input is a questionnaire
+//! (`{questions: [{question, header, options, multiSelect}]}`, see the tool's JSON schema) and
+//! the answer goes in the allow response's `updatedInput.answers`: an object mapping each
+//! question text to the chosen label(s), with `", "` between the labels of a `multiSelect`
+//! answer. [`AgentDriver::answer`] writes that response (the CLI still validates the input).
 
 
 use std::collections::HashMap;

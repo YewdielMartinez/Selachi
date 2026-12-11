@@ -214,6 +214,8 @@ pub struct AgentMapView {
     pub(crate) tree_scroll: UniformListScrollHandle,
     pub(crate) timeline_scroll: UniformListScrollHandle,
     pub(crate) inspector_scroll: ScrollHandle,
+    /// The prompt of the selected Claude sub-agent is expanded (collapsed by default).
+    pub(crate) sub_prompt_open: bool,
     pub(crate) tree_focus: FocusHandle,
     pub(crate) timeline_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
@@ -311,6 +313,7 @@ impl AgentMapView {
             tree_scroll: UniformListScrollHandle::new(),
             timeline_scroll: UniformListScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
+            sub_prompt_open: false,
             tree_focus: cx.focus_handle(),
             timeline_focus: cx.focus_handle(),
             inspector_focus: cx.focus_handle(),
@@ -394,6 +397,7 @@ impl AgentMapView {
 
     pub fn select(&mut self, key: Option<NodeKey>, cx: &mut Context<Self>) {
         self.pending = None;
+        self.sub_prompt_open = false;
         self.inspector_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.model.update(cx, |m, cx| m.select(key, cx));

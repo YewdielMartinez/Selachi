@@ -623,9 +623,24 @@ impl AgentMapModel {
             .flatten()
     }
 
+    /// What the row of `key` shows under its name: [`Self::live_line`], or for a Claude sub-agent
+    /// what its latest tool call says (`Leyendo src/foo.rs`), already in the node.
+    pub fn live_text(&self, key: &NodeKey) -> Option<String> {
+        if matches!(key, NodeKey::SubAgent { .. }) {
+            let i = self.forest.index_of(key)?;
+            return self.forest.nodes[i].subagent().and_then(|s| s.activity());
+        }
+        self.live_line(key).map(str::to_string)
+    }
+
     /// Whether any node has a status line (the tree makes its rows taller then).
     pub fn has_live_lines(&self) -> bool {
         !self.live.is_empty()
+            || self
+                .forest
+                .nodes
+                .iter()
+                .any(|n| n.subagent().is_some_and(|s| s.status.is_running()))
             || !self.live_ext.is_empty()
             || self.ext_meta.values().any(|m| m.last_step.is_some())
     }
@@ -1301,12 +1316,12 @@ impl AgentMapModel {
         if (ch.messages || ch.approvals || ch.status) && self.follows_thread(u.thread_id) {
             self.schedule_pass(cx);
         }
-        let relevant = ch.list || ch.status || ch.approvals || ch.usage;
+        let relevant = ch.list || ch.status || ch.approvals || ch.usage || ch.subagents;
         let known = self
             .forest
             .index_of(&NodeKey::Thread(u.thread_id))
             .is_some();
-        if !relevant || !(known || ch.list) {
+        if !relevant || !(known || ch.list || ch.subagents) {
             return;
         }
         self.schedule_refresh(cx);
@@ -1361,6 +1376,15 @@ impl AgentMapModel {
                     });
                     // team runs (ola 11): a group node over the role runs
                     forest.apply_teams(&crate::teams::read_teams(&dir), &titles);
+                    // Claude sub-agents of the live chats (memory only: nothing is read from disk)
+                    let subs: HashMap<ThreadId, Vec<chat_core::SubAgentNode>> = threads
+                        .iter()
+                        .filter_map(|t| {
+                            let l = source.subagents(t.id);
+                            (!l.is_empty()).then_some((t.id, l))
+                        })
+                        .collect();
+                    forest.apply_subagents(&subs, &threads, &titles);
                     forest.apply_tab_projects(&tab_projects);
                     (forest, live_threads, sig)
                 })
@@ -1500,7 +1524,10 @@ impl AgentMapModel {
             feed: Arc::new(ActivityFeed::default()),
             loaded: false,
         });
-        if matches!(key, NodeKey::External { .. } | NodeKey::Team(_)) {
+        if matches!(
+            key,
+            NodeKey::External { .. } | NodeKey::Team(_) | NodeKey::SubAgent { .. }
+        ) {
             self.refresh_external_feed(&key, store::now_ms());
             if let Some(a) = self.activity.as_mut() {
                 a.loaded = true;
@@ -1657,7 +1684,10 @@ impl AgentMapModel {
             .unwrap_or_default();
         let thread_id = match key {
             NodeKey::Thread(id) => Some(*id),
-            NodeKey::Tab(_) | NodeKey::External { .. } | NodeKey::Team(_) => None,
+            NodeKey::Tab(_)
+            | NodeKey::External { .. }
+            | NodeKey::Team(_)
+            | NodeKey::SubAgent { .. } => None,
         };
         let source = self.source.clone();
         self.detail_loading.insert(key.clone());

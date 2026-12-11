@@ -25,7 +25,9 @@ use super::{
 struct Job<'a> {
     idx: usize,
     role: &'a Role,
-    prompt: String,
+    task: String,
+    /// What this role adds to the prompt: the diff a reviewer reviews, the reports a synthesis merges.
+    extra: Option<String>,
 }
 
 struct Shared<'a> {
@@ -118,10 +120,18 @@ impl Shared<'_> {
             .profile
             .as_deref()
             .and_then(|p| self.runner.profile_permission(self.cwd, p));
+        // the prompt states the limit this role really got, so it is built once the budget is known
+        let prompt = role_prompt(
+            &self.team.team,
+            job.role,
+            &job.task,
+            job.extra.as_deref(),
+            budget,
+        );
         let spec = role_spec(&SpecInput {
             team: &self.team.team,
             role: job.role,
-            prompt: job.prompt.clone(),
+            prompt,
             cwd: self.cwd,
             cap: self.cap,
             profile_permission,
@@ -404,7 +414,8 @@ fn drive(shared: &Shared<'_>, team: &ResolvedTeam, req: &TeamRequest, task: &str
                 jobs.push(Job {
                     idx: i,
                     role,
-                    prompt: role_prompt(&team.team, role, task, None),
+                    task: task.to_string(),
+                    extra: None,
                 });
             }
             Err(why) => shared.finish_entry(i, RoleState::Skipped, Some(why)),
@@ -495,7 +506,8 @@ fn drive(shared: &Shared<'_>, team: &ResolvedTeam, req: &TeamRequest, task: &str
                     Ok(_) => jobs.push(Job {
                         idx: i,
                         role,
-                        prompt: role_prompt(&team.team, role, task, Some(&extra)),
+                        task: task.to_string(),
+                        extra: Some(extra.clone()),
                     }),
                     Err(why) => shared.finish_entry(
                         i,
@@ -551,7 +563,8 @@ fn drive(shared: &Shared<'_>, team: &ResolvedTeam, req: &TeamRequest, task: &str
                 vec![Job {
                     idx: i,
                     role,
-                    prompt: role_prompt(&team.team, role, task, Some(&merged)),
+                    task: task.to_string(),
+                    extra: Some(merged),
                 }],
                 1,
             );

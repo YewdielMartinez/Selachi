@@ -142,6 +142,8 @@ fn a_run_leaves_an_ordered_redacted_events_log() {
             EventBody::Approval { .. } => "approval",
             EventBody::Status { .. } => "status",
             EventBody::Truncated { .. } => "truncated",
+            EventBody::ToolInput { .. } => "input",
+            EventBody::Gap { .. } => "gap",
             EventBody::FollowUp { .. } => "follow_up",
             EventBody::LoopDetected { .. } => "loop_detected",
         })
@@ -440,4 +442,73 @@ fn always_profile_never_saves_what_cannot_be_generalized() {
         "{:?}",
         r.notes
     );
+}
+
+#[test]
+fn generic_tool_calls_keep_redacted_trimmed_arguments_and_the_cli_shows_the_run() {
+    let long = "y".repeat(2000);
+    let s = setup(move |_, _, _| {
+        vec![
+            working(),
+            text("buscando"),
+            tool_call(
+                "w1",
+                ToolKind::Web,
+                "WebSearch",
+                json!({"query": format!("how to use {SECRET}"), "zpad": long.clone()}),
+            ),
+            tool_result("w1", true, "3 results"),
+            done(),
+        ]
+    });
+    let repo = init_repo(s.dir.path(), "proj");
+    let h = s.harness(caller(Permission::ReadOnly), DelegationConfig::default());
+    let r = h.run(RunRequest::new("codex", "search the web", &repo));
+    assert_eq!(r.status, RunStatus::Done, "{r:?}");
+    let evs = events_of(&h, &r);
+    let args = evs
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::ToolInput { id, args } if id == "w1" => Some(args.clone()),
+            _ => None,
+        })
+        .expect("tool_input event");
+    assert!(args.contains("how to use") && !args.contains(SECRET), "{args}");
+    assert!(args.chars().count() <= agent_harness::events::MAX_ARGS_CHARS + 1);
+
+    // `selachi-agent show` prints the prompt that was sent, the text and the tool with its result
+    let id = r.run_id.unwrap();
+    let show = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_selachi-agent"))
+            .arg("show")
+            .args(extra)
+            .env("SELACHI_DATA_DIR", s.data_dir())
+            .env("SELACHI_TEST", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let out = show(&[&id]);
+    let text_out = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{text_out}");
+    for needle in [
+        "--- prompt sent ---",
+        "search the web",
+        "assistant: buscando",
+        "> tool: WebSearch",
+        "args: ",
+        "<- ok",
+        "3 results",
+        "status: done",
+    ] {
+        assert!(text_out.contains(needle), "{needle} missing:\n{text_out}");
+    }
+    assert!(!text_out.contains(SECRET), "{text_out}");
+    let out = show(&[&id, "--no-prompt", "--follow"]);
+    let followed = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success() && !followed.contains("prompt sent") && followed.contains("3 results"),
+        "{followed}"
+    );
+    assert_eq!(show(&["nope-1"]).status.code(), Some(2));
 }

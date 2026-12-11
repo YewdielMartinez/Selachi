@@ -11,12 +11,14 @@ use std::rc::Rc;
 
 use agents_driver::ToolKind;
 use chat_core::state::touched_paths;
+use chat_core::turn_summary::{self, TurnSummary, diff_counts};
 use chat_core::{
     ApprovalState, Block, Message, MessageCost, Role, ThreadState, ThreadStatus, ToolClass,
     ToolRun, ToolStatus,
 };
 use serde_json::Value;
 
+use crate::artifacts::{ArtifactIndex, ArtifactSpec, TodoItem};
 use crate::limit_card::LimitCard;
 use crate::md::MdBody;
 
@@ -35,6 +37,23 @@ pub enum RowKey {
     Limit,
     /// The images an assistant message produced or mentioned (screenshots in a temp folder).
     Shots(u32),
+    /// The local summary of the last finished turn (end of the conversation).
+    Summary,
+}
+
+impl RowKey {
+    /// The message (`seq`) this row belongs to, when it belongs to one.
+    pub fn seq(&self) -> Option<u32> {
+        match self {
+            RowKey::User(seq)
+            | RowKey::Checkpoint(seq)
+            | RowKey::Footer(seq)
+            | RowKey::System(seq)
+            | RowKey::Shots(seq)
+            | RowKey::Block(seq, _) => Some(*seq),
+            RowKey::Working | RowKey::Error | RowKey::Limit | RowKey::Summary => None,
+        }
+    }
 }
 
 /// One line of an "Explored" group.
@@ -50,6 +69,8 @@ pub enum RowKind {
     User {
         text: String,
         attachments: Vec<PathBuf>,
+        /// Checkpoint taken before the turn ("Restaurar hasta aquí" needs it).
+        checkpoint: Option<chat_core::CheckpointRef>,
     },
     Checkpoint {
         id: String,
@@ -90,6 +111,10 @@ pub enum RowKind {
         duration_ms: Option<i64>,
         summary: Option<String>,
     },
+    /// A skill the agent invoked (Claude Code's `Skill` tool): shown as a chip, not raw JSON.
+    Skill {
+        name: String,
+    },
     Approval {
         request_id: String,
         tool: String,
@@ -116,6 +141,20 @@ pub enum RowKind {
     Images {
         paths: Vec<PathBuf>,
     },
+    /// The plan the agent proposed (`ExitPlanMode`), rendered as Markdown instead of raw JSON.
+    Plan {
+        body: MdBody,
+        version: u32,
+    },
+    /// The agent's task list (`TodoWrite`) with status icons and progress.
+    Todos {
+        items: Vec<TodoItem>,
+        latest: bool,
+    },
+    /// What the last finished turn did, computed locally.
+    TurnSummary {
+        summary: TurnSummary,
+    },
 }
 
 impl RowKind {
@@ -127,6 +166,10 @@ impl RowKind {
             RowKind::Command { .. } => true,
             RowKind::Tool { summary, .. } => summary.as_ref().is_some_and(|s| !s.trim().is_empty()),
             RowKind::Edit { summary, .. } => summary.as_ref().is_some_and(|s| !s.trim().is_empty()),
+            RowKind::Plan { body, .. } => !body.text().trim().is_empty(),
+            // The summary toggles from its own header; keeping it out of `is_expandable` stops
+            // "expand all" (demos/memory benches) from unfolding it over the whole viewport.
+            RowKind::TurnSummary { .. } => false,
             _ => false,
         }
     }
@@ -172,89 +215,15 @@ pub fn command_text(run: &ToolRun) -> String {
     run.title.clone()
 }
 
-fn line_count(s: &str) -> usize {
-    if s.is_empty() { 0 } else { s.lines().count() }
-}
 
-/// `(added, removed)` lines between two texts, ignoring the unchanged head and tail.
-fn replace_counts(old: &str, new: &str) -> (usize, usize) {
-    let o: Vec<&str> = old.lines().collect();
-    let n: Vec<&str> = new.lines().collect();
-    let head = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
-    let tail = o[head..]
-        .iter()
-        .rev()
-        .zip(n[head..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    (n.len() - head - tail, o.len() - head - tail)
-}
-
-fn unified_counts(diff: &str) -> (usize, usize) {
-    let mut adds = 0;
-    let mut dels = 0;
-    for l in diff.lines() {
-        if l.starts_with("+++") || l.starts_with("---") {
-            continue;
-        }
-        if l.starts_with('+') {
-            adds += 1;
-        } else if l.starts_with('-') {
-            dels += 1;
-        }
-    }
-    (adds, dels)
-}
-
-fn counts_of(v: &Value, depth: usize) -> Option<(usize, usize)> {
-    if depth > 3 {
-        return None;
-    }
-    match v {
-        Value::Object(o) => {
-            if let (Some(Value::String(old)), Some(Value::String(new))) =
-                (o.get("old_string"), o.get("new_string"))
-            {
-                return Some(replace_counts(old, new));
-            }
-            if let Some(Value::String(c)) = o.get("content") {
-                return Some((line_count(c), 0));
-            }
-            for k in ["diff", "unified_diff"] {
-                if let Some(Value::String(d)) = o.get(k) {
-                    return Some(unified_counts(d));
-                }
-            }
-            let mut total: Option<(usize, usize)> = None;
-            for k in ["edits", "changes", "files"] {
-                if let Some(x) = o.get(k)
-                    && let Some((a, d)) = counts_of(x, depth + 1)
-                {
-                    let t = total.get_or_insert((0, 0));
-                    t.0 += a;
-                    t.1 += d;
-                }
-            }
-            total
-        }
-        Value::Array(a) => {
-            let mut total: Option<(usize, usize)> = None;
-            for x in a {
-                if let Some((ad, de)) = counts_of(x, depth + 1) {
-                    let t = total.get_or_insert((0, 0));
-                    t.0 += ad;
-                    t.1 += de;
-                }
-            }
-            total
+/// The skill a Claude Code `Skill` tool call invokes (`{"skill": "pdf"}`), if this is one.
+fn skill_name(run: &ToolRun) -> Option<String> {
+    match &run.kind {
+        ToolKind::Other(name) if name.eq_ignore_ascii_case("skill") => {
+            str_of(&run.input, &["skill", "name"]).map(str::to_string)
         }
         _ => None,
     }
-}
-
-/// `(+added, -removed)` of an edit, when the tool input says enough to count.
-pub fn diff_counts(run: &ToolRun) -> Option<(usize, usize)> {
-    counts_of(&run.input, 0)
 }
 
 fn explore_item(run: &ToolRun) -> ExploreItem {
@@ -355,8 +324,45 @@ fn message_fp(m: &Message) -> u64 {
 // Mapping
 // ---------------------------------------------------------------------------------------------
 
-fn run_row(seq: u32, ix: u16, fp: u64, block: &Block) -> Option<Rc<ChatRow>> {
+fn artifact_row(seq: u32, ix: u16, spec: &ArtifactSpec) -> Rc<ChatRow> {
     let key = RowKey::Block(seq, ix);
+    let mut h = DefaultHasher::new();
+    let kind = match spec {
+        ArtifactSpec::Plan { markdown, version } => {
+            markdown.hash(&mut h);
+            version.hash(&mut h);
+            RowKind::Plan {
+                body: MdBody::new(markdown.clone()),
+                version: *version,
+            }
+        }
+        ArtifactSpec::Todos { items, latest } => {
+            items.len().hash(&mut h);
+            for it in items {
+                it.text.hash(&mut h);
+                format!("{:?}", it.state).hash(&mut h);
+            }
+            latest.hash(&mut h);
+            RowKind::Todos {
+                items: items.clone(),
+                latest: *latest,
+            }
+        }
+    };
+    ChatRow::new(key, h.finish(), kind)
+}
+
+fn run_row(
+    seq: u32,
+    ix: u16,
+    fp: u64,
+    block: &Block,
+    arts: &ArtifactIndex,
+) -> Option<Rc<ChatRow>> {
+    let key = RowKey::Block(seq, ix);
+    if let Some(spec) = arts.get(seq, ix) {
+        return Some(artifact_row(seq, ix, spec));
+    }
     match block {
         Block::Command(r) => Some(ChatRow::new(
             key,
@@ -392,22 +398,25 @@ fn run_row(seq: u32, ix: u16, fp: u64, block: &Block) -> Option<Rc<ChatRow>> {
                 },
             ))
         }
-        Block::Tool(r) => Some(ChatRow::new(
-            key,
-            fp,
-            RowKind::Tool {
-                title: r.title.clone(),
-                class: r.class,
-                status: r.status,
-                duration_ms: r.duration_ms(),
-                summary: r.summary.clone().filter(|s| !s.trim().is_empty()),
-            },
-        )),
+        Block::Tool(r) => match skill_name(r) {
+            Some(name) => Some(ChatRow::new(key, fp, RowKind::Skill { name })),
+            None => Some(ChatRow::new(
+                key,
+                fp,
+                RowKind::Tool {
+                    title: r.title.clone(),
+                    class: r.class,
+                    status: r.status,
+                    duration_ms: r.duration_ms(),
+                    summary: r.summary.clone().filter(|s| !s.trim().is_empty()),
+                },
+            )),
+        },
         _ => None,
     }
 }
 
-fn message_rows(m: &Message) -> Vec<Rc<ChatRow>> {
+fn message_rows(m: &Message, arts: &ArtifactIndex) -> Vec<Rc<ChatRow>> {
     let seq = m.seq;
     let mut out = Vec::new();
     match m.role {
@@ -428,12 +437,14 @@ fn message_rows(m: &Message) -> Vec<Rc<ChatRow>> {
             let mut h = DefaultHasher::new();
             hash_text(&mut h, &text);
             m.attachments.len().hash(&mut h);
+            m.checkpoint.as_ref().map(|c| c.id.clone()).hash(&mut h);
             out.push(ChatRow::new(
                 RowKey::User(seq),
                 h.finish(),
                 RowKind::User {
                     text,
                     attachments: m.attachments.clone(),
+                    checkpoint: m.checkpoint.clone(),
                 },
             ));
         }
@@ -480,7 +491,7 @@ fn message_rows(m: &Message) -> Vec<Rc<ChatRow>> {
                             running: g.is_running(),
                         },
                     )),
-                    Block::Command(_) | Block::Tool(_) => run_row(seq, ix, fp, b),
+                    Block::Command(_) | Block::Tool(_) => run_row(seq, ix, fp, b, arts),
                     Block::Approval(a) => Some(ChatRow::new(
                         RowKey::Block(seq, ix),
                         fp,
@@ -608,13 +619,19 @@ pub struct RowCache {
 
 /// The whole conversation as rows: one list item each. Unchanged messages come from `cache`.
 pub fn build_rows(st: &ThreadState, cache: &mut RowCache) -> Vec<Rc<ChatRow>> {
+    let arts = crate::artifacts::collect(&st.messages);
     let mut out = Vec::new();
     for m in &st.messages {
         let fp = message_fp(m);
+        // Messages with an artifact are rebuilt every frame: a newer task list collapses the
+        // older cards even though those messages themselves did not change.
+        let pinned = arts.contains_seq(m.seq);
         match cache.msgs.get(&m.seq) {
-            Some((cached, rows)) if *cached == fp => out.extend(rows.iter().cloned()),
+            Some((cached, rows)) if *cached == fp && !pinned => {
+                out.extend(rows.iter().cloned())
+            }
             _ => {
-                let rows = message_rows(m);
+                let rows = message_rows(m, &arts);
                 out.extend(rows.iter().cloned());
                 cache.msgs.insert(m.seq, (fp, rows));
             }
@@ -636,6 +653,18 @@ pub fn build_rows(st: &ThreadState, cache: &mut RowCache) -> Vec<Rc<ChatRow>> {
         }
         ThreadStatus::Working => out.push(ChatRow::new(RowKey::Working, 0, RowKind::Working)),
         _ => {}
+    }
+    // End of a finished turn: what it did, computed locally (no model call).
+    if st.status == ThreadStatus::Done
+        && let Some(summary) = turn_summary::summarize_last_turn(&st.messages, st.plan.as_ref())
+    {
+        let mut h = DefaultHasher::new();
+        summary.hash(&mut h);
+        out.push(ChatRow::new(
+            RowKey::Summary,
+            h.finish(),
+            RowKind::TurnSummary { summary },
+        ));
     }
     out
 }
@@ -732,6 +761,7 @@ mod tests {
                 RowKind::Command { .. } => "command",
                 RowKind::Edit { .. } => "edit",
                 RowKind::Tool { .. } => "tool",
+                RowKind::Skill { .. } => "skill",
                 RowKind::Approval { .. } => "approval",
                 RowKind::System { .. } => "system",
                 RowKind::Footer { .. } => "footer",
@@ -739,6 +769,9 @@ mod tests {
                 RowKind::Error { .. } => "error",
                 RowKind::Limit { .. } => "limit",
                 RowKind::Images { .. } => "images",
+                RowKind::Plan { .. } => "plan",
+                RowKind::Todos { .. } => "todos",
+                RowKind::TurnSummary { .. } => "summary",
             })
             .collect()
     }
@@ -941,6 +974,112 @@ mod tests {
     }
 
     #[test]
+    fn plan_and_todos_become_artifact_rows_instead_of_tool_json() {
+        let mut s = state();
+        s.begin_user_message("hazlo", vec![], None, 1);
+        s.apply(
+            call(
+                "p",
+                ToolKind::Other("ExitPlanMode".into()),
+                "ExitPlanMode",
+                json!({"plan": "# Plan\n\n- revisar\n- editar"}),
+            ),
+            2,
+        );
+        s.apply(
+            call(
+                "t",
+                ToolKind::Other("TodoWrite".into()),
+                "TodoWrite",
+                json!({"todos": [
+                    {"content": "revisar", "status": "completed"},
+                    {"content": "editar", "status": "in_progress"},
+                    {"content": "probar", "status": "pending"}
+                ]}),
+            ),
+            3,
+        );
+        let rows = build_rows(&s, &mut RowCache::default());
+        let ks = kinds(&rows);
+        assert!(ks.contains(&"plan"), "{ks:?}");
+        assert!(ks.contains(&"todos"), "{ks:?}");
+        assert!(!ks.contains(&"tool"), "raw tool JSON is not a row: {ks:?}");
+        let (items, latest) = rows
+            .iter()
+            .find_map(|r| match &r.kind {
+                RowKind::Todos { items, latest } => Some((items, latest)),
+                _ => None,
+            })
+            .expect("a todos row");
+        assert!(latest);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].state, agents_driver::TaskState::Done);
+        let (version, markdown) = rows
+            .iter()
+            .find_map(|r| match &r.kind {
+                RowKind::Plan { body, version } => Some((*version, body.text().to_string())),
+                _ => None,
+            })
+            .expect("a plan row");
+        assert_eq!(version, 1);
+        assert!(markdown.contains("- revisar"));
+    }
+
+    #[test]
+    fn a_finished_turn_gets_a_local_summary_row() {
+        let mut s = state();
+        s.begin_user_message("pruébalo", vec![], None, 1);
+        s.apply(
+            call(
+                "c",
+                ToolKind::Command,
+                "cargo test",
+                json!({"command": "cargo test"}),
+            ),
+            2,
+        );
+        s.apply(
+            AgentEvent::ToolResult {
+                id: "c".into(),
+                ok: true,
+                summary: "test result: ok. 7 passed; 0 failed".into(),
+            },
+            3,
+        );
+        s.apply(AgentEvent::Status(AgentStatus::Done), 4);
+        let rows = build_rows(&s, &mut RowCache::default());
+        let last = rows.last().expect("rows");
+        assert_eq!(last.key, RowKey::Summary);
+        let RowKind::TurnSummary { summary } = &last.kind else {
+            panic!("a summary row: {:?}", last.kind);
+        };
+        assert_eq!(summary.tests.len(), 1);
+        assert_eq!(summary.tests[0].passed, Some(7));
+        assert!(summary.tests[0].ok);
+    }
+
+    #[test]
+    fn a_skill_tool_event_becomes_a_skill_row() {
+        let mut s = state();
+        s.begin_user_message("revisa esto", vec![], None, 1);
+        s.apply(
+            call(
+                "s",
+                ToolKind::Other("Skill".into()),
+                "Skill",
+                json!({"skill": "pdf", "args": "revisa esto"}),
+            ),
+            2,
+        );
+        let rows = build_rows(&s, &mut RowCache::default());
+        assert_eq!(kinds(&rows), vec!["user", "skill", "working"]);
+        let RowKind::Skill { name } = &rows[1].kind else {
+            panic!("a skill row: {:?}", rows[1].kind);
+        };
+        assert_eq!(name, "pdf");
+    }
+
+    #[test]
     fn checkpoint_row_precedes_its_user_message() {
         let mut s = state();
         s.begin_user_message(
@@ -962,6 +1101,24 @@ mod tests {
             panic!()
         };
         assert_eq!(attachments.len(), 1);
+        let RowKind::User { checkpoint, .. } = &rows[1].kind else {
+            panic!()
+        };
+        assert_eq!(checkpoint.as_ref().map(|c| c.id.as_str()), Some("cp1"));
+        assert_eq!(rows[1].key.seq(), Some(0));
+        assert_eq!(rows[0].key.seq(), Some(0));
+        assert_eq!(RowKey::Working.seq(), None);
+    }
+
+    #[test]
+    fn a_user_row_without_a_checkpoint_says_so() {
+        let mut s = state();
+        s.begin_user_message("sin checkpoint", vec![], None, 1);
+        let rows = build_rows(&s, &mut RowCache::default());
+        let RowKind::User { checkpoint, .. } = &rows[0].kind else {
+            panic!()
+        };
+        assert!(checkpoint.is_none(), "rewind must be disabled");
     }
 
     #[test]

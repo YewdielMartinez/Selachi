@@ -9,7 +9,9 @@ use git_svc::{DeltaKind, DraftKind};
 use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px};
 use panel_api::Icon;
 use theme::Radius;
-use ui_kit::{ActionSize, Button, GhostButton, ListRow, Tooltip, VirtualList};
+use ui_kit::{
+    ActionSize, Button, GhostButton, IconButton, ListRow, Spinner, Tooltip, VirtualList,
+};
 
 use crate::cmd::{GitOp, Slot};
 use crate::data::{DiffTarget, GitData};
@@ -164,7 +166,10 @@ impl GitPanel {
             .p(px(10.0))
             .rounded(px(Radius::SM))
             .bg(c.surface_2)
-            .child(self.input_box(&self.subject, false, window, cx))
+            .child({
+                let sparkle = self.generate_button(data, cx);
+                self.input_box_with(&self.subject, false, Some(sparkle), window, cx)
+            })
             .when(show_body, |d| {
                 d.child(self.input_box(&self.body, true, window, cx))
             });
@@ -210,7 +215,6 @@ impl GitPanel {
         if card_active {
             return card.into_any_element();
         }
-        let draft = self.draft_button("git-commit-draft", DraftKind::Commit, staged > 0, cx);
         card = card
             .child(
                 div()
@@ -222,7 +226,6 @@ impl GitPanel {
                     .child(commit)
                     .child(push),
             )
-            .child(div().flex().flex_row().child(draft))
             .when_some(hint, |d, h| {
                 d.child(
                     div()
@@ -232,6 +235,34 @@ impl GitPanel {
                 )
             });
         card.into_any_element()
+    }
+
+    /// The sparkle inside the subject field: drafts the message from the staged changes (or all
+    /// of them when nothing is staged). While it runs it shows a spinner and a click cancels.
+    fn generate_button(&self, data: &GitData, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.ctx.theme;
+        let model = self.model.clone();
+        if self.model.read(cx).drafting() == Some(DraftKind::Commit) {
+            return div()
+                .id("git-commit-generate-cancel")
+                .size(px(24.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .tooltip(Tooltip::text(&theme, "Cancelar"))
+                .on_click(move |_, _, cx| model.update(cx, |m, cx| m.cancel_draft(cx)))
+                .child(Spinner::new(theme.colors.accent))
+                .into_any_element();
+        }
+        IconButton::new("git-commit-generate", &theme, Icon::Sparkle)
+            .size(24.0)
+            .disabled(total_changes(&data.status) == 0)
+            .tooltip("Generar mensaje de commit")
+            .on_click(move |_, _, cx| {
+                model.update(cx, |m, cx| m.request_draft(DraftKind::Commit, cx))
+            })
+            .into_any_element()
     }
 
     pub(super) fn history_block(

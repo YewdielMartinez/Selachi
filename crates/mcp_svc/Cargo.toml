@@ -1,0 +1,20 @@
+[package]
+name = "mcp_svc"
+version = "0.1.0"
+edition = "2024"
+description = "Selachi MCP service: discovers MCP server configs of the installed agents and inspects them on demand (JSON-RPC over stdio/HTTP). No UI, no polling."
+
+[lints]
+workspace = true
+
+[dependencies]
+agents_driver = { path = "../agents_driver" }
+http_core = { path = "../http_core" }
+serde_json = "1"
+toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+proc_svc = { path = "../proc_svc" }
+
+[dev-dependencies]
+tempfile = "3"

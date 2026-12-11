@@ -6,8 +6,12 @@ use super::{emit_role_toml, emit_team_toml, slugify, RoleFile, TeamFile};
 use crate::profiles::TimeoutValue;
 
 const ROLE_HEADER: &str = "Selachi team role (ola 11). Edit freely; `selachi-agent team show <team>` checks it.\n\
-A role can only narrow what its profile, [delegation] in config.toml and the calling session allow.";
-const TEAM_HEADER: &str = "Selachi team (ola 11). `selachi-agent team run \"<team>\" \"<task>\"` sends the task to each role.";
+A role can only narrow what its profile, [delegation] in config.toml and the calling session allow.\n\
+A role works best as a clear focus: what to look at and why. Teams pay off for independent reviews\n\
+(for example security); for ordinary work one agent with its skills usually costs less.";
+const TEAM_HEADER: &str = "Selachi team (ola 11). `selachi-agent team run \"<team>\" \"<task>\"` sends the task to each role.\n\
+Teams are best for independent reviews (for example security); for ordinary work one agent with its\n\
+skills usually costs less.";
 
 fn role(
     name: &str,
@@ -45,9 +49,9 @@ pub fn starter_roles() -> Vec<RoleFile> {
             "tester",
             "Tester",
             "Busca pruebas que faltan o son frágiles",
-            "Eres el tester del equipo. Busca rutas sin probar, casos límite que faltan, pruebas frágiles o que no \
-             prueban nada, y regresiones probables del cambio. Propón las pruebas concretas que añadirías; no \
-             modifiques archivos.",
+            "Revisa las pruebas del cambio: rutas sin cubrir, casos límite que faltan y pruebas frágiles \
+             o vacías dejan pasar regresiones. Propón las pruebas concretas que añadirías, para que se \
+             puedan ejecutar tal cual; no modifiques archivos.",
             FINDINGS,
             &[],
             false,
@@ -56,8 +60,9 @@ pub fn starter_roles() -> Vec<RoleFile> {
             "backend",
             "Backend",
             "Implementa el cambio en el servidor y la lógica, en un worktree propio",
-            "Eres el desarrollador de backend del equipo. Implementa la tarea en la lógica, los datos y las APIs del \
-             proyecto, siguiendo sus convenciones. Ejecuta las pruebas relevantes. No toques la interfaz de usuario.",
+            "Implementa la tarea en la lógica, los datos y las APIs del proyecto siguiendo sus \
+             convenciones, para que el cambio funcione en el servidor. Ejecuta las pruebas relevantes y \
+             deja la interfaz de usuario al rol de frontend.",
             "Resumen de lo que cambiaste (archivos y por qué), el resultado de las pruebas y lo que dejaste pendiente.",
             &["**/*.rs", "**/*.cs", "**/*.py", "**/*.go", "**/*.java", "**/*.sql"],
             true,
@@ -66,9 +71,9 @@ pub fn starter_roles() -> Vec<RoleFile> {
             "frontend",
             "Frontend",
             "Revisa o implementa la interfaz de usuario",
-            "Eres el desarrollador de frontend del equipo. Revisa o implementa la interfaz: componentes, estados, \
-             accesibilidad, rendimiento de renderizado y coherencia con el diseño existente. Si solo revisas, no \
-             modifiques archivos.",
+            "Revisa o implementa la interfaz —componentes, estados, accesibilidad, rendimiento de \
+             renderizado y coherencia con el diseño existente— para que el cambio se vea y se use bien. \
+             Si solo revisas, no modifiques archivos.",
             FINDINGS,
             &["**/*.tsx", "**/*.jsx", "**/*.ts", "**/*.css", "**/*.html", "**/*.vue", "**/*.svelte"],
             false,
@@ -77,9 +82,10 @@ pub fn starter_roles() -> Vec<RoleFile> {
             "ciberseguridad",
             "Ciberseguridad",
             "Busca vulnerabilidades, sin modificar nada",
-            "Eres el revisor de ciberseguridad del equipo. Busca inyecciones, manejo de secretos, autenticación y \
+            "Busca vulnerabilidades en el cambio —inyecciones, manejo de secretos, autenticación y \
              autorización rotas, deserialización insegura, rutas de archivo controladas por el usuario, \
-             dependencias peligrosas y condiciones de carrera. Cita el código que lo demuestra; no inventes problemas.",
+             dependencias peligrosas y condiciones de carrera— y cita el código que demuestra cada una \
+             para que se pueda comprobar. No inventes problemas ni modifiques archivos.",
             FINDINGS,
             &[],
             false,
@@ -88,9 +94,9 @@ pub fn starter_roles() -> Vec<RoleFile> {
             "buenas-practicas",
             "Buenas prácticas",
             "Revisa claridad, estructura y mantenimiento",
-            "Eres el revisor de buenas prácticas del equipo. Revisa nombres, tamaño de las funciones, duplicación, \
-             manejo de errores, documentación y coherencia con las convenciones del proyecto. Prioriza lo que \
-             dificultará el mantenimiento; ignora el gusto personal.",
+            "Revisa claridad, estructura y mantenimiento —nombres, tamaño de las funciones, duplicación, \
+             manejo de errores, documentación y coherencia con las convenciones del proyecto— y prioriza \
+             lo que dificultará el mantenimiento; ignora el gusto personal.",
             FINDINGS,
             &[],
             false,
@@ -202,5 +208,14 @@ mod tests {
             .collect();
         assert_eq!(modes, [Mode::Broadcast, Mode::Review, Mode::Synthesis]);
         assert_eq!(render_role(&starter_roles()[3]).0, "ciberseguridad.toml");
+        // the focus is what to look at and why, not a persona order
+        for r in starter_roles() {
+            assert!(
+                !r.focus.trim_start().starts_with("Eres "),
+                "{}: the focus should say what to look at, not a persona",
+                r.name
+            );
+        }
+        assert!(TEAM_HEADER.contains("independent reviews") && TEAM_HEADER.contains("costs less"));
     }
 }

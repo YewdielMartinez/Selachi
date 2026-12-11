@@ -18,6 +18,7 @@ mod block;
 mod color;
 #[cfg(windows)]
 mod conpty;
+mod context;
 mod keys;
 mod osc;
 mod pty_loop;
@@ -29,6 +30,7 @@ mod tint;
 
 pub use agent::{AgentContext, LongCommandPolicy, agent_context, should_notify};
 pub use block::{AbsLine, Block, BlockId, BlockState, CommandOrigin, MAX_BLOCKS};
+pub use context::{BlockSnapshot, last_failed_block, last_finished_block};
 pub use color::{Palette, Rgb8, indexed_color};
 pub use keys::{KeyInput, encode_key};
 pub use redact::{REDACTED, redact};

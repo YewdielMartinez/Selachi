@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chat_core::{
-    DeleteOptions, DeletePreview, ThreadGroups, ThreadId, ThreadRecord, ThreadStatus,
-    group_by_project, now_ms,
+    DeleteOptions, DeletePreview, ThreadGroups, ThreadId, ThreadRecord, ThreadSearchHit,
+    ThreadStatus, group_by_project, now_ms,
 };
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, Entity, FontWeight, IntoElement,
@@ -36,6 +36,9 @@ use crate::util::project_name;
 
 /// Id of the panel (`layout.right_panel`, sidebar sections).
 pub const PANEL_ID: &str = "threads";
+
+/// Key context of the list (scopes ctrl-shift-t to «reabrir último cerrado»).
+pub const KEY_CONTEXT: &str = "ThreadList";
 
 /// How the list is grouped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -104,6 +107,89 @@ impl ListItem {
             ListItem::Header { key, .. } => ItemKey::Header(key.clone()),
             ListItem::Thread(t) | ListItem::Nested(t, _) => ItemKey::Thread(t.id),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// «Historial»: search + date sections (pure)
+// ---------------------------------------------------------------------------------------------
+
+/// Section of the «Historial» list, by local date relative to now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DateBucket {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Earlier,
+}
+
+impl DateBucket {
+    pub fn label(self) -> &'static str {
+        match self {
+            DateBucket::Today => "Hoy",
+            DateBucket::Yesterday => "Ayer",
+            DateBucket::ThisWeek => "Esta semana",
+            DateBucket::Earlier => "Anteriores",
+        }
+    }
+}
+
+/// Local calendar date of a unix-ms timestamp.
+fn local_date(ms: i64) -> chrono::NaiveDate {
+    use chrono::TimeZone as _;
+    chrono::Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .unwrap_or_else(chrono::Local::now)
+        .date_naive()
+}
+
+/// Weekday of a thread's last update, for the «Hoy / Ayer / Esta semana / Anteriores» sections.
+pub fn date_bucket(updated_ms: i64, now_ms: i64) -> DateBucket {
+    use chrono::Datelike as _;
+    let today = local_date(now_ms);
+    let day = local_date(updated_ms);
+    if day >= today {
+        DateBucket::Today
+    } else if Some(day) == today.pred_opt() {
+        DateBucket::Yesterday
+    } else if day >= today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64)
+    {
+        DateBucket::ThisWeek
+    } else {
+        DateBucket::Earlier
+    }
+}
+
+/// Groups `hits` into date sections in display order (empty sections skipped). The hits keep the
+/// order they arrive in (newest first).
+pub fn history_sections(
+    hits: &[ThreadSearchHit],
+    now_ms: i64,
+) -> Vec<(DateBucket, Vec<ThreadSearchHit>)> {
+    let mut out: Vec<(DateBucket, Vec<ThreadSearchHit>)> = Vec::new();
+    for hit in hits {
+        let bucket = date_bucket(hit.thread.updated_ms, now_ms);
+        match out.last_mut() {
+            Some((b, list)) if *b == bucket => list.push(hit.clone()),
+            _ => out.push((bucket, vec![hit.clone()])),
+        }
+    }
+    out
+}
+
+/// Relative age of a history row ("ahora", "3h", "5d", else the date).
+pub fn history_age(updated_ms: i64, now_ms: i64) -> String {
+    let secs = ((now_ms - updated_ms).max(0) / 1000) as u64;
+    if secs < 7 * 86_400 {
+        return format_elapsed(secs);
+    }
+    use chrono::Datelike as _;
+    let day = local_date(updated_ms);
+    if day.year() == local_date(now_ms).year() {
+        day.format("%d/%m").to_string()
+    } else {
+        day.format("%d/%m/%Y").to_string()
     }
 }
 
@@ -306,6 +392,14 @@ fn thread_menu_items(
                 });
             })
     };
+    let beside = {
+        let this = this.clone();
+        MenuItem::action("thread-ctx-beside", "Abrir al lado")
+            .icon(Icon::Layout)
+            .on_select(move |_, cx| {
+                this.update(cx, |v, cx| v.open_beside(id, cx));
+            })
+    };
     let export = {
         let this = this.clone();
         MenuItem::action("thread-ctx-export", "Exportar…")
@@ -323,7 +417,64 @@ fn thread_menu_items(
                 this.update(cx, |v, cx| v.request_delete(id, cx));
             })
     };
-    vec![pin, rename, archive, export, MenuItem::separator(), delete]
+    vec![
+        pin, rename, beside, archive, export, MenuItem::separator(), delete,
+    ]
+}
+
+/// The right-click actions of a «Historial» row: reopen, rename, archive/restore, delete.
+fn history_menu_items(
+    this: &Entity<ThreadListView>,
+    rec: &ThreadRecord,
+    archived: bool,
+) -> Vec<MenuItem> {
+    let id = rec.id;
+    let reopen = {
+        let this = this.clone();
+        MenuItem::action("hist-ctx-reopen", "Reabrir")
+            .icon(Icon::History)
+            .on_select(move |_, cx| {
+                this.update(cx, |v, cx| v.open_thread(id, cx));
+            })
+    };
+    let rename = {
+        let this = this.clone();
+        MenuItem::action("hist-ctx-rename", "Renombrar")
+            .icon(Icon::Edit)
+            .on_select(move |window, cx| {
+                this.update(cx, |v, cx| v.begin_rename(id, window, cx));
+            })
+    };
+    let archive = {
+        let this = this.clone();
+        MenuItem::action(
+            "hist-ctx-archive",
+            if archived { "Restaurar" } else { "Archivar" },
+        )
+        .icon(Icon::Archive)
+        .on_select(move |_, cx| {
+            this.update(cx, |v, cx| {
+                v.reload_history();
+                v.hub.update(cx, |h, cx| {
+                    if archived {
+                        h.restore_thread(id, cx)
+                    } else {
+                        h.archive_thread(id, cx)
+                    }
+                });
+            });
+        })
+    };
+    let delete = {
+        let this = this.clone();
+        MenuItem::action("hist-ctx-delete", "Borrar…")
+            .icon(Icon::Trash)
+            .danger(true)
+            .on_select(move |_, cx| {
+                this.update(cx, |v, cx| v.request_delete(id, cx));
+            })
+    };
+    vec![reopen, rename, archive, MenuItem::separator(), delete]
 }
 
 struct Renaming {
@@ -359,6 +510,18 @@ pub struct ThreadListView {
     show_archived: bool,
     /// The archived threads of that view (`None` while loading).
     archived: Option<Vec<ThreadRecord>>,
+    /// The «Historial» view is open.
+    show_history: bool,
+    /// The search results of the «Historial» (`None` while loading).
+    history: Option<Vec<ThreadSearchHit>>,
+    /// The text of the «Historial» search box (also kept while the view is closed).
+    history_query: String,
+    /// Monotonic id of the last search: an older answer that arrives late is ignored.
+    history_seq: u64,
+    /// A thread changed (rename, archive…) and the open «Historial» must be read again.
+    history_reload: bool,
+    /// The search box of the «Historial».
+    history_field: Entity<TextField>,
     /// The thread whose "Exportar ▸" menu is open, with the dialog position.
     export_for: Option<ThreadId>,
     /// A short confirmation ("Copiado") at the bottom of the list.
@@ -388,6 +551,25 @@ impl ThreadListView {
                 });
             }
         });
+        let history_field = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("Buscar por título o mensajes")
+                .font_size(theme.typography.ui_size_md)
+        });
+        let history_sub = cx.subscribe(&history_field, |this, field, ev: &TextFieldEvent, cx| {
+            match ev {
+                TextFieldEvent::Changed => {
+                    let q = field.read(cx).text().to_string();
+                    this.on_history_query(q, cx);
+                }
+                TextFieldEvent::Cancel => {
+                    field.update(cx, |f, cx| f.set_text("", cx));
+                    this.on_history_query(String::new(), cx);
+                }
+                _ => {}
+            }
+        });
         let mut v = Self {
             hub,
             theme,
@@ -404,12 +586,18 @@ impl ThreadListView {
             archived_count: None,
             show_archived: false,
             archived: None,
+            show_history: false,
+            history: None,
+            history_query: String::new(),
+            history_seq: 0,
+            history_reload: false,
+            history_field,
             export_for: None,
             notice: None,
             notice_task: None,
             show_header: true,
             primary_action: false,
-            _subs: vec![sub, key],
+            _subs: vec![sub, key, history_sub],
         };
         v.rebuild(cx);
         v.refresh_archived(cx, false);
@@ -457,6 +645,16 @@ impl ThreadListView {
         &self.items
     }
 
+    /// The «Historial» view is open.
+    pub fn is_history_open(&self) -> bool {
+        self.show_history
+    }
+
+    /// The «Historial» rows, once loaded (`None` while searching).
+    pub fn history_hits(&self) -> Option<&[ThreadSearchHit]> {
+        self.history.as_deref()
+    }
+
     pub fn is_collapsed(&self, key: &GroupKey) -> bool {
         self.collapsed.contains(key)
     }
@@ -498,6 +696,9 @@ impl ThreadListView {
         let keys: Vec<ItemKey> = items.iter().map(ListItem::key).collect();
         self.items = items;
         self.keys = keys;
+        if self.show_history && std::mem::take(&mut self.history_reload) {
+            self.run_history_search(cx);
+        }
         cx.notify();
     }
 
@@ -514,6 +715,13 @@ impl ThreadListView {
         self.hub.update(cx, |h, cx| {
             h.set_active_thread(Some(id), cx);
             h.emit_event(ChatEvent::OpenThread(id), cx);
+        });
+    }
+
+    /// "Abrir al lado": the thread joins the chat in front as another column.
+    fn open_beside(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.hub.update(cx, |h, cx| {
+            h.open_beside(id, cx);
         });
     }
 
@@ -567,6 +775,7 @@ impl ThreadListView {
         let text = text.trim().to_string();
         if !text.is_empty() {
             self.hub.update(cx, |h, cx| h.rename_thread(r.id, text, cx));
+            self.reload_history();
         }
         cx.notify();
     }
@@ -613,11 +822,17 @@ impl ThreadListView {
         }
         let (id, opts) = (d.preview.thread.id, d.options());
         self.delete = None;
+        self.reload_history();
         let task = self.hub.update(cx, |h, cx| h.delete_thread(id, opts, cx));
         let open = self.show_archived;
         cx.spawn(async move |this, cx| {
             let _ = task.await;
-            let _ = this.update(cx, |this, cx| this.refresh_archived(cx, open));
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_archived(cx, open);
+                if this.show_history {
+                    this.run_history_search(cx);
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -680,8 +895,82 @@ impl ThreadListView {
         cx.notify();
     }
 
+    // ----- historial -----------------------------------------------------------------------
+
+    fn on_history_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.history_query == query {
+            return;
+        }
+        self.history_query = query;
+        if self.show_history {
+            self.run_history_search(cx);
+        }
+    }
+
+    pub fn open_history(&mut self, cx: &mut Context<Self>) {
+        self.show_archived = false;
+        self.archived = None;
+        self.show_history = true;
+        self.history = None;
+        self.run_history_search(cx);
+        cx.notify();
+    }
+
+    fn hide_history(&mut self, cx: &mut Context<Self>) {
+        self.show_history = false;
+        self.history = None;
+        cx.notify();
+    }
+
+    /// Asks `chat_core` for the «Historial» rows in the background (no polling: it runs once per
+    /// change of the query). A late answer of an older query is dropped.
+    fn run_history_search(&mut self, cx: &mut Context<Self>) {
+        self.history_seq = self.history_seq.wrapping_add(1);
+        let seq = self.history_seq;
+        let query = self.history_query.clone();
+        self.history = None;
+        let task = self
+            .hub
+            .update(cx, |h, cx| h.search_threads(query, 200, cx));
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.history_seq != seq || !this.show_history {
+                    return;
+                }
+                match res {
+                    Ok(list) => this.history = Some(list),
+                    Err(e) => {
+                        this.history = Some(Vec::new());
+                        this.hub
+                            .update(cx, |h, cx| h.report_error("no se pudo buscar", e, cx));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The open «Historial» re-reads its rows on the next hub notification (after a rename,
+    /// archive, restore or delete lands).
+    fn reload_history(&mut self) {
+        if self.show_history {
+            self.history_reload = true;
+        }
+    }
+
+    /// Ctrl+Shift+T and the header button: reopen the last closed thread tab.
+    fn reopen_last_closed(&mut self, cx: &mut Context<Self>) {
+        self.hub
+            .update(cx, |h, cx| h.reopen_last_closed(cx));
+        cx.notify();
+    }
+
     fn restore_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.hub.update(cx, |h, cx| h.restore_thread(id, cx));
+        self.reload_history();
         self.refresh_archived(cx, true);
     }
 
@@ -1328,6 +1617,236 @@ impl ThreadListView {
             .into_any_element()
     }
 
+    /// The «Historial»: every thread of the database (open, closed, archived), newest first,
+    /// grouped by date, with a search box over titles and message text.
+    fn history_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let c = t.colors;
+        let ty = t.typography;
+        let now = now_ms();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        match &self.history {
+            None => rows.push(
+                div()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .text_size(px(ty.ui_size_md))
+                    .text_color(c.muted)
+                    .child("Buscando…")
+                    .into_any_element(),
+            ),
+            Some(list) if list.is_empty() => rows.push(
+                div()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .text_size(px(ty.ui_size_md))
+                    .text_color(c.muted)
+                    .child(if self.history_query.trim().is_empty() {
+                        "Todavía no hay hilos."
+                    } else {
+                        "Sin coincidencias."
+                    })
+                    .into_any_element(),
+            ),
+            Some(list) => {
+                for (bucket, hits) in history_sections(list, now) {
+                    rows.push(
+                        div()
+                            .w_full()
+                            .h(px(30.0))
+                            .px(px(18.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(ty.ui_size_xs))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.muted)
+                            .child(bucket.label())
+                            .child(div().text_color(c.outline).child(hits.len().to_string()))
+                            .into_any_element(),
+                    );
+                    for hit in hits {
+                        let rec = hit.thread;
+                        let id = rec.id;
+                        let archived = rec.archived;
+                        let menu = self.menus.get(format!("history-{}", id.0));
+                        let menu_items = {
+                            let this = cx.entity();
+                            history_menu_items(&this, &rec, archived)
+                        };
+                        let count = hit.message_count;
+                        let meta = format!(
+                            "{} · {} · {} · {} {}",
+                            chat_core::agent_label(&rec.agent),
+                            project_name(&rec.project_root),
+                            history_age(rec.updated_ms, now),
+                            count,
+                            if count == 1 { "mensaje" } else { "mensajes" },
+                        );
+                        let row = div()
+                            .id(("hist-row", id.0 as usize))
+                            .debug_selector(move || format!("hist-row-{}", id.0))
+                            .flex_none()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .rounded(px(Radius::PILL))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c.surface_2))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.open_thread(id, cx)
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(ty.ui_size_md))
+                                                    .text_color(c.text)
+                                                    .child(SharedString::from(
+                                                        rec.display_title().to_string(),
+                                                    )),
+                                            )
+                                            .when(archived, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(Radius::CHIP))
+                                                        .bg(c.surface_3)
+                                                        .text_size(px(ty.ui_size_xs))
+                                                        .text_color(c.muted)
+                                                        .child("archivado"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(px(ty.ui_size_sm))
+                                            .text_color(c.muted)
+                                            .child(SharedString::from(meta)),
+                                    ),
+                            )
+                            .child(menu.more_button(format!("history-{}", id.0), &t));
+                        rows.push(
+                            ContextMenu::new(format!("history-ctx-{}", id.0), &t)
+                                .handle(menu.handle())
+                                .fill(true)
+                                .items(menu_items)
+                                .target(row)
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+        }
+        let can_reopen = self.hub.read(cx).last_closed().is_some();
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .font_family(ty.ui_family)
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .pt(px(6.0))
+                    .pb(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        IconButton::new("history-back", &t, Icon::ChevronRight)
+                            .rotate(ui_kit::Rotation::Deg180)
+                            .size(28.0)
+                            .tooltip("Volver a los hilos")
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.hide_history(cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(ty.ui_size_lg))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.text)
+                            .child("Historial"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::tonal("history-reopen", &t, "Reabrir último cerrado")
+                            .icon(Icon::History)
+                            .tooltip("Ctrl+Shift+T")
+                            .disabled(!can_reopen)
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.reopen_last_closed(cx)
+                                }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .pb(px(8.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(Radius::CHIP))
+                            .bg(c.surface_2)
+                            .border_1()
+                            .border_color(c.outline_soft)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon(Icon::Search, 14.0, c.muted))
+                            .child(div().flex_1().min_w_0().child(self.history_field.clone())),
+                    ),
+            )
+            .child(
+                ScrollArea::new("history-list", &t)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
     fn export_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.export_for?;
         let t = self.theme;
@@ -1631,7 +2150,9 @@ impl Render for ThreadListView {
         let c = t.colors;
         let ty = t.typography;
         let error = self.hub.read(cx).last_error().map(str::to_string);
-        let body: AnyElement = if self.show_archived {
+        let body: AnyElement = if self.show_history {
+            self.history_view(cx)
+        } else if self.show_archived {
             self.archived_view(cx)
         } else if self.items.is_empty() {
             div()
@@ -1649,19 +2170,17 @@ impl Render for ThreadListView {
         } else {
             self.thread_list(cx)
         };
-        let archived_footer = (!self.show_archived).then(|| {
-            let n = self.archived_count;
-            let label = match n {
-                Some(n) => format!("Archivadas ({n})"),
-                None => "Archivadas".to_string(),
-            };
+        let footer_link = |id: &'static str,
+                           label: String,
+                           glyph: Icon,
+                           hint: &'static str| {
             div()
-                .id("threads-archived")
-                .debug_selector(|| "threads-archived".to_string())
+                .id(id)
+                .debug_selector(move || id.to_string())
                 .w_full()
                 .flex_none()
                 .px(px(18.0))
-                .py(px(8.0))
+                .py(px(6.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1670,13 +2189,38 @@ impl Render for ThreadListView {
                 .text_size(px(ty.ui_size_sm))
                 .text_color(c.muted)
                 .hover(move |s| s.text_color(c.text))
-                .tooltip(ui_kit::Tooltip::text(&t, "Ver los hilos archivados"))
-                .on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_archived(cx, true)),
-                )
-                .child(icon(Icon::Archive, 14.0, c.muted))
+                .tooltip(ui_kit::Tooltip::text(&t, hint))
+                .child(icon(glyph, 14.0, c.muted))
                 .child(SharedString::from(label))
                 .child(icon(Icon::ChevronRight, 12.0, c.muted))
+        };
+        let footers = (!self.show_archived && !self.show_history).then(|| {
+            let n = self.archived_count;
+            let archived_label = match n {
+                Some(n) => format!("Archivadas ({n})"),
+                None => "Archivadas".to_string(),
+            };
+            let archived = footer_link(
+                "threads-archived",
+                archived_label,
+                Icon::Archive,
+                "Ver los hilos archivados",
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_archived(cx, true)));
+            let history = footer_link(
+                "threads-history",
+                "Historial".to_string(),
+                Icon::History,
+                "Todos los hilos, con búsqueda",
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_history(cx)));
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(archived)
+                .child(history)
         });
         div()
             .relative()
@@ -1684,7 +2228,11 @@ impl Render for ThreadListView {
             .flex()
             .flex_col()
             .font_family(ty.ui_family)
-            .when(self.show_header && !self.show_archived, |d| {
+            .key_context(KEY_CONTEXT)
+            .on_action(
+                cx.listener(|this, _: &crate::ReopenClosedThread, _, cx| this.reopen_last_closed(cx)),
+            )
+            .when(self.show_header && !self.show_archived && !self.show_history, |d| {
                 d.child(self.header_row(cx))
             })
             .children(error.map(|e| {
@@ -1712,7 +2260,7 @@ impl Render for ThreadListView {
                     )
             }))
             .child(body)
-            .children(archived_footer)
+            .children(footers)
             .children(self.notice_line())
             .children(self.delete_overlay(cx))
             .children(self.export_overlay(cx))
@@ -1936,6 +2484,45 @@ mod tests {
             )
             .contains("Delegado")
         );
+    }
+
+    #[test]
+    fn history_buckets_follow_the_calendar() {
+        use chrono::TimeZone as _;
+        let at = |y, m, d, h| {
+            chrono::Local
+                .with_ymd_and_hms(y, m, d, h, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp_millis()
+        };
+        let now = at(2026, 3, 12, 12); // a Thursday
+        assert_eq!(date_bucket(at(2026, 3, 12, 9), now), DateBucket::Today);
+        assert_eq!(date_bucket(at(2026, 3, 11, 9), now), DateBucket::Yesterday);
+        assert_eq!(date_bucket(at(2026, 3, 10, 9), now), DateBucket::ThisWeek);
+        assert_eq!(date_bucket(at(2026, 3, 8, 9), now), DateBucket::Earlier);
+
+        let hit = |id: i64, ms: i64| ThreadSearchHit {
+            thread: rec(id, ThreadStatus::Done, "C:\\p\\a", ms),
+            message_count: 2,
+        };
+        let sections = history_sections(
+            &[hit(1, at(2026, 3, 12, 11)), hit(2, at(2026, 3, 11, 8)), hit(3, at(2026, 1, 1, 8))],
+            now,
+        );
+        assert_eq!(
+            sections.iter().map(|(b, _)| *b).collect::<Vec<_>>(),
+            [DateBucket::Today, DateBucket::Yesterday, DateBucket::Earlier]
+        );
+        assert_eq!(sections[0].1.len(), 1);
+    }
+
+    #[test]
+    fn history_age_is_relative_then_a_date() {
+        assert_eq!(history_age(0, 0), "ahora");
+        assert_eq!(history_age(0, 3 * 3_600_000), "3h");
+        // Older than a week: a date, never a raw timestamp.
+        assert!(history_age(0, 30 * 86_400_000).contains('/'));
     }
 
     #[test]

@@ -167,11 +167,21 @@ fn a_run_without_a_profile_is_unchanged() {
     let h = s.harness(caller(Permission::ReadOnly), DelegationConfig::default());
     let r = h.run(RunRequest::new("codex", "plain task", &repo));
     assert_eq!(r.status, RunStatus::Done, "{r:?}");
-    assert_eq!(s.factory.sent(), ["plain task"]);
+    let sent = s.factory.sent();
+    assert_eq!(sent.len(), 1);
+    // the optional problem-report request comes before the task, which stays last
+    assert!(
+        sent[0].contains("## Problemas del entorno") && sent[0].ends_with("plain task"),
+        "{}",
+        sent[0]
+    );
     assert!(s.factory.rec.lock().spawns[0].1.extra_args.is_empty());
     let rec = h.registry().load(r.run_id.as_deref().unwrap()).unwrap();
     assert_eq!(rec.profile, None);
-    assert_eq!(rec.final_prompt.as_deref(), Some("plain task"));
+    assert!(rec
+        .final_prompt
+        .as_deref()
+        .is_some_and(|p| p.ends_with("plain task")));
     assert_eq!(rec.launcher.as_deref(), Some("cli"));
     let l = rec.limits.unwrap();
     assert_eq!(
@@ -436,7 +446,7 @@ fn tool_lists_are_enforced_for_claude_only() {
         r.notes
     );
     let prompt = s.factory.sent().remove(0);
-    assert!(prompt.contains("TOOL POLICY (advisory)") && prompt.contains("Never use: Bash"));
+    assert!(prompt.contains("TOOL POLICY (advisory)") && prompt.contains("Avoid: Bash"));
     let l = h
         .registry()
         .load(r.run_id.as_deref().unwrap())

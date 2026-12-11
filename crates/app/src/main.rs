@@ -165,6 +165,9 @@ fn register_panels(panels: &store::config::Panels, cx: &mut App) {
             cx,
         ));
     }
+    if on(panel_ids::MCP) {
+        registry.register(ui_mcp::McpPanelProvider::new());
+    }
     // API Runner (ecosistema 5.5): available in the registry and the palette, not in the default rail.
     registry.register(ui_http::HttpPanelProvider);
     registry.register(chat_host::ThreadsProvider);

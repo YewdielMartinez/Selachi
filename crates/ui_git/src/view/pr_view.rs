@@ -132,7 +132,7 @@ impl GitPanel {
         };
         let (subject, body) = split_message(&text);
         match kind {
-            DraftKind::Commit => self.set_message(&subject, &body, cx),
+            DraftKind::Commit => self.replace_message(&subject, &body, cx),
             DraftKind::PullRequest => {
                 self.pr_title.update(cx, |f, cx| f.set_text(&subject, cx));
                 self.pr_body.update(cx, |f, cx| f.set_text(&body, cx));

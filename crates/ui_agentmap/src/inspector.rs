@@ -606,6 +606,10 @@ impl AgentMapView {
             return self.team_inspector(&node, top.into_any_element(), now, &this, cx);
         }
 
+        if node.subagent().is_some() {
+            return self.subagent_inspector(&node, top.into_any_element(), now, &this, cx);
+        }
+
         if let Some(ext) = node.external() {
             return self.external_inspector(
                 &node,

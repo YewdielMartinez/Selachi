@@ -13,6 +13,7 @@
 //! background executor, are cancellable, capped at 10 MB and stored in a masked local history.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod import;
 pub mod launch;
 pub mod state;
 #[cfg(test)]

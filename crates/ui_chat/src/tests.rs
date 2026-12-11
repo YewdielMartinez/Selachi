@@ -73,6 +73,31 @@ fn approval_script() -> Arc<FakeFactory> {
     })
 }
 
+fn questions_script() -> Arc<FakeFactory> {
+    let detail = r#"{"questions":[
+        {"question":"¿Qué framework usamos?","header":"Framework",
+         "options":[{"label":"React","description":"Componentes"},
+                    {"label":"Vue","description":"Progresivo"},
+                    {"label":"Svelte","description":"Compilado"}],
+         "multiSelect":false},
+        {"question":"¿Qué tests?","header":"Tests",
+         "options":[{"label":"Unitarios","description":""},
+                    {"label":"E2E","description":""}],
+         "multiSelect":true}]}"#
+        .to_string();
+    FakeFactory::new(move |_, _| {
+        vec![
+            Step::now(AgentEvent::Status(AgentStatus::Working)),
+            Step::now(AgentEvent::ApprovalRequest {
+                id: "q-1".into(),
+                tool: "AskUserQuestion".into(),
+                detail: detail.clone(),
+            }),
+            Step::now(AgentEvent::Status(AgentStatus::WaitingForInput)),
+        ]
+    })
+}
+
 /// Runs the executors until `pred` holds (background tasks, the update pump...).
 fn settle(
     vcx: &mut VisualTestContext,
@@ -279,32 +304,37 @@ fn the_mention_popover_takes_up_down_and_tab_instead_of_the_text_field(cx: &mut 
         );
     });
     type_text(vcx, "@");
-    settle(vcx, "two files listed", |vcx| {
+    // The four ambient kinds come first, then the project's two files.
+    settle(vcx, "the entries are listed", |vcx| {
         c.read_with(vcx, |c, _| {
-            c.mention_state().is_some_and(|(items, _)| items.len() == 2)
+            c.mention_state().is_some_and(|(items, _)| items.len() == 6)
         })
     });
     let items = c.read_with(vcx, |c, _| c.mention_state().unwrap().0.to_vec());
+    assert_eq!(
+        &items[..4],
+        ["ctx:git", "ctx:terminal", "ctx:error", "ctx:web"]
+    );
     assert_eq!(c.read_with(vcx, |c, _| c.mention_state().unwrap().1), 0);
     press(vcx, "down");
     assert_eq!(c.read_with(vcx, |c, _| c.mention_state().unwrap().1), 1);
-    press(vcx, "down");
+    press(vcx, "up");
     assert_eq!(
         c.read_with(vcx, |c, _| c.mention_state().unwrap().1),
         0,
-        "the highlight wraps around"
+        "up goes back"
     );
     press(vcx, "up");
     assert_eq!(
         c.read_with(vcx, |c, _| c.mention_state().unwrap().1),
-        1,
-        "up goes back (and wraps)"
+        items.len() - 1,
+        "the highlight wraps around"
     );
     // Tab accepts the highlighted entry; it does not move focus and nothing is sent.
     press(vcx, "tab");
     assert_eq!(
         c.read_with(vcx, |c, cx| c.text(cx)),
-        format!("@{} ", items[1])
+        format!("@{} ", items[items.len() - 1])
     );
     assert!(!c.read_with(vcx, |c, _| c.is_mention_open()));
     assert!(events.borrow().is_empty());
@@ -425,6 +455,61 @@ fn deny_and_always_map_to_their_decisions(cx: &mut TestAppContext) {
     view.update(vcx, |v, cx| v.approve("nope", ApprovalDecision::Always, cx));
     assert!(view.read_with(vcx, |v, _| v.notice().is_some()));
     assert_eq!(e.factory.approvals().len(), 1);
+}
+
+#[gpui::test]
+fn question_card_walks_from_question_one_to_two(cx: &mut TestAppContext) {
+    let e = env(cx, questions_script());
+    let (view, vcx, rt) = thread_view(cx, &e);
+    view.update(vcx, |v, cx| v.send("elige".into(), vec![], cx));
+    assert!(rt.wait_for(Duration::from_secs(10), |s| {
+        !s.pending_approvals().is_empty()
+    }));
+    view.update(vcx, |v, cx| v.sync(cx));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let key = view
+        .read_with(vcx, |v, _| {
+            v.rows.iter().find_map(|r| match &r.kind {
+                crate::rows::RowKind::Approval { request_id, .. } if request_id == "q-1" => {
+                    Some(r.key.clone())
+                }
+                _ => None,
+            })
+        })
+        .expect("approval row");
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.question_cursor(&key)),
+        Some(0),
+        "the card starts at question 1"
+    );
+    assert!(ui_kit::testing::bounds_of(vcx, "ask-q-q-1-0").is_some());
+    ui_kit::testing::click_id(vcx, "ask-opt-q-1-0");
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.question_cursor(&key)),
+        Some(1),
+        "a single-choice click advances to question 2"
+    );
+    // The card now paints question 2 (the first question's text is gone from the frame).
+    assert!(
+        ui_kit::testing::bounds_of(vcx, "ask-q-q-1-1").is_some(),
+        "question 2 is the one painted"
+    );
+    // (The test list keeps the old measured element around, so only presence is asserted.)
+    // Enter on the card moves to the summary (both questions are not answered yet).
+    ui_kit::testing::click_id(vcx, "ask-opt-q-1-0");
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    ui_kit::testing::press(vcx, "enter");
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.question_cursor(&key)),
+        Some(2),
+        "the summary step"
+    );
 }
 
 #[gpui::test]

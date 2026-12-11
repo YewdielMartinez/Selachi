@@ -128,6 +128,13 @@ CREATE TABLE queued_messages(
 "#,
     // v7: the Claude account (its `CLAUDE_CONFIG_DIR`) a thread runs on; NULL = the default one.
     "ALTER TABLE threads ADD COLUMN config_dir TEXT;",
+    // v8: "Restaurar hasta aquí" (a rewound thread owes the next turn a seeded agent session) and
+    // "Bifurcar desde aquí" (the source thread and message a fork keeps history up to).
+    r#"
+ALTER TABLE threads ADD COLUMN reseed_pending INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN forked_from_thread_id INTEGER REFERENCES threads(id) ON DELETE SET NULL;
+ALTER TABLE threads ADD COLUMN forked_from_seq INTEGER;
+"#,
 ];
 
 /// Latest schema version this build knows.
@@ -196,6 +203,14 @@ pub struct NewThread {
     pub spec: ThreadSpec,
     pub title: String,
     pub worktree_path: Option<PathBuf>,
+}
+
+/// A thread found by [`ChatDb::search_threads`], with how many messages it has (the «Historial»
+/// rows show it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadSearchHit {
+    pub thread: ThreadRecord,
+    pub message_count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -368,11 +383,13 @@ impl ChatDb {
         self.exec_sync(move |c| {
             let now = now_ms();
             let link = new.spec.link.clone().unwrap_or_default();
+            let fork = new.spec.fork;
             c.execute(
                 "INSERT INTO threads(title, project_root, worktree_path, agent_kind, model, permission_mode, \
                  status, created, updated, archived, checkpoint_before_turn, effort, \
-                 parent_thread_id, parent_tab, depth, delegated_by, config_dir) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 parent_thread_id, parent_tab, depth, delegated_by, config_dir, \
+                 forked_from_thread_id, forked_from_seq) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     new.title,
                     new.spec.project_root.to_string_lossy(),
@@ -388,9 +405,70 @@ impl ChatDb {
                     link.depth,
                     link.delegated_by,
                     new.spec.config_dir,
+                    fork.map(|f| f.thread.0),
+                    fork.map(|f| f.seq),
                 ],
             )?;
             Ok(ThreadId(c.last_insert_rowid()))
+        })
+    }
+
+    /// Where a thread was forked from (`None`: not a fork, or no such thread).
+    pub fn get_fork_origin(&self, id: ThreadId) -> Result<Option<crate::model::ForkOrigin>> {
+        self.read(|c| {
+            let row = c
+                .query_row(
+                    "SELECT forked_from_thread_id, forked_from_seq FROM threads WHERE id = ?1",
+                    [id.0],
+                    |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
+                )
+                .optional()?;
+            Ok(match row {
+                Some((Some(parent), Some(seq))) => Some(crate::model::ForkOrigin {
+                    thread: ThreadId(parent),
+                    seq: seq as u32,
+                }),
+                _ => None,
+            })
+        })
+    }
+
+    /// Whether the next turn of the thread must seed a fresh agent session with its history.
+    pub fn reseed_pending(&self, id: ThreadId) -> Result<bool> {
+        self.read(|c| {
+            let v: Option<i64> = c
+                .query_row(
+                    "SELECT reseed_pending FROM threads WHERE id = ?1",
+                    [id.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(v == Some(1))
+        })
+    }
+
+    pub fn set_reseed_pending(&self, id: ThreadId, pending: bool) -> Result<()> {
+        self.exec_async("set_reseed_pending", move |c| {
+            c.execute(
+                "UPDATE threads SET reseed_pending = ?2 WHERE id = ?1",
+                params![id.0, i64::from(pending)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Drop every stored message with `seq` and above (and its tool runs, by cascade).
+    pub fn truncate_messages(&self, id: ThreadId, from_seq: u32) -> Result<()> {
+        self.exec_async("truncate_messages", move |c| {
+            c.execute(
+                "DELETE FROM messages WHERE thread_id = ?1 AND seq >= ?2",
+                params![id.0, from_seq],
+            )?;
+            c.execute(
+                "UPDATE threads SET updated = ?2 WHERE id = ?1",
+                params![id.0, now_ms()],
+            )?;
+            Ok(())
         })
     }
 
@@ -469,6 +547,40 @@ impl ChatDb {
             let mut st = c.prepare(&format!("{THREAD_SELECT} ORDER BY updated DESC, id DESC"))?;
             let rows = st.query_map([], thread_from_row)?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// Threads (open, closed and archived) whose title or message text contains `query`, newest
+    /// first, up to `limit`. An empty query lists every thread. Each hit carries its message
+    /// count. SQL `LIKE` (ASCII case-insensitive) with `\` escaping `%` and `_`.
+    pub fn search_threads(&self, query: &str, limit: usize) -> Result<Vec<ThreadSearchHit>> {
+        let query = query.trim();
+        let limit = limit.max(1) as i64;
+        self.read(|c| {
+            let hit = |r: &rusqlite::Row<'_>| {
+                Ok(ThreadSearchHit {
+                    thread: thread_from_row(r)?,
+                    message_count: r.get::<_, i64>(19)? as usize,
+                })
+            };
+            let rows = if query.is_empty() {
+                let mut st = c.prepare(&format!(
+                    "{THREAD_SEARCH_SELECT} ORDER BY updated DESC, id DESC LIMIT ?1"
+                ))?;
+                let rows = st.query_map([limit], hit)?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            } else {
+                let pattern = like_pattern(query);
+                let mut st = c.prepare(&format!(
+                    "{THREAD_SEARCH_SELECT} WHERE title LIKE ?1 ESCAPE '\\' OR EXISTS ( \
+                     SELECT 1 FROM messages m2 WHERE m2.thread_id = threads.id \
+                     AND m2.content_json LIKE ?1 ESCAPE '\\') \
+                     ORDER BY updated DESC, id DESC LIMIT ?2"
+                ))?;
+                let rows = st.query_map(params![pattern, limit], hit)?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            Ok(rows)
         })
     }
 
@@ -815,6 +927,27 @@ impl ChatDb {
 const THREAD_SELECT: &str =
     "SELECT id, title, project_root, worktree_path, agent_kind, model, permission_mode, status, \
      created, updated, agent_session_id, archived, checkpoint_before_turn, effort, \n     parent_thread_id, parent_tab, depth, delegated_by, pinned FROM threads";
+
+/// [`THREAD_SELECT`] plus the message count as column 19 (the «Historial» rows need it).
+const THREAD_SEARCH_SELECT: &str =
+    "SELECT id, title, project_root, worktree_path, agent_kind, model, permission_mode, status, \
+     created, updated, agent_session_id, archived, checkpoint_before_turn, effort, \
+     parent_thread_id, parent_tab, depth, delegated_by, pinned, \
+     (SELECT count(*) FROM messages m WHERE m.thread_id = threads.id) FROM threads";
+
+/// `LIKE` pattern for a substring match, escaping the `LIKE` wildcards (`\` is the `ESCAPE` char).
+fn like_pattern(query: &str) -> String {
+    let mut out = String::with_capacity(query.len() + 2);
+    out.push('%');
+    for c in query.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
 
 const LINK_COLS: &str = "parent_thread_id, parent_tab, depth, delegated_by";
 
@@ -1185,6 +1318,45 @@ mod tests {
     }
 
     #[test]
+    fn search_matches_titles_and_message_bodies_archived_included() {
+        let (_d, db) = temp_db();
+        let files = new_thread(&db, "Arreglar el parser");
+        let recipes = new_thread(&db, "Recetas");
+        let archived = new_thread(&db, "Viejo hilo");
+        db.set_archived(archived, true).unwrap();
+        db.upsert_message(files, mw(0, Role::User, "revisa el tokenizador"))
+            .unwrap();
+        db.upsert_message(recipes, mw(0, Role::User, "una tortilla de patatas"))
+            .unwrap();
+        db.upsert_message(archived, mw(0, Role::User, "nada que ver"))
+            .unwrap();
+        db.flush().unwrap();
+
+        // Body match, archived threads included.
+        let hits = db.search_threads("tortilla", 200).unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.thread.id).collect::<Vec<_>>(),
+            [recipes]
+        );
+        assert_eq!(hits[0].message_count, 1);
+
+        // Title match is case-insensitive.
+        let hits = db.search_threads("ARREGLAR", 200).unwrap();
+        assert_eq!(hits.iter().map(|h| h.thread.id).collect::<Vec<_>>(), [files]);
+
+        // An empty query lists every thread (archived included), newest first.
+        let all = db.search_threads("", 200).unwrap();
+        assert_eq!(all.len(), 3);
+        let again = db.search_threads("   ", 200).unwrap();
+        assert_eq!(again.len(), 3);
+
+        // The limit is honoured, and LIKE wildcards are literal.
+        assert_eq!(db.search_threads("", 1).unwrap().len(), 1);
+        assert!(db.search_threads("%", 200).unwrap().is_empty());
+        assert!(db.search_threads("_", 200).unwrap().is_empty());
+    }
+
+    #[test]
     fn writes_survive_drop_without_flush() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chat.db");
@@ -1196,5 +1368,57 @@ mod tests {
         };
         let db = ChatDb::open(&path).unwrap();
         assert_eq!(db.load_messages(id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rewind_and_fork_metadata_roundtrip() {
+        let (_d, db) = temp_db();
+        let id = new_thread(&db, "t");
+        assert!(!db.reseed_pending(id).unwrap());
+        db.set_reseed_pending(id, true).unwrap();
+        db.flush().unwrap();
+        assert!(db.reseed_pending(id).unwrap());
+
+        let mut spec = ThreadSpec::new("C:/proj", AgentKind::ClaudeCode);
+        spec.fork = Some(crate::model::ForkOrigin {
+            thread: id,
+            seq: 7,
+        });
+        let fork = db
+            .insert_thread(NewThread {
+                spec,
+                title: "t (bifurcación)".into(),
+                worktree_path: None,
+            })
+            .unwrap();
+        assert_eq!(
+            db.get_fork_origin(fork).unwrap(),
+            Some(crate::model::ForkOrigin { thread: id, seq: 7 })
+        );
+        assert_eq!(db.get_fork_origin(id).unwrap(), None);
+    }
+
+    #[test]
+    fn truncate_messages_drops_later_rows_and_their_tool_runs() {
+        let (_d, db) = temp_db();
+        let id = new_thread(&db, "t");
+        for seq in 0..4 {
+            db.upsert_message(id, mw(seq, Role::User, &format!("m{seq}")))
+                .unwrap();
+        }
+        db.flush().unwrap();
+        assert_eq!(db.load_tool_runs(id).unwrap().len(), 4);
+        db.truncate_messages(id, 2).unwrap();
+        db.flush().unwrap();
+        let msgs = db.load_messages(id).unwrap();
+        assert_eq!(
+            msgs.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        let runs = db.load_tool_runs(id).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|r| r.message_seq.unwrap() < 2));
+        // The thread still exists after the truncation.
+        assert!(db.get_thread(id).unwrap().is_some());
     }
 }

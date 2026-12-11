@@ -158,6 +158,16 @@ impl CostSource {
     }
 }
 
+/// Where a thread was forked from ("Bifurcar desde aquí"): the source thread and the message
+/// (its `seq`) the new thread keeps history up to. Stored next to the thread
+/// (`threads.forked_from_thread_id`, `threads.forked_from_seq`); a thread that was not forked has
+/// no origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkOrigin {
+    pub thread: ThreadId,
+    pub seq: u32,
+}
+
 /// What to create (see [`crate::ChatStore::create_thread`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadSpec {
@@ -178,6 +188,8 @@ pub struct ThreadSpec {
     pub checkpoint_before_turn: bool,
     /// `Some` when this thread is a delegation (a child of another thread / a CLI or MCP run).
     pub link: Option<ThreadLink>,
+    /// `Some` when this thread is a fork of another thread (see [`ForkOrigin`]).
+    pub fork: Option<ForkOrigin>,
 }
 
 /// Delegation lineage of a thread (PLAN section 20): who started it and how deep the chain is.
@@ -209,6 +221,7 @@ impl ThreadSpec {
             use_worktree: false,
             checkpoint_before_turn: false,
             link: None,
+            fork: None,
         }
     }
 }

@@ -387,6 +387,52 @@ impl GhClient {
     }
 }
 
+/// `gh pr create --fill`: the exact argv the chat status bar's "Crear PR" runs. Pure.
+pub fn pr_create_fill_argv() -> Vec<String> {
+    args(&["gh", "pr", "create", "--fill"])
+}
+
+impl GhClient {
+    /// `gh pr create --fill` in `dir`: the title and body come from the commits already on the
+    /// branch (gh may push the branch if it has no upstream). Only call this after an explicit
+    /// confirmation showing [`pr_create_fill_argv`]. Returns the URL, or gh's error text.
+    pub fn create_pr_fill(&self, dir: &std::path::Path) -> Result<String, String> {
+        let argv = pr_create_fill_argv();
+        let out = self
+            .run(dir, &argv[1..], None, CREATE_TIMEOUT)
+            .ok_or_else(|| "no se pudo ejecutar gh".to_string())?;
+        if !out.ok {
+            let msg = if out.stderr.is_empty() {
+                out.stdout.trim().to_owned()
+            } else {
+                out.stderr
+            };
+            return Err(if msg.is_empty() {
+                "gh pr create falló".into()
+            } else {
+                msg
+            });
+        }
+        let url = out
+            .stdout
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or_default()
+            .to_owned();
+        if url.is_empty() {
+            return Err("gh no devolvió la URL del PR".into());
+        }
+        Ok(url)
+    }
+}
+
+/// See [`GhClient::create_pr_fill`] (system `gh`).
+pub fn create_pr_fill(dir: &std::path::Path) -> Result<String, String> {
+    GhClient::system().create_pr_fill(dir)
+}
+
 fn args(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| (*s).to_owned()).collect()
 }

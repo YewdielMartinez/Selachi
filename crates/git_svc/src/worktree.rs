@@ -93,6 +93,23 @@ pub enum Editor {
     Custom(String),
 }
 
+/// Root of the main work tree that owns the linked work tree at `worktree`, read from its
+/// `.git` file (`gitdir: <main>/.git/worktrees/<name>`). `None` for the main work tree itself or
+/// anything whose `.git` is not a linked-worktree pointer. Pure file read, no process.
+pub fn worktree_main_root(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let target = text.trim().strip_prefix("gitdir:")?.trim();
+    let gitdir = if Path::new(target).is_absolute() {
+        PathBuf::from(target)
+    } else {
+        worktree.join(target)
+    };
+    // <main>/.git/worktrees/<name> -> <main>/.git -> <main>
+    let main_git = gitdir.parent()?.parent()?;
+    main_git.parent().map(Path::to_path_buf)
+}
+
 type CopyOutcome = (Vec<PathBuf>, Vec<(PathBuf, String)>);
 
 const RESERVED: &[&str] = &[

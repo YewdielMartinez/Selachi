@@ -579,6 +579,21 @@ impl GitPanel {
         self.body.update(cx, |f, cx| f.set_text(body, cx));
     }
 
+    /// Puts a generated message in the commit box keeping Ctrl+Z: a field that already has text is
+    /// replaced as an edit (undoable), an empty one is just filled.
+    pub(crate) fn replace_message(&mut self, subject: &str, body: &str, cx: &mut Context<Self>) {
+        for (field, text) in [(&self.subject, subject), (&self.body, body)] {
+            field.update(cx, |f, cx| {
+                if f.text() == text {
+                } else if f.is_empty() {
+                    f.set_text(text, cx);
+                } else {
+                    f.replace_range(0..f.text().len(), text, cx);
+                }
+            });
+        }
+    }
+
     fn toggle(&mut self, key: &'static str, cx: &mut Context<Self>) {
         if !self.collapsed.remove(key) {
             self.collapsed.insert(key);
@@ -660,9 +675,22 @@ impl GitPanel {
         window: &Window,
         cx: &App,
     ) -> gpui::Div {
+        self.input_box_with(field, area, None, window, cx)
+    }
+
+    /// [`Self::input_box`] with an element inside the right end of the box (the "generate
+    /// message" button of the commit subject).
+    fn input_box_with(
+        &self,
+        field: &Entity<TextField>,
+        area: bool,
+        trailing: Option<gpui::AnyElement>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::Div {
         let c = self.ctx.theme.colors;
         let focused = field.read(cx).is_focused(window);
-        div()
+        let boxed = div()
             .w_full()
             .px(px(10.0))
             .flex()
@@ -671,8 +699,14 @@ impl GitPanel {
             .border_1()
             .border_color(if focused { c.accent } else { c.surface_3 })
             .when(area, |d| d.py(px(7.0)))
-            .when(!area, |d| d.h(px(32.0)).items_center())
-            .child(field.clone())
+            .when(!area, |d| d.h(px(32.0)).items_center());
+        match trailing {
+            None => boxed.child(field.clone()),
+            Some(t) => boxed
+                .gap(px(4.0))
+                .child(div().flex_1().min_w_0().child(field.clone()))
+                .child(div().flex_none().child(t)),
+        }
     }
 }
 
@@ -690,6 +724,11 @@ impl GitPanel {
     /// The scroll state of the list with `id`, creating it the first time.
     fn scroll_handle(&mut self, id: &'static str) -> ScrollHandle {
         self.scrolls.entry(id).or_default().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_subject(&self) -> Entity<TextField> {
+        self.subject.clone()
     }
 
     #[cfg(test)]

@@ -50,6 +50,13 @@ pub trait AgentControl: Send {
     fn send(&mut self, text: &str) -> agents_driver::Result<()>;
     fn interrupt(&mut self) -> agents_driver::Result<()>;
     fn approve(&mut self, id: &str, decision: ApprovalDecision) -> agents_driver::Result<()>;
+    /// Answers a structured question request (see [`agents_driver::AgentDriver::answer`]).
+    fn answer(&mut self, id: &str, answers: &serde_json::Value) -> agents_driver::Result<()> {
+        let _ = (id, answers);
+        Err(agents_driver::DriverError::Unsupported(
+            "this agent does not support structured questions".into(),
+        ))
+    }
     /// What [`control`](Self::control) can do.
     fn caps(&self) -> agents_driver::AgentCaps {
         agents_driver::AgentCaps::default()
@@ -105,6 +112,9 @@ impl AgentControl for Driver {
     }
     fn approve(&mut self, id: &str, decision: ApprovalDecision) -> agents_driver::Result<()> {
         self.0.approve_with(id, native_decision(decision))
+    }
+    fn answer(&mut self, id: &str, answers: &serde_json::Value) -> agents_driver::Result<()> {
+        self.0.answer(id, answers)
     }
     fn caps(&self) -> agents_driver::AgentCaps {
         self.0.caps()

@@ -368,7 +368,7 @@ impl GitModel {
                     Ok(_) => {
                         m.drafting = None;
                         m.quiet_error = Some(match kind {
-                            DraftKind::Commit => "No hay cambios en staged que describir".into(),
+                            DraftKind::Commit => "No hay cambios que describir".into(),
                             DraftKind::PullRequest => {
                                 "La rama no tiene cambios respecto a la rama base".into()
                             }

@@ -55,6 +55,10 @@ pub trait PlanRunner: Sync {
     fn max_concurrent(&self) -> usize;
     /// A profile of the project, if it exists.
     fn profile(&self, project: &Path, name: &str) -> Option<ProfileView>;
+    /// The timeout a task gets when its profile does not set one (`[delegation] timeout_secs`), if known.
+    fn default_timeout(&self) -> Option<Duration> {
+        None
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -86,6 +90,29 @@ fn checks_of(profile: &ProfileView, task: &Task) -> Vec<String> {
     v
 }
 
+/// How long a task may run, in words: «15 minutos», «90 segundos», «2 min 30 s».
+fn duration_words(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} minutos", secs / 60)
+    } else if secs > 60 {
+        format!("{} min {} s", secs / 60, secs % 60)
+    } else {
+        format!("{secs} segundos")
+    }
+}
+
+/// The real limits of one task, as the prompt tells them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskLimits {
+    /// The timeout the run enforces (`None` = unknown).
+    pub timeout: Option<Duration>,
+    /// What this task may spend (`None` = no budget).
+    pub budget_tokens: Option<u64>,
+    /// How much of the plan's budget is left, when the plan has one.
+    pub remaining_tokens: Option<u64>,
+}
+
 /// The plan block every task sees: name, overall goal and the state of every task.
 fn plan_block(plan: &Plan, rec: &PlanRecord) -> String {
     use std::fmt::Write as _;
@@ -110,6 +137,27 @@ fn plan_block(plan: &Plan, rec: &PlanRecord) -> String {
     s
 }
 
+/// Where the task is in the plan and the limits the harness enforces for it. The lines whose value
+/// is unknown are left out; the hard limits (the plan and the profile) stay as backstops.
+fn task_limits_block(idx: usize, total: usize, limits: &TaskLimits) -> String {
+    use std::fmt::Write as _;
+    let mut s = format!("\n## Límites de esta ejecución\n- Tarea {} de {} del plan.\n", idx + 1, total);
+    if let Some(t) = limits.timeout {
+        let _ = writeln!(s, "- Tiempo máximo: {}.", duration_words(t));
+    }
+    if let Some(b) = limits.budget_tokens {
+        let _ = writeln!(s, "- Presupuesto de tokens para esta tarea: {b}.");
+    }
+    if let Some(r) = limits.remaining_tokens {
+        let _ = writeln!(s, "- Quedan {r} tokens del presupuesto del plan.");
+    }
+    s.push_str(
+        "Usa el tiempo y los tokens que la tarea necesite; si el tiempo se acaba, deja el trabajo en \
+         un estado coherente y di qué falta.\n",
+    );
+    s
+}
+
 /// The exact prompt of one task (and of its retries).
 pub fn task_prompt(
     plan: &Plan,
@@ -117,6 +165,7 @@ pub fn task_prompt(
     idx: usize,
     failure: Option<&str>,
     memory: Option<&str>,
+    limits: &TaskLimits,
 ) -> String {
     use std::fmt::Write as _;
     let task = &plan.tasks[idx];
@@ -152,8 +201,9 @@ pub fn task_prompt(
         s.push_str(&cap_chars(f.trim(), MAX_FAILURE_CHARS));
         s.push('\n');
     }
+    s.push_str(&task_limits_block(idx, plan.tasks.len(), limits));
     s.push_str(
-        "\n## Al terminar\nResponde con: qué hiciste, qué archivos tocaste y cómo verificarlo.",
+        "\n## Informe\nIncluye: qué hiciste, qué archivos tocaste y, si lo comprobaste, cómo lo verificaste.",
     );
     if memory.is_some() {
         s.push_str("\nTermina además con una sección «## Lecciones» con viñetas de lo aprendido.");
@@ -272,15 +322,17 @@ impl Shared<'_> {
         });
     }
 
-    fn task_budget(&self, task: &Task) -> Option<u64> {
+    /// What a task may spend and how much of the plan's budget is left (both `None` = unbudgeted).
+    fn task_limits(&self, task: &Task) -> (Option<u64>, Option<u64>) {
         let rec = lock(&self.rec);
         let remaining = rec
             .budget_tokens
             .map(|b| b.saturating_sub(rec.billable_tokens()));
-        match (task.budget_tokens, remaining) {
+        let budget = match (task.budget_tokens, remaining) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
-        }
+        };
+        (budget, remaining)
     }
 
     /// Run one task, retries included. Never panics.
@@ -320,11 +372,22 @@ impl Shared<'_> {
                 );
                 return;
             }
+            let (budget, remaining) = self.task_limits(&task);
             let prompt = {
                 let rec = lock(&self.rec);
-                task_prompt(self.plan, &rec, idx, failure.as_deref(), memory.as_deref())
+                task_prompt(
+                    self.plan,
+                    &rec,
+                    idx,
+                    failure.as_deref(),
+                    memory.as_deref(),
+                    &TaskLimits {
+                        timeout: self.runner.default_timeout(),
+                        budget_tokens: budget,
+                        remaining_tokens: remaining,
+                    },
+                )
             };
-            let budget = self.task_budget(&task);
             let spec = Spec {
                 agent: None,
                 profile: Some(task.profile.clone()),
@@ -892,6 +955,10 @@ impl PlanRunner for ProcessRunner {
             memory: p.memory,
         })
     }
+
+    fn default_timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(self.config.timeout_secs.max(1)))
+    }
 }
 
 #[cfg(test)]
@@ -964,7 +1031,14 @@ mod tests {
         let mut rec = draft(&p);
         rec.tasks[0].state = TaskState::Done;
         rec.tasks[0].summary = Some("dejé los tipos".into());
-        let text = task_prompt(&p, &rec, 1, Some("el check falló"), Some("- usa JWT"));
+        let text = task_prompt(
+            &p,
+            &rec,
+            1,
+            Some("el check falló"),
+            Some("- usa JWT"),
+            &TaskLimits::default(),
+        );
         assert!(text.contains("## Plan «Login»"), "{text}");
         assert!(
             text.contains("dejé los tipos") && text.contains("## Tu tarea"),
@@ -973,6 +1047,43 @@ mod tests {
         assert!(text.contains("Criterios de aceptación"), "{text}");
         assert!(text.contains("Intento anterior falló") && text.contains("el check falló"));
         assert!(text.contains("Memoria del perfil") && text.contains("## Lecciones"));
+    }
+
+    #[test]
+    fn prompts_show_the_limits_that_are_enforced() {
+        let p = plan();
+        let rec = draft(&p);
+        let limits = TaskLimits {
+            timeout: Some(Duration::from_secs(900)),
+            budget_tokens: Some(2_000),
+            remaining_tokens: Some(5_000),
+        };
+        let text = task_prompt(&p, &rec, 1, None, None, &limits);
+        assert!(text.contains("## Límites de esta ejecución"), "{text}");
+        assert!(text.contains("Tarea 2 de 2 del plan"), "{text}");
+        assert!(text.contains("Tiempo máximo: 15 minutos"), "{text}");
+        assert!(
+            text.contains("Presupuesto de tokens para esta tarea: 2000"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Quedan 5000 tokens del presupuesto del plan"),
+            "{text}"
+        );
+        assert!(text.contains("deja el trabajo en un estado coherente"), "{text}");
+        // "cómo verificarlo" is optional now, not a closing ritual
+        assert!(text.contains("si lo comprobaste"), "{text}");
+    }
+
+    #[test]
+    fn prompts_omit_the_limits_that_are_unknown() {
+        let p = plan();
+        let rec = draft(&p);
+        let text = task_prompt(&p, &rec, 0, None, None, &TaskLimits::default());
+        assert!(text.contains("Tarea 1 de 2 del plan"), "{text}");
+        assert!(!text.contains("Tiempo máximo"), "{text}");
+        assert!(!text.contains("Presupuesto de tokens"), "{text}");
+        assert!(!text.contains("Quedan"), "{text}");
     }
 
     #[test]

@@ -44,22 +44,33 @@ pub fn context_files(p: &Profile, project_root: Option<&Path>) -> Vec<ContextFil
         .collect()
 }
 
+/// Copy of `agent_harness::problems::instruction_block` (the optional problem-report request every
+/// delegated prompt carries); the parity tests keep the two equal.
+pub const PROBLEMS_BLOCK: &str = "=== PROBLEMAS DEL ENTORNO (opcional) ===\n\
+     Si algo del entorno o de estas instrucciones te bloqueó o te confundió (falta un archivo, una \
+     credencial que falla, una herramienta que falla sin dar error, instrucciones equivocadas), \
+     añade al final de tu respuesta una sección `## Problemas del entorno` con viñetas cortas. \
+     Es opcional: si no hubo nada, omítela.\n\
+     === FIN PROBLEMAS DEL ENTORNO ===";
+
 /// The prompt a run would send. **Same layout as `agent_harness::profiles::prepare::build_final_prompt`**
-/// (delimited blocks: profile, context files, output format, advisory tool policy, task); with nothing
-/// to add it is the task itself. Claude enforces the tool lists with command-line flags, so only the
+/// (delimited blocks: profile with the optional problem-report request, context files, output format,
+/// advisory tool policy, task). Claude enforces the tool lists with command-line flags, so only the
 /// other agents get the advisory block. Secrets are redacted. This crate does not depend on the
 /// harness (it would pull the delegation engine into the settings UI), so the app crate keeps the two
 /// equal with a parity test (`app_shell::profile_parity`): when the harness changes the layout, that test
 /// fails until this follows.
 pub fn final_prompt(p: &Profile, task: &str, files: &[ContextFile]) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if !p.instructions.trim().is_empty() {
-        parts.push(format!(
-            "=== SELACHI PROFILE: {} ===\n{}\n=== END SELACHI PROFILE ===",
-            p.name.trim(),
-            p.instructions.trim()
-        ));
-    }
+    let instructions = match p.instructions.trim() {
+        "" => PROBLEMS_BLOCK.to_string(),
+        i => format!("{i}\n\n{PROBLEMS_BLOCK}"),
+    };
+    parts.push(format!(
+        "=== SELACHI PROFILE: {} ===\n{}\n=== END SELACHI PROFILE ===",
+        p.name.trim(),
+        instructions
+    ));
     for f in files {
         let body = match (&f.preview, f.bytes) {
             (Some(t), _) => t.trim_end().to_string(),
@@ -93,28 +104,23 @@ pub fn final_prompt(p: &Profile, task: &str, files: &[ContextFile]) -> String {
         ));
     }
     if p.agent != "claude" && (!p.allowed_tools.is_empty() || !p.denied_tools.is_empty()) {
-        let mut s = String::from("This is not enforced by the runtime, so respect it yourself.");
+        let mut s = String::from("Advisory only: the runtime does not enforce this list.");
         if !p.allowed_tools.is_empty() {
             s.push_str(&format!(
-                " Use only these tools: {}.",
+                " Prefer these tools: {}.",
                 p.allowed_tools.join(", ")
             ));
         }
         if !p.denied_tools.is_empty() {
-            s.push_str(&format!(" Never use: {}.", p.denied_tools.join(", ")));
+            s.push_str(&format!(" Avoid: {}.", p.denied_tools.join(", ")));
         }
         parts.push(format!(
             "=== TOOL POLICY (advisory) ===\n{s}\n=== END TOOL POLICY ==="
         ));
     }
     // The task goes through exactly as given, like the harness (which does not trim it either).
-    let out = if parts.is_empty() {
-        task.to_string()
-    } else {
-        parts.push(format!("=== TASK ===\n{task}"));
-        parts.join("\n\n")
-    };
-    store::redact(&out).text
+    parts.push(format!("=== TASK ===\n{task}"));
+    store::redact(&parts.join("\n\n")).text
 }
 
 fn human_bytes(b: u64) -> String {

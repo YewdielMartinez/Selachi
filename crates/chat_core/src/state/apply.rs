@@ -23,19 +23,30 @@ impl ThreadState {
             }
             AgentEvent::Text { text, delta } => self.apply_text(text, delta, now_ms),
             AgentEvent::Thinking { text, delta } => self.apply_thinking(text, delta, now_ms),
-            // The checklist is shown as the plan (`AgentEvent::Plan`), not as a tool row.
-            AgentEvent::ToolCall {
-                kind: ToolKind::Other(ref n),
-                ..
-            } if n == "TodoWrite" => Effects::default(),
             AgentEvent::ToolCall {
                 id,
                 kind,
                 title,
                 input_json,
-            } => self.apply_tool_call(id, kind, title, input_json, now_ms),
+            } => {
+                let mut fx = Effects::default();
+                if kind == ToolKind::Task {
+                    // the sub-agent starts here (its tools arrive as `SubAgent` events)
+                    fx.changed.subagents = self.subagents.task_call(&id, &input_json, None, now_ms);
+                }
+                fx.merge(self.apply_tool_call(id, kind, title, input_json, now_ms));
+                fx
+            }
             AgentEvent::ToolResult { id, ok, summary } => {
-                self.apply_tool_result(id, ok, summary, now_ms)
+                let closed = self.subagents.task_result(&id, ok, &summary, now_ms);
+                let mut fx = self.apply_tool_result(id, ok, summary, now_ms);
+                fx.changed.subagents |= closed;
+                fx
+            }
+            AgentEvent::SubAgent { parent_id, event } => {
+                let mut fx = Effects::default();
+                fx.changed.subagents = self.subagents.apply(&parent_id, event, now_ms);
+                fx
             }
             AgentEvent::Plan { tasks } => self.apply_plan(tasks),
             AgentEvent::ApprovalRequest { id, tool, detail } => {
@@ -210,7 +221,10 @@ impl ThreadState {
         let mut fx = Effects::default();
         let i = self.ensure_open(now_ms);
         self.stream = None;
-        let detail = truncate_chars(&detail, 2000);
+        // The questionnaire is JSON the UI parses: keep the whole input (the driver no longer
+        // clips it); every other approval keeps its short one-line detail.
+        let cap = if tool == "AskUserQuestion" { 32_000 } else { 2000 };
+        let detail = truncate_chars(&detail, cap);
         fx.persist.push(Persist::Approval(ApprovalWrite {
             request_id: id.clone(),
             tool: tool.clone(),
@@ -271,10 +285,12 @@ impl ThreadState {
                 fx.merge(self.set_status(ThreadStatus::WaitingForInput, None))
             }
             AgentStatus::Done => {
+                fx.changed.subagents = self.subagents.close_running(now_ms);
                 fx.merge(self.finalize_open(now_ms));
                 fx.merge(self.set_status(ThreadStatus::Done, None));
             }
             AgentStatus::Error(msg) => {
+                fx.changed.subagents = self.subagents.close_running(now_ms);
                 fx.merge(self.finalize_open(now_ms));
                 let hit = limit::detect_error(&self.agent, &msg, now_ms);
                 fx.merge(self.set_status(ThreadStatus::Error, Some(msg)));
@@ -403,6 +419,7 @@ impl ThreadState {
 
     fn apply_exited(&mut self, code: Option<i32>, now_ms: i64) -> Effects {
         let mut fx = Effects::default();
+        fx.changed.subagents = self.subagents.close_running(now_ms);
         fx.merge(self.finalize_open(now_ms));
         if self.status.is_busy() {
             let msg = match code {

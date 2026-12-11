@@ -33,9 +33,12 @@ pub mod handoff;
 mod hooks;
 pub mod limit;
 mod model;
+pub mod resume;
+mod rewind;
 mod runtime;
 pub mod slash;
 pub mod state;
+pub mod turn_summary;
 
 pub use chat_store::{
     slugify, worktree_name, ChatStore, ChatStoreBuilder, DeleteOptions, DeletePreview,
@@ -43,6 +46,7 @@ pub use chat_store::{
 };
 pub use db::{
     default_db_path, latest_version, migrate, ChatDb, StoredApproval, StoredMessage, StoredToolRun,
+    ThreadSearchHit,
 };
 pub use error::{ChatError, Result};
 pub use export::{
@@ -56,13 +60,17 @@ pub use hooks::{
 pub use limit::{LimitHit, LimitWindow};
 pub use model::{
     agent_label, group_by_project, now_ms, permission_for_new_thread, should_checkpoint,
-    ApprovalDecision, Archived, CostSource, Role, ThreadFilter, ThreadGroup, ThreadGroups,
-    ThreadId, ThreadLink, ThreadRecord, ThreadSpec, ThreadStatus, UNTITLED,
+    ApprovalDecision, Archived, CostSource, ForkOrigin, Role, ThreadFilter, ThreadGroup,
+    ThreadGroups, ThreadId, ThreadLink, ThreadRecord, ThreadSpec, ThreadStatus, UNTITLED,
 };
+pub use rewind::{fork_title, rewind_point, seed_prompt, RewindPoint};
 pub use runtime::{ThreadHandle, ThreadRuntime, ThreadUpdate, MIN_UPDATE_INTERVAL};
 pub use state::{
     classify, AgentInfo, ApprovalRow, ApprovalState, Block, Changed, CheckpointRef, ContextUsage,
     CostPolicy, ExploreCounts, ExploreGroup, Message, MessageCost, MessageUsage, Plan, PlanItem,
     PolicyDenial, QueuedMessage, ThinkingBlock, ThreadState, ToolClass, ToolRun, ToolStatus,
     TurnTokens, UsageTotals, MAX_POLICY_DENIALS, MAX_TOOL_INPUT_BYTES,
+};
+pub use state::{
+    activity_line, SubAgentNode, SubAgents, SubStatus, SubTool, MAX_SUBAGENTS, MAX_TIMELINE,
 };

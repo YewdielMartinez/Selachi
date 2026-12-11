@@ -58,9 +58,13 @@
 #![allow(clippy::too_many_arguments)]
 
 mod chat_view;
+mod columns;
+mod compare;
 mod composer;
 pub mod copy;
 mod copy_ui;
+mod context_meter;
+mod find_bar;
 mod hub;
 pub mod limit_card;
 mod lineage;
@@ -69,10 +73,14 @@ mod mentions;
 mod options;
 mod panel;
 mod paths;
+mod questions;
+mod resume_card;
 mod row_view;
 pub mod rows;
 mod slash;
+mod status_bar;
 mod tab;
+mod templates;
 mod thread_list;
 mod thumb;
 pub mod tint;
@@ -81,12 +89,20 @@ mod viewer;
 mod welcome;
 mod widgets;
 
+mod artifacts;
+mod turn_summary;
+
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
 mod tests;
 
 pub use chat_view::{ChatView, ChatViewEvent, DraftSpec, READING_WIDTH_XL, ViewMode, XL_FROM};
+pub use columns::{ColumnSet, ColumnsView, MAX_COLUMNS};
+pub use compare::{
+    CompareOutcome, CompareSpec, CompareView, MIN_AGENTS, RunMetrics, RunSnapshot, RunSummary,
+    StartedRun, collect_metrics, load_diff, merge_plan, prepare_runs, summarize,
+};
 pub use composer::{
     ButtonMode, Composer, ComposerEvent, ComposerState, Popup, Preview, button_mode, is_image_path,
 };
@@ -117,9 +133,21 @@ pub use thread_list::{
 };
 pub use util::{format_cost, format_duration_ms, format_tokens, read_branch};
 
+gpui::actions!(ui_chat, [ReopenClosedThread, FindInThread]);
+
 /// Registers the key bindings of the shared text field (`ui_kit::init`). Idempotent; call once at startup.
 pub fn init(cx: &mut gpui::App) {
     ui_kit::init(cx);
+    cx.bind_keys([
+        // Scoped to the thread list so it does not shadow the app's own ctrl-shift-t elsewhere.
+        gpui::KeyBinding::new(
+            "ctrl-shift-t",
+            ReopenClosedThread,
+            Some(thread_list::KEY_CONTEXT),
+        ),
+        // Scoped to the chat body: the terminal and the other viewers keep their own Ctrl+F.
+        gpui::KeyBinding::new("ctrl-f", FindInThread, Some(find_bar::KEY_CONTEXT)),
+    ]);
 }
 
 /// SVGs this crate wants from the user (`assets/icons/<file>`, 16x16 grid, white fill or

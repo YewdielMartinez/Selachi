@@ -322,6 +322,41 @@ pub fn parse_name_status(bytes: &[u8]) -> Vec<CommitFile> {
 /// `+N -M` of a path (`None` counts = binary).
 type NumstatEntry = (PathBuf, Option<(u32, u32)>);
 
+/// Lines added / removed across the paths of a `git diff --numstat`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkingTreeStat {
+    /// Paths with changes.
+    pub files: u32,
+    /// Lines added.
+    pub added: u32,
+    /// Lines removed.
+    pub removed: u32,
+    /// Paths without line counts (binary files).
+    pub binary: u32,
+}
+
+impl WorkingTreeStat {
+    pub fn is_empty(&self) -> bool {
+        self.files == 0
+    }
+}
+
+/// Totals of a `git diff --numstat -z` buffer. Pure (the status bar reuses it for tests).
+pub fn summarize_numstat(bytes: &[u8]) -> WorkingTreeStat {
+    let mut s = WorkingTreeStat::default();
+    for (_path, counts) in parse_numstat_z(bytes) {
+        s.files += 1;
+        match counts {
+            Some((a, d)) => {
+                s.added += a;
+                s.removed += d;
+            }
+            None => s.binary += 1,
+        }
+    }
+    s
+}
+
 /// Parses `git diff --numstat -z` (`1\t2\tpath\0`, renames `1\t2\t\0old\0new\0`).
 pub fn parse_numstat_z(bytes: &[u8]) -> Vec<NumstatEntry> {
     let text = String::from_utf8_lossy(bytes);

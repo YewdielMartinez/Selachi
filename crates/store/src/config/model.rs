@@ -412,6 +412,12 @@ pub const PANEL_CATALOG: &[PanelSpec] = &[
         core: false,
     },
     PanelSpec {
+        id: "mcp",
+        title: "MCP",
+        description: "Servidores MCP configurados y las herramientas que exponen.",
+        core: false,
+    },
+    PanelSpec {
         id: "layout",
         title: "Diseño",
         description: "Selector de diseño y presets.",

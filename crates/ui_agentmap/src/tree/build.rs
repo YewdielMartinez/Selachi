@@ -47,7 +47,10 @@ pub(crate) fn make_node(
     let status = derive_status(run, thread);
     let kind = match &key {
         NodeKey::Tab(_) => NodeKind::Tab,
-        NodeKey::Thread(_) | NodeKey::External { .. } | NodeKey::Team(_) => NodeKind::Thread,
+        NodeKey::Thread(_)
+        | NodeKey::External { .. }
+        | NodeKey::Team(_)
+        | NodeKey::SubAgent { .. } => NodeKind::Thread,
     };
     // A delegated run is named after its task (profile, first meaningful sentence of the prompt),
     // not after the raw first line the harness stored as the thread title; an orchestrator keeps
@@ -71,6 +74,7 @@ pub(crate) fn make_node(
         (NodeKey::Thread(id), None) => format!("Hilo {}", id.0),
         (NodeKey::External { pid, .. }, None) => format!("Agente · PID {pid}"),
         (NodeKey::Team(id), None) => format!("Equipo {id}"),
+        (NodeKey::SubAgent { .. }, None) => "Subagente".to_string(),
     };
     let files = result
         .map(|r| {
@@ -215,7 +219,10 @@ impl Builder<'_> {
                 self.by_thread.get(id).copied(),
                 self.by_run.get(id).copied(),
             ),
-            NodeKey::Tab(_) | NodeKey::External { .. } | NodeKey::Team(_) => (None, None),
+            NodeKey::Tab(_)
+            | NodeKey::External { .. }
+            | NodeKey::Team(_)
+            | NodeKey::SubAgent { .. } => (None, None),
         };
         self.index.insert(key.clone(), self.nodes.len());
         self.nodes
@@ -299,6 +306,7 @@ pub fn build_forest(input: &ForestInput<'_>) -> Forest {
         NodeKey::Tab(s) => (1u8, 0, s.clone()),
         NodeKey::External { pid, started_ms } => (2u8, *started_ms, pid.to_string()),
         NodeKey::Team(s) => (3u8, 0, s.clone()),
+        NodeKey::SubAgent { thread, id } => (4u8, thread.0, id.clone()),
     });
     for parent in ext_parents {
         let mut procs = input.external[parent].clone();

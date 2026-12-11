@@ -8,6 +8,7 @@
 //! Order: approvals first (an agent is blocked on a tool), then agents waiting for input, then
 //! failed commands, then finished long commands; inside each group, oldest first.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use agents_driver::{AgentEvent, AgentKind, AgentStatus};
@@ -47,6 +48,10 @@ pub enum AttentionKind {
     LongCommandDone,
     /// A chat thread's agent ended with an error (no exit code: it is not a command).
     AgentError,
+    /// A chat thread finished its turn and the user has not looked at it yet.
+    FinishedUnread,
+    /// The agent stopped because a usage window ran out (rate limited).
+    RateLimited,
 }
 
 impl AttentionKind {
@@ -55,10 +60,23 @@ impl AttentionKind {
         match self {
             AttentionKind::Approval { .. } => 0,
             AttentionKind::WaitingInput => 1,
-            AttentionKind::Failed { .. } => 2,
-            AttentionKind::LongCommandDone => 3,
-            AttentionKind::AgentError => 2,
+            AttentionKind::Failed { .. } | AttentionKind::AgentError => 2,
+            AttentionKind::RateLimited => 3,
+            AttentionKind::FinishedUnread => 4,
+            AttentionKind::LongCommandDone => 5,
         }
+    }
+
+    /// The user cannot clear this by reading it: an agent is actually blocked (approval, a
+    /// question, a failure that needs a decision). It always counts for the badge.
+    pub const fn is_blocking(&self) -> bool {
+        matches!(
+            self,
+            AttentionKind::Approval { .. }
+                | AttentionKind::WaitingInput
+                | AttentionKind::Failed { .. }
+                | AttentionKind::AgentError
+        )
     }
 
     /// Short text for the row ("Espera tu respuesta").
@@ -72,6 +90,8 @@ impl AttentionKind {
             AttentionKind::Failed { exit_code } => format!("Falló (código {exit_code})"),
             AttentionKind::LongCommandDone => "Terminó un comando largo".to_string(),
             AttentionKind::AgentError => "Terminó con un error".to_string(),
+            AttentionKind::FinishedUnread => "Terminó · sin leer".to_string(),
+            AttentionKind::RateLimited => "Limitado por cuota".to_string(),
         }
     }
 
@@ -101,6 +121,47 @@ impl AttentionKind {
             _ => None,
         }
     }
+}
+
+/// Extra information the inbox shows next to an item (the host owns it; none of it is needed for
+/// a plain attention row). Kept beside the item so existing construction sites stay unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboxMeta {
+    /// Project the thread belongs to (folder name or full label).
+    pub project: Option<SharedString>,
+    /// Last line of agent text in the thread, for a quick glance.
+    pub last_line: Option<SharedString>,
+    /// New attention is unread until the user opens or marks the item read.
+    pub unread: bool,
+}
+
+impl Default for InboxMeta {
+    fn default() -> Self {
+        Self {
+            project: None,
+            last_line: None,
+            unread: true,
+        }
+    }
+}
+
+/// Quick actions of the inbox. The host answers them with the same APIs the chat uses
+/// (`ThreadRuntime::approve` / `send`); the model only says what the user asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InboxAction {
+    /// Allow the pending approval (`ApprovalDecision::Allow`).
+    Approve(AttentionId),
+    /// Reject the pending approval (`ApprovalDecision::Deny`).
+    Reject(AttentionId),
+    /// Send this one-line reply as a user message to the thread.
+    Reply { id: AttentionId, text: String },
+    /// The user read the item: drop it from the unread badge (it stays in the list).
+    MarkRead(AttentionId),
+}
+
+/// Counted as unread when the item has no metadata yet (every freshly fed item is new).
+fn unread_of(meta: Option<&InboxMeta>) -> bool {
+    meta.is_none_or(|m| m.unread)
 }
 
 /// Name of an agent for the mark (`AgentMark::from_name` understands it).
@@ -149,11 +210,15 @@ pub enum AttentionEvent {
 #[derive(Default)]
 pub struct AttentionModel {
     items: Vec<AttentionItem>,
+    /// Per-item inbox data (project, last line, unread). Absent = unread, nothing extra.
+    meta: HashMap<AttentionId, InboxMeta>,
     /// Last item jumped to and the index it had: where `next_target` continues from.
     cursor: Option<(AttentionId, usize)>,
 }
 
 impl EventEmitter<AttentionEvent> for AttentionModel {}
+
+impl EventEmitter<InboxAction> for AttentionModel {}
 
 impl AttentionModel {
     pub fn new() -> Self {
@@ -164,6 +229,7 @@ impl AttentionModel {
     /// change (a repeated event must not reset the clock), and an `Approval` is not downgraded to
     /// `WaitingInput` (the ACP driver emits both for one request).
     pub fn upsert(&mut self, mut item: AttentionItem, cx: &mut Context<Self>) {
+        let mut fresh_attention = true;
         if let Some(old) = self.items.iter_mut().find(|i| i.id == item.id) {
             if matches!(old.kind, AttentionKind::Approval { .. })
                 && item.kind == AttentionKind::WaitingInput
@@ -172,13 +238,20 @@ impl AttentionModel {
             }
             if old.kind == item.kind {
                 item.since = old.since;
+                fresh_attention = false;
             }
-            if *old == item {
+            if *old == item && !fresh_attention {
                 return;
             }
-            *old = item;
+            *old = item.clone();
         } else {
-            self.items.push(item);
+            self.items.push(item.clone());
+        }
+        // A new kind of attention starts unread again, even if the previous one was read.
+        if fresh_attention
+            && let Some(meta) = self.meta.get_mut(&item.id)
+        {
+            meta.unread = true;
         }
         self.changed(cx);
     }
@@ -189,6 +262,7 @@ impl AttentionModel {
         self.items.retain(|i| i.id.as_ref() != id);
         let removed = self.items.len() != before;
         if removed {
+            self.meta.remove(id);
             self.changed(cx);
         }
         removed
@@ -197,8 +271,17 @@ impl AttentionModel {
     /// Removes every item whose focus target is `target` (the tab was closed).
     pub fn remove_target(&mut self, target: &FocusTarget, cx: &mut Context<Self>) {
         let before = self.items.len();
+        let gone: Vec<AttentionId> = self
+            .items
+            .iter()
+            .filter(|i| &i.focus_target == target)
+            .map(|i| i.id.clone())
+            .collect();
         self.items.retain(|i| &i.focus_target != target);
         if self.items.len() != before {
+            for id in gone {
+                self.meta.remove(&id);
+            }
             self.changed(cx);
         }
     }
@@ -206,14 +289,95 @@ impl AttentionModel {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         if !self.items.is_empty() {
             self.items.clear();
+            self.meta.clear();
             self.cursor = None;
             self.changed(cx);
         }
     }
 
-    /// Items waiting for the user (for the status bar).
+    /// What the badge shows: blocking items always, plus unread finished / rate-limited ones.
     pub fn count(&self) -> usize {
-        self.items.len()
+        self.items
+            .iter()
+            .filter(|i| i.kind.is_blocking() || self.is_unread(i.id.as_ref()))
+            .count()
+    }
+
+    /// Items the user has not read yet (blocking or not).
+    pub fn unread_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| self.is_unread(i.id.as_ref()))
+            .count()
+    }
+
+    /// Is item `id` unread? Unknown ids are unread (they have no metadata).
+    pub fn is_unread(&self, id: &str) -> bool {
+        unread_of(self.meta.get(id))
+    }
+
+    /// The inbox metadata of `id`, when the host set any.
+    pub fn meta(&self, id: &str) -> Option<&InboxMeta> {
+        self.meta.get(id)
+    }
+
+    /// Replaces the inbox metadata of `id` (project, last line, unread). No-op without the item?
+    /// No: the host may set it just before `upsert`; it is kept until the item is removed.
+    pub fn set_meta(&mut self, id: &str, meta: InboxMeta, cx: &mut Context<Self>) {
+        let old = self.meta.insert(SharedString::from(id.to_owned()), meta);
+        if old.as_ref() != self.meta.get(id) {
+            self.changed(cx);
+        }
+    }
+
+    /// Mutates the metadata of `id` in place (creating it unread when absent).
+    pub fn update_meta(&mut self, id: &str, f: impl FnOnce(&mut InboxMeta), cx: &mut Context<Self>) {
+        let meta = self
+            .meta
+            .entry(SharedString::from(id.to_owned()))
+            .or_default();
+        f(meta);
+        self.changed(cx);
+    }
+
+    /// The user read the item: it no longer counts for the badge.
+    pub fn mark_read(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.is_unread(id) {
+            return;
+        }
+        self.update_meta(id, |m| m.unread = false, cx);
+        cx.emit(InboxAction::MarkRead(SharedString::from(id.to_owned())));
+    }
+
+    /// The item is new again (a new finish, a new question).
+    pub fn mark_unread(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.update_meta(id, |m| m.unread = true, cx);
+    }
+
+    /// `Aprobar` on an approval: emits [`InboxAction::Approve`].
+    pub fn approve(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.get(id).is_some() {
+            cx.emit(InboxAction::Approve(SharedString::from(id.to_owned())));
+        }
+    }
+
+    /// `Rechazar` on an approval: emits [`InboxAction::Reject`].
+    pub fn reject(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.get(id).is_some() {
+            cx.emit(InboxAction::Reject(SharedString::from(id.to_owned())));
+        }
+    }
+
+    /// `Responder`: emits [`InboxAction::Reply`] with the one-line text (empty = nothing).
+    pub fn reply(&mut self, id: &str, text: impl Into<String>, cx: &mut Context<Self>) {
+        let text = text.into();
+        if text.trim().is_empty() || self.get(id).is_none() {
+            return;
+        }
+        cx.emit(InboxAction::Reply {
+            id: SharedString::from(id.to_owned()),
+            text,
+        });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -287,7 +451,7 @@ impl AttentionModel {
 
     fn changed(&mut self, cx: &mut Context<Self>) {
         cx.emit(AttentionEvent::Changed {
-            count: self.items.len(),
+            count: self.count(),
         });
         cx.notify();
     }
@@ -489,6 +653,119 @@ mod tests {
             AttentionKind::from_agent_event(&AgentEvent::Status(AgentStatus::Done)),
             None
         );
+    }
+
+    #[gpui::test]
+    fn inbox_order_puts_blocking_first_then_rate_limited_then_finished(cx: &mut TestAppContext) {
+        let m = cx.new(|_| AttentionModel::new());
+        m.update(cx, |m, cx| {
+            m.upsert(item("done", AttentionKind::FinishedUnread, 400), cx);
+            m.upsert(item("long", AttentionKind::LongCommandDone, 500), cx);
+            m.upsert(item("rate", AttentionKind::RateLimited, 300), cx);
+            m.upsert(item("error", AttentionKind::AgentError, 200), cx);
+            m.upsert(item("warn", AttentionKind::Failed { exit_code: 2 }, 150), cx);
+            m.upsert(item("ask", AttentionKind::WaitingInput, 100), cx);
+            m.upsert(item("appr", approval(), 1), cx);
+        });
+        m.read_with(cx, |m, _| {
+            assert_eq!(
+                ids(m),
+                ["appr", "ask", "error", "warn", "rate", "done", "long"]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn unread_badge_counts_blocking_and_unread_and_clears_on_read(cx: &mut TestAppContext) {
+        let m = cx.new(|_| AttentionModel::new());
+        m.update(cx, |m, cx| {
+            m.upsert(item("appr", approval(), 1), cx);
+            m.upsert(item("done", AttentionKind::FinishedUnread, 1), cx);
+            m.upsert(item("long", AttentionKind::LongCommandDone, 1), cx);
+            // Everything new is unread.
+            assert_eq!(m.count(), 3);
+            assert_eq!(m.unread_count(), 3);
+            // Reading a finished item clears it from both counts but keeps it in the list.
+            m.mark_read("done", cx);
+            assert_eq!(m.count(), 2);
+            assert_eq!(m.unread_count(), 2);
+            assert_eq!(m.items().len(), 3);
+            assert!(!m.is_unread("done"));
+            // A blocking item still counts even if the host marked it read.
+            m.mark_read("appr", cx);
+            assert_eq!(m.count(), 2, "the approval is still blocking");
+            assert_eq!(m.unread_count(), 1, "only the long command is unread");
+            // A different kind of attention on the same id is unread again.
+            m.upsert(item("done", AttentionKind::WaitingInput, 0), cx);
+            assert!(m.is_unread("done"));
+            // Removing the item drops its metadata.
+            m.remove("done", cx);
+            assert!(m.meta("done").is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn inbox_metadata_and_actions(cx: &mut TestAppContext) {
+        let m = cx.new(|_| AttentionModel::new());
+        let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = actions.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&m, move |_, e: &InboxAction, _| {
+                log.borrow_mut().push(e.clone())
+            })
+        });
+        m.update(cx, |m, cx| {
+            m.upsert(item("a", approval(), 1), cx);
+            m.upsert(item("b", AttentionKind::WaitingInput, 1), cx);
+            m.set_meta(
+                "a",
+                InboxMeta {
+                    project: Some("Terminal".into()),
+                    last_line: Some("voy a borrar build/".into()),
+                    unread: true,
+                },
+                cx,
+            );
+            assert_eq!(
+                m.meta("a").and_then(|m| m.project.as_ref()).map(|p| p.to_string()),
+                Some("Terminal".to_string())
+            );
+            m.approve("a", cx);
+            m.reject("a", cx);
+            m.reply("b", "  sí, adelante  ", cx);
+            m.reply("b", "   ", cx); // empty: nothing
+            m.approve("nope", cx); // unknown: nothing
+            m.mark_read("b", cx);
+        });
+        let log = actions.borrow();
+        assert_eq!(
+            *log,
+            vec![
+                InboxAction::Approve("a".into()),
+                InboxAction::Reject("a".into()),
+                InboxAction::Reply {
+                    id: "b".into(),
+                    text: "  sí, adelante  ".into()
+                },
+                InboxAction::MarkRead("b".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn kind_classification() {
+        assert!(approval().is_blocking());
+        assert!(AttentionKind::WaitingInput.is_blocking());
+        assert!(AttentionKind::AgentError.is_blocking());
+        assert!(!AttentionKind::FinishedUnread.is_blocking());
+        assert!(!AttentionKind::RateLimited.is_blocking());
+        assert!(!AttentionKind::LongCommandDone.is_blocking());
+        assert!(AttentionKind::Approval { tool: String::new(), detail: String::new() }.rank() < AttentionKind::WaitingInput.rank());
+        assert!(AttentionKind::Failed { exit_code: 1 }.rank() < AttentionKind::RateLimited.rank());
+        assert!(AttentionKind::RateLimited.rank() < AttentionKind::FinishedUnread.rank());
+        assert!(AttentionKind::FinishedUnread.rank() < AttentionKind::LongCommandDone.rank());
+        assert_eq!(AttentionKind::FinishedUnread.text(), "Terminó · sin leer");
+        assert_eq!(AttentionKind::RateLimited.text(), "Limitado por cuota");
     }
 
     #[test]

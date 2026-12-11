@@ -16,6 +16,31 @@ pub const MAX_DIFF_BYTES: usize = 60 * 1024;
 /// Recent subjects collected (language and style of the history).
 pub const RECENT_SUBJECTS: usize = 15;
 
+/// Pathspecs that keep obvious secret files (environment files, keys, certificates, credentials)
+/// out of the diff sent to the agent. The first entry makes the others exclusions of "everything".
+pub const SECRET_PATHSPECS: &[&str] = &[
+    ".",
+    ":(exclude,glob)**/.env",
+    ":(exclude,glob)**/.env.*",
+    ":(exclude,glob)**/*.pem",
+    ":(exclude,glob)**/*.key",
+    ":(exclude,glob)**/*.pfx",
+    ":(exclude,glob)**/*.p12",
+    ":(exclude,glob)**/*.keystore",
+    ":(exclude,glob)**/*.jks",
+    ":(exclude,glob)**/id_rsa*",
+    ":(exclude,glob)**/id_ed25519*",
+    ":(exclude,glob)**/id_ecdsa*",
+    ":(exclude,glob)**/.npmrc",
+    ":(exclude,glob)**/.netrc",
+    ":(exclude,glob)**/credentials*",
+    ":(exclude,glob)**/*.secret",
+    ":(exclude,glob)**/secrets.json",
+    ":(exclude,glob)**/secrets.yml",
+    ":(exclude,glob)**/secrets.yaml",
+    ":(exclude,glob)**/secrets.toml",
+];
+
 /// What is being drafted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DraftKind {
@@ -333,6 +358,22 @@ impl Repo {
             .map(str::to_owned)
     }
 
+    /// `git diff --stat` and `git diff` for `rev_args`, without the files of [`SECRET_PATHSPECS`].
+    /// Ignored files never show up in a diff unless they were force-added.
+    fn diff_pair(&self, rev_args: &[&str]) -> Result<(String, String)> {
+        let run = |first: &[&str]| {
+            let mut args: Vec<&str> = first.to_vec();
+            args.extend_from_slice(rev_args);
+            args.push("--");
+            args.extend_from_slice(SECRET_PATHSPECS);
+            crate::exec::run_git_ok(&self.root, &args).map(|r| r.stdout_string())
+        };
+        Ok((
+            run(&["diff", "--stat", "--no-color", "--no-ext-diff"])?,
+            run(&["diff", "--no-color", "--no-ext-diff"])?,
+        ))
+    }
+
     /// Collects what [`draft_prompt`] needs: for a commit, the staged diff; for a PR, the diff of
     /// the branch against its base (`base...HEAD`), falling back to the staged diff when there is
     /// no base. The diff is capped and redacted. Local `git` only; spends nothing.
@@ -341,20 +382,17 @@ impl Repo {
             DraftKind::Commit => None,
             DraftKind::PullRequest => self.base_ref().map(|b| format!("{b}...HEAD")),
         };
-        let mut stat_args = vec!["diff", "--stat", "--no-color", "--no-ext-diff"];
-        let mut diff_args = vec!["diff", "--no-color", "--no-ext-diff"];
-        match &range {
-            Some(r) => {
-                stat_args.push(r);
-                diff_args.push(r);
-            }
-            None => {
-                stat_args.push("--cached");
-                diff_args.push("--cached");
+        let (mut stat, mut diff) = match &range {
+            Some(r) => self.diff_pair(&[r.as_str()])?,
+            None => self.diff_pair(&["--cached"])?,
+        };
+        // Nothing staged: describe all the tracked changes, like the Commit button's preflight
+        // would offer (`git diff HEAD`). A repository without commits has no `HEAD`: keep it empty.
+        if kind == DraftKind::Commit && stat.trim().is_empty() && diff.trim().is_empty() {
+            if let Ok((s, d)) = self.diff_pair(&["HEAD"]) {
+                (stat, diff) = (s, d);
             }
         }
-        let stat = crate::exec::run_git_ok(&self.root, &stat_args)?.stdout_string();
-        let diff = crate::exec::run_git_ok(&self.root, &diff_args)?.stdout_string();
         let subjects = crate::exec::run_git(
             &self.root,
             &["log", "-n", &RECENT_SUBJECTS.to_string(), "--format=%s"],
@@ -467,5 +505,58 @@ mod tests {
         assert!(out.contains("[... diff recortado a 60 KB ...]"));
         // Small diffs pass through untouched.
         assert_eq!(cap_and_redact("+a\n-b\n"), "+a\n-b\n");
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn commit_draft_skips_secret_files_and_falls_back_to_all_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one
+").unwrap();
+        git(d, &["add", "."]);
+        git(d, &["commit", "-q", "-m", "init"]);
+        std::fs::write(d.join("a.txt"), "one
+two
+").unwrap();
+        std::fs::write(d.join(".env"), "KEY=1
+").unwrap();
+        std::fs::create_dir(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub/server.pem"), "pem
+").unwrap();
+        let repo = Repo::discover(d).unwrap().unwrap();
+
+        // Nothing staged: all tracked changes are described.
+        let i = repo.draft_input(DraftKind::Commit).unwrap();
+        assert!(i.diff.contains("+two"));
+        assert_eq!(i.recent_subjects, ["init"]);
+
+        // Force-added secrets never reach the diff, staged or not.
+        git(d, &["add", "-f", ".env", "sub/server.pem", "a.txt"]);
+        let i = repo.draft_input(DraftKind::Commit).unwrap();
+        assert!(i.diff.contains("+two"));
+        for text in [&i.diff, &i.diff_stat] {
+            assert!(!text.contains(".env") && !text.contains("server.pem"), "{text}");
+        }
+    }
+
+    #[test]
+    fn commit_draft_of_a_clean_tree_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        let repo = Repo::discover(dir.path()).unwrap().unwrap();
+        assert!(repo.draft_input(DraftKind::Commit).unwrap().is_empty());
     }
 }

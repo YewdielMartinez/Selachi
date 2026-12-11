@@ -252,3 +252,37 @@ async fn a_chat_draft_loads_as_a_scratch_document_and_writes_nothing(cx: &mut Te
         "the draft never touches the disk"
     );
 }
+
+#[gpui::test]
+async fn importing_writes_selects_and_reports(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (panel, vcx) = open_panel(cx, dir.path(), None);
+    let curl = "curl -X POST https://api.test/x -H 'A: b' -d 'hola'".to_string();
+
+    panel.update(vcx, |panel, cx| {
+        panel.start_import(crate::view::Import::Text(curl), cx)
+    });
+    vcx.run_until_parked();
+
+    let expected = dir.path().join("http").join("api-test.http");
+    assert!(expected.exists());
+    let (path, requests, notice, files) = panel.read_with(vcx, |panel, _| {
+        (
+            panel.state.doc().map(|doc| doc.path.clone()),
+            panel.state.doc().map_or(0, |doc| doc.requests().len()),
+            panel.state.notice().map(str::to_string),
+            panel.state.files().to_vec(),
+        )
+    });
+    assert_eq!(path, Some(expected.clone()));
+    assert_eq!(requests, 1);
+    assert!(files.contains(&expected));
+    assert!(notice.unwrap().starts_with("Importadas 1 petición"));
+
+    panel.update(vcx, |panel, cx| {
+        panel.start_import(crate::view::Import::Text("no soy nada".into()), cx)
+    });
+    vcx.run_until_parked();
+    let notice = panel.read_with(vcx, |panel, _| panel.state.notice().map(str::to_string));
+    assert!(notice.unwrap().contains("formato"));
+}

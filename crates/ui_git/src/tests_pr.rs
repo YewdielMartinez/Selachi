@@ -589,7 +589,7 @@ async fn nothing_to_describe_says_so_without_asking_the_agent(cx: &mut TestAppCo
     assert!(seen.borrow().is_empty(), "no staged diff, no tokens");
     model.read_with(cx, |m, _| {
         assert_eq!(m.drafting(), None);
-        assert!(m.quiet_error().unwrap().contains("staged"));
+        assert_eq!(m.quiet_error(), Some("No hay cambios que describir"));
     });
 }
 
@@ -667,4 +667,70 @@ async fn the_pr_tab_is_only_listed_with_a_pr_integration(cx: &mut TestAppContext
     panel.update(vcx, |p, cx| p.select_tab(Tab::Pr, cx));
     vcx.run_until_parked();
     assert!(model.read_with(vcx, |m, _| !m.pr_view().is_visible()));
+}
+
+#[gpui::test]
+async fn generating_a_message_replaces_the_text_keeping_undo(cx: &mut TestAppContext) {
+    // Nothing staged, one tracked change: the draft describes all changes.
+    let dir = temp_repo();
+    std::fs::write(dir.path().join("a.txt"), "one
+uno
+three
+").unwrap();
+    let model = cx.new(|_| GitModel::new());
+    let (m, c) = (model.clone(), ctx(WidthClass::Regular, dir.path()));
+    let (panel, vcx) = ui_kit::testing::open_window(cx, move |_, cx| {
+        m.update(cx, |m, cx| m.set_root(c.cwd.clone(), cx));
+        GitPanel::new(c, m, cx)
+    });
+    vcx.run_until_parked();
+    let seen = events(vcx, &model);
+    panel.update(vcx, |p, cx| p.set_message("mi borrador", "", cx));
+
+    // idle -> running
+    model.update(vcx, |m, cx| m.request_draft(DraftKind::Commit, cx));
+    vcx.run_until_parked();
+    assert_eq!(
+        model.read_with(vcx, |m, _| m.drafting()),
+        Some(DraftKind::Commit)
+    );
+    let ev = seen.borrow().last().cloned().unwrap();
+    let GitPanelEvent::DraftMessage { staged_diff, .. } = &ev else {
+        panic!("expected DraftMessage, got {ev:?}");
+    };
+    assert!(staged_diff.contains("+uno"));
+
+    // running -> cancelled: a late answer changes nothing.
+    model.update(vcx, |m, cx| m.cancel_draft(cx));
+    model.update(vcx, |m, cx| m.set_draft(DraftKind::Commit, "late", cx));
+    vcx.run_until_parked();
+    assert_eq!(panel.read_with(vcx, |p, cx| p.message(cx)), "mi borrador");
+
+    // running -> filled: replaces the text, Ctrl+Z brings the draft back.
+    model.update(vcx, |m, cx| m.request_draft(DraftKind::Commit, cx));
+    vcx.run_until_parked();
+    model.update(vcx, |m, cx| {
+        m.set_draft(DraftKind::Commit, "fix: cambia a.txt", cx)
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        panel.read_with(vcx, |p, cx| p.message(cx)),
+        "fix: cambia a.txt"
+    );
+    let subject = panel.read_with(vcx, |p, _| p.test_subject());
+    assert!(subject.update(vcx, |f, cx| f.undo(cx)));
+    assert_eq!(panel.read_with(vcx, |p, cx| p.message(cx)), "mi borrador");
+
+    // running -> error: the text stays, the reason is shown.
+    model.update(vcx, |m, cx| m.request_draft(DraftKind::Commit, cx));
+    vcx.run_until_parked();
+    model.update(vcx, |m, cx| {
+        m.fail_draft(DraftKind::Commit, "No se pudo redactar: x", cx)
+    });
+    vcx.run_until_parked();
+    assert_eq!(panel.read_with(vcx, |p, cx| p.message(cx)), "mi borrador");
+    assert_eq!(
+        model.read_with(vcx, |m, _| m.quiet_error().map(str::to_owned)),
+        Some("No se pudo redactar: x".into())
+    );
 }

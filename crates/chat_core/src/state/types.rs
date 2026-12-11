@@ -441,6 +441,8 @@ pub struct Changed {
     pub list: bool,
     /// The `queued` messages of the thread changed.
     pub queue: bool,
+    /// A Claude sub-agent started, did something or ended.
+    pub subagents: bool,
 }
 
 impl Changed {
@@ -454,6 +456,7 @@ impl Changed {
             || self.info
             || self.list
             || self.queue
+            || self.subagents
     }
 
     pub fn merge(&mut self, o: Changed) {
@@ -466,6 +469,7 @@ impl Changed {
         self.info |= o.info;
         self.list |= o.list;
         self.queue |= o.queue;
+        self.subagents |= o.subagents;
     }
 }
 
@@ -527,6 +531,10 @@ pub enum Persist {
     Title(String),
     /// The whole pending queue of the thread (already redacted).
     Queue(Vec<QueuedMessage>),
+    /// Drop every stored message with `seq` and above (rewind to a message).
+    Truncate(u32),
+    /// Whether the next turn must seed a fresh agent session with the surviving history.
+    Reseed(bool),
 }
 
 /// Result of a transition.

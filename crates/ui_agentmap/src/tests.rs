@@ -90,6 +90,8 @@ struct FakeSource {
     acts: Mutex<HashMap<i64, Vec<ActivityEvent>>>,
     act_reads: AtomicUsize,
     hint_reads: AtomicUsize,
+    /// The Claude sub-agents each thread has (memory-only state of the chat).
+    subs: Mutex<HashMap<i64, Vec<chat_core::SubAgentNode>>>,
 }
 
 impl SessionSource for FakeSource {
@@ -124,6 +126,10 @@ impl SessionSource for FakeSource {
     fn live_hint(&self, _id: ThreadId) -> LiveHint {
         self.hint_reads.fetch_add(1, Ordering::SeqCst);
         LiveHint::None
+    }
+
+    fn subagents(&self, id: ThreadId) -> Vec<chat_core::SubAgentNode> {
+        self.subs.lock().unwrap().get(&id.0).cloned().unwrap_or_default()
     }
 
     fn updates(&self) -> Option<UnboundedReceiver<ThreadUpdate>> {
@@ -2881,4 +2887,113 @@ fn the_plan_board_lists_plans_and_renders_a_card_detail(cx: &mut TestAppContext)
         testing::bounds_of(vcx, "agentmap-plan-board").is_some(),
         "the plan board must be on screen"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claude sub-agents
+// ---------------------------------------------------------------------------------------------
+
+/// A thread with one running sub-agent that is reading a file.
+fn running_subagents() -> Vec<chat_core::SubAgentNode> {
+    let mut s = chat_core::SubAgents::default();
+    s.task_call(
+        "toolu_a",
+        &serde_json::json!({"description": "Revisar el parser", "prompt": "Lee src/parser.rs",
+            "subagent_type": "Explore", "model": "sonnet"}),
+        None,
+        store::now_ms() - 5_000,
+    );
+    s.apply(
+        "toolu_a",
+        agents_driver::SubAgentEvent::ToolCall {
+            id: "r1".into(),
+            kind: agents_driver::ToolKind::Read,
+            name: "Read".into(),
+            title: "src/parser.rs".into(),
+            input_json: serde_json::json!({}),
+        },
+        store::now_ms() - 4_000,
+    );
+    s.nodes().to_vec()
+}
+
+#[gpui::test]
+fn claude_subagents_appear_under_their_chat_and_follow_its_updates(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    let key = NodeKey::SubAgent {
+        thread: ThreadId(1),
+        id: "toolu_a".into(),
+    };
+    cx.read_entity(&m, |m, _| assert!(m.forest().index_of(&key).is_none()));
+
+    // the chat spawns a sub-agent and says so in its update stream
+    rig.source.subs.lock().unwrap().insert(1, running_subagents());
+    let _ = rig.updates.unbounded_send(ThreadUpdate {
+        thread_id: ThreadId(1),
+        revision: 1,
+        status: ThreadStatus::Working,
+        changed: Changed {
+            subagents: true,
+            ..Changed::default()
+        },
+    });
+    settle(cx);
+    cx.executor().advance_clock(CHAT_DEBOUNCE * 2);
+    settle(cx);
+    cx.read_entity(&m, |m, _| {
+        let f = m.forest();
+        let ix = f.index_of(&key).expect("sub-agent node");
+        let root = f.index_of(&NodeKey::Thread(ThreadId(1))).unwrap();
+        assert_eq!(f.nodes[ix].parent, Some(root));
+        assert_eq!(f.nodes[ix].title, "Revisar el parser");
+        // the row says what it is doing, and the live clock runs (it has something to move)
+        assert_eq!(m.live_text(&key).as_deref(), Some("Leyendo src/parser.rs"));
+        assert!(m.has_live_lines());
+        assert!(m.live_timer_armed());
+    });
+
+    // it ends: no line, and (the other runs aside) the clock has nothing of it to move
+    let mut done = running_subagents();
+    let mut s = chat_core::SubAgents::default();
+    s.task_call("toolu_a", &serde_json::json!({"description": "Revisar el parser"}), None, 0);
+    s.task_result("toolu_a", true, "listo", 10);
+    done.clear();
+    done.extend(s.nodes().iter().cloned());
+    rig.source.subs.lock().unwrap().insert(1, done);
+    m.update(cx, |m, cx| m.refresh(cx));
+    settle(cx);
+    cx.read_entity(&m, |m, _| {
+        assert_eq!(m.live_text(&key), None);
+        let ix = m.forest().index_of(&key).unwrap();
+        assert!(!m.forest().nodes[ix].status.is_active());
+    });
+}
+
+#[gpui::test]
+fn the_subagent_inspector_paints_and_the_prompt_is_collapsible(cx: &mut TestAppContext) {
+    let rig = rig();
+    rig.source.subs.lock().unwrap().insert(1, running_subagents());
+    let m = model(cx, &rig);
+    let (view, vcx) = open_view(cx, &m);
+    m.update(vcx, |m, cx| m.refresh(cx));
+    vcx.run_until_parked();
+    let key = NodeKey::SubAgent {
+        thread: ThreadId(1),
+        id: "toolu_a".into(),
+    };
+    assert!(testing::bounds_of(vcx, "agentmap-row-sub-1-toolu_a").is_some(), "row painted");
+    view.update(vcx, |v, cx| v.select(Some(key), cx));
+    vcx.run_until_parked();
+    assert!(testing::bounds_of(vcx, "agentmap-subagent-body").is_some());
+    // the prompt starts collapsed and opens with its button
+    assert!(testing::bounds_of(vcx, "agentmap-subagent-prompt-text").is_none());
+    view.update(vcx, |v, cx| {
+        v.sub_prompt_open = true;
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert!(testing::bounds_of(vcx, "agentmap-subagent-prompt-text").is_some());
 }

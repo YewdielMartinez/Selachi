@@ -1,5 +1,5 @@
 //! Copy of the "¿Qué construimos?" screen that needs no agent: the greeting by the hour and the
-//! suggestions that can be known for free (a prompt that fills the composer, never sends by itself).
+//! starter chips (the built-in prompt templates) that fill the composer, never send by itself.
 
 /// The greeting for a local hour of the day (`0..=23`).
 pub fn greeting(hour: u32) -> &'static str {
@@ -13,7 +13,8 @@ pub fn greeting(hour: u32) -> &'static str {
 /// Up to four suggestions as `(chip label, prompt it puts in the composer)`.
 ///
 /// Only with a project: a draft without one cannot start a thread. A previous thread of the same
-/// project comes first, because continuing is the likeliest next step.
+/// project comes first, because continuing is the likeliest next step; the rest are the built-in
+/// "Plantillas" (their chip text is an invisible marker that opens the placeholder form).
 pub fn suggestions(
     has_project: bool,
     has_previous_thread: bool,
@@ -28,18 +29,7 @@ pub fn suggestions(
             "Continúa donde lo dejamos en la última tarea.",
         ));
     }
-    out.push((
-        "Explica este proyecto",
-        "Explica la estructura de este proyecto y sus partes principales.",
-    ));
-    out.push((
-        "Revisa los cambios sin commit",
-        "Revisa los cambios sin commit y dime qué riesgos ves.",
-    ));
-    out.push((
-        "Busca TODOs y riesgos",
-        "Busca TODOs, FIXME y puntos frágiles en el código.",
-    ));
+    out.extend(crate::templates::starter_chips());
     out.truncate(4);
     out
 }
@@ -67,10 +57,13 @@ mod tests {
     }
 
     #[test]
-    fn three_suggestions_for_a_project_without_history() {
+    fn a_project_starts_with_four_templates() {
         let s = suggestions(true, false);
-        assert_eq!(s.len(), 3);
-        assert_eq!(s[0].0, "Explica este proyecto");
+        assert_eq!(s.len(), 4);
+        assert_eq!(s[0].0, "Arreglar un bug");
+        assert!(s.iter().all(|(label, chip)| {
+            !label.is_empty() && crate::templates::template_for_chip(chip).is_some()
+        }));
     }
 
     #[test]
@@ -78,6 +71,7 @@ mod tests {
         let s = suggestions(true, true);
         assert_eq!(s.len(), 4);
         assert_eq!(s[0].0, "Continúa la última tarea");
+        assert_eq!(s[1].0, "Arreglar un bug");
         assert!(
             s.iter()
                 .all(|(label, prompt)| !label.is_empty() && !prompt.is_empty())

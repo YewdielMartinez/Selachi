@@ -83,6 +83,76 @@ pub fn share_settings(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What `claude auth status --json` says about an account folder. No token is ever part of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuthStatus {
+    pub logged_in: bool,
+    pub email: Option<String>,
+    /// `claude.ai` (subscription) or `console` (API billing).
+    pub auth_method: Option<String>,
+    /// `pro`, `max`, `team`, `enterprise`…
+    pub subscription: Option<String>,
+    pub org_name: Option<String>,
+}
+
+impl AuthStatus {
+    /// "Team", "Max"… for display; `None` when the CLI did not say.
+    pub fn plan_label(&self) -> Option<String> {
+        let s = self.subscription.as_deref()?.trim();
+        let mut chars = s.chars();
+        let first = chars.next()?;
+        Some(first.to_uppercase().chain(chars).collect())
+    }
+}
+
+/// Parses the JSON of `claude auth status`; only the fields above are read.
+pub fn parse_auth_status(json: &str) -> Option<AuthStatus> {
+    let v: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    Some(AuthStatus {
+        logged_in: v.get("loggedIn")?.as_bool()?,
+        email: text("email"),
+        auth_method: text("authMethod"),
+        subscription: text("subscriptionType"),
+        org_name: text("orgName"),
+    })
+}
+
+fn auth_command(exe: &Path, config_dir: Option<&Path>, sub: &str) -> std::process::Command {
+    let mut cmd = crate::proc::command_for(exe);
+    cmd.args(["auth", sub]);
+    let dir = config_dir.map(|d| d.to_string_lossy().into_owned());
+    crate::proc::apply_env(&mut cmd, &[crate::proc::claude_config_env(dir.as_deref())]);
+    cmd
+}
+
+/// Runs `claude auth status --json` for the account folder (`None` = default). Blocking (a Node
+/// start-up, about a second): call it off the UI thread. `None` when the CLI did not answer.
+pub fn auth_status(exe: &Path, config_dir: Option<&Path>) -> Option<AuthStatus> {
+    let mut cmd = auth_command(exe, config_dir, "status");
+    cmd.arg("--json");
+    let out = crate::proc::run_capture(cmd, std::time::Duration::from_secs(15))?;
+    parse_auth_status(&out)
+}
+
+/// Runs `claude auth logout` for the account folder and checks the result with the status.
+/// Blocking. The CLI removes its own credentials; nothing is read here.
+pub fn logout(exe: &Path, config_dir: Option<&Path>) -> Result<(), String> {
+    let cmd = auth_command(exe, config_dir, "logout");
+    crate::proc::run_capture(cmd, std::time::Duration::from_secs(20))
+        .ok_or_else(|| "Claude no respondió al cerrar la sesión.".to_string())?;
+    match auth_status(exe, config_dir) {
+        Some(s) if s.logged_in => Err("La sesión sigue abierta.".to_string()),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +212,19 @@ mod tests {
         assert!(b.join("skills/pdf/SKILL.md").is_file() && b.join("commands/ship.md").is_file());
         assert!(!b.join(".credentials.json").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_auth_status_json_is_parsed_without_tokens() {
+        let json = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"a@b.c","orgId":"o","orgName":"Org","subscriptionType":"team"}"#;
+        let s = parse_auth_status(json).unwrap();
+        assert!(s.logged_in);
+        assert_eq!(s.email.as_deref(), Some("a@b.c"));
+        assert_eq!(s.plan_label().as_deref(), Some("Team"));
+        assert_eq!(s.org_name.as_deref(), Some("Org"));
+        let out = parse_auth_status(r#"{"loggedIn":false}"#).unwrap();
+        assert!(!out.logged_in && out.email.is_none() && out.plan_label().is_none());
+        assert!(parse_auth_status("not json").is_none());
+        assert!(parse_auth_status("{}").is_none());
     }
 }

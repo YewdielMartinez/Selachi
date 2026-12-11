@@ -61,7 +61,7 @@ mod tone;
 
 pub use attention::{
     AttentionEvent, AttentionId, AttentionItem, AttentionKind, AttentionModel, FocusTarget,
-    agent_label, format_wait,
+    InboxAction, InboxMeta, agent_label, format_wait,
 };
 pub use attention_view::{AttentionPanelProvider, AttentionView, PANEL_ID as ATTENTION_PANEL_ID};
 pub use diff::{DiffRow, FileBody, FileDiff, FileStatus, ReviewSource, load_source};

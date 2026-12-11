@@ -326,7 +326,7 @@ impl AgentMapView {
                 .iter()
                 .filter_map(|p| {
                     let k = &forest.nodes[p.node].key;
-                    m.live_line(k).map(|l| (k.clone(), l.to_string()))
+                    m.live_text(k).map(|l| (k.clone(), l))
                 })
                 .collect()
         };

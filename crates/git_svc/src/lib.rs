@@ -39,24 +39,25 @@ pub use draft::{
 };
 pub use error::{Error, Result};
 pub use gh::{
-    checks, clean_log, failed_check_log, gh_available, parse_check_url, parse_checks,
-    parse_pr_list, parse_time, pick_pr, pr_for_branch, tail_lines, Check, CheckBucket,
-    CheckConclusion, CheckStatus, CheckTotals, GhClient, Mergeable, NewPr, PrInfo, PrState,
-    ReviewDecision, MAX_LOG_BYTES,
+    checks, clean_log, create_pr_fill, failed_check_log, gh_available, parse_check_url,
+    parse_checks, parse_pr_list, parse_time, pick_pr, pr_create_fill_argv, pr_for_branch,
+    tail_lines, Check, CheckBucket, CheckConclusion, CheckStatus, CheckTotals, GhClient,
+    Mergeable, NewPr, PrInfo, PrState, ReviewDecision, MAX_LOG_BYTES,
 };
 pub use gitignore::GitignoreMode;
 pub use history::{
     check_rev, compare_refs, file_diff_between, parse_log_entries, parse_name_status,
-    parse_numstat_z, parse_refs, Branch, CommitDetail, CommitFile, CommitFileStatus, CompareMode,
-    Comparison, LogEntry, LogQuery, RefKind, RefLabel, COMPARE_COMMITS, COMPARE_FILES,
-    MAX_FILE_BYTES,
+    parse_numstat_z, parse_refs, summarize_numstat, Branch, CommitDetail, CommitFile,
+    CommitFileStatus, CompareMode, Comparison, LogEntry, LogQuery, RefKind, RefLabel,
+    WorkingTreeStat, COMPARE_COMMITS, COMPARE_FILES, MAX_FILE_BYTES,
 };
-pub use repo::Repo;
+pub use repo::{merge_argv, merge_branch, Repo};
 pub use repos::{
     list_repos, project_repos, scan_roots, summarize, RepoFilter, RepoSummary, ScanRoot, DEFAULT_SCAN_DEPTH,
 };
 pub use status::{parse_status, ChangeKind, FileChange, RepoStatus};
 pub use watch::WatchHandle;
 pub use worktree::{
-    validate_worktree_name, CreatedWorktree, Editor, NewWorktree, Worktree, WorktreeLocation,
+    validate_worktree_name, worktree_main_root, CreatedWorktree, Editor, NewWorktree, Worktree,
+    WorktreeLocation,
 };

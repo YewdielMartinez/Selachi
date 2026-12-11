@@ -82,6 +82,14 @@ impl AppShell {
                     AttentionEvent::Dismiss(_) | AttentionEvent::Changed { .. } => this.refresh(cx),
                 },
             ));
+            // Inbox quick actions: answer the approval, reply to the thread.
+            self._subs.push(cx.subscribe_in(
+                &attention,
+                window,
+                |this, _, ev: &ui_review::InboxAction, _window, cx| {
+                    this.on_inbox_action(ev.clone(), cx)
+                },
+            ));
             // Status bar badge: shows the count, opens the attention panel.
             let weak = cx.weak_entity();
             self.status.update(cx, |s, cx| {

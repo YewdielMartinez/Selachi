@@ -487,6 +487,8 @@ pub struct MdRender<'a> {
     cache: Option<Rc<PathCache>>,
     /// Where the "Ejecutar" action of a command block sends its command (see [`RunCode`]).
     run: Option<RunCode>,
+    /// "Buscar en el hilo": occurrences of the query get the match tint (see `crate::find_bar`).
+    highlight: Option<crate::find_bar::Highlight>,
 }
 
 /// Sends the command of a code block to a terminal (the host's `OpenInTerminal`). Given to the
@@ -508,6 +510,7 @@ impl<'a> MdRender<'a> {
             cwd: None,
             cache: None,
             run: None,
+            highlight: None,
         }
     }
 
@@ -521,6 +524,12 @@ impl<'a> MdRender<'a> {
     /// Gives the command blocks their "Ejecutar" action (`None`: no action).
     pub fn with_run(mut self, run: Option<RunCode>) -> Self {
         self.run = run;
+        self
+    }
+
+    /// Tints the occurrences of the find query where the text is painted.
+    pub fn with_highlight(mut self, highlight: Option<crate::find_bar::Highlight>) -> Self {
+        self.highlight = highlight;
         self
     }
 
@@ -595,6 +604,7 @@ pub fn render_md_selectable(
 /// [`render_md_selectable`], resolving relative file paths against `cwd` and linking only the
 /// ones that exist (`cache` keeps the checks off the paint path). `run` gives the command blocks
 /// their "Ejecutar" action.
+#[allow(dead_code)]
 pub fn render_md_selectable_in(
     parsed: &ParsedMd,
     theme: Theme,
@@ -604,10 +614,26 @@ pub fn render_md_selectable_in(
     cache: &Rc<PathCache>,
     run: Option<RunCode>,
 ) -> AnyElement {
+    render_md_selectable_in_hl(parsed, theme, id_base, group, cwd, cache, run, None)
+}
+
+/// [`render_md_selectable_in`] with the find-bar tint over the matching spans.
+#[allow(clippy::too_many_arguments)]
+pub fn render_md_selectable_in_hl(
+    parsed: &ParsedMd,
+    theme: Theme,
+    id_base: usize,
+    group: &SelectionGroup,
+    cwd: &Path,
+    cache: &Rc<PathCache>,
+    run: Option<RunCode>,
+    highlight: Option<crate::find_bar::Highlight>,
+) -> AnyElement {
     let r = MdRender::new(theme, parsed, id_base)
         .with_group(group.clone())
         .with_links(cwd.to_path_buf(), cache.clone())
-        .with_run(run);
+        .with_run(run)
+        .with_highlight(highlight);
     let blocks: Vec<AnyElement> = parsed.blocks.iter().map(|b| render_block(b, &r)).collect();
     group.set_segments(r.segs.take());
     group
@@ -621,6 +647,7 @@ pub fn render_md_selectable_in(
 }
 
 /// Plain text (the user's own message) as one selectable segment, with its file paths as links.
+#[allow(dead_code)]
 pub fn render_plain_selectable(
     text: &str,
     theme: Theme,
@@ -629,12 +656,26 @@ pub fn render_plain_selectable(
     cwd: &Path,
     cache: &Rc<PathCache>,
 ) -> AnyElement {
+    render_plain_selectable_hl(text, theme, id_base, group, cwd, cache, None)
+}
+
+/// [`render_plain_selectable`] with the find-bar tint over the matching spans.
+#[allow(clippy::too_many_arguments)]
+pub fn render_plain_selectable_hl(
+    text: &str,
+    theme: Theme,
+    id_base: usize,
+    group: &SelectionGroup,
+    cwd: &Path,
+    cache: &Rc<PathCache>,
+    highlight: Option<crate::find_bar::Highlight>,
+) -> AnyElement {
     let mut segs = Segments::new();
     let seg = segs.push(text.to_owned(), Gap::Block);
     group.set_segments(segs);
     let links = file_links(text, Some(cwd), Some(cache));
     let accent = theme.colors.accent;
-    let styles: Vec<(Range<usize>, HighlightStyle)> = links
+    let mut styles: Vec<(Range<usize>, HighlightStyle)> = links
         .iter()
         .map(|(r, _)| {
             (
@@ -651,6 +692,18 @@ pub fn render_plain_selectable(
             )
         })
         .collect();
+    if let Some(hl) = &highlight {
+        let bg = crate::find_bar::tint(&theme);
+        styles.extend(hl.ranges(text).into_iter().map(|r| {
+            (
+                r,
+                HighlightStyle {
+                    background_color: Some(bg.into()),
+                    ..HighlightStyle::default()
+                },
+            )
+        }));
+    }
     group
         .container(ElementId::named_usize("md-plain", id_base), &theme)
         .w_full()
@@ -874,11 +927,13 @@ struct Seg {
     path: bool,
     /// The stretch is the `:line[:col]` suffix of an inline-code path.
     suffix: bool,
+    /// The stretch falls inside a find-bar match.
+    hl: bool,
 }
 
 /// Splits the text where the markdown style, a tone, a file link or a path (and its suffix)
 /// changes.
-fn segments(flat: &FlatInline, en: &Enrich) -> Vec<Seg> {
+fn segments(flat: &FlatInline, en: &Enrich, highlights: &[Range<usize>]) -> Vec<Seg> {
     let mut cuts = vec![0, flat.text.len()];
     for (r, _) in &flat.runs {
         cuts.extend([r.start, r.end]);
@@ -894,6 +949,9 @@ fn segments(flat: &FlatInline, en: &Enrich) -> Vec<Seg> {
         if let Some(s) = &p.suffix {
             cuts.extend([s.start, s.end]);
         }
+    }
+    for r in highlights {
+        cuts.extend([r.start, r.end]);
     }
     cuts.sort_unstable();
     cuts.dedup();
@@ -930,6 +988,9 @@ fn segments(flat: &FlatInline, en: &Enrich) -> Vec<Seg> {
                     .as_ref()
                     .is_some_and(|s| s.start <= r.start && r.end <= s.end)
             });
+            let hl = highlights
+                .iter()
+                .any(|h| h.start <= r.start && r.end <= h.end);
             Seg {
                 range: r,
                 style,
@@ -937,6 +998,7 @@ fn segments(flat: &FlatInline, en: &Enrich) -> Vec<Seg> {
                 file,
                 path,
                 suffix,
+                hl,
             }
         })
         .collect()
@@ -951,11 +1013,12 @@ fn inline_styles(
     flat: &FlatInline,
     en: &Enrich,
     theme: &Theme,
+    highlights: &[Range<usize>],
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let c = theme.colors;
-    segments(flat, en)
+    segments(flat, en, highlights)
         .into_iter()
-        .filter(|g| !g.style.is_plain() || g.tone.is_some())
+        .filter(|g| !g.style.is_plain() || g.tone.is_some() || g.hl)
         .map(|g| {
             let s = g.style;
             let mut h = HighlightStyle::default();
@@ -1001,6 +1064,9 @@ fn inline_styles(
             if g.suffix {
                 h.color = Some(c.muted.into());
             }
+            if g.hl {
+                h.background_color = Some(crate::find_bar::tint(theme).into());
+            }
             (g.range, h)
         })
         .collect()
@@ -1015,9 +1081,10 @@ fn code_runs(
     theme: &Theme,
     weight: FontWeight,
     color: Rgba,
+    highlights: &[Range<usize>],
 ) -> Vec<TextRun> {
     let c = theme.colors;
-    segments(flat, en)
+    segments(flat, en, highlights)
         .into_iter()
         .map(|g| {
             let s = g.style;
@@ -1049,6 +1116,9 @@ fn code_runs(
             if g.suffix {
                 fg = c.muted;
             }
+            if g.hl {
+                bg = Some(crate::find_bar::tint(theme));
+            }
             let linky = s.link || g.file || g.path;
             TextRun {
                 len: g.range.len(),
@@ -1077,6 +1147,11 @@ fn inline_el(
 ) -> AnyElement {
     let mut flat = flatten(inlines);
     let en = enrich_with(&flat, r.cwd.as_deref(), r.cache.as_deref());
+    let hl_ranges = r
+        .highlight
+        .as_ref()
+        .map(|h| h.ranges(&flat.text))
+        .unwrap_or_default();
     let has_code = flat.runs.iter().any(|(_, s)| s.code);
     // Paths are clickable like links; the group's `on_link` hook routes `selachi-file:`.
     flat.links
@@ -1085,17 +1160,17 @@ fn inline_el(
     if let (Some(group), Some(seg)) = (&r.group, r.seg(&flat.text)) {
         let sel = SelectableText::new(group, seg, SharedString::from(flat.text.clone()));
         let sel = if has_code {
-            sel.with_runs(code_runs(&flat, &en, &r.theme, weight, color))
+            sel.with_runs(code_runs(&flat, &en, &r.theme, weight, color, &hl_ranges))
         } else {
-            sel.with_highlights(inline_styles(&flat, &en, &r.theme))
+            sel.with_highlights(inline_styles(&flat, &en, &r.theme, &hl_ranges))
         };
         return sel.links(flat.links).into_any_element();
     }
     let text = if has_code {
-        let runs = code_runs(&flat, &en, &r.theme, weight, color);
+        let runs = code_runs(&flat, &en, &r.theme, weight, color, &hl_ranges);
         StyledText::new(SharedString::from(flat.text)).with_runs(runs)
     } else {
-        let styles = inline_styles(&flat, &en, &r.theme);
+        let styles = inline_styles(&flat, &en, &r.theme, &hl_ranges);
         StyledText::new(SharedString::from(flat.text)).with_highlights(styles)
     };
     if flat.links.is_empty() {
@@ -1693,10 +1768,29 @@ mod tests {
         assert_eq!(en.files.len(), 1);
         assert_eq!(en.files[0].1, "selachi-file:src/lib.rs:12");
         // one look per stretch: the segments tile the text
-        let segs = segments(&flat, &en);
+        let segs = segments(&flat, &en, &[]);
         assert_eq!(segs.first().map(|s| s.range.start), Some(0));
         assert_eq!(segs.last().map(|s| s.range.end), Some(flat.text.len()));
         assert!(segs.windows(2).all(|w| w[0].range.end == w[1].range.start));
+    }
+
+    #[test]
+    fn find_highlight_splits_and_marks_the_matching_spans() {
+        let parsed = parse_markdown("uno dos uno");
+        let MdBlock::Paragraph(inl) = &parsed.blocks[0] else {
+            panic!("{:?}", parsed.blocks)
+        };
+        let flat = flatten(inl);
+        let en = enrich(&flat);
+        let hl = crate::find_bar::find_all(&flat.text, "uno", false);
+        assert_eq!(hl.len(), 2);
+        let segs = segments(&flat, &en, &hl);
+        let marked: Vec<&str> = segs
+            .iter()
+            .filter(|s| s.hl)
+            .map(|s| &flat.text[s.range.clone()])
+            .collect();
+        assert_eq!(marked, vec!["uno", "uno"]);
     }
 
     #[test]

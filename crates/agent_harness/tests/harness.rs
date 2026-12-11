@@ -153,7 +153,12 @@ fn worktree_run_end_to_end() {
             job.is_some_and(|j| j != 0),
             "agent must be created inside the Job Object"
         );
-        assert_eq!(rec.sent, vec!["review and fix a.txt".to_string()]);
+        assert_eq!(rec.sent.len(), 1);
+        assert!(
+            rec.sent[0].ends_with("review and fix a.txt"),
+            "{:?}",
+            rec.sent
+        );
         assert_eq!(rec.shutdowns, 1, "the agent is stopped when the run ends");
     }
     assert_eq!(h.jobs().jobs_opened(), 1);

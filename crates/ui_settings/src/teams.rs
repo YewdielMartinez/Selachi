@@ -565,9 +565,46 @@ pub fn validate_team(t: &Team, taken: &[String], roles: &[String]) -> Vec<Issue>
 // Dry run
 // ---------------------------------------------------------------------------------------------
 
+/// A duration in words: «20 minutos», «90 segundos», «2 min 30 s».
+fn duration_words(secs: u64) -> String {
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} minutos", secs / 60)
+    } else if secs > 60 {
+        format!("{} min {} s", secs / 60, secs % 60)
+    } else {
+        format!("{secs} segundos")
+    }
+}
+
+/// The limits the run enforces, as the prompt tells them (same layout as the harness).
+fn limits_block(timeout: Option<u64>, budget_tokens: Option<u64>) -> String {
+    if timeout.is_none() && budget_tokens.is_none() {
+        return String::new();
+    }
+    let mut s = String::from("\n## Límites de esta ejecución\n");
+    if let Some(t) = timeout {
+        s.push_str(&format!("- Tiempo máximo: {}.\n", duration_words(t)));
+    }
+    if let Some(b) = budget_tokens {
+        s.push_str(&format!("- Presupuesto de tokens: {b}.\n"));
+    }
+    s.push_str(
+        "Usa los recursos que la tarea necesite; si el tiempo se acaba, deja el trabajo en un estado \
+         coherente y di qué falta.\n",
+    );
+    s
+}
+
 /// The prompt a role gets. **Same layout as `agent_harness::teams::engine::role_prompt`**: the app
-/// crate keeps the two equal with a parity test.
-pub fn role_prompt(team_name: &str, role: &Role, task: &str, extra: Option<&str>) -> String {
+/// crate keeps the two equal with a parity test. `budget_tokens` is the role's share of the team's
+/// budget, when the team has one.
+pub fn role_prompt(
+    team_name: &str,
+    role: &Role,
+    task: &str,
+    extra: Option<&str>,
+    budget_tokens: Option<u64>,
+) -> String {
     let output = if role.output.trim().is_empty() {
         "Un informe claro en Markdown: hallazgos o cambios, archivos afectados y siguientes pasos."
     } else {
@@ -581,6 +618,7 @@ pub fn role_prompt(team_name: &str, role: &Role, task: &str, extra: Option<&str>
         output,
         task.trim()
     );
+    s.push_str(&limits_block(role.timeout, budget_tokens));
     if let Some(x) = extra.map(str::trim).filter(|x| !x.is_empty()) {
         s.push('\n');
         s.push_str(x);
@@ -629,6 +667,17 @@ fn stand_in(role: &Role, profile: Option<&Profile>) -> Profile {
         }
     }
     p
+}
+
+/// The share of the team's budget a role gets, exactly like `allocate_budget` with nothing spent.
+fn role_share(team: &Team, role: &Role, planned: u64) -> Option<u64> {
+    match team.budget_tokens {
+        Some(total) => {
+            let share = total.div_ceil(planned.max(1));
+            Some(role.budget_tokens.unwrap_or(share).min(total))
+        }
+        None => role.budget_tokens,
+    }
 }
 
 /// The dry run of a team over the roles and profiles that exist. Nothing is run.
@@ -694,10 +743,14 @@ pub fn dry_run(
                 eff.worktree = true;
                 eff.worktree_forced = true;
             }
-            let body = role_prompt(&team.name, role, task, extra);
+            let body = role_prompt(&team.name, role, task, extra, role_share(team, role, planned));
             let prompt = match profile {
                 Some(pr) => profiles::final_prompt(pr, &body, &[]),
-                None => store::redact(&body).text,
+                None => store::redact(&format!(
+                    "{}\n\n=== TASK ===\n{body}",
+                    profiles::PROBLEMS_BLOCK
+                ))
+                .text,
             };
             RoleDryRun {
                 role: role.name.clone(),

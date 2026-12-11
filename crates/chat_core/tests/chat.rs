@@ -169,6 +169,8 @@ fn claude_tools_fixture_groups_plan_and_approvals() {
                 "text:Done.",
                 "Explored · 1 file",
                 "command:cargo build:Failed",
+                // The checklist tool call is kept (the chat renders it as a task card).
+                "tool:TodoWrite",
                 "approval:Bash:Pending",
             ]
         );
@@ -236,7 +238,14 @@ fn claude_tools_fixture_groups_plan_and_approvals() {
     let db = ChatDb::open(store.db_path()).unwrap();
     let runs = db.load_tool_runs(rec.id).unwrap();
     let kinds: Vec<_> = runs.iter().map(|r| (r.kind.as_str(), r.ok)).collect();
-    assert_eq!(kinds, [("read", Some(true)), ("command", Some(false))]);
+    assert_eq!(
+        kinds,
+        [
+            ("read", Some(true)),
+            ("command", Some(false)),
+            ("other:TodoWrite", None),
+        ]
+    );
     let ap = db.load_approvals(rec.id).unwrap();
     assert_eq!(ap[0].request_id, "req_1");
     assert_eq!(ap[0].decision.as_deref(), Some("always"));

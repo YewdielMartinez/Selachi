@@ -353,6 +353,38 @@ impl BlockTracker {
         clean_lines(&raw)
     }
 
+    /// Flattens a finished block to a bounded [`BlockSnapshot`] (command, output and exit code) for
+    /// [`crate::context`]. Only the last `max_lines` output lines are read, so a huge log never
+    /// copies its whole scrollback on the PTY thread.
+    pub(crate) fn snapshot<L: EventListener>(
+        &self,
+        term: &Term<L>,
+        id: BlockId,
+        max_bytes: usize,
+        max_lines: u64,
+    ) -> Option<crate::context::BlockSnapshot> {
+        let b = self.get(id)?;
+        let end = self.output_limit(term, b);
+        let span = end.saturating_sub(b.output_start);
+        let start = if span > max_lines {
+            end.saturating_sub(max_lines)
+        } else {
+            b.output_start
+        };
+        let mut output = self.text_between(term, start, end);
+        if start > b.output_start && !output.is_empty() {
+            output = format!("… (últimas {max_lines} líneas)\n{output}");
+        }
+        let output = truncate_middle(&output, max_bytes);
+        Some(crate::context::BlockSnapshot {
+            command: b.command.clone(),
+            output,
+            exit_code: b.exit_code,
+            cwd: b.cwd.clone(),
+            failed: b.state == BlockState::Failed,
+        })
+    }
+
     /// Last line (exclusive) a block currently covers: its end, or the cursor line while running.
     pub(crate) fn output_limit<L: EventListener>(&self, term: &Term<L>, b: &Block) -> AbsLine {
         b.output_end.unwrap_or_else(|| {

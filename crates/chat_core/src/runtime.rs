@@ -32,6 +32,7 @@ use crate::hooks::{
 use crate::model::{
     agent_label, now_ms, should_checkpoint, ApprovalDecision, ThreadId, ThreadRecord, ThreadStatus,
 };
+use crate::rewind::{rewind_point, seed_prompt, RewindPoint};
 use crate::state::{
     message_from_row, Changed, CheckpointRef, CostPolicy, Effects, Message, Persist, Plan,
     QueuedMessage, ThreadState,
@@ -112,12 +113,19 @@ enum Cmd {
         request_id: String,
         decision: ApprovalDecision,
     },
+    /// Answer a structured question request (Claude `AskUserQuestion`).
+    AnswerQuestions {
+        request_id: String,
+        answers: serde_json::Value,
+    },
     Switch {
         agent: AgentKind,
         model: Option<String>,
         effort: Option<String>,
     },
     SetPermission(PermissionMode),
+    /// Rewind the thread to the user message `seq` (see [`ThreadRuntime::rewind_to`]).
+    Rewind { seq: u32 },
     /// Move the thread to another Claude account (`config_dir`, `None` = the default one) and
     /// keep the conversation; `label` is the account's name for the system message.
     SwitchAccount {
@@ -215,6 +223,7 @@ impl ThreadRuntime {
             shared.policy,
         );
         state.auto_compact_off = shared.db.auto_compact_off(record.id).unwrap_or(false);
+        state.reseed_pending = shared.db.reseed_pending(record.id).unwrap_or(false);
         state.set_queue(shared.db.load_queue(record.id).unwrap_or_default());
         Ok(ThreadRuntime {
             core: Arc::new(Core {
@@ -362,6 +371,25 @@ impl ThreadRuntime {
         self.core.dispatch(Cmd::Interrupt)
     }
 
+    /// "Restaurar hasta aquí": rewind the thread to the user message `seq`. Restores the workspace
+    /// files from the checkpoint taken before that turn (when there is one), drops that message
+    /// and every later one, forgets the agent session and seeds a fresh one with the surviving
+    /// history on the next turn. The prompt is returned so the UI can put it back in the composer.
+    ///
+    /// Runs on the worker (the git restore may take a moment); refused while a turn is running.
+    pub fn rewind_to(&self, seq: u32) -> Result<RewindPoint> {
+        if self.status().is_busy() {
+            return Err(ChatError::Invalid(
+                "no se puede rebobinar mientras el agente trabaja; interrúmpelo primero".into(),
+            ));
+        }
+        let point = self
+            .with_state(|st| rewind_point(&st.messages, seq))
+            .ok_or_else(|| ChatError::NotFound(format!("mensaje de usuario {seq}")))?;
+        self.core.dispatch(Cmd::Rewind { seq })?;
+        Ok(point)
+    }
+
     /// Ask the agent to compact its context now (`/compact`, sent as the user text). Marks the
     /// thread so that automatic compaction does not run again before a new user turn.
     pub fn compact(&self) -> Result<()> {
@@ -415,6 +443,29 @@ impl ThreadRuntime {
         self.core.dispatch(Cmd::Approve {
             request_id: request_id.to_string(),
             decision,
+        })
+    }
+
+    /// Answers a structured question approval (Claude `AskUserQuestion`): the driver writes the
+    /// protocol's `updatedInput.answers` and the approval is marked as answered.
+    pub fn answer_questions(
+        &self,
+        request_id: &str,
+        answers: &serde_json::Value,
+    ) -> Result<()> {
+        let known = self
+            .core
+            .state
+            .read()
+            .pending_approvals()
+            .iter()
+            .any(|a| a.request_id == request_id);
+        if !known {
+            return Err(ChatError::NotFound(format!("approval {request_id}")));
+        }
+        self.core.dispatch(Cmd::AnswerQuestions {
+            request_id: request_id.to_string(),
+            answers: answers.clone(),
         })
     }
 
@@ -710,6 +761,8 @@ impl Core {
                     log("title", db.set_title(self.id, t.clone()));
                 }
                 Persist::Queue(q) => log("queue", db.save_queue(self.id, q.clone())),
+                Persist::Truncate(from) => log("truncate", db.truncate_messages(self.id, *from)),
+                Persist::Reseed(pending) => log("reseed", db.set_reseed_pending(self.id, *pending)),
             }
         }
     }
@@ -872,12 +925,17 @@ impl Worker {
                     request_id,
                     decision,
                 } => self.on_approve(&request_id, decision),
+                Cmd::AnswerQuestions {
+                    request_id,
+                    answers,
+                } => self.on_answer_questions(&request_id, answers),
                 Cmd::Switch {
                     agent,
                     model,
                     effort,
                 } => self.on_switch(agent, model, effort),
                 Cmd::SetPermission(mode) => self.on_set_permission(mode),
+                Cmd::Rewind { seq } => self.on_rewind(seq),
                 Cmd::SwitchAccount {
                     config_dir,
                     label,
@@ -1013,6 +1071,16 @@ impl Worker {
 
     fn deliver_turn(&mut self, text: String, attachments: Vec<PathBuf>) {
         let core = self.core.clone();
+        // 0. A rewound thread starts a fresh agent session: seed it with the surviving history.
+        let seed = {
+            let rec = core.record.lock().clone();
+            let st = core.state.read();
+            if st.reseed_pending && !st.messages.is_empty() {
+                Some(seed_prompt(&rec, &st.messages, st.plan.as_ref(), &text))
+            } else {
+                None
+            }
+        };
         // 1. The user message shows up immediately.
         let seq = core.run_state(|st| {
             let fx = st.begin_user_message(&text, attachments.clone(), None, now_ms());
@@ -1056,9 +1124,69 @@ impl Worker {
             }
         }
         // 3. Deliver.
-        if let Err(msg) = self.deliver(&compose_prompt(&text, &attachments)) {
-            self.fail(msg);
+        let prompt = match seed {
+            Some(seed) => compose_prompt(&seed, &attachments),
+            None => compose_prompt(&text, &attachments),
+        };
+        match self.deliver(&prompt) {
+            Ok(()) => {
+                if core.state.read().reseed_pending {
+                    core.run_state(|st| (st.clear_reseed(), ()));
+                }
+            }
+            Err(msg) => self.fail(msg),
         }
+    }
+
+    /// "Restaurar hasta aquí" on the worker: restore the files from the turn's checkpoint first
+    /// (an error there keeps the messages), then drop the message and everything after it and
+    /// forget the agent session.
+    fn on_rewind(&mut self, seq: u32) {
+        let core = self.core.clone();
+        let point = {
+            let st = core.state.read();
+            rewind_point(&st.messages, seq)
+        };
+        let Some(point) = point else {
+            log::debug!("chat_core: rewind to unknown user message {seq}");
+            return;
+        };
+        let rec = core.record.lock().clone();
+        // 1. Files go back to the checkpoint taken before that turn.
+        if let Some(cp) = &point.checkpoint {
+            let restored = match git_svc::Repo::discover(rec.cwd()) {
+                Ok(Some(repo)) => repo
+                    .restore_checkpoint(&cp.id, git_svc::RestoreMode::All)
+                    .map(|r| r.restored.len() + r.deleted.len())
+                    .map_err(|e| e.to_string()),
+                Ok(None) => Err("la carpeta del hilo no es un repositorio git".to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            match restored {
+                Ok(n) => log::debug!("chat_core: rewind restored {n} files"),
+                Err(e) => {
+                    core.run_state(|st| {
+                        (
+                            st.add_system_message(
+                                &format!("No se pudo restaurar el proyecto a ese checkpoint: {e}"),
+                                now_ms(),
+                            ),
+                            (),
+                        )
+                    });
+                    return;
+                }
+            }
+        }
+        // 2. Nothing from the old session may reach the state any more.
+        self.stop_driver();
+        // 3. Drop the later messages and ask for a seed on the next turn.
+        core.run_state(|st| (st.truncate_from(seq), ()));
+        core.record.lock().agent_session_id = None;
+        if let Err(e) = core.shared.db.set_session(core.id, None) {
+            log::warn!("chat_core: clearing the session after a rewind failed: {e}");
+        }
+        core.notify_waiters();
     }
 
     fn on_interrupt(&mut self) {
@@ -1164,6 +1292,29 @@ impl Worker {
         if let Err(e) = d.control.approve(request_id, decision) {
             log::warn!("chat_core: approve failed: {e}");
             self.fail(format!("No se pudo responder a la aprobación: {e}"));
+        }
+    }
+
+    fn on_answer_questions(&mut self, request_id: &str, answers: serde_json::Value) {
+        let Some(d) = self.driver.as_mut() else {
+            self.fail("El agente no está disponible para responder".into());
+            return;
+        };
+        match d.control.answer(request_id, &answers) {
+            Ok(()) => {
+                let core = self.core.clone();
+                core.run_state(
+                    |st| match st.resolve_approval(request_id, ApprovalDecision::Allow, now_ms())
+                    {
+                        Some(fx) => (fx, ()),
+                        None => (Effects::default(), ()),
+                    },
+                );
+            }
+            Err(e) => {
+                log::warn!("chat_core: answer questions failed: {e}");
+                self.fail(format!("No se pudo responder a las preguntas: {e}"));
+            }
         }
     }
 

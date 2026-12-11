@@ -1,7 +1,7 @@
 //! `selachi-agent mcp`: an MCP server over **stdio only** (no sockets, no ports) that exposes the agent
 //! harness as typed tools: `list_agents`, `list_profiles`, `run_agent`, `agent_status`, `agent_result`, `cancel_agent`,
 //! `get_diff`, `apply_changes`, `list_teams`, `run_team`, `team_status`, `cancel_team`, `run_plan`, `plan_status`,
-//! `cancel_plan`, `list_plans`.
+//! `cancel_plan`, `list_plans`, `report_problem`, `list_problems`.
 //!
 //! # Protocol
 //!
@@ -69,11 +69,14 @@ pub const MAX_IN_FLIGHT: usize = 32;
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 
-const INSTRUCTIONS: &str = "Selachi delegates work to other coding agents (Codex, Gemini, OpenCode, Claude, Antigravity) under limits. \
-Use list_agents first, and list_profiles: when a profile fits the task, call run_agent with profile=<name> (a profile can only narrow your limits, never raise them). \
-Then run_agent with a self-contained prompt (never secrets). Default permission is read_only; for edits use \
-permission=accept_edits with worktree=true, review with get_diff, then apply_changes (the user must confirm; it never applies silently). \
-Long task: run_agent with async=true, then agent_status / agent_result. When several specialists should look at the same task (tester, security, backend...), list_teams then run_team: it sends the task to each role of the team and returns every role's report (and the synthesis). For work that must happen in order (design -> implement -> test), use run_plan with a plan of tasks that depend on each other: it runs in one worktree, verifies each task by itself (scope and checks), retries what fails and never applies anything (the user confirms with plan apply). plan_status, list_plans and cancel_plan manage them. Respect refusals: they say what to change.";
+const INSTRUCTIONS: &str = "Selachi lets you hand a coding task to another agent (Codex, Gemini, OpenCode, Claude, Antigravity) \
+with its own model and session, under limits that cannot exceed yours. Delegating pays off when the work is independent \
+and can run in parallel, when another model or vendor fits better, or when the task is long and you can keep working \
+meanwhile (async=true); a small task you can do yourself is usually cheaper done directly. Profiles, teams and plans are \
+optional helpers: a profile bundles a specialist's agent, model and instructions, a team sends one task to several \
+specialists, and a plan runs dependent tasks in order with its own checks. Write prompts that stand on their own and \
+contain no secrets, because the prompt goes to another process and through it to a model provider. Edits happen in an \
+isolated worktree and only reach the project after the user confirms an apply, so reviewing a diff first is safe.";
 
 /// A JSON-RPC error.
 #[derive(Debug, Clone)]

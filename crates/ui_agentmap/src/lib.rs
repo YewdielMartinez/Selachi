@@ -48,6 +48,8 @@ mod plans;
 mod prefs;
 mod registry;
 mod source;
+mod subagent_ui;
+mod subagents;
 mod team_ui;
 mod teams;
 mod title;
@@ -87,6 +89,10 @@ pub use prefs::{
 };
 pub use registry::{ApprovalEntry, DiffStatInfo, ResultInfo, RunInfo, RunStatus, read_runs};
 pub use source::{ChatStoreSource, SessionSource};
+pub use subagents::{
+    CallState, ChildRow, SubAgentDetail, TimelineRow, badges as subagent_badges, key_of as subagent_key,
+    node_status as subagent_status, subagent_detail, tool_label,
+};
 pub use teams::{
     RoleState, SynthesisInfo, TeamEntryInfo, TeamInfo, TeamState, TeamTag, read_teams,
 };

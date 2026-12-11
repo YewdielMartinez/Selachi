@@ -18,6 +18,15 @@ pub fn duration_ms(ms: i64) -> String {
 }
 
 /// `812`, `45 k`, `1,2 M`.
+/// `1 línea` / `12 líneas`.
+pub fn lines(n: usize) -> String {
+    if n == 1 {
+        "1 línea".to_string()
+    } else {
+        format!("{n} líneas")
+    }
+}
+
 pub fn tokens(n: u64) -> String {
     if n < 1_000 {
         n.to_string()

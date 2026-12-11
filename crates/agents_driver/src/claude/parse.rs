@@ -55,6 +55,9 @@ fn approval_detail(tool: &str, input: &Value) -> String {
     match tool {
         "Bash" | "PowerShell" | "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit"
         | "Grep" | "Glob" | "WebFetch" | "WebSearch" => tool_title(tool, input),
+        // The questionnaire is parsed and rendered by the UI: keep the whole input (the state
+        // truncates it much later, at 32 kB for this tool only).
+        "AskUserQuestion" => input.to_string(),
         _ => truncate(&input.to_string(), 300),
     }
 }
@@ -75,6 +78,40 @@ fn todo_plan(input: &Value) -> Option<Vec<(String, TaskState)>> {
             })
             .collect(),
     )
+}
+
+/// Longest sub-agent text / final result the driver keeps (the chat state trims again).
+const SUB_TEXT_MAX: usize = 4000;
+
+/// `tool_use_result` of a finished Task call (`totalTokens`, `totalDurationMs`,
+/// `totalToolUseCount`), with its final message taken from the result content.
+fn task_totals(tur: Option<&Value>, content: &Value) -> Option<SubAgentEvent> {
+    let t = tur?.as_object()?;
+    let tokens = t.get("totalTokens").and_then(Value::as_u64);
+    let duration_ms = t.get("totalDurationMs").and_then(Value::as_u64);
+    let tool_uses = t
+        .get("totalToolUseCount")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    if tokens.is_none() && duration_ms.is_none() && tool_uses.is_none() {
+        return None;
+    }
+    let text = match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| str_field(p, "text"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    let text = text.trim();
+    Some(SubAgentEvent::Totals {
+        tokens,
+        duration_ms,
+        tool_uses,
+        result: (!text.is_empty()).then(|| truncate(text, SUB_TEXT_MAX)),
+    })
 }
 
 fn result_summary(content: &Value) -> String {
@@ -433,12 +470,26 @@ impl ClaudeParser {
     fn on_assistant(&mut self, v: &Value, out: &mut Vec<AgentEvent>) {
         let msg = v.get("message").unwrap_or(&Value::Null);
         let msg_id = str_field(msg, "id").unwrap_or_default().to_string();
-        let is_sub = !v.get("parent_tool_use_id").is_none_or(Value::is_null);
+        let parent = str_field(v, "parent_tool_use_id").map(str::to_string);
+        let is_sub = parent.is_some();
+        if let Some(parent) = &parent {
+            self.sub_usage(parent, msg, &msg_id, out);
+        }
         let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
             return;
         };
         for b in blocks {
             match str_field(b, "type") {
+                Some("text") if is_sub => {
+                    if let (Some(parent), Some(t)) = (&parent, str_field(b, "text")) {
+                        out.push(AgentEvent::SubAgent {
+                            parent_id: parent.clone(),
+                            event: SubAgentEvent::Text {
+                                text: truncate(t, SUB_TEXT_MAX),
+                            },
+                        });
+                    }
+                }
                 Some("text") if !is_sub => {
                     if !self.streamed.contains(&(msg_id.clone(), "text")) {
                         if let Some(t) = str_field(b, "text") {
@@ -464,6 +515,18 @@ impl ClaudeParser {
                         continue;
                     };
                     let input = b.get("input").cloned().unwrap_or(Value::Null);
+                    if let Some(parent) = &parent {
+                        out.push(AgentEvent::SubAgent {
+                            parent_id: parent.clone(),
+                            event: SubAgentEvent::ToolCall {
+                                id: id.to_string(),
+                                kind: tool_kind(name),
+                                name: name.to_string(),
+                                title: tool_title(name, &input),
+                                input_json: input.clone(),
+                            },
+                        });
+                    }
                     out.push(AgentEvent::ToolCall {
                         id: id.to_string(),
                         kind: tool_kind(name),
@@ -485,17 +548,57 @@ impl ClaudeParser {
         let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else {
             return;
         };
+        let parent = str_field(v, "parent_tool_use_id");
         for b in blocks {
             if str_field(b, "type") == Some("tool_result") {
                 if let Some(id) = str_field(b, "tool_use_id") {
+                    let ok = !b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                    let content = b.get("content").unwrap_or(&Value::Null);
+                    if let Some(parent) = parent {
+                        out.push(AgentEvent::SubAgent {
+                            parent_id: parent.to_string(),
+                            event: SubAgentEvent::ToolResult {
+                                id: id.to_string(),
+                                ok,
+                                summary: result_summary(content),
+                            },
+                        });
+                    }
                     out.push(AgentEvent::ToolResult {
                         id: id.to_string(),
-                        ok: !b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-                        summary: result_summary(b.get("content").unwrap_or(&Value::Null)),
+                        ok,
+                        summary: result_summary(content),
                     });
+                    // the closing summary of a Task call (its own result, not a sub-agent's tool)
+                    if let Some(totals) = task_totals(v.get("tool_use_result"), content) {
+                        out.push(AgentEvent::SubAgent {
+                            parent_id: id.to_string(),
+                            event: totals,
+                        });
+                    }
                 }
             }
         }
+    }
+
+    /// Usage of a sub-agent API message, once per message id (the CLI repeats the message, and its
+    /// usage, once per content block).
+    fn sub_usage(&mut self, parent: &str, msg: &Value, msg_id: &str, out: &mut Vec<AgentEvent>) {
+        let Some(u) = msg.get("usage") else { return };
+        if !msg_id.is_empty() && !self.streamed.insert((msg_id.to_string(), "sub_usage")) {
+            return;
+        }
+        let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+        out.push(AgentEvent::SubAgent {
+            parent_id: parent.to_string(),
+            event: SubAgentEvent::Usage {
+                model: str_field(msg, "model").map(str::to_string),
+                input: g("input_tokens"),
+                output: g("output_tokens"),
+                cache_create: g("cache_creation_input_tokens"),
+                cache_read: g("cache_read_input_tokens"),
+            },
+        });
     }
 
     fn on_result(&mut self, v: &Value, out: &mut Vec<AgentEvent>) {

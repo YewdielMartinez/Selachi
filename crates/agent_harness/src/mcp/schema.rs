@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 
-pub const TOOL_NAMES: [&str; 16] = [
+pub const TOOL_NAMES: [&str; 18] = [
     "list_agents",
     "list_profiles",
     "run_agent",
@@ -22,7 +22,18 @@ pub const TOOL_NAMES: [&str; 16] = [
     "plan_status",
     "cancel_plan",
     "list_plans",
+    "report_problem",
+    "list_problems",
 ];
+
+fn events_prop() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "description": "Also return the latest N events of the run's transcript (assistant text, tool calls with arguments, commands with exit code and output, approvals) as `transcript`, and a readable `transcript_text`. Omitted: not included, to keep the response small. ES: incluir los últimos N eventos de lo que hizo el agente."
+    })
+}
 
 fn run_id_prop() -> Value {
     json!({
@@ -49,8 +60,9 @@ pub fn tools() -> Vec<Value> {
             "list_agents",
             "List coding agents",
             "List the coding agents Selachi can delegate to (claude, codex, opencode, gemini, agy): installed or not, \
-             version, whether delegation to each is allowed, current usage limits, and the limits that apply to YOU \
-             (maximum permission you may grant, depth, runs in flight, daily token budget). \
+             version, whether delegation to each is allowed, current usage limits, and the limits that apply to you \
+             (maximum permission you may grant, depth, runs in flight, daily token budget). Useful when choosing an \
+             agent or checking headroom before starting work; models=true also lists each agent's models and efforts. \
              ES: lista los agentes a los que se puede delegar, con sus límites de uso y los límites que te aplican.",
             json!({
                 "type": "object",
@@ -71,10 +83,11 @@ pub fn tools() -> Vec<Value> {
         tool(
             "list_profiles",
             "List subagent profiles",
-            "List the subagent profiles you can pass as `profile` to run_agent: name, description, agent, model, effort, permission \
-             (as the profile writes it), effective_permission (what it would really get for YOU), worktree, timeout_secs, \
-             budget_tokens, output_format, whether it has instructions and where it comes from (global or project). Call this before \
-             run_agent and pick the profile whose description fits the task. A profile never raises your limits. \
+            "List the subagent profiles you can pass as `profile` to run_agent: name, description, agent, model, effort, \
+             permission (as the profile writes it), effective_permission (what it would really get for you), worktree, \
+             timeout_secs, budget_tokens, output_format, and whether it has instructions and where they come from \
+             (global or project). Profiles are optional: use one when a specialist's setup fits better than a bare \
+             run_agent; a profile can only narrow your limits. \
              ES: lista los perfiles de subagente (especializaciones) disponibles para run_agent.",
             json!({
                 "type": "object",
@@ -95,12 +108,16 @@ pub fn tools() -> Vec<Value> {
             "Delegate a self-contained task to another coding agent running under Selachi's limits (permission never above \
              yours, isolated worktree on request, timeout, token budget, secrets redacted, approvals go to the Selachi window). \
              Blocks until the agent finishes unless async is true; then use agent_status / agent_result. \
-             The prompt must be self-contained and must NOT contain secrets. Returns run_id, status, summary, files_changed, \
-             diff_stat, usage, cost, worktree_path, permission (the one that applied) and permission_reason (why; read it before retrying).              A read_only agent only runs inspection commands (list, read, search, git log/diff/status); the others are refused and reported; an agent that ends without any answer is status error, never done. With permission accept_edits use worktree=true and review with \
-             get_diff before apply_changes. Prefer a `profile` (see list_profiles) when one fits: it brings its own agent, model, \
-             instructions and limits, and can only narrow yours. To switch agent or model keeping the context of a finished run, \
-             pass continue_from=<run_id> (and `prompt` as the extra instruction): Selachi sends a deterministic handoff and \
-             continues from where it stopped. ES: delega una tarea autocontenida en otro agente; nunca incluyas secretos en el prompt.",
+             The prompt needs to stand on its own and contain no secrets, because it is sent to another process and provider. \
+             Returns run_id, status, summary, files_changed, diff_stat, usage, cost, worktree_path, permission (the one that \
+             applied) and permission_reason (why; read it before retrying). A read_only agent only runs inspection commands \
+             (list, read, search, git log/diff/status); the others are refused and reported; an agent that ends without any \
+             answer is reported as error, not done. With permission accept_edits use worktree=true and review with \
+             get_diff before apply_changes. A `profile` (see list_profiles) is the easiest way to get a specialist's agent, \
+             model, instructions and limits, and can only narrow yours. To switch agent or model keeping the context of a \
+             finished run, pass continue_from=<run_id> (and `prompt` as the extra instruction): Selachi sends a \
+             deterministic handoff and continues from where it stopped. \
+             ES: delega una tarea autocontenida en otro agente; el prompt se envía a otro proceso, sin secretos.",
             json!({
                 "type": "object",
                 "properties": {
@@ -140,7 +157,7 @@ pub fn tools() -> Vec<Value> {
                     "permission": {
                         "type": "string",
                         "enum": ["read_only", "ask", "accept_edits"],
-                        "description": "read_only (default): the agent only reads. ask: edits need approval in Selachi. accept_edits: edits allowed (use with worktree). Never more than your own permission; full is never delegable. With a profile, omit it to use the profile's permission (lowered to yours if needed); giving it can only narrow the profile's. ES: permiso del agente hijo (nunca mayor que el tuyo)."
+                        "description": "read_only (default): the agent only reads. ask: edits need approval in Selachi. accept_edits: edits allowed (use with worktree). A child cannot get more than your own permission, and full is not delegable. With a profile, omit it to use the profile's permission (lowered to yours if needed); giving it can only narrow the profile's. ES: permiso del agente hijo (nunca mayor que el tuyo)."
                     },
                     "worktree": {
                         "type": "boolean",
@@ -160,7 +177,7 @@ pub fn tools() -> Vec<Value> {
                     "approvals": {
                         "type": "string",
                         "enum": ["ask", "allowlist", "auto"],
-                        "description": "How the child's commands are approved. ask (default): every request goes to the user's Selachi attention queue. allowlist: commands matching the profile's allowed_commands are approved on their own, the rest is asked. auto: nothing is asked. It can only LOWER what the user configured ([delegation] approvals and the profile's): you cannot grant yourself more. git push/commit/reset --hard, rm -rf outside the project, disk/registry commands and credential files are always denied. ES: modo de aprobación de los comandos del hijo (solo puede bajar el configurado)."
+                        "description": "How the child's commands are approved. ask (default): every request goes to the user's Selachi attention queue. allowlist: commands matching the profile's allowed_commands are approved on their own, the rest is asked. auto: nothing is asked. It can only lower what the user configured ([delegation] approvals and the profile's): you cannot grant yourself more. git push/commit/reset --hard, rm -rf outside the project, disk/registry commands and credential files are always denied. ES: modo de aprobación de los comandos del hijo (solo puede bajar el configurado)."
                     },
                     "async": {
                         "type": "boolean",
@@ -185,14 +202,16 @@ pub fn tools() -> Vec<Value> {
             "agent_status",
             "Status of a delegated run",
             "Status of a run: running | done | error | cancelled | timed_out | budget_exceeded | interrupted (said running but its process was gone or its deadline long passed), elapsed time, agent, worktree and whether it was applied. ES: estado de una ejecución delegada.",
-            json!({"type": "object", "properties": {"run_id": run_id_prop()}, "required": ["run_id"], "additionalProperties": false}),
+            json!({"type": "object", "properties": {"run_id": run_id_prop(), "events": events_prop()}, "required": ["run_id"], "additionalProperties": false}),
             json!({"title": "Status of a delegated run", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
         ),
         tool(
             "agent_result",
             "Result of a delegated run",
-            "Final result of a run (summary, files_changed, diff_stat, usage, cost, worktree_path). If the run is still going, returns status running. ES: resultado final de una ejecución.",
-            json!({"type": "object", "properties": {"run_id": run_id_prop()}, "required": ["run_id"], "additionalProperties": false}),
+            "Final result of a run (summary, files_changed, diff_stat, usage, cost, worktree_path) plus any \
+             `## Problemas del entorno` the agent reported. If the run is still going, returns status running. \
+             ES: resultado final de una ejecución, con los problemas del entorno reportados.",
+            json!({"type": "object", "properties": {"run_id": run_id_prop(), "events": events_prop()}, "required": ["run_id"], "additionalProperties": false}),
             json!({"title": "Result of a delegated run", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
         ),
         tool(
@@ -220,9 +239,10 @@ pub fn tools() -> Vec<Value> {
         tool(
             "apply_changes",
             "Bring a worktree run's changes into the project",
-            "Prepare to bring the changes of a worktree run into the project. It NEVER applies silently: it returns the dry-run plan \
-             (files, diff stat, conflicts, risk). The user confirms in the Selachi window when one is open, or runs \
-             `selachi-agent apply <run_id>` in a terminal; if nobody confirms, nothing is applied. Tell the user what is pending. \
+            "Prepare to bring the changes of a worktree run into the project. It does not apply silently: it returns \
+             the dry-run plan (files, diff stat, conflicts, risk). The user confirms in the Selachi window when one is \
+             open, or runs `selachi-agent apply <run_id>` in a terminal; if nobody confirms, nothing is applied. Tell \
+             the user what is pending. \
              ES: devuelve la vista previa; nunca aplica sin que el usuario confirme en Selachi o en la terminal.",
             json!({"type": "object", "properties": {"run_id": run_id_prop()}, "required": ["run_id"], "additionalProperties": false}),
             json!({"title": "Apply a run's changes (needs user confirmation)", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}),
@@ -230,7 +250,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "list_teams",
             "List teams of specialised agents",
-            "List the agent teams you can pass as `team` to run_team: name, description, mode (broadcast = the same task to every role in parallel; review = one role changes the code and the others review its diff; synthesis = the reports are merged), the roles of each (visible name, focus, `when` globs, agent or profile, permission as written and effective_permission for YOU) and where it comes from (global or project). A role never has more permission than you. \
+            "List the agent teams you can pass as `team` to run_team: name, description, mode (broadcast = the same task to every role in parallel; review = one role changes the code and the others review its diff; synthesis = the reports are merged), the roles of each (visible name, focus, `when` globs, agent or profile, permission as written and effective_permission for you) and where it comes from (global or project). No role gets more permission than you. \
              ES: lista los equipos de agentes especializados disponibles para run_team.",
             json!({
                 "type": "object",
@@ -248,7 +268,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "run_team",
             "Send a task to a team of specialised agents",
-            "Send ONE self-contained task to every role of a team (see list_teams); each role works from its own point of view as an ordinary delegated run (limits as run_agent: never more permission than you, editing roles in their own worktree, secrets redacted, approvals go to the Selachi window grouped by team). Modes: broadcast (all roles in parallel), review (the executor role changes the code, then the reviewers get its diff), synthesis (the reports are merged by a role, or returned to you to merge). Roles whose `when` globs match none of the touched files are skipped. Blocks until the team ends unless async is true; then poll team_status. Returns a report per role (state, summary, files_changed, tokens) and the synthesis. The task must NOT contain secrets. \
+            "Send one self-contained task to every role of a team (see list_teams); each role works from its own point of view as an ordinary delegated run (limits as run_agent: no role gets more permission than you, editing roles work in their own worktree, secrets are redacted, approvals go to the Selachi window grouped by team). Modes: broadcast (all roles in parallel), review (the executor role changes the code, then the reviewers get its diff), synthesis (the reports are merged by a role, or returned to you to merge). Roles whose `when` globs match none of the touched files are skipped. Blocks until the team ends unless async is true; then poll team_status. Returns a report per role (state, summary, files_changed, tokens) and the synthesis. The task contains no secrets, since it goes to several agents and providers. \
              ES: envía una tarea a cada rol de un equipo; devuelve el informe de cada rol y la síntesis.",
             json!({
                 "type": "object",
@@ -309,17 +329,17 @@ pub fn tools() -> Vec<Value> {
             "run_plan",
             "Run a plan of dependent tasks",
             "Create (and, with start=true, run) a deterministic plan: a graph of tasks, each one done by an existing agent profile. \
-             Selachi creates ONE git worktree for the plan and runs the tasks in dependency order (writing tasks one at a time, \
+             Selachi creates one git worktree for the plan and runs the tasks in dependency order (writing tasks one at a time, \
              read-only ones in parallel); after each task it verifies by itself the files changed against the task's scope and runs \
              the profile's and the task's shell checks; a failed task is retried with the failure in its prompt, and its dependents \
              are skipped. Nothing is applied to the project: review with plan_status and apply only with the user's confirmation \
              (`selachi-agent plan apply <id>` on a terminal). This call is always asynchronous: it returns the plan id at once. \
-             Pass EITHER `plan` (the plan object, see the minimal shape below) OR `path` (a TOML/JSON file, normally \
+             Pass either `plan` (the plan object, see the minimal shape below) OR `path` (a TOML/JSON file, normally \
              `<project>/.selachi/plans/<name>.toml`), plus `project`. `start` defaults to true; false validates and leaves it in draft. \
              Minimal plan: {\"name\":\"Login\",\"goal\":\"add JWT login\",\"task\":[{\"id\":\"diseno\",\"profile\":\"Arquitecto\",\
              \"goal\":\"design the auth module\"},{\"id\":\"api\",\"profile\":\"Backend\",\"goal\":\"implement it\",\"depends\":[\"diseno\"],\
              \"accept\":[\"tests pass\"],\"scope\":[\"src/**\"]}]}. The task ids are [a-z0-9-]; a task's `scope` replaces its profile's \
-             write_scope; `checks` add to the profile's. The prompts must not contain secrets. \
+             write_scope; `checks` add to the profile's. Prompts contain no secrets, since they are sent to the agents' providers. \
              ES: crea y (con start=true) ejecuta un plan de tareas con dependencias; devuelve el id al instante y nunca aplica solo.",
             json!({
                 "type": "object",
@@ -370,6 +390,54 @@ pub fn tools() -> Vec<Value> {
             "List the plans of this machine (newest first): id, name, status, project, tokens used and how many tasks are done. ES: lista los planes, del más nuevo al más viejo.",
             json!({"type": "object", "properties": {}, "additionalProperties": false}),
             json!({"title": "List plans", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
+        ),
+        tool(
+            "report_problem",
+            "Report a problem with the task or the environment",
+            "Record a problem with your own task or environment (a missing file, a credential that fails, a tool failing \
+             without an error, misleading instructions) so the person running Selachi in unattended mode can see it. Use \
+             it when something blocked or misled you and you cannot surface it any other way. Delegated agents cannot \
+             call Selachi tools; they report the same thing in their final message instead. The text is redacted and \
+             stored, so it contains no secrets. \
+             ES: registra un problema del entorno o de la tarea para que se vea en una ejecución desatendida.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "What blocked or misled you, in one or two sentences (no secrets: it is stored and shown to the user). ES: qué te bloqueó o confundió."
+                    },
+                    "run_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional run id this is about, when it concerns a delegated run. ES: id de la ejecución, si aplica."
+                    }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }),
+            json!({"title": "Report a problem with the task or the environment", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}),
+        ),
+        tool(
+            "list_problems",
+            "List recent problem reports",
+            "List recent problem reports from delegated runs and from callers, newest first, so you or the user can spot \
+             recurring environment issues before starting more work. \
+             ES: lista los informes de problemas recientes, del más nuevo al más viejo.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "How many recent reports to return. Default 20. ES: cuántos informes recientes devolver."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            json!({"title": "List recent problem reports", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}),
         ),
     ]
 }

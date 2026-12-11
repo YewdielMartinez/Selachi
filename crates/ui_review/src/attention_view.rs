@@ -10,14 +10,18 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
+    Hsla, KeyDownEvent, ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*,
+    px,
 };
 use panel_api::{PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::{Radius, Theme};
-use ui_kit::{AgentMark, EmptyState, Icon, IconButton, ScrollArea, SectionLabel, agent_icon, icon};
+use ui_kit::{
+    AgentMark, EmptyState, GhostButton, Icon, IconButton, ScrollArea, SectionLabel, TextField,
+    TextFieldEvent, agent_icon, icon,
+};
 
-use crate::attention::{AttentionItem, AttentionKind, AttentionModel, format_wait};
+use crate::attention::{AttentionId, AttentionItem, AttentionKind, AttentionModel, format_wait};
 use crate::tone::{Tone, ink};
 
 /// Panel id (what `layout.right_panel` stores).
@@ -42,6 +46,9 @@ pub struct AttentionView {
     /// The queue pane: its scroll position and its focus (PageUp / PageDown / Home / End).
     scroll: ScrollHandle,
     focus: FocusHandle,
+    /// The one-line reply box of the item the user is answering.
+    reply: Option<(AttentionId, Entity<TextField>)>,
+    _reply_sub: Option<Subscription>,
     _observe: Subscription,
 }
 
@@ -64,6 +71,8 @@ impl AttentionView {
             ticks: 0,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
+            reply: None,
+            _reply_sub: None,
             _observe: observe,
         }
     }
@@ -153,7 +162,25 @@ impl AttentionView {
         true
     }
 
-    fn row(&self, item: &AttentionItem, cx: &mut Context<Self>) -> AnyElement {
+    fn reason_color(&self, kind: &AttentionKind) -> Hsla {
+        let theme = self.theme;
+        let c = theme.colors;
+        match kind {
+            AttentionKind::Approval { .. } => ink(&theme, Tone::Warning),
+            AttentionKind::WaitingInput => ink(&theme, Tone::Info),
+            AttentionKind::Failed { .. } | AttentionKind::AgentError => c.error.into(),
+            AttentionKind::RateLimited => ink(&theme, Tone::Warning),
+            AttentionKind::FinishedUnread => ink(&theme, Tone::Info),
+            AttentionKind::LongCommandDone => ink(&theme, Tone::Success),
+        }
+    }
+
+    fn row(
+        &mut self,
+        item: &AttentionItem,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
         let c = theme.colors;
         let ty = theme.typography;
@@ -166,15 +193,159 @@ impl AttentionView {
             (Some(_), m) => agent_icon(m, 16.0, c.muted).into_any_element(),
             (None, _) => icon(Icon::Terminal, 16.0, c.muted).into_any_element(),
         };
-        let kind_color: Hsla = match &item.kind {
-            AttentionKind::Approval { .. } => ink(&theme, Tone::Warning),
-            AttentionKind::WaitingInput => ink(&theme, Tone::Info),
-            AttentionKind::Failed { .. } | AttentionKind::AgentError => c.error.into(),
-            AttentionKind::LongCommandDone => ink(&theme, Tone::Success),
-        };
+        let kind_color = self.reason_color(&item.kind);
+        let meta = self.model.read(cx).meta(item.id.as_ref()).cloned();
+        let project = meta.as_ref().and_then(|m| m.project.clone());
+        let last_line = meta.as_ref().and_then(|m| m.last_line.clone());
+        let unread = self.model.read(cx).is_unread(item.id.as_ref());
         let id = item.id.clone();
         let dismiss_id = item.id.clone();
+        let open_id = item.id.clone();
+        let approve_id = item.id.clone();
+        let reject_id = item.id.clone();
+        let read_id = item.id.clone();
+        let reply_id = item.id.clone();
         let elapsed = SharedString::from(format_wait(item.since.elapsed().as_secs()));
+        let is_approval = matches!(&item.kind, AttentionKind::Approval { .. });
+        let replying = self
+            .reply
+            .as_ref()
+            .is_some_and(|(rid, _)| rid.as_ref() == item.id.as_ref());
+
+        let mut actions = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(2.0))
+            .pt(px(2.0));
+        if is_approval {
+            let approve = GhostButton::new(format!("inbox-ok-{}", item.id), &theme, "Aprobar")
+                .passthrough(true)
+                .tooltip("Permitir esta acción del agente")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.model.update(cx, |m, cx| m.approve(approve_id.as_ref(), cx));
+                    cx.stop_propagation();
+                }));
+            let reject = GhostButton::new(format!("inbox-no-{}", item.id), &theme, "Rechazar")
+                .passthrough(true)
+                .tooltip("Denegar esta acción del agente")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.model.update(cx, |m, cx| m.reject(reject_id.as_ref(), cx));
+                    cx.stop_propagation();
+                }));
+            actions = actions.child(approve).child(reject);
+        }
+        let reply_label = if replying { "Cerrar" } else { "Responder" };
+        actions = actions.child(
+            GhostButton::new(format!("inbox-reply-{}", item.id), &theme, reply_label)
+                .passthrough(true)
+                .tooltip("Enviar una línea a este hilo")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_reply(reply_id.clone(), window, cx);
+                    cx.stop_propagation();
+                })),
+        );
+        actions = actions.child(
+            GhostButton::new(format!("inbox-open-{}", item.id), &theme, "Abrir")
+                .passthrough(true)
+                .tooltip("Ir al hilo o la pestaña")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.model.update(cx, |m, cx| m.jump(open_id.as_ref(), cx));
+                    cx.stop_propagation();
+                })),
+        );
+        if unread && !item.kind.is_blocking() {
+            actions = actions.child(
+                GhostButton::new(format!("inbox-read-{}", item.id), &theme, "Marcar leído")
+                    .passthrough(true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.model.update(cx, |m, cx| m.mark_read(read_id.as_ref(), cx));
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+
+        let mut main = div().flex_1().min_w_0().flex().flex_col().child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_size(px(ty.ui_size_md))
+                .text_color(c.text)
+                .child(item.owner_label.clone()),
+        );
+        // Reason badge + project.
+        main = main.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(Radius::CHIP))
+                        .bg(c.surface_3)
+                        .text_size(px(ty.ui_size_xs))
+                        .text_color(kind_color)
+                        .child(SharedString::from(item.kind.text())),
+                )
+                .when_some(project, |d, project| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(ty.ui_size_sm))
+                            .text_color(c.muted)
+                            .child(SharedString::from(format!("· {project}"))),
+                    )
+                }),
+        );
+        if let Some(detail) = item.kind.detail().filter(|_| !compact) {
+            main = main.child(
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .font_family(ty.mono_family)
+                    .text_size(px(11.5))
+                    .text_color(c.muted)
+                    .child(SharedString::from(detail.to_owned())),
+            );
+        }
+        if let Some(line) = last_line.filter(|_| !compact) {
+            main = main.child(
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(px(ty.ui_size_sm))
+                    .text_color(c.muted)
+                    .child(line),
+            );
+        }
+        main = main.child(actions);
+        if replying
+            && let Some((_, field)) = &self.reply
+        {
+            main = main.child(
+                div()
+                    .w_full()
+                    .pt(px(4.0))
+                    .child(field.clone()),
+            );
+        }
+
         div()
             .id(SharedString::from(format!("attention-row-{}", item.id)))
             .w_full()
@@ -183,7 +354,7 @@ impl AttentionView {
             .py(px(6.0))
             .flex()
             .flex_row()
-            .items_center()
+            .items_start()
             .gap(px(10.0))
             .rounded(px(Radius::PILL))
             .cursor_pointer()
@@ -192,43 +363,7 @@ impl AttentionView {
                 this.model.update(cx, |m, cx| m.jump(&id, cx));
             }))
             .child(lead)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .w_full()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_size(px(ty.ui_size_md))
-                            .text_color(c.text)
-                            .child(item.owner_label.clone()),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(ty.ui_size_sm))
-                            .text_color(kind_color)
-                            .child(SharedString::from(item.kind.text())),
-                    )
-                    .when_some(item.kind.detail().filter(|_| !compact), |d, detail| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .font_family(ty.mono_family)
-                                .text_size(px(11.5))
-                                .text_color(c.muted)
-                                .child(SharedString::from(detail.to_owned())),
-                        )
-                    }),
-            )
+            .child(main)
             .child(
                 div()
                     .flex_none()
@@ -246,14 +381,60 @@ impl AttentionView {
                     .tooltip("Descartar")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.model.update(cx, |m, cx| m.dismiss(&dismiss_id, cx));
+                        cx.stop_propagation();
                     })),
             )
             .into_any_element()
     }
+
+    /// Opens (or closes) the one-line reply box of `id`.
+    fn toggle_reply(&mut self, id: AttentionId, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .reply
+            .as_ref()
+            .is_some_and(|(rid, _)| rid.as_ref() == id.as_ref())
+        {
+            self.reply = None;
+            self._reply_sub = None;
+            cx.notify();
+            return;
+        }
+        let theme = self.theme;
+        let field = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("Responder…")
+                .font_size(theme.typography.ui_size_sm)
+        });
+        let focus = field.read(cx).focus_handle(cx);
+        let reply_id = id.clone();
+        self._reply_sub = Some(cx.subscribe(
+            &field,
+            move |this, field, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Submit => {
+                    let text = field.read(cx).text().to_string();
+                    this.model
+                        .update(cx, |m, cx| m.reply(reply_id.as_ref(), text, cx));
+                    this.reply = None;
+                    this._reply_sub = None;
+                    cx.notify();
+                }
+                TextFieldEvent::Cancel => {
+                    this.reply = None;
+                    this._reply_sub = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        window.focus(&focus);
+        self.reply = Some((id, field));
+        cx.notify();
+    }
 }
 
 impl Render for AttentionView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.rendered = true;
         self.ensure_ticking(cx);
         let theme = self.theme;
@@ -276,7 +457,7 @@ impl Render for AttentionView {
             );
         }
         for item in &items {
-            rows = rows.child(self.row(item, cx));
+            rows = rows.child(self.row(item, window, cx));
         }
         let list = ScrollArea::new("attention-list", &theme)
             .track_scroll(self.scroll.clone())

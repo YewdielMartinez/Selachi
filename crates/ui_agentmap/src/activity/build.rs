@@ -241,6 +241,24 @@ pub(super) fn kind_is_command(kind: &str, has_command: bool) -> bool {
     }
 }
 
+/// The row text of a generic tool call (`other` / `read` kinds); `None` for commands and edits.
+fn generic_tool_label(
+    kind: &str,
+    title: &Option<String>,
+    path: &Option<String>,
+    id: &str,
+) -> Option<String> {
+    match kind {
+        "other" | "read" => Some(
+            title
+                .clone()
+                .or_else(|| path.clone())
+                .unwrap_or_else(|| id.to_string()),
+        ),
+        _ => None,
+    }
+}
+
 /// Folds the log into feed events. `active`: the run is still going (the last message may be
 /// streaming; a command that never ended is interrupted otherwise).
 pub fn log_events(log: &[LogEvent], started_ms: Option<i64>, active: bool) -> Vec<ActivityEvent> {
@@ -280,10 +298,33 @@ pub fn log_events(log: &[LogEvent], started_ms: Option<i64>, active: bool) -> Ve
                 }
             }
             LogEvent::ToolStart {
-                id, kind, command, ..
+                id,
+                kind,
+                command,
+                path,
+                title,
+                ..
             } => {
                 open_msg = None;
-                if kind_is_command(kind, command.is_some()) {
+                if let Some(label) = generic_tool_label(kind, title, path, id) {
+                    // a generic tool call (search, MCP tool, read...): a row like a command, whose
+                    // text is its label (+ arguments) and whose output is the result
+                    out.push(ActivityEvent::new(
+                        format!("c:{id}"),
+                        t,
+                        ActivityKind::Command(CommandEntry {
+                            command: label,
+                            status: CommandStatus::Running,
+                            exit_code: None,
+                            duration_ms: None,
+                            output: String::new(),
+                            pid: None,
+                            cpu_pct: None,
+                            rss_bytes: None,
+                        }),
+                    ));
+                    cmds.insert(id.clone(), out.len() - 1);
+                } else if kind_is_command(kind, command.is_some()) {
                     let entry = CommandEntry {
                         command: command.clone().unwrap_or_default(),
                         status: CommandStatus::Running,
@@ -300,6 +341,13 @@ pub fn log_events(log: &[LogEvent], started_ms: Option<i64>, active: bool) -> Ve
                         ActivityKind::Command(entry),
                     ));
                     cmds.insert(id.clone(), out.len() - 1);
+                }
+            }
+            LogEvent::ToolInput { id, args, .. } => {
+                if let Some(&ix) = cmds.get(id)
+                    && let ActivityKind::Command(c) = &mut out[ix].kind
+                {
+                    c.command = format!("{}  {args}", c.command);
                 }
             }
             LogEvent::ToolEnd {

@@ -22,10 +22,17 @@ use panel_api::{Icon, PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::Theme;
 use ui_kit::{EmptyState, RowMenus, Select, SelectEvent, SelectOption};
 
+use crate::import::{import_file, import_into};
 use crate::launch::{take_launch, take_scratch};
 use crate::state::{
     Doc, HttpState, Outcome, RunView, SCRATCH_LABEL, discover_files, is_http_path, request_at_line,
 };
+
+/// Where an import comes from.
+pub(crate) enum Import {
+    File(PathBuf),
+    Text(String),
+}
 
 mod history;
 mod requests;
@@ -418,6 +425,73 @@ impl HttpPanel {
         self.state
             .set_notice(Some("curl copiado al portapapeles.".to_string()));
         cx.notify();
+    }
+
+    /// "Importar": the native file picker; the chosen file is converted and written as `.http`.
+    fn pick_import(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Importar".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut picked))) = rx.await
+                && let Some(source) = picked.pop()
+            {
+                this.update(cx, |panel, cx| panel.start_import(Import::File(source), cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// "Pegar": imports a curl command or collection JSON from the clipboard.
+    fn import_clipboard(&mut self, cx: &mut Context<Self>) {
+        match cx.read_from_clipboard().and_then(|item| item.text()) {
+            Some(text) => self.start_import(Import::Text(text), cx),
+            None => {
+                self.state
+                    .set_notice(Some("El portapapeles no tiene texto que importar.".into()));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Converts and writes on the background executor, then lists, selects and reports.
+    pub(crate) fn start_import(&mut self, source: Import, cx: &mut Context<Self>) {
+        let Some(root) = self.state.root().map(Path::to_path_buf) else {
+            return;
+        };
+        self.state.set_notice(Some("Importando…".to_string()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let task_root = root.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match source {
+                        Import::File(path) => import_file(&task_root, &path),
+                        Import::Text(text) => import_into(&task_root, &text),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| match result {
+                Ok(outcome) => {
+                    let files = discover_files(&root);
+                    panel.state.set_files(files);
+                    panel.rebuild_file_options(cx);
+                    panel.load_path(outcome.path.clone(), None, cx);
+                    panel.state.set_notice(Some(outcome.message(&root)));
+                    cx.notify();
+                }
+                Err(message) => {
+                    panel.state.set_notice(Some(message));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn empty_note(theme: &Theme, text: impl Into<SharedString>) -> AnyElement {

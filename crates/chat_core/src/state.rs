@@ -26,6 +26,7 @@ use crate::model::{ThreadId, ThreadStatus};
 
 mod apply;
 mod persist;
+mod subagents;
 mod thread;
 mod types;
 
@@ -34,6 +35,7 @@ mod tests;
 
 pub use persist::{message_write, touched_paths, truncate_input};
 pub(crate) use persist::{message_from_row, redact_text, redacted_block, truncate_chars};
+pub use subagents::*;
 pub use types::*;
 
 // ---------------------------------------------------------------------------
@@ -93,6 +95,11 @@ pub struct ThreadState {
     /// Automatic delivery stopped (the last turn failed or was interrupted). `resume_queue`
     /// clears it.
     pub queue_paused: bool,
+    /// The next turn must seed a fresh agent session with the surviving history (after a
+    /// rewind): the CLI session was dropped, so the agent would otherwise start empty.
+    pub reseed_pending: bool,
+    /// The Claude sub-agents (`Task` calls) of the thread, for the agent map. Memory only.
+    pub subagents: SubAgents,
 
     agent: AgentKind,
     pricing: Arc<PricingTable>,

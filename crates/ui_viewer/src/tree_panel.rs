@@ -1800,8 +1800,10 @@ impl Render for FileTreePanel {
                             )),
                     )
                     .child(
-                        GhostButton::new("tree-reveal-active", &theme, "Revelar activo")
-                            .icon(Icon::FolderOpen)
+                        ui_kit::IconButton::new("tree-reveal-active", &theme, Icon::FolderOpen)
+                            .size(28.0)
+                            .icon_size(14.0)
+                            .tooltip("Revelar archivo activo")
                             .on_click(move |_, _, cx| {
                                 reveal_active
                                     .update(cx, |_, cx| cx.emit(ViewerEvent::RevealActive));
@@ -1817,8 +1819,10 @@ impl Render for FileTreePanel {
                             }),
                     )
                     .child(
-                        GhostButton::new("tree-toggle-ignored", &theme, "Ignorados")
-                            .icon(Icon::Block)
+                        ui_kit::IconButton::new("tree-toggle-ignored", &theme, Icon::Block)
+                            .size(28.0)
+                            .icon_size(14.0)
+                            .active(self.show_ignored)
                             .tooltip(ignored_tip)
                             .on_click(move |_, _, cx| {
                                 toggle_ignored.update(cx, |panel, cx| panel.toggle_ignored(cx));

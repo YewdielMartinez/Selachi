@@ -597,3 +597,48 @@ fn only_the_last_denials_are_kept_but_all_are_counted() {
         format!("cmd {}", MAX_POLICY_DENIALS + 9)
     );
 }
+
+#[test]
+fn truncate_from_drops_later_messages_recomputes_usage_and_asks_for_a_seed() {
+    let mut s = st(AgentKind::ClaudeCode, Some("opus"));
+    for turn in 0..2 {
+        s.begin_user_message(&format!("turno {turn}"), vec![], None, turn * 10);
+        s.apply(
+            AgentEvent::Text {
+                text: format!("respuesta {turn}"),
+                delta: false,
+            },
+            turn * 10 + 1,
+        );
+        s.apply(
+            AgentEvent::Usage {
+                input: 100,
+                output: 10,
+                cache_create: 0,
+                cache_read: 0,
+                cost_usd: Some(0.25),
+                context_window: None,
+            },
+            turn * 10 + 2,
+        );
+        s.apply(AgentEvent::Status(AgentStatus::Done), turn * 10 + 3);
+    }
+    assert_eq!(s.messages.len(), 4);
+    assert_eq!(s.usage.input, 200);
+    assert_eq!(s.turn_count(), 2);
+
+    let fx = s.truncate_from(2);
+    assert_eq!(s.messages.len(), 2, "keeps the messages before the user turn");
+    assert_eq!(s.usage.input, 100, "totals are recomputed");
+    assert_eq!(s.turn_count(), 1);
+    assert!(s.session_id.is_none());
+    assert!(s.reseed_pending, "a seed is owed to the fresh session");
+    assert_eq!(s.status, ThreadStatus::Idle);
+    assert!(fx.persist.iter().any(|p| matches!(p, Persist::Truncate(2))));
+    assert!(fx.persist.iter().any(|p| matches!(p, Persist::Reseed(true))));
+
+    let fx = s.truncate_from(0);
+    assert!(s.messages.is_empty());
+    assert!(!s.reseed_pending, "nothing left to seed");
+    assert!(fx.persist.iter().any(|p| matches!(p, Persist::Reseed(false))));
+}

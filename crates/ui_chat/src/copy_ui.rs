@@ -489,6 +489,7 @@ impl ChatView {
                             })),
                     )
                 })
+                .children(self.history_actions(row, id, cx))
                 .child(menu)
                 .into_any_element(),
         )
