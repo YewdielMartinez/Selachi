@@ -6,23 +6,26 @@
 //! Zero frames at rest: the only animations are the two disclosures and the JSON tree, and they
 //! request frames only while they run.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, ClipboardItem, Context, IntoElement, ParentElement,
+    AnyElement, AnyView, App, AppContext as _, Bounds, ClipboardItem, Pixels, Context, IntoElement, ParentElement,
     Render, Rgba, SharedString, Styled, Subscription, Task, Window, div, px,
 };
 use http_core::{
-    ClientOptions, Dynamic, History, HistoryEntry, Resolver, build_request_with, execute, to_curl,
+    AssertOutcome, ClientOptions, CodeFormat, Dynamic, History, HistoryEntry, ResponseView, Resolver,
+    TokenCache, build_request_with, evaluate_all, execute, to_curl,
 };
 use panel_api::{Icon, PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::Theme;
-use ui_kit::{EmptyState, RowMenus, Select, SelectEvent, SelectOption};
+use ui_kit::{EmptyState, RowMenu, RowMenus, Select, SelectEvent, SelectOption};
 
-use crate::import::{import_file, import_into};
+use crate::import::{import_into, import_paths};
 use crate::launch::{take_launch, take_scratch};
 use crate::state::{
     Doc, HttpState, Outcome, RunView, SCRATCH_LABEL, discover_files, is_http_path, request_at_line,
@@ -30,15 +33,18 @@ use crate::state::{
 
 /// Where an import comes from.
 pub(crate) enum Import {
-    File(PathBuf),
+    /// Several files and/or folders (Bruno collections).
+    Paths(Vec<PathBuf>),
     Text(String),
 }
 
+pub(crate) mod editor;
 mod history;
 mod requests;
 mod toolbar;
 mod variables;
 
+use self::editor::AuthEditor;
 use self::toolbar::JsonBody;
 use self::variables::VarRow;
 
@@ -115,6 +121,13 @@ pub struct HttpPanel {
     env_rows: Vec<VarRow>,
     global_rows: Vec<VarRow>,
     var_subs: Vec<Subscription>,
+    /// Auth and assertion fields of the selected request (built while the section is open).
+    editor: Option<AuthEditor>,
+    /// OAuth2 tokens, in memory only, until they expire.
+    tokens: Arc<TokenCache>,
+    /// The "Copiar como…" menu and the bounds of its button.
+    copy_menu: RowMenu,
+    copy_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     _subs: Vec<Subscription>,
 }
 
@@ -175,6 +188,10 @@ impl HttpPanel {
             env_rows: Vec::new(),
             global_rows: Vec::new(),
             var_subs: Vec::new(),
+            editor: None,
+            tokens: Arc::new(TokenCache::new()),
+            copy_menu: RowMenu::new(),
+            copy_bounds: Rc::new(Cell::new(None)),
             _subs: subs,
         };
         panel.rescan(cx);
@@ -353,7 +370,32 @@ impl HttpPanel {
             None => doc.envs.active_vars().to_vec(),
         };
         let resolver = Resolver::new(&doc.http.globals, &env_vars, &request.vars);
-        let prepared = build_request_with(&request, &resolver, &Dynamic::now());
+        let dynamic = Dynamic::now();
+        let mut prepared = build_request_with(&request, &resolver, &dynamic);
+        // OAuth2 client credentials: only when the request carries no Authorization of its own. The
+        // settings are resolved here; the token is fetched on the worker and never stored in
+        // `prepared` (which feeds the response pane, "copy as" and the history).
+        let has_auth = prepared
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        let oauth = request
+            .oauth2
+            .as_ref()
+            .filter(|_| !has_auth)
+            .map(|config| config.map(|text| resolver.substitute_with(text, &dynamic)));
+        if oauth.is_some() {
+            prepared.headers.push((
+                "Authorization".to_string(),
+                "Bearer <token OAuth2>".to_string(),
+            ));
+        }
+        let tokens = self.tokens.clone();
+        let assert_sources: Vec<String> = request.asserts.clone();
+        let assert_resolved: Vec<String> = assert_sources
+            .iter()
+            .map(|text| resolver.substitute_with(text, &dynamic))
+            .collect();
         let cancel = Arc::new(AtomicBool::new(false));
         let generation = self.state.begin_run(index, cancel.clone());
         let options = ClientOptions::default();
@@ -362,19 +404,32 @@ impl HttpPanel {
             .then(|| file.file_name().map(|n| n.to_string_lossy().into_owned()))
             .flatten();
         let name = Some(request.display_name());
-        let task_prepared = prepared.clone();
+        let mut task_prepared = prepared.clone();
+        if oauth.is_some() {
+            task_prepared.headers.pop();
+        }
         let display_prepared = prepared;
         let json_body = self.json_body.clone();
         let data_dir = self.data_dir.clone();
 
         self.task = Some(cx.spawn(async move |this, cx| {
-            let (outcome, history) = cx
+            let (outcome, asserts, history) = cx
                 .background_executor()
                 .spawn(async move {
-                    let outcome = match execute(&task_prepared, &options, &cancel) {
-                        Ok(result) => Outcome::Ok(result),
-                        Err(error) => Outcome::Err(error.to_string()),
+                    let mut wire = task_prepared.clone();
+                    let token = match &oauth {
+                        Some(config) => tokens.apply(&mut wire, config, &options, &cancel),
+                        None => Ok(()),
                     };
+                    let outcome = match token {
+                        Err(message) => Outcome::Err(message),
+                        Ok(()) => match execute(&wire, &options, &cancel) {
+                            Ok(result) => Outcome::Ok(result),
+                            Err(error) => Outcome::Err(error.to_string()),
+                        },
+                    };
+                    drop(wire);
+                    let asserts = check_asserts(&assert_sources, &assert_resolved, &outcome);
                     let entry =
                         history_entry(&task_prepared, &name, file_name.as_deref(), &outcome);
                     let entries = match &data_dir {
@@ -385,7 +440,7 @@ impl HttpPanel {
                         }
                         None => Vec::new(),
                     };
-                    (outcome, entries)
+                    (outcome, asserts, entries)
                 })
                 .await;
 
@@ -399,6 +454,7 @@ impl HttpPanel {
                 request: index,
                 prepared: display_prepared,
                 outcome,
+                asserts,
             };
             let _ = this.update(cx, |panel, cx| {
                 if panel.state.finish_run(generation, run, history) {
@@ -417,6 +473,19 @@ impl HttpPanel {
         cx.notify();
     }
 
+    /// "Copiar como…": the last request as code, with the same resolved values as "Copiar curl".
+    pub(crate) fn copy_as(&mut self, format: CodeFormat, cx: &mut Context<Self>) {
+        let Some(code) = self.state.run().map(|run| format.generate(&run.prepared)) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.state.set_notice(Some(format!(
+            "Código {} copiado al portapapeles.",
+            format.label()
+        )));
+        cx.notify();
+    }
+
     fn copy_curl(&mut self, cx: &mut Context<Self>) {
         let Some(curl) = self.state.run().map(|run| to_curl(&run.prepared)) else {
             return;
@@ -427,19 +496,20 @@ impl HttpPanel {
         cx.notify();
     }
 
-    /// "Importar": the native file picker; the chosen file is converted and written as `.http`.
-    fn pick_import(&mut self, cx: &mut Context<Self>) {
+    /// "Importar" / "Carpeta": the native picker (several files, or a folder of Bruno requests);
+    /// what is chosen is converted and written as `.http`.
+    fn pick_import(&mut self, directories: bool, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
+            files: !directories,
+            directories,
+            multiple: !directories,
             prompt: Some("Importar".into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(mut picked))) = rx.await
-                && let Some(source) = picked.pop()
+            if let Ok(Ok(Some(picked))) = rx.await
+                && !picked.is_empty()
             {
-                this.update(cx, |panel, cx| panel.start_import(Import::File(source), cx))
+                this.update(cx, |panel, cx| panel.start_import(Import::Paths(picked), cx))
                     .ok();
             }
         })
@@ -471,7 +541,7 @@ impl HttpPanel {
                 .background_executor()
                 .spawn(async move {
                     match source {
-                        Import::File(path) => import_file(&task_root, &path),
+                        Import::Paths(paths) => import_paths(&task_root, &paths),
                         Import::Text(text) => import_into(&task_root, &text),
                     }
                 })
@@ -504,6 +574,7 @@ impl HttpPanel {
 impl Render for HttpPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.consume_launch(cx);
+        self.sync_editor(cx);
         let theme = self.ctx.theme;
         let c = theme.colors;
         let ty = theme.typography;
@@ -524,6 +595,7 @@ impl Render for HttpPanel {
                 .gap(px(8.))
                 .child(self.toolbar(&theme, compact, cx))
                 .child(self.requests(&theme, cx))
+                .child(self.editor_section(&theme, cx))
                 .child(self.variables_section(&theme, cx))
                 .child(self.response(&theme, cx))
                 .child(self.history(&theme, cx))
@@ -588,6 +660,25 @@ pub fn format_bytes(bytes: u64) -> String {
         return format!("{kb:.1} kB");
     }
     format!("{:.1} MB", kb / 1024.0)
+}
+
+/// Checks the request's assertions against a received response. The shown text is the one written
+/// in the file; the checked text has its `{{variables}}` resolved. No response, no verdicts.
+fn check_asserts(sources: &[String], resolved: &[String], outcome: &Outcome) -> Vec<AssertOutcome> {
+    let Outcome::Ok(result) = outcome else {
+        return Vec::new();
+    };
+    let view = ResponseView {
+        status: result.status,
+        headers: &result.headers,
+        body: &result.body,
+        elapsed_ms: result.elapsed.as_millis() as u64,
+    };
+    let mut out = evaluate_all(resolved, &view);
+    for (verdict, shown) in out.iter_mut().zip(sources) {
+        verdict.source = shown.clone();
+    }
+    out
 }
 
 /// Builds the history entry of an outcome (the history masks it on write).

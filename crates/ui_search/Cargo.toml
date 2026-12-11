@@ -15,6 +15,7 @@ grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
 log.workspace = true
+regex = "1"
 panel_api = { version = "0.1.0", path = "../panel_api" }
 theme = { version = "0.1.0", path = "../theme" }
 ui_kit = { version = "0.1.0", path = "../ui_kit" }

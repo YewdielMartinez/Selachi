@@ -52,6 +52,35 @@ pub enum GitOp {
     RestoreCheckpoint {
         id: String,
     },
+    /// Stage (`unstage = false`) or unstage one hunk of a file's diff: a patch with just that
+    /// hunk goes to `git apply --cached [-R]` through stdin. `header` is the hunk as the panel
+    /// showed it; a file that changed since is refused.
+    StageHunk {
+        path: PathBuf,
+        index: usize,
+        header: String,
+        unstage: bool,
+    },
+    /// `git stash push [--include-untracked] [-m message]`.
+    StashSave {
+        message: String,
+        untracked: bool,
+    },
+    /// `git stash apply stash@{index}` (`hash` guards against a list that changed).
+    StashApply {
+        index: usize,
+        hash: String,
+    },
+    /// `git stash pop stash@{index}`.
+    StashPop {
+        index: usize,
+        hash: String,
+    },
+    /// `git stash drop stash@{index}`: deletes the stash, so it asks first.
+    StashDrop {
+        index: usize,
+        hash: String,
+    },
 }
 
 fn argv(parts: &[&str]) -> Vec<String> {
@@ -76,6 +105,15 @@ pub fn unstage_argv(path: &Path, unborn: bool) -> Vec<String> {
     v
 }
 
+fn stash_argv(verb: &str, index: usize) -> Vec<String> {
+    vec![
+        "git".to_owned(),
+        "stash".to_owned(),
+        verb.to_owned(),
+        format!("stash@{{{index}}}"),
+    ]
+}
+
 /// Where the confirmation / result of an operation is painted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
@@ -85,6 +123,8 @@ pub enum Slot {
     Commit,
     /// In the checkpoints section.
     Checkpoints,
+    /// In the stash section.
+    Stash,
 }
 
 impl GitOp {
@@ -96,13 +136,18 @@ impl GitOp {
             GitOp::CommitAndPush { .. }
             | GitOp::PublishBranch { .. }
             | GitOp::RemoveWorktree { .. }
-            | GitOp::RestoreCheckpoint { .. } => true,
+            | GitOp::RestoreCheckpoint { .. }
+            | GitOp::StashDrop { .. } => true,
             GitOp::Stage(_)
             | GitOp::Unstage { .. }
             | GitOp::StageAll
             | GitOp::UnstageAll { .. }
             | GitOp::CreateWorktree { .. }
-            | GitOp::CreateCheckpoint { .. } => false,
+            | GitOp::CreateCheckpoint { .. }
+            | GitOp::StageHunk { .. }
+            | GitOp::StashSave { .. }
+            | GitOp::StashApply { .. }
+            | GitOp::StashPop { .. } => false,
         }
     }
 
@@ -149,7 +194,17 @@ impl GitOp {
             GitOp::PublishBranch { branch } => {
                 vec![argv(&["git", "push", "--set-upstream", "origin", branch])]
             }
-            GitOp::CreateWorktree { .. }
+            GitOp::StashSave { message, untracked } => {
+                let mut v = vec!["git".to_owned()];
+                v.extend(git_svc::stash_push_args(Some(message), *untracked));
+                vec![v]
+            }
+            GitOp::StashApply { index, .. } => vec![stash_argv("apply", *index)],
+            GitOp::StashPop { index, .. } => vec![stash_argv("pop", *index)],
+            GitOp::StashDrop { index, .. } => vec![stash_argv("drop", *index)],
+            // The patch goes through stdin: there is no command line to show.
+            GitOp::StageHunk { .. }
+            | GitOp::CreateWorktree { .. }
             | GitOp::RemoveWorktree { .. }
             | GitOp::CreateCheckpoint { .. }
             | GitOp::RestoreCheckpoint { .. } => Vec::new(),
@@ -175,6 +230,12 @@ impl GitOp {
             GitOp::RemoveWorktree { .. } => "Eliminar worktree",
             GitOp::CreateCheckpoint { .. } => "Crear checkpoint",
             GitOp::RestoreCheckpoint { .. } => "Restaurar checkpoint",
+            GitOp::StageHunk { unstage: false, .. } => "Preparar bloque",
+            GitOp::StageHunk { unstage: true, .. } => "Quitar bloque de staged",
+            GitOp::StashSave { .. } => "Guardar stash",
+            GitOp::StashApply { .. } => "Aplicar stash",
+            GitOp::StashPop { .. } => "Aplicar y quitar stash",
+            GitOp::StashDrop { .. } => "Eliminar stash",
         }
     }
 
@@ -183,6 +244,10 @@ impl GitOp {
         match self {
             GitOp::Action(GitAction::Commit { .. }) | GitOp::CommitAndPush { .. } => Slot::Commit,
             GitOp::CreateCheckpoint { .. } | GitOp::RestoreCheckpoint { .. } => Slot::Checkpoints,
+            GitOp::StashSave { .. }
+            | GitOp::StashApply { .. }
+            | GitOp::StashPop { .. }
+            | GitOp::StashDrop { .. } => Slot::Stash,
             _ => Slot::Header,
         }
     }
@@ -205,7 +270,9 @@ impl GitOp {
             {
                 Err("nombre de rama no válido".into())
             }
-            GitOp::Stage(p) | GitOp::Unstage { path: p, .. } if p.as_os_str().is_empty() => {
+            GitOp::Stage(p) | GitOp::Unstage { path: p, .. } | GitOp::StageHunk { path: p, .. }
+                if p.as_os_str().is_empty() =>
+            {
                 Err("ruta vacía".into())
             }
             _ => Ok(()),
@@ -477,5 +544,60 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn hunk_and_stash_ops() {
+        let hunk = GitOp::StageHunk {
+            path: "src/a.rs".into(),
+            index: 1,
+            header: "@@ -1 +1 @@".into(),
+            unstage: false,
+        };
+        // The patch goes through stdin: there is no command line, and staging never asks.
+        assert!(hunk.argv_steps().is_empty());
+        assert!(!hunk.is_sensitive());
+        assert_eq!(hunk.title(), "Preparar bloque");
+        assert!(hunk.validate().is_ok());
+        let empty = GitOp::StageHunk {
+            path: "".into(),
+            index: 0,
+            header: String::new(),
+            unstage: true,
+        };
+        assert!(empty.validate().is_err());
+        assert_eq!(empty.title(), "Quitar bloque de staged");
+
+        let save = GitOp::StashSave {
+            message: "wip".into(),
+            untracked: true,
+        };
+        assert_eq!(
+            save.argv_steps(),
+            [["git", "stash", "push", "--include-untracked", "-m", "wip"]]
+        );
+        let (apply, pop, drop) = (
+            GitOp::StashApply {
+                index: 2,
+                hash: "h".into(),
+            },
+            GitOp::StashPop {
+                index: 2,
+                hash: "h".into(),
+            },
+            GitOp::StashDrop {
+                index: 2,
+                hash: "h".into(),
+            },
+        );
+        assert_eq!(apply.argv_steps(), [["git", "stash", "apply", "stash@{2}"]]);
+        assert_eq!(pop.argv_steps(), [["git", "stash", "pop", "stash@{2}"]]);
+        assert_eq!(drop.argv_steps(), [["git", "stash", "drop", "stash@{2}"]]);
+        // Only the deletion asks, and never skips the card.
+        assert!(!save.is_sensitive() && !apply.is_sensitive() && !pop.is_sensitive());
+        assert!(drop.is_sensitive() && !drop.may_skip_confirmation());
+        for op in [&save, &apply, &pop, &drop] {
+            assert_eq!(op.slot(), Slot::Stash);
+        }
     }
 }

@@ -437,6 +437,8 @@ struct Tasks {
     tree_poll: Option<Task<()>>,
     _config: Option<Task<()>>,
     _watcher: Option<ConfigWatcher>,
+    /// Palette tasks followed in the procs panel's "Tareas" tab (idle with none).
+    feed: integrations::tasks::TaskFeed,
 }
 
 pub struct AppShell {

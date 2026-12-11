@@ -27,6 +27,7 @@
 
 pub mod engine;
 mod model;
+pub mod replace;
 mod view;
 
 pub use engine::{
@@ -34,4 +35,7 @@ pub use engine::{
     SearchOutcome,
 };
 pub use model::{Row, build_rows, first_line, parse_globs, step_hit, total_matches};
-pub use view::{PANEL_ID, ROW_H, SEARCH_CONTEXT, SearchFlags, bind_keys, SearchPanel, SearchProvider};
+pub use replace::{FileOutcome, ReplaceError, ReplacePattern, Skip};
+pub use view::{
+    PANEL_ID, ROW_H, SEARCH_CONTEXT, SearchFlags, SearchPanel, SearchProvider, bind_keys,
+};

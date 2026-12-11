@@ -136,7 +136,8 @@ impl PaletteSource for TasksSource {
                     t.label.clone(),
                     ItemAction::emit(
                         "Ejecutar en pestaña nueva",
-                        PaletteEvent::RunCommand {
+                        PaletteEvent::RunTask {
+                            label: t.label.clone(),
                             line: t.command.clone(),
                             cwd: Some(t.cwd.clone()),
                             new_tab: true,
@@ -145,7 +146,8 @@ impl PaletteSource for TasksSource {
                 )
                 .alt(ItemAction::emit(
                     "Ejecutar aquí",
-                    PaletteEvent::RunCommand {
+                    PaletteEvent::RunTask {
+                        label: t.label.clone(),
                         line: t.command.clone(),
                         cwd: Some(t.cwd.clone()),
                         new_tab: false,

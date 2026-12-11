@@ -10,7 +10,7 @@ use std::time::Instant;
 use git_svc::{DraftKind, GhClient, NewPr};
 use gpui::Context;
 
-use super::{DraftReady, GitModel, GitPanelEvent};
+use super::{DraftAgent, DraftReady, GitModel, GitPanelEvent};
 use crate::pr::{
     self, MAX_FAILED_SENT, PrCreate, PrCreated, PrQuery, PrSnapshot, PrSummary, PrTrigger, PrView,
 };
@@ -50,6 +50,7 @@ impl GitModel {
         self.pr_sending = false;
         self.pr_create = PrCreate::Idle;
         self.gh_ok = false;
+        self.reset_reviews();
     }
 
     fn current_branch(&self) -> Option<String> {
@@ -92,6 +93,12 @@ impl GitModel {
     /// "Actualizar": asks again now (and re-probes `gh`, in case the user logged in).
     pub fn refresh_pr_now(&mut self, cx: &mut Context<Self>) {
         self.gh_ok = false;
+        // The review comments are asked again too, but only when they were already shown.
+        if let Some(n) = self.pr_snapshot().map(|s| s.pr.number)
+            && self.reviews_view(n) != &super::ReviewsView::Idle
+        {
+            self.load_reviews(n, cx);
+        }
         self.refresh_pr(PrTrigger::Manual, cx);
     }
 
@@ -364,6 +371,8 @@ impl GitModel {
                         diff_stat: i.diff_stat,
                         staged_diff: i.diff,
                         recent_subjects: i.recent_subjects,
+                        agent: m.draft_pick.0.clone(),
+                        model: m.draft_pick.1.clone(),
                     }),
                     Ok(_) => {
                         m.drafting = None;
@@ -414,6 +423,43 @@ impl GitModel {
     /// "Cancelar" while drafting: a late answer is ignored.
     pub fn cancel_draft(&mut self, cx: &mut Context<Self>) {
         if self.drafting.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// What the host offers for drafting (see [`GitPanelEvent::DraftAgentsWanted`]). A pick that is
+    /// no longer offered falls back to the host's choice.
+    pub fn set_draft_agents(&mut self, agents: Vec<DraftAgent>, cx: &mut Context<Self>) {
+        if self.draft_agents == agents {
+            return;
+        }
+        if let Some(key) = &self.draft_pick.0
+            && !agents.iter().any(|a| &a.key == key)
+        {
+            self.draft_pick = (None, None);
+        }
+        self.draft_agents = agents;
+        cx.notify();
+    }
+
+    pub fn draft_agents(&self) -> &[DraftAgent] {
+        &self.draft_agents
+    }
+
+    /// The agent and model the sparkle drafts with (`None` = the host's / the agent's default).
+    pub fn draft_pick(&self) -> (Option<&str>, Option<&str>) {
+        (self.draft_pick.0.as_deref(), self.draft_pick.1.as_deref())
+    }
+
+    pub fn set_draft_pick(
+        &mut self,
+        agent: Option<String>,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let pick = (agent, model);
+        if self.draft_pick != pick {
+            self.draft_pick = pick;
             cx.notify();
         }
     }

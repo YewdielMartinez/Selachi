@@ -1,0 +1,21 @@
+{
+      "comments": [
+        {"id":"IC_1","author":{"login":"carol"},"authorAssociation":"MEMBER",
+         "body":"¿Se puede añadir un test?","createdAt":"2026-11-23T14:10:00Z",
+         "isMinimized":false,"url":"https://github.com/o/r/pull/7#issuecomment-1"},
+        {"id":"IC_2","author":{"login":"bot"},"body":"spam","createdAt":"2026-11-23T14:11:00Z",
+         "isMinimized":true,"url":""},
+        {"id":"IC_3","author":{"login":"dave"},"body":"   ","createdAt":"2026-11-23T14:12:00Z","url":""}
+      ],
+      "reviews": [
+        {"id":"R_1","author":{"login":"bob"},"state":"CHANGES_REQUESTED",
+         "body":"Falta manejar el error.","submittedAt":"2026-11-23T14:04:24Z"},
+        {"id":"R_2","author":{"login":"erin"},"state":"COMMENTED","body":"",
+         "submittedAt":"2026-11-23T14:05:00Z"},
+        {"id":"R_3","author":{"login":"frank"},"state":"APPROVED","body":"",
+         "submittedAt":"2026-11-23T14:20:00Z"},
+        {"id":"R_4","author":{"login":"me"},"state":"PENDING","body":"borrador",
+         "submittedAt":null},
+        {"id":"R_5","author":null,"state":"DISMISSED","body":"viejo","submittedAt":"2026-11-23T13:00:00Z"}
+      ]
+    }

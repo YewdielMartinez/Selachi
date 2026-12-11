@@ -17,9 +17,12 @@ mod exec;
 mod gh;
 pub mod gitignore;
 mod history;
+mod hunk;
 mod pathutil;
 mod repo;
 mod repos;
+mod review;
+mod stash;
 mod status;
 mod watch;
 mod worktree;
@@ -51,10 +54,16 @@ pub use history::{
     CommitFileStatus, CompareMode, Comparison, LogEntry, LogQuery, RefKind, RefLabel,
     WorkingTreeStat, COMPARE_COMMITS, COMPARE_FILES, MAX_FILE_BYTES,
 };
+pub use hunk::{hunk_count, hunk_patch, parse_hunk_header, HunkRange};
 pub use repo::{merge_argv, merge_branch, Repo};
 pub use repos::{
     list_repos, project_repos, scan_roots, summarize, RepoFilter, RepoSummary, ScanRoot, DEFAULT_SCAN_DEPTH,
 };
+pub use review::{
+    parse_inline_comments, parse_pr_discussion, InlineComment, PrDiscussionItem, PrReviews,
+    ReviewKind,
+};
+pub use stash::{parse_stash_list, stash_push_args, StashEntry};
 pub use status::{parse_status, ChangeKind, FileChange, RepoStatus};
 pub use watch::WatchHandle;
 pub use worktree::{

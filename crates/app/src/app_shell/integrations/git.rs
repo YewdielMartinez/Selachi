@@ -302,14 +302,66 @@ impl AppShell {
             // turn of the user's agent; the answer fills the commit box / PR form.
             ev @ GitPanelEvent::DraftMessage { kind, .. } => {
                 let prompt = ev.draft_prompt().unwrap_or_default();
-                self.run_draft(kind, prompt, cx);
+                let GitPanelEvent::DraftMessage { agent, model, .. } = ev else {
+                    return;
+                };
+                self.run_draft(kind, prompt, agent, model, cx);
             }
+            GitPanelEvent::DraftAgentsWanted => self.offer_draft_agents(cx),
         }
+    }
+
+    /// The sparkle's picker opened: the installed agents and the models each one reported. Lists
+    /// that are stale are refreshed in the background; reopening the menu shows them.
+    fn offer_draft_agents(&mut self, cx: &mut Context<Self>) {
+        let Some(git) = cx.try_global::<Services>().and_then(|s| s.git()) else {
+            return;
+        };
+        let Some(hub) = self.chat.read(cx).hub() else {
+            self.chat.update(cx, |c, cx| c.ensure(cx));
+            return;
+        };
+        let cwd = git.read(cx).root().map(PathBuf::from);
+        let agents: Vec<_> = hub
+            .read(cx)
+            .agents()
+            .iter()
+            .filter(|a| a.available)
+            .map(|a| a.kind.clone())
+            .collect();
+        hub.update(cx, |h, cx| {
+            for kind in &agents {
+                h.ensure_models(kind, cwd.clone(), cx);
+            }
+        });
+        let list = {
+            let h = hub.read(cx);
+            h.agents()
+                .iter()
+                .filter(|a| a.available)
+                .map(|a| ui_git::DraftAgent {
+                    key: draft_agent_key(&a.kind),
+                    label: a.label.to_string(),
+                    models: ui_chat::models_for(&a.kind, h.models_of(&a.kind))
+                        .into_iter()
+                        .map(|m| (m.id, m.label))
+                        .collect(),
+                })
+                .collect()
+        };
+        git.update(cx, |g, cx| g.set_draft_agents(list, cx));
     }
 
     /// Runs the drafting agent off the UI thread and gives the text (or the reason it failed) back to
     /// the git model.
-    fn run_draft(&mut self, kind: ui_git::DraftKind, prompt: String, cx: &mut Context<Self>) {
+    fn run_draft(
+        &mut self,
+        kind: ui_git::DraftKind,
+        prompt: String,
+        picked: Option<String>,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(git) = cx.try_global::<Services>().and_then(|s| s.git()) else {
             return;
         };
@@ -327,10 +379,14 @@ impl AppShell {
         };
         let (store, agent) = {
             let h = hub.read(cx);
-            let agent = h
-                .agents()
-                .iter()
-                .find(|a| a.available)
+            // The agent picked next to the sparkle, else the first installed one.
+            let chosen = picked.as_deref().and_then(|key| {
+                h.agents()
+                    .iter()
+                    .find(|a| a.available && draft_agent_key(&a.kind) == key)
+            });
+            let agent = chosen
+                .or_else(|| h.agents().iter().find(|a| a.available))
                 .or_else(|| h.agents().first())
                 .map(|a| a.kind.clone());
             (h.store().clone(), agent)
@@ -345,9 +401,11 @@ impl AppShell {
             .map(PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
+        // A model only belongs to the agent it was picked for.
+        let model = model.filter(|_| picked.as_deref() == Some(draft_agent_key(&agent).as_str()));
         let job = cx
             .background_executor()
-            .spawn(async move { crate::draft_agent::run(&store, agent, root, &prompt) });
+            .spawn(async move { crate::draft_agent::run(&store, agent, model, root, &prompt) });
         cx.spawn(async move |this, cx| {
             let res = job.await;
             this.update(cx, |_, cx| {
@@ -522,5 +580,15 @@ impl AppShell {
                 self.run_chat_intent(intent, window, cx);
             }
         }
+    }
+}
+
+/// Stable key of an agent in the sparkle's picker (`claude`, `codex`, `opencode`, the ACP command).
+fn draft_agent_key(kind: &agents_driver::AgentKind) -> String {
+    match kind {
+        agents_driver::AgentKind::Acp { command } => command.clone(),
+        agents_driver::AgentKind::ClaudeCode => "claude".into(),
+        agents_driver::AgentKind::Codex => "codex".into(),
+        agents_driver::AgentKind::OpenCode => "opencode".into(),
     }
 }

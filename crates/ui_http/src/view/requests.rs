@@ -1,10 +1,11 @@
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    canvas, div, px, AnyElement, ClickEvent, ClipboardItem, Context, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled,
 };
-use http_core::HttpResult;
+use http_core::{AssertOutcome, CodeFormat, HttpResult};
 use panel_api::Icon;
 use theme::{Radius, Theme};
 use ui_kit::{Button, ButtonSize, Disclosure, IconButton, MenuItem, ScrollArea, Spinner};
@@ -129,6 +130,118 @@ impl HttpPanel {
             .flex_col()
             .gap(px(1.))
             .max_h(px(REQUESTS_MAX_H))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// "Copiar como…": a button that opens the fetch / Python / reqwest menu under it.
+    fn copy_as_button(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let handle = self.copy_menu.handle().clone();
+        let bounds = self.copy_bounds.clone();
+        let track = self.copy_bounds.clone();
+        let view = cx.entity();
+        let items: Vec<MenuItem> = CodeFormat::ALL
+            .into_iter()
+            .map(|format| {
+                let view = view.clone();
+                let id = match format {
+                    CodeFormat::Fetch => "copy-fetch",
+                    CodeFormat::Python => "copy-python",
+                    CodeFormat::Reqwest => "copy-reqwest",
+                };
+                MenuItem::action(id, format.label())
+                    .icon(Icon::Copy)
+                    .on_select(move |_, cx| {
+                        view.update(cx, |this, cx| this.copy_as(format, cx));
+                    })
+            })
+            .collect();
+        let button = div()
+            .relative()
+            .flex_none()
+            .child(
+                Button::ghost("http-copy-as", theme, "Copiar como…")
+                    .size(ButtonSize::Sm)
+                    .on_click(move |_, window, _| {
+                        if let Some(b) = bounds.get() {
+                            handle.toggle_below(b, window);
+                        }
+                    }),
+            )
+            .child(
+                canvas(move |b, _, _| track.set(Some(b)), |_, (), _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            );
+        self.copy_menu
+            .context("ctx-http-copy-as", theme, items, button)
+            .into_any_element()
+    }
+
+    /// One line per assertion: pass / fail, the assertion as written and what was received.
+    fn assertion_results(results: &[AssertOutcome], theme: &Theme) -> AnyElement {
+        let c = theme.colors;
+        let ty = theme.typography;
+        let passed = results.iter().filter(|r| r.passed).count();
+        let all_ok = passed == results.len();
+        let rows = results.iter().map(|result| {
+            let color = if result.passed { c.success } else { c.error };
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(34.))
+                        .whitespace_nowrap()
+                        .text_size(px(ty.ui_size_xs))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color)
+                        .child(if result.passed { "OK" } else { "Falla" }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .font_family(ty.mono_family)
+                        .text_size(px(ty.ui_size_xs))
+                        .text_color(c.text)
+                        .child(result.source.clone()),
+                );
+            if !result.passed {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .max_w(px(180.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(ty.ui_size_xs))
+                        .text_color(c.muted)
+                        .child(result.detail.clone()),
+                );
+            }
+            row
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(ty.ui_size_xs))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if all_ok { c.success } else { c.error })
+                    .child(format!("Aserciones · {passed}/{} correctas", results.len())),
+            )
             .children(rows)
             .into_any_element()
     }
@@ -270,11 +383,14 @@ impl HttpPanel {
                         .child(format_bytes(result.size())),
                 );
         }
-        meta = meta.child(div().flex_1().min_w(px(0.))).child(
-            Button::ghost("http-curl", theme, "Copiar curl")
-                .size(ButtonSize::Sm)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_curl(cx))),
-        );
+        meta = meta
+            .child(div().flex_1().min_w(px(0.)))
+            .child(
+                Button::ghost("http-curl", theme, "Copiar curl")
+                    .size(ButtonSize::Sm)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_curl(cx))),
+            )
+            .child(self.copy_as_button(theme, cx));
 
         let mut card = div()
             .flex_1()
@@ -288,6 +404,9 @@ impl HttpPanel {
             .border_1()
             .border_color(c.outline_soft)
             .child(meta);
+        if !run.asserts.is_empty() {
+            card = card.child(Self::assertion_results(&run.asserts, theme));
+        }
 
         match &run.outcome {
             Outcome::Err(message) => {

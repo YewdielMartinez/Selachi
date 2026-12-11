@@ -275,7 +275,10 @@ impl GitPanel {
             PrView::NoPr { branch } => {
                 out.extend(self.no_pr_block(branch, window, cx));
             }
-            PrView::Ready(snap) => out.extend(self.pr_snapshot_block(snap, cx)),
+            PrView::Ready(snap) => {
+                out.extend(self.pr_snapshot_block(snap, cx));
+                out.extend(self.reviews_block(snap.pr.number, cx));
+            }
             PrView::Idle | PrView::Unavailable | PrView::Detached => {}
         }
         out

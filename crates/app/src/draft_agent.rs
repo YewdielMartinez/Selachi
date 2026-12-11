@@ -54,10 +54,12 @@ pub fn strip_fence(text: &str) -> String {
 pub fn run(
     store: &ChatStore,
     agent: AgentKind,
+    model: Option<String>,
     root: PathBuf,
     prompt: &str,
 ) -> Result<String, String> {
     let mut spec = ThreadSpec::new(root, agent);
+    spec.model = model;
     // A Claude draft runs on the account new chats use.
     if spec.agent == AgentKind::ClaudeCode {
         spec.config_dir = store::paths::app_data_dir()

@@ -124,6 +124,8 @@ fn collect_items(
             body,
             line: *counter,
             vars,
+            asserts: Vec::new(),
+            oauth2: None,
         });
         *counter += 1;
     }

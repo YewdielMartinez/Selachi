@@ -21,6 +21,14 @@ pub enum PaletteEvent {
         cwd: Option<PathBuf>,
         new_tab: bool,
     },
+    /// Like [`PaletteEvent::RunCommand`], for a project task: the host also follows the command's
+    /// output in the procs panel's "Tareas" tab under `label`.
+    RunTask {
+        label: String,
+        line: String,
+        cwd: Option<PathBuf>,
+        new_tab: bool,
+    },
     /// Paste `text` at the prompt of the active tab **without** pressing Enter.
     InsertText(String),
     /// Open a folder: in a new tab, or `cd` in the active one.

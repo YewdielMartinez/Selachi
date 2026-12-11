@@ -88,6 +88,8 @@ pub struct ProcsModel {
     dialog_epoch: u64,
     /// A request for the Puertos view that no panel has taken yet (the panel may not exist).
     ports_pending: bool,
+    /// The "Tareas" tab: runs, output, problems, restart watchers (see `task_model`).
+    pub(crate) tasks: crate::task_model::TaskBoard,
 }
 
 impl ProcsModel {
@@ -115,6 +117,7 @@ impl ProcsModel {
             dialog: Dialog::None,
             dialog_epoch: 0,
             ports_pending: false,
+            tasks: Default::default(),
         }
     }
 
@@ -183,6 +186,7 @@ impl ProcsModel {
     pub fn detach_view(&mut self, cx: &mut Context<Self>) {
         self.viewers = self.viewers.saturating_sub(1);
         if self.viewers == 0 {
+            self.set_tasks_visible(false, cx);
             self.set_visible(false, cx);
         }
     }

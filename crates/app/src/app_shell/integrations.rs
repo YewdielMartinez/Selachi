@@ -14,9 +14,35 @@ use ui_review::{ReviewEvent, ReviewSource};
 mod git;
 mod palette;
 mod settings;
+pub(in crate::app_shell) mod tasks;
 mod viewer;
 
 impl AppShell {
+    /// What the procs panel's "Tareas" tab asks for. `Restart` goes to [`tasks`], which also
+    /// feeds the tab.
+    fn on_task_event(
+        &mut self,
+        event: ui_procs::TaskEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use ui_procs::TaskEvent;
+        match event {
+            TaskEvent::OpenFile { path, line, .. } => {
+                self.open_viewer(path, line.map(|l| l as usize), false, None, window, cx);
+            }
+            TaskEvent::FileMissing { file } => {
+                self.show_hint(Hint::text(format!("No existe el archivo {file}")), cx);
+            }
+            TaskEvent::AskAgent { markdown, cwd } => {
+                // Nothing leaves the machine without going through the redactor.
+                let (clean, hidden) = term_core::redact(&markdown);
+                self.send_to_agent(clean, hidden, Some(cwd), window, cx);
+            }
+            TaskEvent::Restart { key } => self.restart_task(&key, window, cx),
+        }
+    }
+
     pub(super) fn settings_view(&self) -> Option<Entity<ui_settings::SettingsView>> {
         self.modes.settings.as_ref().map(|(v, _)| v.clone())
     }
@@ -37,7 +63,18 @@ impl AppShell {
         // events, which is when to check. Only when the procs panel is on.
         if let Some(procs) = services.procs() {
             self._subs
-                .push(cx.observe(&procs, |this, _, cx| this.prune_closed_owners(cx)));
+                .push(cx.observe(&procs, |this, _, cx| {
+                    this.prune_closed_owners(cx);
+                    this.sync_task_feed(cx);
+                }));
+            // "Tareas" tab: a problem's file opens in the viewer, "Mandar al agente" opens the chat.
+            self._subs.push(cx.subscribe_in(
+                &procs,
+                window,
+                |this, _, ev: &ui_procs::TaskEvent, window, cx| {
+                    this.on_task_event(ev.clone(), window, cx)
+                },
+            ));
         }
         // Git panel: its events and the end of its operations (only when the panel is on).
         if let Some(git) = services.git() {

@@ -191,6 +191,8 @@ pub struct RunView {
     pub request: usize,
     pub prepared: PreparedRequest,
     pub outcome: Outcome,
+    /// The request's `# @assert` lines checked against the response (empty without any).
+    pub asserts: Vec<http_core::AssertOutcome>,
 }
 
 impl RunView {
@@ -213,6 +215,8 @@ pub struct HttpState {
     history: Vec<HistoryEntry>,
     history_open: bool,
     headers_open: bool,
+    editor_open: bool,
+    doc_rev: u64,
     running: Option<usize>,
     cancel: Option<Arc<AtomicBool>>,
     generation: u64,
@@ -313,6 +317,21 @@ impl HttpState {
         self.headers_open
     }
 
+    /// Whether the "Autenticación y aserciones" section is open.
+    pub fn editor_open(&self) -> bool {
+        self.editor_open
+    }
+
+    pub fn toggle_editor(&mut self) {
+        self.editor_open = !self.editor_open;
+    }
+
+    /// Changes every time a different document is installed (not on in-place refreshes), so the
+    /// editor fields are rebuilt only when the request they show may have changed.
+    pub fn doc_rev(&self) -> u64 {
+        self.doc_rev
+    }
+
     pub fn is_running(&self) -> bool {
         self.running.is_some()
     }
@@ -348,6 +367,7 @@ impl HttpState {
 
     /// Installs a loaded document. Keeps the file's environment selection when possible.
     pub fn set_doc(&mut self, doc: Doc) {
+        self.doc_rev += 1;
         self.env_name = doc.envs.active.clone();
         self.selected = (!doc.requests().is_empty()).then_some(0);
         self.run = None;
@@ -355,6 +375,39 @@ impl HttpState {
         self.cancel = None;
         self.doc = Some(Arc::new(doc));
     }
+
+    /// Swaps in a re-read copy of the current file after an edit, keeping the selection, the
+    /// environment and the last response.
+    pub fn refresh_doc(&mut self, doc: Doc) {
+        let count = doc.requests().len();
+        self.doc = Some(Arc::new(doc));
+        if self.selected.is_some_and(|index| index >= count) {
+            self.selected = (count > 0).then_some(0);
+        }
+    }
+
+    /// Changes one request of an in-memory document (a chat draft has no file to edit).
+    pub fn update_request(&mut self, index: usize, edit: impl FnOnce(&mut http_core::Request)) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let mut http = doc.http.clone();
+        let Some(request) = http.requests.get_mut(index) else {
+            return;
+        };
+        edit(request);
+        let next = Doc {
+            path: doc.path.clone(),
+            text: doc.text.clone(),
+            http,
+            envs: doc.envs.clone(),
+            read_error: doc.read_error.clone(),
+            postman: doc.postman,
+            scratch: doc.scratch,
+        };
+        self.doc = Some(Arc::new(next));
+    }
+
 
     pub fn set_env(&mut self, name: Option<String>) {
         self.env_name = name;
@@ -535,5 +588,47 @@ mod tests {
         state.set_doc(doc);
         assert_eq!(state.selected(), Some(0));
         assert!(state.doc().unwrap().scratch);
+    }
+    #[test]
+    fn refreshing_keeps_the_selection_and_a_new_document_bumps_the_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.http");
+        std::fs::write(&path, "GET http://x
+
+### b
+POST http://y
+").unwrap();
+        let mut state = HttpState::default();
+        state.set_doc(Doc::load(&path));
+        let rev = state.doc_rev();
+        state.select(1);
+        std::fs::write(&path, "GET http://x
+# @assert status == 200
+
+### b
+POST http://y
+").unwrap();
+        state.refresh_doc(Doc::load(&path));
+        assert_eq!(state.selected(), Some(1));
+        assert_eq!(state.doc_rev(), rev);
+        assert_eq!(state.doc().unwrap().requests()[0].asserts.len(), 1);
+        state.set_doc(Doc::load(&path));
+        assert_eq!(state.doc_rev(), rev + 1);
+        // A file that lost requests clamps the selection.
+        state.select(1);
+        std::fs::write(&path, "GET http://x
+").unwrap();
+        state.refresh_doc(Doc::load(&path));
+        assert_eq!(state.selected(), Some(0));
+    }
+
+    #[test]
+    fn a_draft_request_is_edited_in_memory() {
+        let request = http_core::from_curl("curl https://x/items").unwrap();
+        let mut state = HttpState::default();
+        state.set_doc(Doc::scratch(request, None));
+        state.update_request(0, |request| request.asserts.push("status == 200".into()));
+        assert_eq!(state.doc().unwrap().requests()[0].asserts, vec!["status == 200"]);
+        state.update_request(9, |_| panic!("no such request"));
     }
 }

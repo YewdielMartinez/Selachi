@@ -10,6 +10,12 @@ use http_core::{Imported, import_text, to_http};
 /// Largest file the importer reads (HAR files from a browser can be big).
 const MAX_IMPORT_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Largest `.bru` file read.
+const MAX_BRU_BYTES: u64 = 2 * 1024 * 1024;
+/// `.bru` files read from one import, and how deep the folders go.
+const MAX_BRU_FILES: usize = 2000;
+const MAX_BRU_DEPTH: usize = 12;
+
 /// What the panel shows after a successful import.
 #[derive(Debug, Clone)]
 pub struct ImportOutcome {
@@ -81,6 +87,84 @@ pub fn import_file(root: &Path, source: &Path) -> Result<ImportOutcome, String> 
     import_into(root, &text)
 }
 
+/// Imports what the file picker returned: one collection file, or Bruno (`.bru`) files and/or
+/// folders (searched recursively; the folders inside become `Carpeta / Petición`).
+pub fn import_paths(root: &Path, paths: &[PathBuf]) -> Result<ImportOutcome, String> {
+    if let [single] = paths
+        && single.is_file()
+        && !is_bru(single)
+    {
+        return import_file(root, single);
+    }
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut name = String::new();
+    for path in paths {
+        if path.is_dir() {
+            if paths.len() == 1 {
+                name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            }
+            collect_bru(path, path, 0, &mut files);
+        } else if is_bru(path)
+            && let Some(text) = read_small(path)
+        {
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            files.push((file_name, text));
+        }
+    }
+    let imported = http_core::import_bruno(&name, &files)?;
+    write_import(root, &imported)
+}
+
+fn is_bru(path: &Path) -> bool {
+    path.extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bru"))
+}
+
+fn read_small(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_BRU_BYTES {
+        return None;
+    }
+    String::from_utf8(std::fs::read(path).ok()?).ok()
+}
+
+/// `.bru` files under `dir`, with their path relative to `base` (`/` separated).
+fn collect_bru(base: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, String)>) {
+    if depth > MAX_BRU_DEPTH || out.len() >= MAX_BRU_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            if !matches!(name.as_str(), ".git" | "node_modules" | "target") {
+                collect_bru(base, &path, depth + 1, out);
+            }
+        } else if is_bru(&path)
+            && let Some(text) = read_small(&path)
+            && let Ok(relative) = path.strip_prefix(base)
+        {
+            out.push((relative.to_string_lossy().replace('\\', "/"), text));
+        }
+        if out.len() >= MAX_BRU_FILES {
+            return;
+        }
+    }
+}
+
 fn write_import(root: &Path, imported: &Imported) -> Result<ImportOutcome, String> {
     let dir = root.join("http");
     std::fs::create_dir_all(&dir)
@@ -140,6 +224,56 @@ mod tests {
         );
         let text = std::fs::read_to_string(&second.path).unwrap();
         assert!(text.contains("GET https://api.test/x"));
+    }
+
+    fn bru(name: &str, seq: u32) -> String {
+        format!(
+            "meta {{\n  name: {name}\n  seq: {seq}\n}}\n\nget {{\n  url: https://api.test/{name}\n}}\n"
+        )
+    }
+
+    #[test]
+    fn a_bruno_folder_becomes_one_http_file_with_its_subfolders() {
+        let project = tempfile::tempdir().unwrap();
+        let collection = tempfile::tempdir().unwrap();
+        let base = collection.path().join("Mi API");
+        std::fs::create_dir_all(base.join("users")).unwrap();
+        std::fs::create_dir_all(base.join("node_modules")).unwrap();
+        std::fs::write(base.join("Ping.bru"), bru("Ping", 1)).unwrap();
+        std::fs::write(base.join("users").join("List.bru"), bru("List", 1)).unwrap();
+        std::fs::write(base.join("node_modules").join("Skip.bru"), bru("Skip", 1)).unwrap();
+        std::fs::write(base.join("bruno.json"), "{}").unwrap();
+
+        let outcome = import_paths(project.path(), &[base]).unwrap();
+        assert_eq!(outcome.requests, 2);
+        assert_eq!(outcome.format, "petición de Bruno");
+        assert_eq!(outcome.path, project.path().join("http").join("Mi-API.http"));
+        let text = std::fs::read_to_string(&outcome.path).unwrap();
+        assert!(text.contains("# @name Ping"));
+        assert!(text.contains("# @name users / List"));
+        assert!(!text.contains("Skip"));
+    }
+
+    #[test]
+    fn several_bru_files_import_together_and_other_files_alone() {
+        let project = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let a = source.path().join("a.bru");
+        let b = source.path().join("b.bru");
+        std::fs::write(&a, bru("A", 1)).unwrap();
+        std::fs::write(&b, bru("B", 2)).unwrap();
+        let outcome = import_paths(project.path(), &[a.clone(), b]).unwrap();
+        assert_eq!(outcome.requests, 2);
+
+        let curl = source.path().join("req.txt");
+        std::fs::write(&curl, "curl https://api.test/z").unwrap();
+        let outcome = import_paths(project.path(), &[curl]).unwrap();
+        assert_eq!(outcome.format, "comando curl");
+
+        // A single .bru file is a Bruno import too, named after the request.
+        let outcome = import_paths(project.path(), &[a]).unwrap();
+        assert_eq!(outcome.requests, 1);
+        assert!(import_paths(project.path(), &[source.path().join("nope.bru")]).is_err());
     }
 
     #[test]

@@ -24,6 +24,7 @@ use serde_json::Value;
 use crate::error::Error;
 use crate::exec::run_command;
 use crate::repo::Repo;
+use crate::review::{parse_inline_comments, parse_pr_discussion, PrReviews};
 
 /// Timeout of `gh auth status`.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -329,6 +330,45 @@ impl GhClient {
             None if out.stderr.contains("no checks reported") => Some(Vec::new()),
             None => None,
         }
+    }
+
+    /// Reviews, conversation comments and inline review comments of PR `pr`: two read-only
+    /// queries (`gh pr view --json reviews,comments` and `gh api --paginate .../pulls/<n>/comments`).
+    /// `None` when both failed (offline, no access); when only one failed its `*_known` flag is
+    /// `false`.
+    pub fn review_comments(&self, repo: &Repo, pr: u64) -> Option<PrReviews> {
+        let n = pr.to_string();
+        let view = self.run(
+            &repo.root,
+            &args(&["pr", "view", &n, "--json", "reviews,comments"]),
+            None,
+            QUERY_TIMEOUT,
+        );
+        let inline = self.run(
+            &repo.root,
+            &args(&[
+                "api",
+                "--paginate",
+                &format!("repos/{{owner}}/{{repo}}/pulls/{n}/comments?per_page=100"),
+            ]),
+            None,
+            QUERY_TIMEOUT,
+        );
+        let discussion = view
+            .filter(|o| o.ok)
+            .and_then(|o| parse_pr_discussion(&o.stdout));
+        let inline = inline
+            .filter(|o| o.ok)
+            .and_then(|o| parse_inline_comments(&o.stdout));
+        if discussion.is_none() && inline.is_none() {
+            return None;
+        }
+        Some(PrReviews {
+            discussion_known: discussion.is_some(),
+            inline_known: inline.is_some(),
+            discussion: discussion.unwrap_or_default(),
+            inline: inline.unwrap_or_default(),
+        })
     }
 
     /// The log of the failed steps of `check`: the last [`MAX_LOG_BYTES`], ANSI stripped and

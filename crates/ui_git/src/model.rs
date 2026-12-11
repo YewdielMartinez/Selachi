@@ -34,6 +34,8 @@ mod ops;
 mod pr_ops;
 mod project;
 mod repos;
+mod reviews;
+mod stash;
 mod watcher;
 pub use conflicts::ConflictState;
 pub use explore::{
@@ -42,6 +44,8 @@ pub use explore::{
 };
 pub use project::ProjectRepos;
 pub use repos::{FOCUS_REFRESH, RepoEvent, RepoLoad, RepoSources, ReposState};
+pub use reviews::ReviewsView;
+pub use stash::StashView;
 
 /// Debounce of the file watcher.
 pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -81,7 +85,24 @@ pub enum GitPanelEvent {
         diff_stat: String,
         staged_diff: String,
         recent_subjects: Vec<String>,
+        /// The agent picked next to the sparkle ([`DraftAgent::key`]); `None` = the host's choice.
+        agent: Option<String>,
+        /// The model picked for that agent; `None` = the agent's default.
+        model: Option<String>,
     },
+    /// The agent picker next to the sparkle was opened: the host should answer with
+    /// [`GitModel::set_draft_agents`] (the list is asked for only then, never polled).
+    DraftAgentsWanted,
+}
+
+/// An agent the sparkle can draft with, as the host offers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftAgent {
+    /// Stable key the host recognises in [`GitPanelEvent::DraftMessage`].
+    pub key: String,
+    pub label: String,
+    /// `(id, label)` of the models it offers; empty = only its default.
+    pub models: Vec<(String, String)>,
 }
 
 impl GitPanelEvent {
@@ -94,6 +115,7 @@ impl GitPanelEvent {
                 diff_stat,
                 staged_diff,
                 recent_subjects,
+                ..
             } => Some(git_svc::draft_prompt(
                 *kind,
                 diff_stat,
@@ -244,6 +266,9 @@ pub struct GitModel {
     pr_create: PrCreate,
     drafting: Option<DraftKind>,
     drafts: Vec<(DraftKind, String)>,
+    /// What the host offers for drafting and what the user picked (`agent key`, `model id`).
+    draft_agents: Vec<DraftAgent>,
+    draft_pick: (Option<String>, Option<String>),
     /// History browser and branch explorer (see [`explore`]).
     explore: explore::Explore,
     /// The "Repositorios" view (see [`repos`]).
@@ -252,6 +277,14 @@ pub struct GitModel {
     conflict: Option<conflicts::ConflictState>,
     /// "Añadir a .gitignore" waiting for the untrack confirmation.
     gitignore_confirm: Option<GitignoreConfirm>,
+    /// Comments of the PR shown (see [`reviews`]) and the stash list (see [`stash`]): both are
+    /// read only when their section is opened or refreshed.
+    reviews: reviews::ReviewsState,
+    reviews_task: Option<Task<()>>,
+    reviews_queries: u32,
+    stash: StashView,
+    stash_task: Option<Task<()>>,
+    stash_reads: u32,
 }
 
 impl Default for GitModel {
@@ -304,10 +337,18 @@ impl GitModel {
             pr_create: PrCreate::Idle,
             drafting: None,
             drafts: Vec::new(),
+            draft_agents: Vec::new(),
+            draft_pick: (None, None),
             explore: explore::Explore::default(),
             repos: repos::ReposState::default(),
             conflict: None,
             gitignore_confirm: None,
+            reviews: reviews::ReviewsState::default(),
+            reviews_task: None,
+            reviews_queries: 0,
+            stash: StashView::Idle,
+            stash_task: None,
+            stash_reads: 0,
         }
     }
 
@@ -441,6 +482,7 @@ impl GitModel {
         self.diff_task = None;
         self.checkpoint_view = None;
         self.reset_pr();
+        self.reset_stash();
         self.drafting = None;
         self.drafts.clear();
         self.explore = explore::Explore::default();

@@ -12,17 +12,18 @@ use gpui::{
 };
 use theme::{Radius, Theme, rgb};
 use ui_kit::{
-    Button, EmptyState, FileIcon, GhostButton, Icon, IconButton, Spinner, VirtualList, file_icon,
-    icon,
+    Button, EmptyState, FileIcon, GhostButton, Icon, IconButton, Spinner, Tooltip, VirtualList,
+    file_icon, icon,
 };
 use viewer_svc::{HighlightKind, LineKind};
 
+use crate::cmd::GitOp;
 use crate::data::DiffTarget;
 use crate::diffview::{DiffRow, PreviewLine};
 use crate::fmt::path_label;
 use crate::gate::{Gate, LineKind as ReviewKind, Review};
 use crate::model::{DiffSlot, DiffState, GitModel, GitignoreConfirm};
-use crate::sections::FileRow;
+use crate::sections::{FileRow, Section};
 
 /// Height of a diff line.
 pub const DIFF_ROW_H: f32 = 18.0;
@@ -350,7 +351,56 @@ pub fn file_row(
 // Diff card
 // ---------------------------------------------------------------------------------------------
 
-fn diff_line(theme: &Theme, row: &DiffRow) -> AnyElement {
+/// The small "Preparar bloque" / "Quitar bloque" button at the right of a hunk header.
+fn hunk_button(
+    theme: &Theme,
+    id: SharedString,
+    path: &std::path::Path,
+    index: usize,
+    header: &str,
+    unstage: bool,
+    model: &Entity<GitModel>,
+) -> AnyElement {
+    let c = theme.colors;
+    let op = GitOp::StageHunk {
+        path: path.to_path_buf(),
+        index,
+        header: header.to_owned(),
+        unstage,
+    };
+    let model = model.clone();
+    div()
+        .id(id)
+        .block_mouse_except_scroll()
+        .flex_none()
+        .h(px(DIFF_ROW_H - 2.0))
+        .px(px(6.0))
+        .flex()
+        .items_center()
+        .rounded(px(Radius::CHIP))
+        .cursor_pointer()
+        .font_family(theme.typography.ui_family)
+        .text_size(px(theme.typography.ui_size_xs))
+        .text_color(c.text)
+        .hover(move |s| s.bg(c.surface_3))
+        .tooltip(Tooltip::text(
+            theme,
+            if unstage {
+                "Quitar solo este bloque de staged (git apply --cached -R)"
+            } else {
+                "Preparar solo este bloque (git apply --cached)"
+            },
+        ))
+        .on_click(move |_, _, cx| model.update(cx, |m, cx| m.request(op.clone(), cx)))
+        .child(if unstage {
+            "Quitar bloque"
+        } else {
+            "Preparar bloque"
+        })
+        .into_any_element()
+}
+
+fn diff_line(theme: &Theme, row: &DiffRow, hunk_action: Option<AnyElement>) -> AnyElement {
     let c = theme.colors;
     let mono = theme.typography.mono_family;
     let base = div()
@@ -364,9 +414,11 @@ fn diff_line(theme: &Theme, row: &DiffRow) -> AnyElement {
     match row {
         DiffRow::Hunk(h) => base
             .px(px(8.0))
+            .gap(px(8.0))
             .text_size(px(theme.typography.ui_size_xs))
             .text_color(c.muted)
-            .child(h.clone())
+            .child(div().flex_1().min_w_0().child(h.clone()))
+            .when_some(hunk_action, |d, a| d.child(a))
             .into_any_element(),
         DiffRow::More(n) => base
             .px(px(8.0))
@@ -551,10 +603,37 @@ pub fn diff_card(
     let visible = rows.len().min(DIFF_MAX_VISIBLE);
     let t = *theme;
     let list_id: SharedString = format!("diff-{}", slot.target.path().display()).into();
+    // Hunk by hunk staging: only for the staged / unstaged diff of a tracked file.
+    let hunks = match &slot.target {
+        DiffTarget::Working {
+            section: Section::Staged,
+            path,
+        } => Some((path.clone(), true)),
+        DiffTarget::Working {
+            section: Section::Changes,
+            path,
+        } => Some((path.clone(), false)),
+        _ => None,
+    };
+    let model = model.clone();
     let list = VirtualList::new(list_id, rows.len(), DIFF_ROW_H, move |range, _, _| {
         range
-            .filter_map(|i| rows.get(i))
-            .map(|r| diff_line(&t, r))
+            .filter_map(|i| rows.get(i).map(|r| (i, r)))
+            .map(|(i, r)| {
+                let action = match (r, &hunks) {
+                    (DiffRow::Hunk(h), Some((path, unstage))) => {
+                        // The index of this hunk among the hunks of the diff (the rows before it).
+                        let n = rows[..i]
+                            .iter()
+                            .filter(|r| matches!(r, DiffRow::Hunk(_)))
+                            .count();
+                        let id = SharedString::from(format!("hunk-{n}"));
+                        Some(hunk_button(&t, id, path, n, h, *unstage, &model))
+                    }
+                    _ => None,
+                };
+                diff_line(&t, r, action)
+            })
             .collect()
     })
     .w_full()

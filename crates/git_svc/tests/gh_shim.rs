@@ -17,6 +17,8 @@ if "%1 %2"=="pr list" goto prlist
 if "%1 %2"=="pr checks" goto checks
 if "%1 %2"=="pr create" goto create
 if "%1 %2"=="run view" goto runview
+if "%1 %2"=="pr view" goto prview
+if "%1"=="api" goto api
 exit /b 2
 :auth
 if exist "%~dp0unauth" exit /b 1
@@ -37,6 +39,14 @@ echo https://github.com/acme/selachi/pull/7
 exit /b 0
 :runview
 type "%~dp0log.txt"
+exit /b 0
+:prview
+if exist "%~dp0view_fails" exit /b 1
+type "%~dp0pr_view.json"
+exit /b 0
+:api
+if exist "%~dp0api_fails" exit /b 1
+type "%~dp0inline.json"
 exit /b 0
 "#;
 
@@ -62,6 +72,16 @@ fn fixture() -> Fixture {
     fs::write(
         dir.path().join("log.txt"),
         include_str!("fixtures/failed_log.txt"),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pr_view.json"),
+        include_str!("fixtures/pr_view_reviews.json"),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("inline.json"),
+        include_str!("fixtures/pr_inline_comments.json"),
     )
     .unwrap();
     let repo_dir = tempfile::tempdir().unwrap();
@@ -201,4 +221,27 @@ fn create_pr_sends_the_body_by_stdin_and_returns_the_url() {
     assert!(f.gh.create_pr(&f.repo(), &NewPr::default()).is_err());
     assert_eq!(f.calls(), before);
     assert!(exists(&f.dir.path().join("calls.log")));
+}
+
+#[test]
+fn review_comments_run_both_queries_and_degrade() {
+    let f = fixture();
+    let r = f.gh.review_comments(&f.repo(), 7).unwrap();
+    assert!(r.discussion_known && r.inline_known);
+    assert_eq!(r.discussion.len(), 4);
+    assert_eq!(r.inline.len(), 5);
+    let calls = f.calls();
+    assert!(calls.contains("pr view 7 --json") && calls.contains("reviews,comments"), "{calls}");
+    assert!(calls.contains("api --paginate") && calls.contains("{owner}/{repo}/pulls/7/comments"), "{calls}");
+
+    // One query failing keeps the other.
+    f.touch("api_fails");
+    let r = f.gh.review_comments(&f.repo(), 7).unwrap();
+    assert!(r.discussion_known && !r.inline_known && r.inline.is_empty());
+    // Both failing is "unknown".
+    f.touch("view_fails");
+    assert!(f.gh.review_comments(&f.repo(), 7).is_none());
+    assert!(GhClient::with_program("selachi-no-such-gh-binary")
+        .review_comments(&f.repo(), 7)
+        .is_none());
 }

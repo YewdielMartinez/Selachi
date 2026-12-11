@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Render, SharedString,
-    Styled, Window, div, px,
+    div, px, AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Render,
+    SharedString, Styled, Window,
 };
 use panel_api::Icon;
 use theme::Theme;
@@ -58,7 +58,8 @@ impl Render for JsonBody {
 }
 
 impl HttpPanel {
-    pub(super) fn header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {        let c = theme.colors;
+    pub(super) fn header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let c = theme.colors;
         let ty = theme.typography;
         div()
             .flex()
@@ -86,7 +87,12 @@ impl HttpPanel {
             .into_any_element()
     }
 
-    pub(super) fn toolbar(&self, theme: &Theme, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn toolbar(
+        &self,
+        theme: &Theme,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ty = theme.typography;
         let c = theme.colors;
         let running = self.state.is_running();
@@ -114,14 +120,21 @@ impl HttpPanel {
             .child(
                 Button::ghost("http-import", theme, "Importar")
                     .size(ButtonSize::Sm)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_import(cx))),
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.pick_import(false, cx)),
+                    ),
+            )
+            .child(
+                Button::ghost("http-import-folder", theme, "Carpeta")
+                    .size(ButtonSize::Sm)
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.pick_import(true, cx)),
+                    ),
             )
             .child(
                 Button::ghost("http-import-paste", theme, "Pegar")
                     .size(ButtonSize::Sm)
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.import_clipboard(cx)),
-                    ),
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.import_clipboard(cx))),
             );
         let label = div()
             .flex_none()

@@ -135,12 +135,15 @@ fn mask_headers(headers: &mut [(String, String)]) {
 
 /// Headers whose value is always hidden in the history.
 pub fn is_credential_header(name: &str) -> bool {
-    const CREDENTIAL: [&str; 5] = [
+    const CREDENTIAL: [&str; 8] = [
         "authorization",
         "proxy-authorization",
         "cookie",
         "set-cookie",
         "x-api-key",
+        "api-key",
+        "apikey",
+        "x-auth-token",
     ];
     CREDENTIAL
         .iter()

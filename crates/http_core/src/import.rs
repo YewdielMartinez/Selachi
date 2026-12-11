@@ -11,8 +11,11 @@
 //! * HAR 1.2 (`log.entries[].request`);
 //! * a pasted `curl` command.
 //!
-//! Insomnia v5 (YAML) is not supported: no YAML parser is a dependency of this crate. Only text
-//! bodies are imported, like the Postman importer.
+//! * Insomnia export v5 (YAML or JSON, `type: collection.insomnia.rest/5.0`);
+//! * OpenAPI 3.x / Swagger 2.0, JSON or YAML (see [`crate::openapi`]);
+//! * Bruno `.bru` text (see [`crate::bruno`]; several files go through [`crate::bruno::import_bruno`]).
+//!
+//! Only text bodies are imported, like the Postman importer.
 
 use serde_json::Value;
 
@@ -26,6 +29,9 @@ pub enum Format {
     PostmanCollection,
     PostmanEnvironment,
     InsomniaV4,
+    InsomniaV5,
+    OpenApi,
+    Bruno,
     Har,
     Curl,
 }
@@ -37,6 +43,9 @@ impl Format {
             Format::PostmanCollection => "colección de Postman",
             Format::PostmanEnvironment => "entorno de Postman",
             Format::InsomniaV4 => "exportación de Insomnia",
+            Format::InsomniaV5 => "exportación de Insomnia v5",
+            Format::OpenApi => "especificación OpenAPI",
+            Format::Bruno => "petición de Bruno",
             Format::Har => "archivo HAR",
             Format::Curl => "comando curl",
         }
@@ -52,7 +61,7 @@ pub struct Imported {
     pub file: HttpFile,
 }
 
-const UNKNOWN: &str = "No se reconoce el formato. Se admiten colecciones y entornos de Postman (v2.x), exportaciones de Insomnia v4 (JSON), HAR y comandos curl.";
+const UNKNOWN: &str = "No se reconoce el formato. Se admiten colecciones y entornos de Postman (v2.x), Insomnia (v4 y v5), OpenAPI / Swagger (JSON o YAML), Bruno (.bru), HAR y comandos curl.";
 
 /// Detects the format of `text` and converts it. The error is a user-facing Spanish message.
 pub fn import_text(text: &str) -> Result<Imported, String> {
@@ -85,16 +94,42 @@ fn import_plain(text: &str) -> Result<Imported, String> {
             },
         });
     }
-    if text.contains("collection.insomnia")
-        || text.starts_with("_type:")
-        || text.contains("\ntype: ")
+    if let Some(bru) = crate::bruno::parse_bru(text)
+        && bru.request.is_some()
     {
-        return Err("Insomnia v5 (YAML) no es compatible todavía: exporta desde Insomnia en formato v4 (JSON).".to_string());
+        let files = [("request.bru".to_string(), text.to_string())];
+        return crate::bruno::import_bruno("", &files);
+    }
+    if looks_like_yaml_spec(text)
+        && let Ok(root) = crate::yaml::yaml_to_json(text)
+        && root.is_object()
+    {
+        return import_json(&root);
     }
     Err(UNKNOWN.to_string())
 }
 
+/// Cheap guard before parsing YAML: the document mentions one of the formats we read from YAML.
+fn looks_like_yaml_spec(text: &str) -> bool {
+    text.contains("openapi") || text.contains("swagger") || text.contains("collection.insomnia")
+}
+
 fn import_json(root: &Value) -> Result<Imported, String> {
+    if crate::openapi::is_openapi(root) {
+        let (name, file) = crate::openapi::convert(root);
+        return Ok(Imported {
+            format: Format::OpenApi,
+            name,
+            file,
+        });
+    }
+    if root
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.starts_with("collection.insomnia.rest/5"))
+    {
+        return Ok(insomnia_v5(root));
+    }
     if root.get("_type").and_then(Value::as_str) == Some("export")
         && root.get("resources").is_some()
     {
@@ -249,39 +284,126 @@ fn insomnia_walk(
             insomnia_walk(all, children, &next, file, counter, depth + 1);
             continue;
         }
-        let mut headers = enabled_pairs(item.get("headers"));
-        let mut url = insomnia_vars(str_of(item, "url"));
-        if url.is_empty() {
-            continue;
+        if let Some(request) = insomnia_request(item, folders, *counter) {
+            file.requests.push(request);
+            *counter += 1;
         }
-        let query: Vec<String> = enabled_pairs(item.get("parameters"))
-            .into_iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect();
-        if !query.is_empty() {
-            url.push(if url.contains('?') { '&' } else { '?' });
-            url.push_str(&query.join("&"));
+    }
+}
+
+/// One Insomnia request (v4 resource or v5 collection item) as a [`Request`]; `None` without URL.
+fn insomnia_request(item: &Value, folders: &[String], line: usize) -> Option<Request> {
+    let mut headers = enabled_pairs(item.get("headers"));
+    let mut url = insomnia_vars(str_of(item, "url"));
+    if url.is_empty() {
+        return None;
+    }
+    let query: Vec<String> = enabled_pairs(item.get("parameters"))
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    if !query.is_empty() {
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str(&query.join("&"));
+    }
+    let body = insomnia_body(item.get("body"), &mut headers);
+    insomnia_auth(item.get("authentication"), &mut headers);
+    let name = str_of(item, "name").trim().to_string();
+    let display = (!name.is_empty()).then(|| {
+        let mut path = folders.to_vec();
+        path.push(name);
+        path.join(" / ")
+    });
+    Some(Request {
+        name: display,
+        method: match str_of(item, "method") {
+            "" => "GET".to_string(),
+            method => method.to_ascii_uppercase(),
+        },
+        url,
+        headers,
+        body,
+        line,
+        vars: Vec::new(),
+        asserts: Vec::new(),
+        oauth2: None,
+    })
+}
+
+// ------------------------------------------------------------------------------------------
+// Insomnia v5 (YAML / JSON)
+// ------------------------------------------------------------------------------------------
+
+fn insomnia_v5(root: &Value) -> Imported {
+    let mut file = HttpFile::default();
+    if let Some(env) = root.get("environments") {
+        let mut envs: Vec<&Value> = vec![env];
+        if let Some(subs) = env.get("subEnvironments").and_then(Value::as_array) {
+            envs.extend(subs);
         }
-        let body = insomnia_body(item.get("body"), &mut headers);
-        insomnia_auth(item.get("authentication"), &mut headers);
-        let display = (!name.is_empty()).then(|| {
-            let mut path = folders.to_vec();
-            path.push(name);
-            path.join(" / ")
-        });
-        file.requests.push(Request {
-            name: display,
-            method: match str_of(item, "method") {
-                "" => "GET".to_string(),
-                method => method.to_ascii_uppercase(),
-            },
-            url,
-            headers,
-            body,
-            line: *counter,
-            vars: Vec::new(),
-        });
-        *counter += 1;
+        for env in envs {
+            let Some(data) = env.get("data").and_then(Value::as_object) else {
+                continue;
+            };
+            for (key, value) in data {
+                if matches!(value, Value::Object(_) | Value::Array(_))
+                    || file.globals.iter().any(|var| &var.name == key)
+                {
+                    continue;
+                }
+                file.globals.push(Var {
+                    name: key.clone(),
+                    value: insomnia_vars(&scalar(Some(value))),
+                });
+            }
+        }
+    }
+    let items: Vec<&Value> = root
+        .get("collection")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().collect())
+        .unwrap_or_default();
+    let mut counter = 0usize;
+    insomnia_v5_walk(items, &[], &mut file, &mut counter, 0);
+    let name = str_of(root, "name").trim();
+    Imported {
+        format: Format::InsomniaV5,
+        name: if name.is_empty() { "insomnia" } else { name }.to_string(),
+        file,
+    }
+}
+
+fn insomnia_v5_walk(
+    mut items: Vec<&Value>,
+    folders: &[String],
+    file: &mut HttpFile,
+    counter: &mut usize,
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
+    items.sort_by(|a, b| {
+        let key = |v: &Value| {
+            v.get("meta")
+                .and_then(|meta| meta.get("sortKey"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        };
+        key(a).total_cmp(&key(b))
+    });
+    for item in items {
+        if let Some(children) = item.get("children").and_then(Value::as_array) {
+            let mut next = folders.to_vec();
+            let name = str_of(item, "name").trim();
+            if !name.is_empty() {
+                next.push(name.to_string());
+            }
+            insomnia_v5_walk(children.iter().collect(), &next, file, counter, depth + 1);
+        } else if let Some(request) = insomnia_request(item, folders, *counter) {
+            file.requests.push(request);
+            *counter += 1;
+        }
     }
 }
 
@@ -470,6 +592,8 @@ fn har(root: &Value) -> Imported {
             body,
             line: index,
             vars: Vec::new(),
+            asserts: Vec::new(),
+            oauth2: None,
         });
     }
     Imported {
@@ -483,7 +607,7 @@ fn har(root: &Value) -> Imported {
 // helpers
 // ------------------------------------------------------------------------------------------
 
-fn push_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+pub(crate) fn push_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     if !headers
         .iter()
         .any(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -548,6 +672,12 @@ pub fn to_http(file: &HttpFile) -> String {
             None => out.push_str("###\n"),
         }
         out.push_str(&format!("{} {}\n", request.method, one_line(&request.url)));
+        for assertion in &request.asserts {
+            out.push_str(&format!("# @assert {}\n", one_line(assertion)));
+        }
+        if let Some(oauth2) = &request.oauth2 {
+            out.push_str(&format!("# @oauth2 {}\n", oauth2.to_line()));
+        }
         for var in &request.vars {
             out.push_str(&var_line(var));
         }
@@ -724,6 +854,8 @@ mod tests {
                     body: Some("{\n  \"a\": 1,\n\n  \"b\": 2\n}".into()),
                     line: 0,
                     vars: vec![var("id", "7")],
+                    asserts: vec![],
+                    oauth2: None,
                 },
                 Request {
                     name: None,
@@ -733,9 +865,134 @@ mod tests {
                     body: None,
                     line: 1,
                     vars: vec![],
+                    asserts: vec![],
+                    oauth2: None,
                 },
             ],
         };
         assert_round_trip(&file);
+    }
+}
+
+#[cfg(test)]
+mod tests_v5 {
+    use super::*;
+    use crate::parse::parse;
+
+    const INSOMNIA_V5: &str = r#"type: collection.insomnia.rest/5.0
+name: Mi API v5
+meta:
+  id: wrk_1
+collection:
+  - name: Usuarios
+    meta:
+      id: fld_1
+      sortKey: 1
+    children:
+      - url: "{{ _.base }}/users"
+        name: Crear
+        meta:
+          id: req_1
+          sortKey: 2
+        method: POST
+        body:
+          mimeType: application/json
+          text: '{"a": 1}'
+        headers:
+          - name: X-A
+            value: "{{ _.n }}"
+          - name: X-Off
+            value: "1"
+            disabled: true
+        parameters:
+          - name: q
+            value: "1"
+        authentication:
+          type: bearer
+          token: "{{ _.tok }}"
+      - url: http://x/list
+        name: Listar
+        meta:
+          sortKey: 1
+        method: GET
+  - url: http://x/root
+    name: Raíz
+    meta:
+      sortKey: 0
+    method: GET
+environments:
+  name: Base Environment
+  meta:
+    id: env_1
+  data:
+    base: http://localhost
+    n: 3
+  subEnvironments:
+    - name: Prod
+      data:
+        base: https://prod
+        extra: x
+"#;
+
+    #[test]
+    fn insomnia_v5_yaml_flattens_folders_vars_and_auth() {
+        let imported = import_text(INSOMNIA_V5).unwrap();
+        assert_eq!(imported.format, Format::InsomniaV5);
+        assert_eq!(imported.name, "Mi API v5");
+        let file = &imported.file;
+        let names: Vec<&str> = file
+            .requests
+            .iter()
+            .map(|r| r.name.as_deref().unwrap())
+            .collect();
+        assert_eq!(names, vec!["Raíz", "Usuarios / Listar", "Usuarios / Crear"]);
+        let create = &file.requests[2];
+        assert_eq!(create.method, "POST");
+        assert_eq!(create.url, "{{base}}/users?q=1");
+        assert_eq!(create.body.as_deref(), Some("{\"a\": 1}"));
+        assert!(create.headers.contains(&("X-A".into(), "{{n}}".into())));
+        assert!(create
+            .headers
+            .contains(&("Authorization".into(), "Bearer {{tok}}".into())));
+        assert!(!create.headers.iter().any(|(k, _)| k == "X-Off"));
+        let globals: Vec<(&str, &str)> = file
+            .globals
+            .iter()
+            .map(|v| (v.name.as_str(), v.value.as_str()))
+            .collect();
+        assert_eq!(
+            globals,
+            vec![("base", "http://localhost"), ("n", "3"), ("extra", "x")]
+        );
+        let back = parse(&to_http(file));
+        assert_eq!(back.requests.len(), 3);
+    }
+
+    #[test]
+    fn insomnia_v5_json_is_accepted_too() {
+        let json = r#"{"type":"collection.insomnia.rest/5.0","name":"J","collection":[{"url":"http://x","name":"A","method":"GET"}]}"#;
+        let imported = import_text(json).unwrap();
+        assert_eq!(imported.format, Format::InsomniaV5);
+        assert_eq!(imported.file.requests.len(), 1);
+    }
+
+    #[test]
+    fn unrelated_yaml_is_not_a_known_format() {
+        let error = import_text("name: demo\nversion: 1\n").unwrap_err();
+        assert!(error.contains("formato"));
+        assert!(import_text("openapi: 3.0.0\n").is_err());
+    }
+
+    #[test]
+    fn requests_keep_assertions_and_oauth2_through_the_writer() {
+        let text = "### a\n# @name a\nGET http://x\n# @assert status == 200\n# @assert $.ok exists\n# @oauth2 token_url=http://t client_id=i client_secret={{s}} scope=r w\nAccept: */*\n";
+        let file = parse(text);
+        assert_eq!(file.requests[0].asserts.len(), 2);
+        assert_eq!(file.requests[0].oauth2.as_ref().unwrap().scope, "r w");
+        let written = to_http(&file);
+        let back = parse(&written);
+        assert_eq!(back.requests[0].asserts, file.requests[0].asserts);
+        assert_eq!(back.requests[0].oauth2, file.requests[0].oauth2);
+        assert_eq!(back.requests[0].headers, file.requests[0].headers);
     }
 }

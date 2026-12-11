@@ -498,6 +498,8 @@ impl AppShell {
         let Some(ix) = self.tabs.iter().position(|t| t.handle.id() == id) else {
             return;
         };
+        // Tasks that ran here read their last output while the terminal still exists.
+        self.tasks_of_closing_tab(id.as_u64(), cx);
         let slot = self.tabs.remove(ix);
         if let Some(thread) = slot
             .handle

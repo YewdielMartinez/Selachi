@@ -223,6 +223,12 @@ impl AppShell {
                 }
                 self.type_in_active(&line, true, cx);
             }
+            E::RunTask {
+                label,
+                line,
+                cwd,
+                new_tab,
+            } => self.run_task(label, line, cwd, new_tab, window, cx),
             E::InsertText(text) => self.type_in_active(&text, false, cx),
             E::OpenPath { path, new_tab } => {
                 if new_tab {

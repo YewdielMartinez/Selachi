@@ -362,6 +362,24 @@ pub fn preflight(repo: &Repo, op: &GitOp) -> Result<Review, String> {
         _ => (git_svc::Preflight::default(), None),
     };
     let mut review = build_review(op, &pf, plan.as_ref(), &status);
+    if let GitOp::StashDrop { index, hash } = op {
+        match repo.stash_list() {
+            Ok(list) => match list.iter().find(|e| e.index == *index && &e.hash == hash) {
+                Some(e) => review.lines.insert(
+                    0,
+                    crate::gate::ReviewLine {
+                        kind: crate::gate::LineKind::Info,
+                        text: format!("{} · {}", e.name(), e.message),
+                    },
+                ),
+                None => {
+                    review.blocked =
+                        Some("La lista de stashes cambió: actualízala e inténtalo de nuevo".into())
+                }
+            },
+            Err(e) => review.blocked = Some(err(e)),
+        }
+    }
     // Before a commit, look for secrets in the staged hunks only (docs/ECOSISTEMA.md 5.13).
     if matches!(
         op,
@@ -559,6 +577,52 @@ pub fn execute(repo: &Repo, op: &GitOp) -> Outcome {
             },
             Err(e) => fail(format!("No se pudo restaurar: {e}"), "", None),
         },
+        GitOp::StageHunk {
+            path,
+            index,
+            header,
+            unstage,
+        } => match repo.apply_hunk(path, *unstage, *index, header) {
+            Ok(()) => done(op.title()),
+            Err(e) => git_fail(op, &e),
+        },
+        GitOp::StashSave { message, untracked } => {
+            let msg = Some(message.as_str());
+            match repo.stash_save(msg, *untracked) {
+                Ok(true) => done("Stash guardado"),
+                Ok(false) => fail(
+                    "No hay cambios que guardar",
+                    "Los archivos sin seguimiento solo se guardan con «Incluir sin seguimiento».",
+                    None,
+                ),
+                Err(e) => git_fail(op, &e),
+            }
+        }
+        GitOp::StashApply { index, hash } => match repo.stash_apply(*index, hash) {
+            Ok(_) => done("Stash aplicado"),
+            Err(e) => git_fail(op, &e),
+        },
+        GitOp::StashPop { index, hash } => match repo.stash_pop(*index, hash) {
+            Ok(_) => done("Stash aplicado y quitado de la lista"),
+            Err(e) => git_fail(op, &e),
+        },
+        GitOp::StashDrop { index, hash } => match repo.stash_drop(*index, hash) {
+            Ok(_) => done("Stash eliminado"),
+            Err(e) => git_fail(op, &e),
+        },
+    }
+}
+
+/// A failed `git_svc` call as an [`Outcome`]: git's own message when it gave one.
+fn git_fail(op: &GitOp, e: &git_svc::Error) -> Outcome {
+    match e {
+        git_svc::Error::InvalidArgument(m) => fail(m.clone(), "", None),
+        git_svc::Error::Git { stderr, .. } if !stderr.trim().is_empty() => fail(
+            format!("{} falló: {}", op.title(), clip(first_line(stderr), 140)),
+            clip(stderr, 700),
+            None,
+        ),
+        e => fail(format!("{} falló: {e}", op.title()), "", None),
     }
 }
 

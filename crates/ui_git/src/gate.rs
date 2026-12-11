@@ -267,6 +267,14 @@ pub fn build_review(
                 "La rama se conserva; solo se borra la carpeta",
             );
         }
+        GitOp::StashDrop { .. } => {
+            r.confirm_label = "Eliminar".into();
+            r.danger = true;
+            r.line(
+                LineKind::Info,
+                "El stash se borra de la lista; los cambios que guardaba se pierden",
+            );
+        }
         GitOp::RestoreCheckpoint { .. } => {
             r.confirm_label = "Restaurar".into();
             r.danger = true;

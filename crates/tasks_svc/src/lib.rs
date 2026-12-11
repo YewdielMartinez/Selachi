@@ -19,12 +19,18 @@ mod make;
 mod misc;
 mod model;
 mod node;
+mod problems;
 mod rank;
 mod scan;
+mod watch;
 
 pub use cache::TaskCache;
 pub use model::{DiscoverOptions, TaskDef, TaskKind};
 pub use rank::{rank_tasks, RankedTask};
+pub use watch::{RESTART_DEBOUNCE, RestartWatcher, is_relevant_change};
+pub use problems::{
+    MAX_PROBLEMS, Matcher, Problem, ProblemScanner, Severity, problem_prompt, resolve_path, strip_ansi,
+};
 
 use std::path::{Path, PathBuf};
 

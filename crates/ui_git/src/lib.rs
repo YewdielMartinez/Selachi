@@ -58,19 +58,22 @@ pub use gate::{Gate, Outcome, Review, ReviewLine, translate_warning};
 pub use graph::{GraphRow, Lane};
 pub use model::{
     BranchesState, CheckpointFiles, CheckpointView, CommitState, CommitView, CompareState,
-    CompareView, ConflictState, DiffSlot, DiffState, DraftReady, ExecMode, FOCUS_REFRESH, Fetch,
+    CompareView, ConflictState, DiffSlot, DiffState, DraftAgent, DraftReady, ExecMode, FOCUS_REFRESH, Fetch,
     GitModel, GitPanelEvent, GitignoreConfirm, HistoryEvent, HistoryState, Load, MAX_LOADED,
-    OpFinished, PAGE, RefsSig, RepoEvent, RepoLoad, RepoSources, ReposState, Stats, WATCH_DEBOUNCE,
+    OpFinished, PAGE, RefsSig, RepoEvent, RepoLoad, RepoSources, ReposState, ReviewsView, Stats,
+    StashView, WATCH_DEBOUNCE,
 };
 pub use pr::{
     FOCUS_STALE, MAX_FAILED_SENT, PrCreate, PrCreated, PrQuery, PrSnapshot, PrSummary, PrTone,
-    PrTrigger, PrView, check_glyph, display_command, failed_checks_markdown, focus_refresh_due,
-    format_duration, query_pr, refresh_after, summarize,
+    PrTrigger, PrView, check_glyph, discussion_markdown, display_command, failed_checks_markdown,
+    focus_refresh_due, format_duration, inline_comment_markdown, query_pr, refresh_after,
+    summarize,
 };
 // Types of `git_svc` that appear in this crate's API.
 pub use git_svc::{
-    Check, Choice, ConflictBlock, ConflictOperation, DraftKind, GhClient, GitignoreMode, NewPr,
-    OperationState, PrInfo, draft_prompt, split_message,
+    Check, Choice, ConflictBlock, ConflictOperation, DraftKind, GhClient, GitignoreMode,
+    InlineComment, NewPr, OperationState, PrDiscussionItem, PrInfo, PrReviews, StashEntry,
+    draft_prompt, split_message,
 };
 pub use sections::{FileRow, Section, build_sections};
 pub use view::{
@@ -91,3 +94,9 @@ mod tests_repos;
 
 #[cfg(test)]
 mod tests_conflicts;
+
+#[cfg(test)]
+mod tests_stash;
+
+#[cfg(test)]
+mod tests_reviews;

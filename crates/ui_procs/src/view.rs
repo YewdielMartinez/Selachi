@@ -21,6 +21,12 @@ use crate::fmt::{format_bytes, format_cpu, format_uptime, plural};
 use crate::model::{AgentGroup, OwnerGroup, PortPill, PortRow, ProcRow, RowState, Snapshot};
 use crate::plan::{PlanItem, PlanKind, StopPlan};
 use crate::state::{Dialog, PortsRequested, ProcsModel};
+use crate::tasks::{SHOWN_LINES, TaskRun, TaskStatus};
+
+/// Problem rows listed before "… y N más" (the model keeps up to 500).
+const SHOWN_PROBLEMS: usize = 50;
+
+mod tasks;
 
 /// Panel id stored in `layout.right_panel`.
 pub const PANEL_ID: &str = "procs";
@@ -109,6 +115,7 @@ pub fn thumbnail(theme: &Theme) -> Wireframe {
 enum Tab {
     Tree,
     Ports,
+    Tasks,
 }
 
 pub struct ProcsPanel {
@@ -136,8 +143,7 @@ impl ProcsPanel {
             model.update(cx, |m, _| {
                 m.take_ports_request();
             });
-            this.tab = Tab::Ports;
-            cx.notify();
+            this.set_tab(Tab::Ports, cx);
         });
         let for_release = model.clone();
         let release = cx.on_release(move |_, cx| {
@@ -162,9 +168,21 @@ impl ProcsPanel {
         cx.notify();
     }
 
+    /// Shows the "Tareas" sub-view.
+    pub fn select_tasks(&mut self, cx: &mut Context<Self>) {
+        self.set_tab(Tab::Tasks, cx);
+    }
+
     /// Shows the "Puertos" sub-view (`true`) or the tree (`false`).
     pub fn select_ports(&mut self, ports: bool, cx: &mut Context<Self>) {
-        self.tab = if ports { Tab::Ports } else { Tab::Tree };
+        self.set_tab(if ports { Tab::Ports } else { Tab::Tree }, cx);
+    }
+
+    /// Switches the sub-view and tells the model whether "Tareas" is the one on screen.
+    fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        let on = tab == Tab::Tasks;
+        self.model.update(cx, |m, cx| m.set_tasks_visible(on, cx));
         cx.notify();
     }
 
@@ -339,6 +357,7 @@ impl Render for ProcsPanel {
         let body = match self.tab {
             Tab::Tree => self.tree_body(&snap, cx),
             Tab::Ports => self.ports_body(&snap, cx),
+            Tab::Tasks => self.tasks_body(cx),
         };
 
         let mut col = div()
@@ -360,6 +379,7 @@ impl Render for ProcsPanel {
         let list_id = match self.tab {
             Tab::Tree => "procs-tree-list",
             Tab::Ports => "procs-ports-list",
+            Tab::Tasks => "procs-tasks-list",
         };
         let col = col.child(
             ScrollArea::new("procs-scroll", &theme)
@@ -421,14 +441,28 @@ impl ProcsPanel {
         let tabs = SegmentedControl::new(
             "procs-tabs",
             &theme,
-            [Segment::new("Árbol"), Segment::new("Puertos")],
+            [
+                Segment::new("Árbol"),
+                Segment::new("Puertos"),
+                Segment::new("Tareas"),
+            ],
         )
         .track(theme.colors.surface_2)
-        .selected(usize::from(self.tab == Tab::Ports))
+        .selected(match self.tab {
+            Tab::Tree => 0,
+            Tab::Ports => 1,
+            Tab::Tasks => 2,
+        })
         .on_change(move |ix, _, cx| {
             view.update(cx, |p, cx| {
-                p.tab = if ix == 1 { Tab::Ports } else { Tab::Tree };
-                cx.notify();
+                p.set_tab(
+                    match ix {
+                        1 => Tab::Ports,
+                        2 => Tab::Tasks,
+                        _ => Tab::Tree,
+                    },
+                    cx,
+                );
             });
         });
 

@@ -241,13 +241,13 @@ fn tasks_of_this_repo_run_in_new_or_current_tab() {
     let mut m = run_blocking(&standard(&db), "!cargo build", &ctx());
     assert_eq!(headers(&m), ["Tareas"]);
     let item = m.selected_item().unwrap().clone();
-    let PaletteEvent::RunCommand { line, new_tab, cwd } = emitted(&item.primary) else {
+    let PaletteEvent::RunTask { line, new_tab, cwd, .. } = emitted(&item.primary) else {
         panic!()
     };
     assert!(line.contains("cargo") && line.contains("build"), "{line}");
     assert!(new_tab);
     assert!(cwd.is_some());
-    let Confirmed::Emit(PaletteEvent::RunCommand { new_tab, .. }, _) = m.confirm(true) else {
+    let Confirmed::Emit(PaletteEvent::RunTask { new_tab, .. }, _) = m.confirm(true) else {
         panic!()
     };
     assert!(!new_tab);

@@ -496,10 +496,13 @@ async fn drafting_emits_a_redacted_diff_and_waits_for_the_host(cx: &mut TestAppC
         diff_stat,
         staged_diff,
         recent_subjects,
+        agent,
+        model: picked_model,
     } = &ev
     else {
         panic!("expected DraftMessage, got {ev:?}");
     };
+    assert_eq!((agent, picked_model), (&None, &None));
     assert_eq!(*kind, DraftKind::Commit);
     assert!(diff_stat.contains("a.txt"));
     assert!(staged_diff.contains("+token"));
@@ -732,5 +735,50 @@ three
     assert_eq!(
         model.read_with(vcx, |m, _| m.quiet_error().map(str::to_owned)),
         Some("No se pudo redactar: x".into())
+    );
+}
+
+#[gpui::test]
+async fn the_picked_agent_and_model_go_with_the_draft(cx: &mut TestAppContext) {
+    let dir = temp_repo();
+    stage_secret_change(dir.path());
+    let model = cx.new(|_| GitModel::new());
+    let d = dir.path().to_path_buf();
+    model.update(cx, |m, cx| {
+        m.set_root(Some(d), cx);
+        m.set_visible(true, cx);
+    });
+    cx.run_until_parked();
+    let seen = events(cx, &model);
+    let agents = vec![
+        crate::DraftAgent {
+            key: "codex".into(),
+            label: "Codex".into(),
+            models: vec![("gpt-x".into(), "GPT X".into())],
+        },
+        crate::DraftAgent {
+            key: "claude".into(),
+            label: "Claude Code".into(),
+            models: Vec::new(),
+        },
+    ];
+    model.update(cx, |m, cx| {
+        m.set_draft_agents(agents.clone(), cx);
+        m.set_draft_pick(Some("codex".into()), Some("gpt-x".into()), cx);
+        m.request_draft(DraftKind::Commit, cx);
+    });
+    cx.run_until_parked();
+    let ev = seen.borrow().last().cloned().unwrap();
+    let GitPanelEvent::DraftMessage { agent, model: m, .. } = ev else {
+        panic!("expected DraftMessage, got {ev:?}");
+    };
+    assert_eq!(agent.as_deref(), Some("codex"));
+    assert_eq!(m.as_deref(), Some("gpt-x"));
+
+    // An agent the host no longer offers drops the pick.
+    model.update(cx, |m, cx| m.set_draft_agents(agents[1..].to_vec(), cx));
+    assert_eq!(
+        model.read_with(cx, |m, _| m.draft_pick().0.map(str::to_owned)),
+        None
     );
 }

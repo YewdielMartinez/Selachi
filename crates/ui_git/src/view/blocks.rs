@@ -10,14 +10,15 @@ use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px};
 use panel_api::Icon;
 use theme::Radius;
 use ui_kit::{
-    ActionSize, Button, GhostButton, IconButton, ListRow, Spinner, Tooltip, VirtualList,
+    ActionSize, Button, GhostButton, IconButton, ListRow, Placement, Popover, ScrollArea, Spinner,
+    Tooltip, VirtualList, icon,
 };
 
 use crate::cmd::{GitOp, Slot};
 use crate::data::{DiffTarget, GitData};
 use crate::fmt::{plural, relative_time, truncate_end, truncate_middle, unix_secs};
 use crate::gate::Gate;
-use crate::model::CheckpointFiles;
+use crate::model::{CheckpointFiles, GitPanelEvent};
 use crate::sections::{FileRow, Section, build_sections, total_changes};
 use crate::widgets::{
     diff_card, empty_state, file_row, gate_card, section_header, tag, working_target,
@@ -29,7 +30,11 @@ use super::{
 };
 
 impl GitPanel {
-    pub(super) fn changes_block(&mut self, data: &GitData, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn changes_block(
+        &mut self,
+        data: &GitData,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let theme = self.ctx.theme;
         let compact = self.is_compact();
         let col_width = if self.layout() == Layout::Columns {
@@ -255,13 +260,175 @@ impl GitPanel {
                 .child(Spinner::new(theme.colors.accent))
                 .into_any_element();
         }
-        IconButton::new("git-commit-generate", &theme, Icon::Sparkle)
+        let tip = match self.draft_pick_label(cx) {
+            Some(who) => format!("Generar mensaje de commit con {who}"),
+            None => "Generar mensaje de commit".to_string(),
+        };
+        let sparkle = IconButton::new("git-commit-generate", &theme, Icon::Sparkle)
             .size(24.0)
             .disabled(total_changes(&data.status) == 0)
-            .tooltip("Generar mensaje de commit")
+            .tooltip(tip)
             .on_click(move |_, _, cx| {
                 model.update(cx, |m, cx| m.request_draft(DraftKind::Commit, cx))
+            });
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(sparkle)
+            .child(self.draft_agent_menu(cx))
+            .into_any_element()
+    }
+
+    /// "Agente · modelo" of the current pick, `None` while the host decides.
+    fn draft_pick_label(&self, cx: &Context<Self>) -> Option<String> {
+        let m = self.model.read(cx);
+        let (agent, model) = m.draft_pick();
+        let a = m
+            .draft_agents()
+            .iter()
+            .find(|a| Some(a.key.as_str()) == agent)?;
+        Some(
+            match model.and_then(|id| a.models.iter().find(|(m, _)| m == id)) {
+                Some((_, label)) => format!("{} · {label}", a.label),
+                None => a.label.clone(),
+            },
+        )
+    }
+
+    /// The chevron next to the sparkle: which agent (and model) drafts. The list is asked from the
+    /// host only when the menu opens.
+    fn draft_agent_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.ctx.theme;
+        let c = theme.colors;
+        let this = cx.entity();
+        let trigger = IconButton::new("git-draft-agent", &theme, Icon::ChevronDown)
+            .size(20.0)
+            .icon_size(12.0)
+            .active(self.draft_menu_open)
+            .tooltip("Elegir agente y modelo")
+            .on_click({
+                let (this, model) = (this.clone(), self.model.clone());
+                move |_, _, cx| {
+                    let open = this.update(cx, |p, cx| {
+                        p.draft_menu_open = !p.draft_menu_open;
+                        cx.notify();
+                        p.draft_menu_open
+                    });
+                    if open {
+                        model.update(cx, |_, cx| cx.emit(GitPanelEvent::DraftAgentsWanted));
+                    }
+                }
+            });
+        let (agents, pick) = {
+            let m = self.model.read(cx);
+            let (a, mo) = m.draft_pick();
+            (
+                m.draft_agents().to_vec(),
+                (a.map(str::to_owned), mo.map(str::to_owned)),
+            )
+        };
+        let mut col = ScrollArea::new("git-draft-agent-scroll", &theme)
+            .w_full()
+            .max_h(px(360.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        let row = |id: String,
+                   label: String,
+                   indent: bool,
+                   current: bool,
+                   agent: Option<String>,
+                   model_id: Option<String>| {
+            let (this, model) = (this.clone(), self.model.clone());
+            div()
+                .id(SharedString::from(id))
+                .w_full()
+                .h(px(28.0))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(8.0))
+                .when(indent, |d| d.pl(px(24.0)))
+                .rounded(px(Radius::CONTROL))
+                .cursor_pointer()
+                .when(current, |d| d.bg(c.surface_3))
+                .hover(move |s| s.bg(c.surface_2))
+                .text_size(px(theme.typography.ui_size_sm))
+                .text_color(if indent { c.muted } else { c.text })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+                .when(current, |d| d.child(icon(Icon::Check, 12.0, c.accent)))
+                .on_click(move |_, _, cx| {
+                    let (agent, model_id) = (agent.clone(), model_id.clone());
+                    model.update(cx, |m, cx| m.set_draft_pick(agent, model_id, cx));
+                    this.update(cx, |p, cx| {
+                        p.draft_menu_open = false;
+                        cx.notify();
+                    });
+                })
+        };
+        col = col.child(row(
+            "git-draft-auto".into(),
+            "Automático (primer agente instalado)".into(),
+            false,
+            pick.0.is_none(),
+            None,
+            None,
+        ));
+        for a in &agents {
+            let picked = pick.0.as_deref() == Some(a.key.as_str());
+            col = col.child(row(
+                format!("git-draft-a-{}", a.key),
+                a.label.clone(),
+                false,
+                picked && pick.1.is_none(),
+                Some(a.key.clone()),
+                None,
+            ));
+            if picked {
+                for (id, label) in &a.models {
+                    col = col.child(row(
+                        format!("git-draft-m-{}-{id}", a.key),
+                        label.clone(),
+                        true,
+                        pick.1.as_deref() == Some(id.as_str()),
+                        Some(a.key.clone()),
+                        Some(id.clone()),
+                    ));
+                }
+            }
+        }
+        if agents.is_empty() {
+            col = col.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .text_size(px(theme.typography.ui_size_xs))
+                    .text_color(c.muted)
+                    .child("Cargando agentes…"),
+            );
+        }
+        Popover::new("git-draft-agent-pop", &theme)
+            .open(self.draft_menu_open)
+            .placement(Placement::BottomEnd)
+            .width(260.0)
+            .on_dismiss(move |_, cx| {
+                this.update(cx, |p, cx| {
+                    p.draft_menu_open = false;
+                    cx.notify();
+                })
             })
+            .trigger(trigger)
+            .child(col)
             .into_any_element()
     }
 

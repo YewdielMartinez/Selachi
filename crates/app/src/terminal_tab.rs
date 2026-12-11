@@ -234,6 +234,47 @@ impl TerminalTab {
         session.block_output_text(last, max_bytes)
     }
 
+    /// Id of the newest block, the baseline a task takes before it types its command.
+    pub fn last_block_id(&self, cx: &App) -> Option<term_core::BlockId> {
+        let session = self.view.read(cx).session.as_ref()?;
+        session.blocks().last().map(|b| b.id)
+    }
+
+    /// The block `command` started: the first one after `after` that ran that line (a task may
+    /// type a `cd` first, which makes a block of its own). One clone of the bounded block list.
+    pub fn task_block(
+        &self,
+        after: Option<term_core::BlockId>,
+        command: &str,
+        cx: &App,
+    ) -> Option<term_core::Block> {
+        let session = self.view.read(cx).session.as_ref()?;
+        let want = command.trim();
+        session.blocks().into_iter().find(|b| {
+            after.is_none_or(|a| b.id > a) && b.command.as_deref().is_some_and(|c| c.trim() == want)
+        })
+    }
+
+    /// Plain text of the output of block `id`, capped at `max_bytes` (`None` while a full-screen
+    /// app shows or when the block is gone).
+    pub fn block_text(&self, id: term_core::BlockId, max_bytes: usize, cx: &App) -> Option<String> {
+        self.view
+            .read(cx)
+            .session
+            .as_ref()?
+            .block_output_text(id, max_bytes)
+    }
+
+    /// The terminal view, to observe its output (a repaint request = new output or a block change).
+    pub fn view(&self) -> &Entity<TerminalView> {
+        &self.view
+    }
+
+    /// Whether the tab shows a command running now (the status the tab strip draws).
+    pub fn is_working(&self) -> bool {
+        self.status == Some(RowStatus::Working)
+    }
+
     /// What was typed into a shell that has not started yet (tests).
     #[cfg(test)]
     pub(crate) fn queued_input(&self, cx: &App) -> Vec<u8> {

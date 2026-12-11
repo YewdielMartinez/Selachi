@@ -16,15 +16,27 @@
 //! The parser and the substitution engine never touch the network, which keeps the tests hermetic.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod assertions;
+pub mod auth;
+pub mod bruno;
 pub mod client;
+pub mod codegen;
 pub mod curl;
+pub mod edit;
 pub mod env;
 pub mod history;
 pub mod import;
+pub mod openapi;
 pub mod parse;
 pub mod postman;
 pub mod vars;
+pub mod yaml;
 
+pub use assertions::{AssertOutcome, Assertion, JsonPath, ResponseView, evaluate_all};
+pub use auth::{OAuth2, Token, TokenCache};
+pub use bruno::import_bruno;
+pub use codegen::{CodeFormat, to_fetch, to_python, to_reqwest};
+pub use edit::{set_directives, set_header};
 pub use client::{ClientOptions, HttpError, HttpResult, MAX_BODY_BYTES, PreparedRequest, execute};
 pub use curl::{from_curl, to_curl};
 pub use env::{

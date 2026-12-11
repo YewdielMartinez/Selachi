@@ -28,6 +28,8 @@ mod plan;
 mod project;
 mod source;
 mod state;
+mod task_model;
+mod tasks;
 mod view;
 
 pub use assets::{ARROW_UP_RIGHT, ASSETS, Assets, load as load_asset, runtime_icon_path};
@@ -39,6 +41,8 @@ pub use model::{
 pub use plan::{PlanItem, PlanKind, StopPlan, StopRoot, plan_orphans, plan_port, plan_tree};
 pub use project::{ProjectTag, project_of, project_root_with};
 pub use source::{ProcSource, SharedTracker, StopResult, TrackerSource};
+pub use task_model::TaskEvent;
+pub use tasks::{MAX_LINES, OutLine, SHOWN_LINES, TaskRun, TaskStatus};
 pub use state::{Dialog, PortsRequested, ProcsModel, SAMPLE_INTERVAL, SummaryChanged};
 pub use view::{PANEL_ID, ProcsPanel, ProcsPanelProvider, thumbnail};
 

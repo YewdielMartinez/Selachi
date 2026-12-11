@@ -42,6 +42,10 @@ pub struct Request {
     pub line: usize,
     /// `@var = value` lines declared inside this request's block.
     pub vars: Vec<Var>,
+    /// `# @assert ...` comment lines (see [`crate::assertions`]).
+    pub asserts: Vec<String>,
+    /// `# @oauth2 ...` comment line: OAuth2 client credentials (see [`crate::auth`]).
+    pub oauth2: Option<crate::auth::OAuth2>,
 }
 
 impl Request {
@@ -94,6 +98,8 @@ struct Builder {
     body: String,
     line: usize,
     vars: Vec<Var>,
+    asserts: Vec<String>,
+    oauth2: Option<crate::auth::OAuth2>,
     started_body: bool,
 }
 
@@ -115,6 +121,8 @@ impl Builder {
             body,
             line: self.line,
             vars: self.vars,
+            asserts: self.asserts,
+            oauth2: self.oauth2,
         })
     }
 }
@@ -126,6 +134,8 @@ pub fn parse(text: &str) -> HttpFile {
     let mut phase = Phase::Leading;
     let mut block_title: Option<String> = None;
     let mut pending_name: Option<String> = None;
+    let mut pending_asserts: Vec<String> = Vec::new();
+    let mut pending_oauth2: Option<crate::auth::OAuth2> = None;
 
     for (idx, raw) in text.lines().enumerate() {
         let line = raw.trim_end_matches('\r');
@@ -139,11 +149,25 @@ pub fn parse(text: &str) -> HttpFile {
             let title = trimmed.trim_start_matches('#').trim();
             block_title = (!title.is_empty()).then(|| title.to_string());
             pending_name = None;
+            pending_asserts.clear();
+            pending_oauth2 = None;
             continue;
         }
 
         if phase != Phase::Body {
             if trimmed.starts_with('#') || trimmed.starts_with("//") {
+                if let Some((key, rest)) = directive(trimmed) {
+                    match (current.as_mut(), phase, key) {
+                        (Some(builder), Phase::Headers, "assert") => builder.asserts.push(rest),
+                        (Some(builder), Phase::Headers, "oauth2") => {
+                            builder.oauth2 = crate::auth::OAuth2::parse(&rest);
+                        }
+                        (_, _, "assert") => pending_asserts.push(rest),
+                        (_, _, "oauth2") => pending_oauth2 = crate::auth::OAuth2::parse(&rest),
+                        _ => {}
+                    }
+                    continue;
+                }
                 if let Some(name) = at_name(trimmed) {
                     match current.as_mut() {
                         Some(builder) if phase == Phase::Headers => builder.name = Some(name),
@@ -175,6 +199,8 @@ pub fn parse(text: &str) -> HttpFile {
                     body: String::new(),
                     line: idx,
                     vars: Vec::new(),
+                    asserts: std::mem::take(&mut pending_asserts),
+                    oauth2: pending_oauth2.take(),
                     started_body: false,
                 });
                 phase = Phase::Headers;
@@ -205,6 +231,8 @@ pub fn parse(text: &str) -> HttpFile {
                     body: String::new(),
                     line: idx,
                     vars: Vec::new(),
+                    asserts: std::mem::take(&mut pending_asserts),
+                    oauth2: pending_oauth2.take(),
                     started_body: false,
                 });
                 phase = Phase::Headers;
@@ -231,7 +259,7 @@ pub fn parse(text: &str) -> HttpFile {
     file
 }
 
-fn request_line(line: &str) -> Option<(String, String)> {
+pub(crate) fn request_line(line: &str) -> Option<(String, String)> {
     let mut parts = line.splitn(2, char::is_whitespace);
     let method = parts.next()?.trim();
     if method.is_empty() || !METHODS.contains(&method.to_ascii_uppercase().as_str()) {
@@ -250,7 +278,7 @@ fn request_line(line: &str) -> Option<(String, String)> {
     Some((method.to_ascii_uppercase(), url.to_string()))
 }
 
-fn header_line(line: &str) -> Option<(String, String)> {
+pub(crate) fn header_line(line: &str) -> Option<(String, String)> {
     let (name, value) = line.split_once(':')?;
     let name = name.trim();
     if name.is_empty()
@@ -337,4 +365,19 @@ pub fn rewrite_globals(text: &str, globals: &[Var]) -> String {
         out.push_str(newline);
     }
     out
+}
+
+/// `# @assert rest` / `// @oauth2 rest`: the comment directives of a request. Returns the key
+/// (`assert`, `oauth2`) and the text after it.
+pub(crate) fn directive(line: &str) -> Option<(&str, String)> {
+    let rest = line
+        .strip_prefix("//")
+        .or_else(|| line.strip_prefix('#'))?
+        .trim_start();
+    let rest = rest.strip_prefix('@')?;
+    let (key, value) = match rest.split_once(char::is_whitespace) {
+        Some((key, value)) => (key, value.trim()),
+        None => (rest, ""),
+    };
+    matches!(key, "assert" | "oauth2").then(|| (key, value.to_string()))
 }

@@ -9,6 +9,7 @@
 //! Zero idle cost: no watcher and no timer while the query is empty or the panel is quiet.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,19 +18,23 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter,
-    IntoElement, KeyBinding, ParentElement as _, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, WeakEntity, Window, actions, div, prelude::*, px,
+    AnyElement, AnyView, App, ClickEvent, Context, Entity, EventEmitter, IntoElement, KeyBinding,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity,
+    Window, actions, div, prelude::*, px,
 };
 use panel_api::{Icon, PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::{Radius, Theme};
 use ui_kit::text_field::act as text_act;
 use ui_kit::{
-    Chip, GhostButton, TextField, TextFieldEvent, UniformListScrollHandle, VirtualList, icon,
+    Chip, GhostButton, IconButton, TextField, TextFieldEvent, UniformListScrollHandle, VirtualList,
+    icon,
 };
 
-use crate::engine::{self, Batch, FileHits, SearchOptions, SearchOutcome};
+use crate::engine::{self, Batch, FileHits, SearchHit, SearchOptions, SearchOutcome};
 use crate::model::{Row, build_rows, first_line, parse_globs, step_hit, total_matches};
+use crate::replace::{
+    ExpectedLine, FileOutcome, ReplacePattern, Summary, replace_in_file, summarize,
+};
 
 /// Panel id stored in `layout.*_panel`.
 pub const PANEL_ID: &str = "search";
@@ -192,6 +197,64 @@ impl PanelProvider for SearchProvider {
     }
 }
 
+/// What a replace touches: one line, one file, or every listed file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Line { file: usize, hit: usize },
+    File(usize),
+    All,
+}
+
+/// The lines of one file to replace, as the search recorded them.
+struct FileJob {
+    path: PathBuf,
+    rel: String,
+    expected: Vec<ExpectedLine>,
+}
+
+/// The replace preview of the results: the compiled replacement, and whether the row buttons work.
+struct Preview {
+    pattern: ReplacePattern,
+    actions: bool,
+}
+
+/// Runs on the background executor: one write per file, each re-checked before it is written.
+fn run_jobs(pattern: &ReplacePattern, jobs: Vec<FileJob>) -> Vec<(String, FileOutcome)> {
+    jobs.into_iter()
+        .map(|job| {
+            let outcome = replace_in_file(&job.path, pattern, &job.expected);
+            (job.rel, outcome)
+        })
+        .collect()
+}
+
+/// The line under the header after a replace: what was written and what was left alone.
+fn replace_notice(summary: &Summary) -> String {
+    let mut text = if summary.count == 0 && summary.skipped.is_empty() {
+        "No había coincidencias que reemplazar".to_owned()
+    } else {
+        format!(
+            "Reemplazadas {} en {}",
+            plural(summary.count, "coincidencia", "coincidencias"),
+            plural(summary.files, "archivo", "archivos")
+        )
+    };
+    if !summary.skipped.is_empty() {
+        let shown: Vec<String> = summary
+            .skipped
+            .iter()
+            .take(3)
+            .map(|(rel, why)| format!("{rel} ({why})"))
+            .collect();
+        text.push_str(" · omitidos: ");
+        text.push_str(&shown.join(", "));
+        if summary.skipped.len() > 3 {
+            text.push_str(&format!(" y {} más", summary.skipped.len() - 3));
+        }
+    }
+    text
+}
+
 /// What the panel shows below the query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
@@ -209,6 +272,15 @@ pub struct SearchPanel {
     include: Entity<TextField>,
     exclude: Entity<TextField>,
     show_filters: bool,
+    /// The «Reemplazar» row is open (hidden by default).
+    replace_open: bool,
+    replace: Entity<TextField>,
+    /// «Reemplazar todo» was pressed: the confirmation row waits for «Confirmar».
+    confirm_all: bool,
+    /// Writes are running on the background executor; the actions wait for them.
+    busy: bool,
+    /// What the last replace did (kept while the search runs again).
+    notice: Option<String>,
     flags: SearchFlags,
     files: Vec<FileHits>,
     collapsed: HashSet<PathBuf>,
@@ -253,6 +325,12 @@ impl SearchPanel {
                 .bare()
                 .placeholder("Excluir (p. ej. target , *.lock)")
         });
+        let replace = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("Reemplazar por (p. ej. $1)")
+                .monospace(false)
+        });
 
         let query_sub = cx.subscribe(&query, |this, field, ev: &TextFieldEvent, cx| {
             if this.quiet {
@@ -265,9 +343,7 @@ impl SearchPanel {
                     field.update(cx, |f, cx| f.set_text("", cx));
                     this.clear_results(cx);
                 }
-                TextFieldEvent::SubmitReverse
-                | TextFieldEvent::Blur
-                | TextFieldEvent::Nav(_) => {}
+                TextFieldEvent::SubmitReverse | TextFieldEvent::Blur | TextFieldEvent::Nav(_) => {}
             }
         });
         let include_sub = cx.subscribe(&include, |this, _, ev: &TextFieldEvent, cx| {
@@ -280,6 +356,13 @@ impl SearchPanel {
                 this.schedule(cx);
             }
         });
+        // Editing the replacement changes the preview only; a pending «Reemplazar todo» is stale.
+        let replace_sub = cx.subscribe(&replace, |this, _, ev: &TextFieldEvent, cx| {
+            if matches!(ev, TextFieldEvent::Changed) {
+                this.confirm_all = false;
+                cx.notify();
+            }
+        });
 
         Self {
             ctx,
@@ -287,6 +370,11 @@ impl SearchPanel {
             include,
             exclude,
             show_filters: false,
+            replace_open: false,
+            replace,
+            confirm_all: false,
+            busy: false,
+            notice: None,
             flags: SearchFlags::default(),
             files: Vec::new(),
             collapsed: HashSet::new(),
@@ -298,7 +386,7 @@ impl SearchPanel {
             state: State::Empty,
             quiet: false,
             debounce: None,
-            _subs: vec![query_sub, include_sub, exclude_sub],
+            _subs: vec![query_sub, include_sub, exclude_sub, replace_sub],
         }
     }
 
@@ -344,12 +432,10 @@ impl SearchPanel {
     pub fn set_filters(&mut self, include: &[String], exclude: &[String], cx: &mut Context<Self>) {
         self.show_filters = true;
         self.quiet = true;
-        self.include.update(cx, |f, cx| {
-            f.set_text(&include.join(", "), cx)
-        });
-        self.exclude.update(cx, |f, cx| {
-            f.set_text(&exclude.join(", "), cx)
-        });
+        self.include
+            .update(cx, |f, cx| f.set_text(&include.join(", "), cx));
+        self.exclude
+            .update(cx, |f, cx| f.set_text(&exclude.join(", "), cx));
         self.quiet = false;
         self.run_now(cx);
     }
@@ -485,10 +571,7 @@ impl SearchPanel {
 
     fn rebuild_rows(&mut self) {
         self.rows = build_rows(&self.files, &self.collapsed);
-        if self
-            .selected
-            .is_some_and(|s| s >= self.rows.len())
-        {
+        if self.selected.is_some_and(|s| s >= self.rows.len()) {
             self.selected = (!self.rows.is_empty()).then(|| self.rows.len() - 1);
         }
     }
@@ -585,6 +668,117 @@ impl SearchPanel {
         }
     }
 
+    fn toggle_replace(&mut self, cx: &mut Context<Self>) {
+        self.replace_open = !self.replace_open;
+        self.confirm_all = false;
+        cx.notify();
+    }
+
+    /// The replacement compiled against the current search options. `None` when the pattern does
+    /// not compile (then the results are not shown either).
+    fn replacer(&self, cx: &mut Context<Self>) -> Option<ReplacePattern> {
+        let options = self.options(cx);
+        let replacement = self.replace.read(cx).text().to_owned();
+        ReplacePattern::new(&options, &replacement).ok()
+    }
+
+    /// The replace buttons work on finished results only: never during a walk or a write.
+    fn can_act(&self) -> bool {
+        self.replace_open
+            && !self.busy
+            && !self.files.is_empty()
+            && matches!(self.state, State::Done(_))
+    }
+
+    /// «Reemplazar todo» asks first; the confirmation row shows the numbers.
+    fn ask_replace_all(&mut self, cx: &mut Context<Self>) {
+        if self.can_act() {
+            self.confirm_all = true;
+            cx.notify();
+        }
+    }
+
+    fn confirm_text(&self) -> String {
+        let matches: usize = self.files.iter().map(total_matches).sum();
+        let mut text = format!(
+            "¿Reemplazar {} en {}?",
+            plural(matches, "coincidencia", "coincidencias"),
+            plural(self.files.len(), "archivo", "archivos")
+        );
+        if matches!(self.state, State::Done(outcome) if outcome.truncated) {
+            text.push_str(" Solo las coincidencias mostradas (límite de 10 000).");
+        }
+        text
+    }
+
+    /// The lines of `scope` as write jobs, one per file.
+    fn jobs(&self, scope: Scope) -> Vec<FileJob> {
+        let job = |group: &FileHits, hits: &[SearchHit]| FileJob {
+            path: group.path.clone(),
+            rel: group.rel.clone(),
+            expected: hits
+                .iter()
+                .map(|h| ExpectedLine {
+                    line: h.line,
+                    digest: h.digest,
+                })
+                .collect(),
+        };
+        match scope {
+            Scope::Line { file, hit } => self
+                .files
+                .get(file)
+                .and_then(|group| group.hits.get(hit..hit + 1).map(|hits| job(group, hits)))
+                .into_iter()
+                .collect(),
+            Scope::File(file) => self
+                .files
+                .get(file)
+                .map(|group| job(group, &group.hits))
+                .into_iter()
+                .collect(),
+            Scope::All => self
+                .files
+                .iter()
+                .map(|group| job(group, &group.hits))
+                .collect(),
+        }
+    }
+
+    /// Writes the matches of `scope` on the background executor, then runs the search again so
+    /// the results show what is left.
+    fn replace_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if !self.can_act() {
+            return;
+        }
+        let jobs = self.jobs(scope);
+        if jobs.is_empty() {
+            return;
+        }
+        let Some(pattern) = self.replacer(cx) else {
+            return;
+        };
+        self.confirm_all = false;
+        self.busy = true;
+        self.notice = Some("Reemplazando…".to_owned());
+        let work = cx
+            .background_executor()
+            .spawn(async move { run_jobs(&pattern, jobs) });
+        cx.spawn(async move |this, cx| {
+            let results = work.await;
+            this.update(cx, |this, cx| this.finish_replace(results, cx))
+                .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_replace(&mut self, results: Vec<(String, FileOutcome)>, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.notice = Some(replace_notice(&summarize(&results)));
+        self.run_now(cx);
+    }
+
     fn status(&self, cx: &mut Context<Self>) -> String {
         match &self.state {
             State::Empty => {
@@ -644,7 +838,29 @@ impl SearchPanel {
 
     // ---- painting -------------------------------------------------------------------------
 
-    fn file_row(&self, file: usize, this: &Entity<Self>) -> AnyElement {
+    /// The small «apply» button at the end of a file or hit row (replace mode, results done).
+    fn apply_button(
+        &self,
+        id: String,
+        tooltip: &'static str,
+        scope: Scope,
+        this: &Entity<Self>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let this = this.clone();
+        IconButton::new(SharedString::from(id), theme, Icon::Check)
+            .size(20.0)
+            .icon_size(12.0)
+            .tooltip(tooltip)
+            .on_click(move |_, _, cx| {
+                this.update(cx, |panel, cx| panel.replace_scope(scope, cx));
+                // The row also opens the file on click: the button does not.
+                cx.stop_propagation();
+            })
+            .into_any_element()
+    }
+
+    fn file_row(&self, file: usize, this: &Entity<Self>, preview: Option<&Preview>) -> AnyElement {
         let theme = self.ctx.theme;
         let c = theme.colors;
         let ty = theme.typography;
@@ -652,7 +868,21 @@ impl SearchPanel {
             return div().into_any_element();
         };
         let open = !self.collapsed.contains(&group.path);
-        let name = group.rel.rsplit('/').next().unwrap_or(&group.rel).to_owned();
+        let name = group
+            .rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(&group.rel)
+            .to_owned();
+        let apply = preview.filter(|p| p.actions).map(|_| {
+            self.apply_button(
+                format!("search-file-replace-{file}"),
+                "Reemplazar en este archivo",
+                Scope::File(file),
+                this,
+                &theme,
+            )
+        });
         let click = this.clone();
         div()
             .id(SharedString::from(format!("search-file-{file}")))
@@ -701,10 +931,18 @@ impl SearchPanel {
                     .text_color(c.muted)
                     .child(SharedString::from(total_matches(group).to_string())),
             )
+            .children(apply)
             .into_any_element()
     }
 
-    fn hit_row(&self, row: usize, file: usize, hit: usize, this: &Entity<Self>) -> AnyElement {
+    fn hit_row(
+        &self,
+        row: usize,
+        file: usize,
+        hit: usize,
+        this: &Entity<Self>,
+        preview: Option<&Preview>,
+    ) -> AnyElement {
         let theme = self.ctx.theme;
         let c = theme.colors;
         let ty = theme.typography;
@@ -716,7 +954,26 @@ impl SearchPanel {
         };
         let selected = self.selected == Some(row);
         let click = this.clone();
-        let spans = self.fragment(line, &theme);
+        // A line the preview cannot plan (or no preview at all) shows its plain highlights.
+        let plan = preview.and_then(|p| {
+            p.pattern
+                .plan_line(&line.text, line.line)
+                .ok()
+                .filter(|edits| !edits.is_empty())
+        });
+        let spans = match &plan {
+            Some(edits) => self.fragment_preview(line, edits, &theme),
+            None => self.fragment(line, &theme),
+        };
+        let apply = preview.filter(|p| p.actions).map(|_| {
+            self.apply_button(
+                format!("search-hit-replace-{file}-{hit}"),
+                "Reemplazar esta línea",
+                Scope::Line { file, hit },
+                this,
+                &theme,
+            )
+        });
         div()
             .id(SharedString::from(format!("search-hit-{file}-{hit}")))
             .h(px(ROW_H))
@@ -759,7 +1016,60 @@ impl SearchPanel {
                     .text_color(c.text)
                     .children(spans),
             )
+            .children(apply)
             .into_any_element()
+    }
+
+    /// Replace preview of a hit line: each match struck through (the removed color), then the text
+    /// that replaces it (the added color), next to it.
+    fn fragment_preview(
+        &self,
+        hit: &SearchHit,
+        edits: &[(Range<usize>, String)],
+        theme: &Theme,
+    ) -> Vec<AnyElement> {
+        let c = theme.colors;
+        let mut spans = Vec::new();
+        let mut pos = 0usize;
+        for (range, new) in edits {
+            if range.start > pos {
+                spans.push(
+                    div()
+                        .child(SharedString::from(
+                            hit.text.get(pos..range.start).unwrap_or("").to_owned(),
+                        ))
+                        .into_any_element(),
+                );
+            }
+            spans.push(
+                div()
+                    .text_color(c.error)
+                    .line_through()
+                    .child(SharedString::from(
+                        hit.text.get(range.clone()).unwrap_or("").to_owned(),
+                    ))
+                    .into_any_element(),
+            );
+            if !new.is_empty() {
+                spans.push(
+                    div()
+                        .text_color(c.success)
+                        .child(SharedString::from(new.clone()))
+                        .into_any_element(),
+                );
+            }
+            pos = pos.max(range.end);
+        }
+        if pos < hit.text.len() {
+            spans.push(
+                div()
+                    .child(SharedString::from(
+                        hit.text.get(pos..).unwrap_or("").to_owned(),
+                    ))
+                    .into_any_element(),
+            );
+        }
+        spans
     }
 
     /// Splits a hit line into plain and highlighted spans (the accent token marks the match).
@@ -828,6 +1138,16 @@ impl Render for SearchPanel {
         let status = self.status(cx);
         let compact = self.ctx.width_class == WidthClass::Compact;
         let invalid = matches!(self.state, State::Invalid(_));
+        let can_act = self.can_act();
+        let confirm_text = self.confirm_text();
+        let preview = if self.replace_open {
+            self.replacer(cx).map(|pattern| Preview {
+                pattern,
+                actions: can_act,
+            })
+        } else {
+            None
+        };
 
         let filters = this.clone();
         let header = div()
@@ -869,17 +1189,120 @@ impl Render for SearchPanel {
             )
             .child(
                 div()
-                    .h(px(32.0))
-                    .px(px(10.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .rounded(px(Radius::PILL))
-                    .bg(c.surface_2)
-                    .child(icon(Icon::Search, 14.0, c.muted))
-                    .child(self.query.clone()),
+                    .gap(px(6.0))
+                    .child({
+                        let this = this.clone();
+                        IconButton::new(
+                            "search-replace-toggle",
+                            &theme,
+                            if self.replace_open {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                        )
+                        .size(20.0)
+                        .icon_size(12.0)
+                        .tooltip("Reemplazar")
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |panel, cx| panel.toggle_replace(cx))
+                        })
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(32.0))
+                            .px(px(10.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .rounded(px(Radius::PILL))
+                            .bg(c.surface_2)
+                            .child(icon(Icon::Search, 14.0, c.muted))
+                            .child(self.query.clone()),
+                    ),
             )
+            .when(self.replace_open, |d| {
+                let this = this.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        // Under the query text, past the chevron.
+                        .child(div().flex_none().w(px(20.0)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(32.0))
+                                .px(px(10.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .rounded(px(Radius::PILL))
+                                .bg(c.surface_2)
+                                .child(self.replace.clone()),
+                        )
+                        .child(
+                            GhostButton::new("search-replace-all", &theme, "Reemplazar todo")
+                                .disabled(!can_act)
+                                .on_click(move |_, _, cx| {
+                                    this.update(cx, |panel, cx| panel.ask_replace_all(cx))
+                                }),
+                        ),
+                )
+            })
+            .when(self.confirm_all, |d| {
+                let confirm = this.clone();
+                let cancel = this.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(ty.ui_size_xs))
+                                .text_color(c.text)
+                                .child(SharedString::from(confirm_text.clone())),
+                        )
+                        .child(
+                            GhostButton::new("search-replace-confirm", &theme, "Confirmar")
+                                .on_click(move |_, _, cx| {
+                                    confirm
+                                        .update(cx, |panel, cx| panel.replace_scope(Scope::All, cx))
+                                }),
+                        )
+                        .child(
+                            GhostButton::new("search-replace-cancel", &theme, "Cancelar").on_click(
+                                move |_, _, cx| {
+                                    cancel.update(cx, |panel, cx| {
+                                        panel.confirm_all = false;
+                                        cx.notify();
+                                    })
+                                },
+                            ),
+                        ),
+                )
+            })
+            .when_some(self.notice.clone(), |d, notice| {
+                d.child(
+                    div()
+                        .text_size(px(ty.ui_size_xs))
+                        .text_color(c.muted)
+                        .child(SharedString::from(notice)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1008,9 +1431,11 @@ impl Render for SearchPanel {
                 let me = list_this.read(cx);
                 range
                     .filter_map(|i| match me.rows.get(i).copied() {
-                        Some(Row::File(file)) => Some(me.file_row(file, &list_this)),
+                        Some(Row::File(file)) => {
+                            Some(me.file_row(file, &list_this, preview.as_ref()))
+                        }
                         Some(Row::Hit { file, hit }) => {
-                            Some(me.hit_row(i, file, hit, &list_this))
+                            Some(me.hit_row(i, file, hit, &list_this, preview.as_ref()))
                         }
                         None => None,
                     })
@@ -1042,6 +1467,37 @@ impl Render for SearchPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_notice_says_what_was_written_and_what_was_skipped() {
+        use crate::replace::Skip;
+        let done = Summary {
+            count: 3,
+            files: 2,
+            skipped: Vec::new(),
+        };
+        assert_eq!(
+            replace_notice(&done),
+            "Reemplazadas 3 coincidencias en 2 archivos"
+        );
+
+        let skipped = Summary {
+            count: 1,
+            files: 1,
+            skipped: (1..=4)
+                .map(|i| (format!("f{i}.rs"), Skip::Changed))
+                .collect(),
+        };
+        assert_eq!(
+            replace_notice(&skipped),
+            "Reemplazadas 1 coincidencia en 1 archivo · omitidos: f1.rs (cambió desde la búsqueda), \
+             f2.rs (cambió desde la búsqueda), f3.rs (cambió desde la búsqueda) y 1 más"
+        );
+        assert_eq!(
+            replace_notice(&Summary::default()),
+            "No había coincidencias que reemplazar"
+        );
+    }
 
     #[test]
     fn provider_is_the_search_panel_in_its_zones() {

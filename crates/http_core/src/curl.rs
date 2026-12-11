@@ -206,6 +206,8 @@ pub fn from_curl(text: &str) -> Option<Request> {
         body,
         line: 0,
         vars: Vec::new(),
+        asserts: Vec::new(),
+        oauth2: None,
     })
 }
 

@@ -10,9 +10,10 @@ workspace = true
 [dependencies]
 secrets_core = { path = "../secrets_core" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 store = { path = "../store" }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+yaml-rust2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

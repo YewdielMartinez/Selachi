@@ -2869,6 +2869,7 @@ dependencies = [
  "store",
  "tempfile",
  "ureq",
+ "yaml-rust2",
 ]
 
 [[package]]
@@ -6139,7 +6140,9 @@ checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
 name = "tasks_svc"
 version = "0.0.1"
 dependencies = [
+ "futures",
  "log",
+ "notify",
  "quick-xml",
  "serde_json",
  "store",
@@ -6942,6 +6945,8 @@ dependencies = [
  "panel_api",
  "proc_svc",
  "store",
+ "tasks_svc",
+ "tempfile",
  "theme",
  "ui_kit",
 ]
@@ -6975,6 +6980,7 @@ dependencies = [
  "ignore",
  "log",
  "panel_api",
+ "regex",
  "tempfile",
  "theme",
  "ui_kit",

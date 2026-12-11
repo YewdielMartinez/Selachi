@@ -673,3 +673,205 @@ async fn the_process_list_is_idle_at_rest(cx: &mut TestAppContext) {
     ui_kit::motion::testing::settle(vcx);
     ui_kit::motion::testing::assert_idle(vcx);
 }
+
+// ----- "Tareas" tab: problems, open / agent routes, restart on save ----------------------------
+
+mod tasks_tab {
+    use super::*;
+    use crate::task_model::TaskEvent;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn events(
+        cx: &mut TestAppContext,
+        model: &gpui::Entity<ProcsModel>,
+    ) -> (Rc<RefCell<Vec<TaskEvent>>>, gpui::Subscription) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let sub = cx.update(|cx| {
+            cx.subscribe(model, move |_, ev: &TaskEvent, _| {
+                sink.borrow_mut().push(ev.clone())
+            })
+        });
+        (seen, sub)
+    }
+
+    #[gpui::test]
+    async fn output_is_parsed_and_counted(cx: &mut TestAppContext) {
+        let (model, _src) = new_model(cx);
+        model.update(cx, |m, cx| {
+            m.task_started("t", "cargo build", std::path::PathBuf::from("."), cx);
+            m.task_output("t", "error[E0308]: mismatched types\n  --> src/x.rs:10:5\n", cx);
+            m.task_output("t", "src/a.ts(1,2): error TS2322: bad\nwarning", cx);
+            m.task_output("t", ": unused\n --> src/y.rs:3:1\n", cx);
+        });
+        let (errors, warnings, n) = model.read_with(cx, |m, _| {
+            let t = m.selected_task().unwrap();
+            (t.error_count(), t.warning_count(), t.problems().len())
+        });
+        assert_eq!((errors, warnings, n), (2, 1, 3));
+    }
+
+    #[gpui::test]
+    async fn open_problem_emits_only_for_existing_files(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/x.rs"), "fn main() {}").unwrap();
+        let (model, _src) = new_model(cx);
+        let (seen, _sub) = events(cx, &model);
+        model.update(cx, |m, cx| {
+            m.task_started("t", "cargo build", dir.path().to_path_buf(), cx);
+            m.task_output(
+                "t",
+                "error: a\n --> src/x.rs:10:5\nerror: b\n --> src/gone.rs:1:1\n",
+                cx,
+            );
+        });
+        let ok = model.update(cx, |m, cx| m.open_problem("t", 0, cx));
+        let missing = model.update(cx, |m, cx| m.open_problem("t", 1, cx));
+        assert!(ok && !missing);
+        let got = seen.borrow().clone();
+        assert_eq!(
+            got,
+            [
+                TaskEvent::OpenFile {
+                    path: dir.path().join("src/x.rs"),
+                    line: Some(10),
+                    col: Some(5)
+                },
+                TaskEvent::FileMissing {
+                    file: "src/gone.rs".into()
+                }
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn send_to_agent_carries_location_message_and_output(cx: &mut TestAppContext) {
+        let (model, _src) = new_model(cx);
+        let (seen, _sub) = events(cx, &model);
+        model.update(cx, |m, cx| {
+            m.task_started("t", "cargo build", std::path::PathBuf::from(r"C:\p"), cx);
+            m.task_output("t", "error[E0308]: mismatched types\n --> src/x.rs:10:5\n   |\n", cx);
+            m.send_problem_to_agent("t", 0, cx);
+        });
+        let got = seen.borrow().clone();
+        let [TaskEvent::AskAgent { markdown, cwd }] = got.as_slice() else {
+            panic!("expected one AskAgent, got {got:?}");
+        };
+        assert!(markdown.contains("src/x.rs:10:5"));
+        assert!(markdown.contains("mismatched types"));
+        assert!(markdown.contains("cargo build"));
+        assert_eq!(cwd, &std::path::PathBuf::from(r"C:\p"));
+    }
+
+    #[gpui::test]
+    async fn no_watcher_unless_the_toggle_is_on(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _src) = new_model(cx);
+        model.update(cx, |m, cx| {
+            m.task_started("t", "dev", dir.path().to_path_buf(), cx)
+        });
+        assert!(!model.read_with(cx, |m, _| m.is_watching("t")), "off by default");
+        model.update(cx, |m, cx| m.set_restart_on_save("t", true, cx));
+        assert!(model.read_with(cx, |m, _| m.is_watching("t")));
+        // A restart of the task keeps the toggle and the watcher.
+        model.update(cx, |m, cx| {
+            m.task_started("t", "dev", dir.path().to_path_buf(), cx)
+        });
+        assert!(model.read_with(cx, |m, _| m.is_watching("t")));
+        model.update(cx, |m, cx| m.set_restart_on_save("t", false, cx));
+        assert!(!model.read_with(cx, |m, _| m.is_watching("t")), "off drops it");
+        model.update(cx, |m, cx| m.set_restart_on_save("t", true, cx));
+        model.update(cx, |m, cx| m.task_closed("t", cx));
+        assert!(!model.read_with(cx, |m, _| m.is_watching("t")), "closing drops it");
+    }
+
+    #[gpui::test]
+    async fn a_missing_folder_turns_the_toggle_back_off(cx: &mut TestAppContext) {
+        let (model, _src) = new_model(cx);
+        model.update(cx, |m, cx| {
+            m.task_started("t", "dev", std::path::PathBuf::from(r"Z:\no\such\dir"), cx);
+            m.set_restart_on_save("t", true, cx);
+        });
+        assert!(!model.read_with(cx, |m, _| m.is_watching("t")));
+        assert!(!model.read_with(cx, |m, _| m.selected_task().unwrap().restart_on_save));
+    }
+
+    #[gpui::test]
+    async fn a_change_signal_asks_the_host_to_restart(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _src) = new_model(cx);
+        let (seen, _sub) = events(cx, &model);
+        model.update(cx, |m, cx| {
+            m.task_started("t", "dev", dir.path().to_path_buf(), cx);
+            // Toggle off: a stray signal does nothing.
+            m.on_restart_signal("t", cx);
+        });
+        assert!(seen.borrow().is_empty());
+        model.update(cx, |m, cx| {
+            m.set_restart_on_save("t", true, cx);
+            m.on_restart_signal("t", cx);
+        });
+        assert_eq!(*seen.borrow(), [TaskEvent::Restart { key: "t".into() }]);
+    }
+}
+
+/// The "Tareas" tab with a failing task: toggle, problems, "Mandar al agente" and the clickable
+/// output lines are drawn, and the layout holds at the three dock widths.
+#[gpui::test]
+async fn the_tasks_tab_shows_problems_and_fits_the_dock_widths(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.text_system().add_fonts(theme::fonts::embedded()).ok();
+    });
+    let (model, _src) = new_model(cx);
+    let (panel, vcx) = {
+        let model = model.clone();
+        ui_kit::testing::open_window(cx, move |_, cx| {
+            ProcsPanel::new(ctx(WidthClass::Regular), model, cx)
+        })
+    };
+    model.update(vcx, |m, cx| {
+        m.task_started("t1", "cargo build", std::path::PathBuf::from("."), cx);
+        m.task_output(
+            "t1",
+            "   Compiling x v0.1.0\nerror[E0308]: mismatched types\n  --> src/x.rs:10:5\nsrc/a.ts(1,2): error TS2322: bad type\n",
+            cx,
+        );
+        m.task_finished("t1", Some(101), cx);
+    });
+    panel.update(vcx, |p, cx| p.select_tasks(cx));
+    vcx.run_until_parked();
+
+    let mut bad = Vec::new();
+    for width in [240.0_f32, 330.0, 480.0] {
+        panel.update(vcx, |p, cx| {
+            p.retarget(ctx(WidthClass::from_width(width)), cx)
+        });
+        vcx.run_until_parked();
+        let frame = ui_kit::layout_audit::measure(vcx, width, 900.0);
+        let at = |what: &str| format!("procs tasks at {width}px: {what}");
+        if !frame.settled {
+            bad.push(at("the layout never settled"));
+        }
+        ui_kit::layout_audit::check_texts(&at, &frame.texts, true, &mut bad);
+        ui_kit::layout_audit::audit_scene(&at, &frame, "procs-panel", &[], &mut bad);
+        if width == 480.0 {
+            let painted: Vec<&str> = frame.texts.iter().map(|t| t.text.as_str()).collect();
+            for want in [
+                "Reiniciar al guardar",
+                "2 errores",
+                "0 advertencias",
+                "Mandar al agente",
+                "src/x.rs:10:5",
+            ] {
+                if !painted.iter().any(|t| t.contains(want)) {
+                    bad.push(format!("missing {want:?} in {painted:?}"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // Clicking a problem asks the model to open it (the file is not under "." so it is missing).
+    assert!(ui_kit::testing::bounds_of(vcx, "problem-t1-0-agent").is_some());
+}

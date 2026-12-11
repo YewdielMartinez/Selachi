@@ -22,11 +22,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use ignore::WalkBuilder;
-use ignore::overrides::OverrideBuilder;
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
+use ignore::WalkBuilder;
+use ignore::overrides::OverrideBuilder;
 
 /// Matches kept by one search before it stops (the rest is reported as truncated).
 pub const MAX_MATCHES: usize = 10_000;
@@ -116,6 +116,9 @@ pub struct SearchHit {
     pub text: String,
     /// Byte ranges of every highlighted match inside `text`, sorted.
     pub ranges: Vec<Range<usize>>,
+    /// [`crate::replace::line_digest`] of the whole line (not the clipped `text`). The replace
+    /// compares it with the line on disk before writing.
+    pub digest: u64,
 }
 
 /// The matches of one file.
@@ -268,16 +271,9 @@ pub fn spawn(
             let options = options.clone();
             let cancel = Arc::clone(&cancel);
             std::thread::spawn(move || {
-                walk_into(
-                    &root,
-                    &options,
-                    matcher,
-                    overrides,
-                    &cancel,
-                    &|file| {
-                        let _ = raw_tx.send(file);
-                    },
-                )
+                walk_into(&root, &options, matcher, overrides, &cancel, &|file| {
+                    let _ = raw_tx.send(file);
+                })
             })
         };
         forward(raw_rx, &tx);
@@ -461,6 +457,7 @@ impl Sink for FileSink<'_> {
         while text.ends_with('\n') || text.ends_with('\r') {
             text.pop();
         }
+        let digest = crate::replace::line_digest(&text);
         let mut ranges = Vec::new();
         let _ = Matcher::find_iter(self.matcher, text.as_bytes(), |m| {
             ranges.push(m.start()..m.end());
@@ -491,6 +488,7 @@ impl Sink for FileSink<'_> {
             col,
             text,
             ranges,
+            digest,
         });
         Ok(!self.stop.load(Ordering::Relaxed))
     }
@@ -620,7 +618,11 @@ mod tests {
         q.exclude = vec!["target".into()];
         let (files, _) = collect(dir.path(), &q, &cancel).expect("search");
         let rels: Vec<_> = files.iter().map(|f| f.rel.as_str()).collect();
-        assert_eq!(rels, vec!["src/lib.rs", "src/main.rs"], "only .rs, no target");
+        assert_eq!(
+            rels,
+            vec!["src/lib.rs", "src/main.rs"],
+            "only .rs, no target"
+        );
     }
 
     #[test]

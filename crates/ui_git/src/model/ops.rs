@@ -302,8 +302,32 @@ impl GitModel {
         // History changes with everything except plain staging.
         let full = !matches!(
             op,
-            GitOp::Stage(_) | GitOp::Unstage { .. } | GitOp::StageAll | GitOp::UnstageAll { .. }
+            GitOp::Stage(_)
+                | GitOp::Unstage { .. }
+                | GitOp::StageAll
+                | GitOp::UnstageAll { .. }
+                | GitOp::StageHunk { .. }
         );
+        if let GitOp::StageHunk { path, .. } = &op
+            && let Some(target) = self
+                .diff
+                .as_ref()
+                .map(|s| s.target.clone())
+                .filter(|t| t.path() == path)
+        {
+            // The open diff must show the hunks that are left, whether or not the status moved.
+            self.load_diff(target, cx);
+        }
+        if matches!(
+            op,
+            GitOp::StashSave { .. }
+                | GitOp::StashApply { .. }
+                | GitOp::StashPop { .. }
+                | GitOp::StashDrop { .. }
+        ) && self.stash != super::StashView::Idle
+        {
+            self.load_stashes(cx);
+        }
         if ok && full {
             self.explore_stale(cx);
         }

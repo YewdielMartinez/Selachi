@@ -35,8 +35,10 @@ mod project;
 mod repos;
 pub use explorer::SPLIT_FROM_PX;
 pub use files::gitignore_menu_items;
+mod comments;
 mod pr_view;
 pub use pr_view::pr_pill;
+mod stash;
 
 /// Panel id stored in `layout.right_panel`.
 pub const PANEL_ID: &str = "git";
@@ -206,6 +208,12 @@ pub struct GitPanel {
     body: Entity<TextField>,
     wt_name: Entity<TextField>,
     cp_label: Entity<TextField>,
+    /// "Stash" section: the message field, its form and the "incluir sin seguimiento" toggle.
+    stash_msg: Entity<TextField>,
+    stash_new: bool,
+    stash_untracked: bool,
+    /// "Mostrar todos" of the PR review comments.
+    comments_all: bool,
     /// "Crear PR" form fields.
     pr_title: Entity<TextField>,
     pr_body: Entity<TextField>,
@@ -237,6 +245,8 @@ pub struct GitPanel {
     wt_open: bool,
     /// The header's repository switcher is open.
     repo_open: bool,
+    /// The agent / model picker next to the commit sparkle is open.
+    draft_menu_open: bool,
     wt_new: bool,
     cp_new: bool,
     /// "Resolver conflictos": the block whose base is unfolded, the file preview and the
@@ -299,6 +309,11 @@ impl GitPanel {
                 .placeholder("etiqueta (opcional)")
         });
 
+        let stash_msg = cx.new(|cx| {
+            TextField::new(theme, cx)
+                .bare()
+                .placeholder("mensaje (opcional)")
+        });
         let pr_title = cx.new(|cx| {
             TextField::new(theme, cx)
                 .bare()
@@ -391,6 +406,17 @@ impl GitPanel {
                 }
             }));
         }
+        subs.push(
+            cx.subscribe(&stash_msg, |this, _, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Changed => cx.notify(),
+                TextFieldEvent::Submit => this.submit_stash(cx),
+                TextFieldEvent::Cancel => {
+                    this.stash_new = false;
+                    cx.notify();
+                }
+                _ => {}
+            }),
+        );
         subs.push(cx.subscribe(&model, |this, _, ev: &DraftReady, cx| {
             this.apply_draft(ev.kind, cx)
         }));
@@ -458,11 +484,17 @@ impl GitPanel {
             cmp_pick: None,
             full: None,
             tab: Tab::Changes,
-            collapsed: HashSet::new(),
+            stash_msg,
+            stash_new: false,
+            stash_untracked: false,
+            comments_all: false,
+            // The stash list is read only when the section is first opened.
+            collapsed: HashSet::from(["stash"]),
             file_menu: ContextMenuHandle::new(),
             menu_row: None,
             wt_open: false,
             repo_open: false,
+            draft_menu_open: false,
             wt_new: false,
             cp_new: false,
             conflict_base: HashSet::new(),
@@ -507,6 +539,7 @@ impl GitPanel {
                 &self.body,
                 &self.wt_name,
                 &self.cp_label,
+                &self.stash_msg,
                 &self.pr_title,
                 &self.pr_body,
                 &self.hist_search,
@@ -839,7 +872,8 @@ impl GitPanel {
                     Tab::Branches => self.branches_view(data, window, cx),
                     Tab::Repos => self.repos_view(cx),
                     Tab::Checkpoints => {
-                        let rows = self.checkpoints_block(data, false, window, cx);
+                        let mut rows = self.checkpoints_block(data, false, window, cx);
+                        rows.extend(self.stash_block(window, cx));
                         self.scroll("git-scroll-cp", rows)
                     }
                 };
@@ -860,6 +894,7 @@ impl GitPanel {
                     self.pr_block(true, window, cx),
                     self.history_block(data, false, cx),
                     self.checkpoints_block(data, true, window, cx),
+                    self.stash_block(window, cx),
                 ];
                 let commit = self.commit_block(data, window, cx);
                 let rows = self.spaced(blocks);
@@ -881,6 +916,7 @@ impl GitPanel {
                     self.pr_block(true, window, cx),
                     self.history_block(data, false, cx),
                     self.checkpoints_block(data, true, window, cx),
+                    self.stash_block(window, cx),
                 ];
                 let right_rows = self.spaced(right_blocks);
                 div()

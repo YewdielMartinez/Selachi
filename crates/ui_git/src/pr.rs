@@ -16,8 +16,8 @@
 use std::time::{Duration, Instant};
 
 use git_svc::{
-    Check, CheckBucket, CheckConclusion, CheckStatus, CheckTotals, GhClient, Mergeable, NewPr,
-    PrInfo, PrState, Repo, tail_lines,
+    Check, CheckBucket, CheckConclusion, CheckStatus, CheckTotals, GhClient, InlineComment,
+    Mergeable, NewPr, PrDiscussionItem, PrInfo, PrState, Repo, ReviewKind, tail_lines,
 };
 
 use crate::cmd::GitOp;
@@ -237,6 +237,79 @@ pub fn failed_checks_markdown(snapshot: &PrSnapshot, logs: &[(Check, String)]) -
     out
 }
 
+/// Quotes `text` as a markdown block quote.
+fn quote(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|l| format!("> {l}"))
+        .collect::<Vec<_>>()
+        .join("
+")
+}
+
+/// Markdown handed to the agent for "Mandar al agente" on an inline review comment: where it
+/// points (`file:line`), what the reviewer wrote (the replies of its thread after it) and the
+/// instruction to address it. Pure.
+pub fn inline_comment_markdown(pr: &PrInfo, thread: &[&InlineComment]) -> String {
+    let Some(first) = thread.first() else {
+        return String::new();
+    };
+    let mut out = format!(
+        "## Comentario de revisión del PR #{} «{}»
+
+Archivo: `{}` (comentario de @{})
+",
+        pr.number,
+        pr.title,
+        first.location(),
+        first.author
+    );
+    if first.outdated {
+        out.push_str("Ojo: el diff original ya no existe, la línea puede haberse movido.
+");
+    }
+    out.push_str(&format!("
+{}
+", quote(&first.body)));
+    for reply in &thread[1..] {
+        out.push_str(&format!("
+Respuesta de @{}:
+{}
+", reply.author, quote(&reply.body)));
+    }
+    out.push_str(
+        "
+Atiende este comentario: lee el código en esa ubicación, aplica el cambio que pide          (o explica por qué no procede) y no toques nada que no tenga relación.
+",
+    );
+    out
+}
+
+/// Same for a review summary or a conversation comment (no file). Pure.
+pub fn discussion_markdown(pr: &PrInfo, item: &PrDiscussionItem) -> String {
+    let what = match item.kind {
+        ReviewKind::Approved => "Revisión (aprobada)",
+        ReviewKind::ChangesRequested => "Revisión (pide cambios)",
+        ReviewKind::Commented => "Revisión",
+        ReviewKind::Dismissed => "Revisión (descartada)",
+        ReviewKind::Comment => "Comentario",
+    };
+    format!(
+        "## {what} del PR #{} «{}»
+
+De @{}:
+
+{}
+
+Atiende este comentario: haz los cambios          que pide en el código (o explica por qué no proceden) y no toques nada que no tenga          relación.
+",
+        pr.number,
+        pr.title,
+        item.author,
+        quote(&item.body)
+    )
+}
+
 /// Where "Crear PR" is.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum PrCreate {
@@ -446,5 +519,55 @@ mod tests {
         assert_eq!(format_duration(185), "3 min 5 s");
         assert_eq!(format_duration(120), "2 min");
         assert_eq!(format_duration(3720), "1 h 02 min");
+    }
+    #[test]
+    fn inline_comment_prompt_names_file_line_text_and_task() {
+        let pr = open_pr();
+        let c = |id, author: &str, body: &str, reply_to| InlineComment {
+            id,
+            author: author.into(),
+            body: body.into(),
+            path: "src/lib.rs".into(),
+            line: Some(42),
+            start_line: None,
+            outdated: false,
+            reply_to,
+            url: String::new(),
+            time: None,
+        };
+        let root = c(1, "bob", "Esto puede ser None.
+Revisa el unwrap.", None);
+        let reply = c(2, "alice", "Cierto", Some(1));
+        let md = inline_comment_markdown(&pr, &[&root, &reply]);
+        assert!(md.contains(&format!("PR #{}", pr.number)));
+        assert!(md.contains("`src/lib.rs:42`"));
+        assert!(md.contains("@bob"));
+        assert!(md.contains("> Esto puede ser None.
+> Revisa el unwrap."));
+        assert!(md.contains("Respuesta de @alice:
+> Cierto"));
+        assert!(md.contains("Atiende este comentario"));
+        assert!(!md.contains("ya no existe"));
+        let mut old = root;
+        old.outdated = true;
+        assert!(inline_comment_markdown(&pr, &[&old]).contains("ya no existe"));
+        assert_eq!(inline_comment_markdown(&pr, &[]), "");
+    }
+
+    #[test]
+    fn discussion_prompt() {
+        let item = PrDiscussionItem {
+            author: "carol".into(),
+            body: "¿Un test?".into(),
+            kind: ReviewKind::ChangesRequested,
+            url: String::new(),
+            time: None,
+        };
+        let md = discussion_markdown(&open_pr(), &item);
+        assert!(md.starts_with("## Revisión (pide cambios) del PR #"));
+        assert!(md.contains("De @carol:
+
+> ¿Un test?"));
+        assert!(md.contains("Atiende este comentario"));
     }
 }

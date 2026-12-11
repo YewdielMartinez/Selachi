@@ -81,6 +81,7 @@ mod tests {
             col: 1,
             text: format!("line {line}"),
             ranges: std::iter::once(0..4).collect(),
+            digest: 0,
         }
     }
 
@@ -111,11 +112,7 @@ mod tests {
         let rows = build_rows(&files, &collapsed);
         assert_eq!(
             rows,
-            vec![
-                Row::File(0),
-                Row::File(1),
-                Row::Hit { file: 1, hit: 0 }
-            ]
+            vec![Row::File(0), Row::File(1), Row::Hit { file: 1, hit: 0 }]
         );
     }
 
