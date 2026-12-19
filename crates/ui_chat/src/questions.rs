@@ -188,8 +188,7 @@ impl Quiz {
     }
 
     pub fn is_selected(&self, i: usize) -> bool {
-        self.current()
-            .is_some_and(|a| a.selected.contains(&i))
+        self.current().is_some_and(|a| a.selected.contains(&i))
     }
 
     pub fn move_hi(&mut self, delta: i32) {
@@ -452,10 +451,7 @@ impl ChatView {
             let t = self.theme;
             let c = t.colors;
             let ty = t.typography;
-            let ok = matches!(
-                state,
-                ApprovalState::Allowed | ApprovalState::AlwaysAllowed
-            );
+            let ok = matches!(state, ApprovalState::Allowed | ApprovalState::AlwaysAllowed);
             return Some(
                 div()
                     .w_full()
@@ -502,31 +498,23 @@ impl ChatView {
                     })
             });
             let k = key.clone();
-            let sub = cx.subscribe(&field, move |this, f, ev: &TextFieldEvent, cx| {
-                match ev {
-                    TextFieldEvent::Changed => {
-                        let text = f.read(cx).text().to_string();
-                        if let Some(card) = this.qcards.get_mut(&k) {
-                            card.quiz.set_custom(text);
-                        }
+            let sub = cx.subscribe(&field, move |this, f, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Changed => {
+                    let text = f.read(cx).text().to_string();
+                    if let Some(card) = this.qcards.get_mut(&k) {
+                        card.quiz.set_custom(text);
                     }
-                    TextFieldEvent::Submit => {
-                        let summary = this
-                            .qcards
-                            .get(&k)
-                            .is_some_and(|c| c.quiz.is_summary());
-                        if summary {
-                            this.question_submit(&k, cx);
-                        } else if matches!(
-                            this.question_core_confirm(&k, cx),
-                            Confirm::Advanced
-                        ) {
-                            this.question_after_change(&k, true, cx);
-                        }
-                    }
-                    TextFieldEvent::Cancel => this.question_skip(&k, cx),
-                    _ => {}
                 }
+                TextFieldEvent::Submit => {
+                    let summary = this.qcards.get(&k).is_some_and(|c| c.quiz.is_summary());
+                    if summary {
+                        this.question_submit(&k, cx);
+                    } else if matches!(this.question_core_confirm(&k, cx), Confirm::Advanced) {
+                        this.question_after_change(&k, true, cx);
+                    }
+                }
+                TextFieldEvent::Cancel => this.question_skip(&k, cx),
+                _ => {}
             });
             let focus = cx.focus_handle().tab_stop(true);
             self.qcards.insert(
@@ -644,10 +632,7 @@ impl ChatView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(c.text)
                                 .debug_selector({
-                                    let probe = format!(
-                                        "ask-q-{request_id}-{}",
-                                        quiz.cursor
-                                    );
+                                    let probe = format!("ask-q-{request_id}-{}", quiz.cursor);
                                     move || probe
                                 })
                                 .child(SharedString::from(q.question.to_string())),
@@ -796,22 +781,23 @@ impl ChatView {
         } else {
             "Siguiente"
         };
-        let primary: AnyElement = if quiz.is_summary() {
-            Button::primary(format!("ask-send-{id}"), &t, next_label)
-                .icon(Icon::Send)
-                .disabled(!quiz.is_complete())
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.question_submit(&k_next, cx)
-                }))
-                .into_any_element()
-        } else {
-            Button::action(format!("ask-next-{id}"), &t, next_label)
-                .icon(Icon::ChevronRight)
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.question_next(&k_next, window, cx)
-                }))
-                .into_any_element()
-        };
+        let primary: AnyElement =
+            if quiz.is_summary() {
+                Button::primary(format!("ask-send-{id}"), &t, next_label)
+                    .icon(Icon::Send)
+                    .disabled(!quiz.is_complete())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.question_submit(&k_next, cx)
+                    }))
+                    .into_any_element()
+            } else {
+                Button::action(format!("ask-next-{id}"), &t, next_label)
+                    .icon(Icon::ChevronRight)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.question_next(&k_next, window, cx)
+                    }))
+                    .into_any_element()
+            };
 
         let footer = div()
             .w_full()
@@ -857,11 +843,9 @@ impl ChatView {
                     }
                 }),
             )
-            .on_key_down(cx.listener(
-                move |this, ev: &KeyDownEvent, window, cx| {
-                    this.question_key(&k_esc, ev, window, cx)
-                },
-            ))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                this.question_key(&k_esc, ev, window, cx)
+            }))
             .child(head)
             .child(body)
             .child(footer)
@@ -974,12 +958,7 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn question_dots(
-        &self,
-        quiz: &Quiz,
-        key: &RowKey,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn question_dots(&self, quiz: &Quiz, key: &RowKey, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.theme.colors;
         let id = crate::row_view::row_id(key);
         let k = key.clone();
@@ -1002,14 +981,12 @@ impl ChatView {
                         let probe = format!("ask-dot-{}", i);
                         move || probe
                     })
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            if let Some(card) = this.qcards.get(&k) {
-                                window.focus(&card.focus);
-                            }
-                            this.question_jump(&k, i, window, cx)
-                        },
-                    )),
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if let Some(card) = this.qcards.get(&k) {
+                            window.focus(&card.focus);
+                        }
+                        this.question_jump(&k, i, window, cx)
+                    })),
             );
         }
         row
@@ -1143,12 +1120,7 @@ impl ChatView {
         if card.done.is_some() {
             return;
         }
-        let field_focused = card.editing
-            && card
-                .field
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window);
+        let field_focused = card.editing && card.field.read(cx).focus_handle(cx).is_focused(window);
         if field_focused && ev.keystroke.key != "escape" {
             return;
         }
@@ -1419,7 +1391,6 @@ impl ChatView {
     pub(crate) fn question_cursor(&self, key: &RowKey) -> Option<usize> {
         self.qcards.get(key).map(|c| c.quiz.cursor)
     }
-
 }
 
 /// Radio (single) / checkbox (multi) marker, drawn with tokens (no new SVG).

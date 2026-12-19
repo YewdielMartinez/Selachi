@@ -228,6 +228,14 @@ impl MoreMenu {
         }
     }
 
+    /// A fixed `size`-tall box for the finished [`ui_kit::ContextMenu`]. The menu root pins itself to
+    /// the top of a row (`align-self: flex-start`), so beside centered siblings the "⋯" rides high;
+    /// in a box as tall as the button there is nothing left to be misaligned, and the box is the
+    /// thing the row centers.
+    pub fn slot(size: f32, menu: impl IntoElement) -> Div {
+        div().flex_none().h(gpui::px(size)).child(menu)
+    }
+
     /// `button` with an invisible probe over it that reports its bounds.
     pub fn wrap(&self, button: impl IntoElement) -> Div {
         let track = self.bounds.clone();

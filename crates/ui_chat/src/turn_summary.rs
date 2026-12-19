@@ -75,9 +75,9 @@ impl ChatView {
                 .items_center()
                 .gap(px(8.0))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.toggle(&toggle_key, cx)
-                }))
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(&toggle_key, cx)),
+                )
                 .child(icon(
                     if expanded {
                         Icon::ChevronDown
@@ -94,11 +94,7 @@ impl ChatView {
                         Icon::CheckCircle
                     },
                     16.0,
-                    if s.has_failure() {
-                        c.error
-                    } else {
-                        c.success
-                    },
+                    if s.has_failure() { c.error } else { c.success },
                 ))
                 .child(
                     div()
@@ -163,10 +159,7 @@ impl ChatView {
                             })
                             .when_some(f.dels, |d, x| {
                                 d.child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(c.error)
-                                        .child(format!("−{x}")),
+                                    div().flex_none().text_color(c.error).child(format!("−{x}")),
                                 )
                             })
                     })),
@@ -194,11 +187,7 @@ impl ChatView {
                             .gap(px(8.0))
                             .text_size(px(ty.ui_size_sm))
                             .child(icon(
-                                if cmd.ok {
-                                    Icon::Terminal
-                                } else {
-                                    Icon::Alert
-                                },
+                                if cmd.ok { Icon::Terminal } else { Icon::Alert },
                                 13.0,
                                 color,
                             ))
@@ -337,7 +326,8 @@ impl ChatView {
                     let open = p.clone();
                     let thumb = self.shot_thumb(p, window, cx);
                     let id2 = crate::row_view::row_id(key).wrapping_add(
-                        name.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)),
+                        name.bytes()
+                            .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)),
                     );
                     div()
                         .id(("summary-shot", id2))

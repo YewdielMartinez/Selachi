@@ -16,14 +16,14 @@ use chat_core::budget::{self, Advice};
 use chat_core::{ContextUsage, Plan};
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter,
-    Focusable, FontWeight, ImageFormat, IntoElement, KeystrokeEvent, ObjectFit, ParentElement as _,
-    PathPromptOptions, Render, ScrollHandle, SharedString, Styled as _, Subscription, Window, div,
-    img, prelude::*, px, relative,
+    Focusable, FontWeight, Hsla, ImageFormat, IntoElement, KeystrokeEvent, ObjectFit,
+    ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString, Styled as _,
+    Subscription, Window, div, img, prelude::*, px, relative,
 };
 use theme::{Radius, Theme};
 use ui_kit::{
     Button, Dialog, DitherMeter, GhostButton, Icon, IconButton, Nav, Pill, Placement, Popover,
-    ScrollArea, Spinner, TextArea, TextField, TextFieldEvent, Toggle, Tooltip, icon,
+    ScrollArea, Spinner, TextArea, TextField, TextFieldEvent, TextHighlight, Toggle, Tooltip, icon,
     text_field::act as text_act,
 };
 
@@ -142,7 +142,8 @@ impl Default for ComposerState {
 
 /// What the round button does right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ButtonMode {    /// A turn is running and there is nothing to send: interrupt it.
+pub enum ButtonMode {
+    /// A turn is running and there is nothing to send: interrupt it.
     Stop,
     /// A turn is running and there is a message: add it to the queue.
     Queue,
@@ -209,6 +210,8 @@ pub enum ComposerEvent {
     /// "Usar como predeterminada": pin this composer's agent, model, effort and permission for
     /// every new chat (`[chat] default`).
     UseAsDefault(crate::options::ChatStart),
+    /// A Dronte result/chip asked for a task with its SQL (`Crear tarea con esta query`).
+    CreateTaskFromAttachment(PathBuf),
     /// "Nuevo chat igual que este".
     NewLike,
 }
@@ -278,10 +281,17 @@ struct CatalogForm {
     focus_pending: bool,
 }
 
+#[derive(Clone)]
 struct Mention {
     query: MentionQuery,
+    /// Base items (ambient, files) followed by the Dronte candidates (from `dronte_start`).
     items: Vec<String>,
     selected: usize,
+    /// Index in `items` where the Dronte section begins (its label lives in `dronte`).
+    dronte_start: Option<usize>,
+    dronte: Vec<crate::dronte::MentionCandidate>,
+    /// A `mention_complete` request is in flight for this query.
+    loading_dronte: bool,
 }
 
 /// What one row of the model picker shows (see `Composer::model_row`).
@@ -305,10 +315,11 @@ const SLASH_ROWS: usize = 200;
 /// The composer's own width below which its pills collapse to icons.
 const COMPACT_BELOW: f32 = 480.0;
 
-mod info;
-mod skill;
 mod catalog;
 mod context;
+mod dronte;
+mod info;
+mod skill;
 mod voice;
 
 pub struct Composer {
@@ -332,9 +343,26 @@ pub struct Composer {
     /// The message was just scheduled: give the focus back to the text area on the next render.
     refocus_field: bool,
     attachments: Vec<PathBuf>,
+    /// Chips of attachments that came from Dronte, by path: their label («Dronte · N filas»,
+    /// «SQL de Dronte · <alias>») and the database glyph instead of the generic file chip.
+    dronte_chips: HashMap<PathBuf, SharedString>,
+    /// Thin red strip above the composer while Dronte's active connection is production
+    /// («Dronte: producción · <alias>»); `None` on local / testing / unset.
+    dronte_strip: Option<SharedString>,
     /// Line count of a pasted-text attachment (a temporary file), so its chip can say "N líneas"
     /// without reading the file on every frame.
     pasted: HashMap<PathBuf, usize>,
+    /// Dronte mentions inserted as fichas: token (`@clientes`, ...) -> mention to query.
+    dronte_fichas: HashMap<String, crate::dronte::Mention>,
+    /// One-shot debounce (~120 ms) of the Dronte `@` autocomplete; dropped when typing continues.
+    dronte_complete_task: Option<gpui::Task<()>>,
+    dronte_seq: u64,
+    /// Last `mention_query` answer per token (hover card), loaded off the UI thread.
+    dronte_cards: HashMap<String, dronte::DronteCardState>,
+    hovered_dronte: Option<String>,
+    /// A send waiting for the Dronte cards / the rows permission dialog.
+    pending_dronte: Option<dronte::PendingDronteSend>,
+    dronte_prompt: Option<dronte::DronteRowsPrompt>,
     /// Downscaled previews of the attached images, by path (dropped with the attachment).
     thumbs: HashMap<PathBuf, Thumb>,
     popup: Option<Popup>,
@@ -523,11 +551,14 @@ impl Composer {
             }),
         );
         subs.push(cx.subscribe(&hub, |_, _hub, _: &crate::hub::ModelsReady, cx| cx.notify()));
-        subs.push(cx.subscribe(&catalog_search, |this, _f, ev: &TextFieldEvent, cx| match ev {
-            TextFieldEvent::Changed => cx.notify(),
-            TextFieldEvent::Cancel => this.close_catalog_dialog(cx),
-            _ => {}
-        }));
+        subs.push(cx.subscribe(
+            &catalog_search,
+            |this, _f, ev: &TextFieldEvent, cx| match ev {
+                TextFieldEvent::Changed => cx.notify(),
+                TextFieldEvent::Cancel => this.close_catalog_dialog(cx),
+                _ => {}
+            },
+        ));
         subs.push(cx.subscribe(&hub, |this, _hub, ev: &FilesReady, cx| {
             if this.mention.is_some()
                 && this.state.project_root.as_deref() == Some(ev.root.as_path())
@@ -576,7 +607,16 @@ impl Composer {
             schedule_error: false,
             refocus_field: false,
             attachments: Vec::new(),
+            dronte_chips: HashMap::new(),
+            dronte_strip: None,
             pasted: HashMap::new(),
+            dronte_fichas: HashMap::new(),
+            dronte_complete_task: None,
+            dronte_seq: 0,
+            dronte_cards: HashMap::new(),
+            hovered_dronte: None,
+            pending_dronte: None,
+            dronte_prompt: None,
             thumbs: HashMap::new(),
             popup: None,
             mention: None,
@@ -637,7 +677,12 @@ impl Composer {
                 self.popup = None;
             }
         }
+        let skills_changed =
+            self.state.project_root != state.project_root || self.state.commands != state.commands;
         self.state = state;
+        if skills_changed {
+            self.refresh_skill_highlights(cx);
+        }
         self.sync_project_context(cx);
         self.ensure_templates(cx);
         self.refresh_advice(cx);
@@ -734,7 +779,9 @@ impl Composer {
         self.skill_name.update(cx, |f, cx| f.set_theme(theme, cx));
         self.skill_desc.update(cx, |f, cx| f.set_theme(theme, cx));
         self.skill_body.update(cx, |f, cx| f.set_theme(theme, cx));
-        self.catalog_search.update(cx, |f, cx| f.set_theme(theme, cx));
+        self.catalog_search
+            .update(cx, |f, cx| f.set_theme(theme, cx));
+        self.refresh_skill_highlights(cx);
         cx.notify();
     }
 
@@ -755,6 +802,7 @@ impl Composer {
             return;
         }
         self.field.update(cx, |f, cx| f.set_text(text, cx));
+        self.refresh_skill_highlights(cx);
         self.refresh_slash(cx);
         if self.slash.is_none() {
             self.refresh_mention(cx);
@@ -911,6 +959,71 @@ impl Composer {
             .count()
     }
 
+    /// Adds `path` as an attachment with a Dronte chip: the database glyph of `mk_icons` (the
+    /// closest one that exists, [`Icon::Grid`]) and `label` («Dronte · 2 filas», «SQL de Dronte»)
+    /// instead of the file name. Goes through the same attachment list as any other file.
+    pub fn add_dronte_attachment(
+        &mut self,
+        path: PathBuf,
+        label: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dronte_chips.insert(path.clone(), label.into());
+        self.add_attachments([path], cx);
+    }
+
+    /// Shows (or removes, with `None`) the thin red production strip above the composer. The
+    /// host decides which chats get it; the composer only paints what it is given.
+    pub fn set_dronte_production(&mut self, alias: Option<&str>, cx: &mut Context<Self>) {
+        let next = alias.map(|a| SharedString::from(crate::dronte::production_strip_text(a)));
+        if self.dronte_strip != next {
+            self.dronte_strip = next;
+            cx.notify();
+        }
+    }
+
+    /// The production strip currently shown (`None` when hidden).
+    pub fn dronte_production(&self) -> Option<&str> {
+        self.dronte_strip.as_ref().map(|s| s.as_ref())
+    }
+
+    /// Label of Dronte's chip for `path`, if the attachment came from Dronte.
+    pub fn dronte_chip_label(&self, path: &Path) -> Option<&str> {
+        self.dronte_chips.get(path).map(|s| s.as_ref())
+    }
+
+    fn dronte_strip_el(&self) -> Option<AnyElement> {
+        let text = self.dronte_strip.clone()?;
+        let c = self.theme.colors;
+        let ty = self.theme.typography;
+        Some(
+            div()
+                .id("dronte-production-strip")
+                .debug_selector(|| "dronte-production-strip".to_string())
+                .w_full()
+                .min_w(px(0.0))
+                .flex_none()
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded(px(Radius::CONTROL))
+                .flex()
+                .flex_row()
+                .items_center()
+                .bg(Hsla {
+                    a: 0.16,
+                    ..Hsla::from(c.error)
+                })
+                .text_size(px(ty.ui_size_xs))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c.error)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(text)
+                .into_any_element(),
+        )
+    }
+
     pub fn add_attachments(
         &mut self,
         paths: impl IntoIterator<Item = PathBuf>,
@@ -924,14 +1037,15 @@ impl Composer {
         cx.notify();
     }
 
-    /// Files dropped from Explorer: attached to the message, and `@mentioned` in the text when
-    /// they are files inside the project.
+    /// Paths dropped from Explorer: files become attachment chips; folders inside the project are
+    /// `@mentioned` in the text (and attached when outside it).
     pub fn add_dropped(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let plan = crate::mentions::plan_drop(
             self.state.project_root.as_deref(),
             paths,
             |p| p.is_dir(),
-            is_image_path,
+            // Every file is attached (a chip), not only images.
+            |p| !p.is_dir(),
         );
         // Mentions already typed are not repeated.
         let typed = self.field.read(cx).text().to_string();
@@ -991,6 +1105,58 @@ impl Composer {
             format!("{mention} ")
         };
         self.field.update(cx, |f, cx| f.insert(&text, cx));
+        cx.notify();
+    }
+
+    /// A table dragged from the «Base de datos» panel: inserts the `@tabla` mention in the draft.
+    pub fn add_dragged_table(&mut self, name: &str, cx: &mut Context<Self>) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let mention = format!("@{name}");
+        let typed = self.field.read(cx).text().to_string();
+        if typed.contains(&mention) {
+            return;
+        }
+        let lead = typed
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
+        let text = if lead {
+            format!(" {mention} ")
+        } else {
+            format!("{mention} ")
+        };
+        self.field.update(cx, |f, cx| f.insert(&text, cx));
+        self.refresh_slash(cx);
+        self.refresh_mention(cx);
+        cx.notify();
+    }
+
+    /// Inserts a block of text at the caret on its own paragraph(s): a blank line before when the
+    /// text before the caret is not empty and one after. Used for «Enviar al borrador» of an
+    /// entity report.
+    pub fn insert_draft_block(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let before = {
+            let f = self.field.read(cx);
+            let caret = f.caret().min(f.text().len());
+            f.text().get(..caret).unwrap_or_default().to_owned()
+        };
+        let lead = if before.is_empty() || before.ends_with("\n\n") {
+            ""
+        } else if before.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let block = format!("{lead}{text}\n\n");
+        self.field.update(cx, |f, cx| f.insert(&block, cx));
+        self.refresh_slash(cx);
         cx.notify();
     }
 
@@ -1099,6 +1265,45 @@ impl Composer {
         !self.field.read(cx).is_blank() || !self.attachments.is_empty()
     }
 
+    /// Styles each recognized `/skill` token in the field as an accent chip (text color + subtle
+    /// rounded tint). Called only when the text, theme, project root or skill list changes —
+    /// never while rendering — so an idle composer does nothing.
+    fn refresh_skill_highlights(&mut self, cx: &mut Context<Self>) {
+        let text = self.field.read(cx).text().to_string();
+        let uses = if crate::slash::skill_tokens(&text).is_empty() {
+            Vec::new()
+        } else {
+            let index = crate::slash::index_for(self.state.project_root.as_deref());
+            crate::slash::skill_uses(&text, &index, &[&self.state.commands])
+        };
+        let accent = gpui::Hsla::from(self.theme.colors.accent);
+        let mut background = accent;
+        background.a = 0.15;
+        let highlight = TextHighlight {
+            color: accent,
+            background: Some(background),
+        };
+        let mut highlights: Vec<(std::ops::Range<usize>, TextHighlight)> =
+            uses.into_iter().map(|u| (u.range, highlight)).collect();
+        let tokens: Vec<String> = self
+            .dronte_fichas
+            .keys()
+            .filter(|token| text.contains(token.as_str()))
+            .cloned()
+            .collect();
+        if !tokens.is_empty() {
+            let ficha = TextHighlight {
+                color: accent,
+                background: Some(gpui::Hsla { a: 0.20, ..accent }),
+            };
+            for range in crate::dronte_mentions::token_ranges(&text, &tokens) {
+                highlights.push((range, ficha));
+            }
+        }
+        self.field
+            .update(cx, |f, cx| f.set_highlights(highlights, cx));
+    }
+
     /// The skills the field cites that the composer can name (leading and later), one use per
     /// skill: from the disk index, else from what the agent reported (plugin skills included).
     pub(crate) fn cited_skills(&self, cx: &App) -> Vec<crate::slash::SkillUse> {
@@ -1126,6 +1331,7 @@ impl Composer {
         }
         let edited = crate::slash::remove_skill_tokens(&text, &ranges);
         self.field.update(cx, |f, cx| f.set_text(&edited, cx));
+        self.refresh_skill_highlights(cx);
         cx.notify();
     }
 
@@ -1139,20 +1345,24 @@ impl Composer {
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
+        let any_mcp = uses.iter().any(|u| u.entry.mcp().is_some());
+        let any_skill = uses.iter().any(|u| u.entry.mcp().is_none());
+        let heading = match (any_skill, any_mcp) {
+            (true, true) => "Skills y MCP",
+            (false, true) => "MCP",
+            _ => "Skills",
+        };
         let children: Vec<AnyElement> = uses
             .into_iter()
             .map(|use_| {
                 let entry = use_.entry;
                 let name = entry.name.clone();
+                let is_mcp = entry.mcp().is_some();
+                let label = entry.chip_label();
                 let badge = entry.scope_badge();
-                let path = entry.path.display().to_string();
                 let has_path = !entry.path.as_os_str().is_empty();
-                let tip = if entry.description.trim().is_empty() {
-                    if has_path { path.clone() } else { format!("Skill de {badge}") }
-                } else {
-                    entry.description
-                };
-                let open = path;
+                let tip = crate::row_view::entry_tip(&entry);
+                let open = entry.path.display().to_string();
                 let remove = name.clone();
                 let body = div()
                     .id(SharedString::from(format!("composer-skill-{name}")))
@@ -1178,7 +1388,11 @@ impl Composer {
                             )
                         });
                     }))
-                    .child(icon(Icon::Sparkle, 14.0, c.accent))
+                    .child(icon(
+                        if is_mcp { Icon::Plugin } else { Icon::Sparkle },
+                        14.0,
+                        c.accent,
+                    ))
                     .child(
                         div()
                             .min_w_0()
@@ -1187,7 +1401,7 @@ impl Composer {
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .text_color(c.text)
-                            .child(SharedString::from(name.clone())),
+                            .child(SharedString::from(label)),
                     )
                     .child(
                         div()
@@ -1205,7 +1419,14 @@ impl Composer {
                     .rounded(px(Radius::PILL))
                     .cursor_pointer()
                     .hover(|d| d.bg(c.surface_2))
-                    .tooltip(Tooltip::text(&t, "Quitar la skill del mensaje"))
+                    .tooltip(Tooltip::text(
+                        &t,
+                        if is_mcp {
+                            "Quitar el prompt MCP del mensaje"
+                        } else {
+                            "Quitar la skill del mensaje"
+                        },
+                    ))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.remove_skill(&remove, cx)
                     }))
@@ -1245,7 +1466,7 @@ impl Composer {
                         .flex_none()
                         .text_size(px(ty.ui_size_sm))
                         .text_color(c.muted)
-                        .child("Skills"),
+                        .child(heading),
                 )
                 .children(children)
                 .into_any_element(),
@@ -1292,6 +1513,7 @@ impl Composer {
         let text = crate::slash::prepare_message(&text, self.state.project_root.as_deref());
         let attachments = std::mem::take(&mut self.attachments);
         self.pasted.clear();
+        self.dronte_chips.clear();
         self.field.update(cx, |f, cx| {
             f.take_text(cx);
             f.set_capture_nav(false);
@@ -1300,7 +1522,8 @@ impl Composer {
         self.slash = None;
         self.popup = None;
         self.secret_prompt = None;
-        self.dispatch(text, Emit::Send { attachments }, cx);
+        let fichas = std::mem::take(&mut self.dronte_fichas);
+        self.dispatch_dronte(text, Emit::Send { attachments }, fichas, cx);
     }
 
     /// What the composer delivers once an ambient mention (`@git`, `@web`, …) has been expanded.
@@ -1395,6 +1618,7 @@ impl Composer {
         let text = crate::slash::prepare_message(&text, self.state.project_root.as_deref());
         let attachments = std::mem::take(&mut self.attachments);
         self.pasted.clear();
+        self.dronte_chips.clear();
         self.field.update(cx, |f, cx| {
             f.take_text(cx);
             f.set_capture_nav(false);
@@ -1403,7 +1627,8 @@ impl Composer {
         self.slash = None;
         self.popup = None;
         self.secret_prompt = None;
-        self.dispatch(text, Emit::SendNow { attachments }, cx);
+        let fichas = std::mem::take(&mut self.dronte_fichas);
+        self.dispatch_dronte(text, Emit::SendNow { attachments }, fichas, cx);
     }
 
     // ----- Enviar a varios (comparar agentes) ---------------------------------------------
@@ -1461,8 +1686,10 @@ impl Composer {
             return;
         };
         if !scan_message(&raw, &self.attachments).is_empty() {
-            self.notice =
-                Some("El mensaje parece llevar un secreto: revísalo antes de enviarlo a varios agentes.".into());
+            self.notice = Some(
+                "El mensaje parece llevar un secreto: revísalo antes de enviarlo a varios agentes."
+                    .into(),
+            );
             cx.notify();
             return;
         }
@@ -1497,11 +1724,15 @@ impl Composer {
             attachments: self.attachments.clone(),
             starts,
         };
-        if !self.hub.update(cx, |h, cx| h.start_compare(spec, Some(host), cx)) {
+        if !self
+            .hub
+            .update(cx, |h, cx| h.start_compare(spec, Some(host), cx))
+        {
             return;
         }
         self.attachments.clear();
         self.pasted.clear();
+        self.dronte_chips.clear();
         self.field.update(cx, |f, cx| {
             f.take_text(cx);
             f.set_capture_nav(false);
@@ -1579,14 +1810,15 @@ impl Composer {
                     .flex_1()
                     .text_size(px(ty.ui_size_sm))
                     .text_color(c.muted)
-                    .child(SharedString::from(format!("{count} de {}", crate::columns::MAX_COLUMNS))),
+                    .child(SharedString::from(format!(
+                        "{count} de {}",
+                        crate::columns::MAX_COLUMNS
+                    ))),
             )
             .child(
                 Button::primary("cmp-many-go", &t, "Comparar")
                     .disabled(!ready)
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.send_to_many(cx)),
-                    ),
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_to_many(cx))),
             );
         let this = cx.entity();
         Popover::new("cmp-many-pop", &t)
@@ -1637,7 +1869,8 @@ impl Composer {
             f.set_capture_nav(false);
         });
         self.schedule_field.update(cx, |f, cx| f.set_text("", cx));
-        self.dispatch(text, Emit::Schedule { at_ms }, cx);
+        let fichas = std::mem::take(&mut self.dronte_fichas);
+        self.dispatch_dronte(text, Emit::Schedule { at_ms }, fichas, cx);
     }
 
     /// Parses a free-form expression ("14:30", "en 30 min", "mañana 9:00") and schedules. An
@@ -1661,6 +1894,7 @@ impl Composer {
                 }
                 self.refresh_advice(cx);
                 self.ensure_skills_for_tokens(cx);
+                self.refresh_skill_highlights(cx);
             }
             TextFieldEvent::Submit => {
                 if self.slash_pending_choice(cx) {
@@ -1750,8 +1984,8 @@ impl Composer {
     /// Returns whether it moved the highlight.
     fn move_list(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         if let Some(target) = self.slash.as_ref().and_then(|s| {
-            let len = crate::slash::palette_entries(&s.items, s.templates.len(), s.query.leading)
-                .len();
+            let len =
+                crate::slash::palette_entries(&s.items, s.templates.len(), s.query.leading).len();
             Self::list_target(key, len, s.selected.min(len.saturating_sub(1)))
         }) {
             if let Some(sl) = &mut self.slash {
@@ -1810,8 +2044,7 @@ impl Composer {
                 Vec::new(),
             )
         };
-        let total =
-            crate::slash::palette_entries(&items, templates.len(), q.leading).len();
+        let total = crate::slash::palette_entries(&items, templates.len(), q.leading).len();
         // A new token or a new filter starts at the top (and scrolled to the top); only a redraw
         // with the same query keeps the highlight where it was.
         let (selected, reset) = match &self.slash {
@@ -1839,7 +2072,8 @@ impl Composer {
     /// exactly that command (then it runs). The fixed "add skill" row is always a choice.
     fn slash_pending_choice(&self, cx: &App) -> bool {
         let Some(sl) = &self.slash else { return false };
-        let entries = crate::slash::palette_entries(&sl.items, sl.templates.len(), sl.query.leading);
+        let entries =
+            crate::slash::palette_entries(&sl.items, sl.templates.len(), sl.query.leading);
         match entries.get(sl.selected) {
             Some(crate::slash::PaletteEntry::AddSkill) => true,
             Some(crate::slash::PaletteEntry::Catalog) => true,
@@ -1859,7 +2093,8 @@ impl Composer {
     /// highlighted one) in place of the `/query`. The fixed "add skill" entry opens the dialog.
     pub fn accept_slash(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         let Some(sl) = self.slash.take() else { return };
-        let entries = crate::slash::palette_entries(&sl.items, sl.templates.len(), sl.query.leading);
+        let entries =
+            crate::slash::palette_entries(&sl.items, sl.templates.len(), sl.query.leading);
         let Some(entry) = entries.get(index.unwrap_or(sl.selected)).copied() else {
             return;
         };
@@ -1942,7 +2177,10 @@ impl Composer {
                 })
                 .await;
             crate::slash::store_index(root.as_deref(), index);
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_skill_highlights(cx);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1979,12 +2217,12 @@ impl Composer {
             .map(|dir| dir.join("templates"));
         cx.spawn(async move |this, cx| {
             let scan_root = root.clone();
-            let loaded = cx
-                .background_executor()
-                .spawn(async move {
-                    crate::templates::load_all(scan_root.as_deref(), user.as_deref())
-                })
-                .await;
+            let loaded =
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::templates::load_all(scan_root.as_deref(), user.as_deref())
+                    })
+                    .await;
             let _ = this.update(cx, move |c, cx| {
                 let mut all = crate::templates::builtins();
                 all.extend(loaded);
@@ -2025,16 +2263,14 @@ impl Composer {
             focus_pending: true,
             error: None,
         });
-        if wants_files
-            && let Some(root) = self.state.project_root.clone()
-        {
+        if wants_files && let Some(root) = self.state.project_root.clone() {
             cx.spawn(async move |this, cx| {
-                let files = cx
-                    .background_executor()
-                    .spawn(async move {
-                        crate::mentions::walk_files(&root, crate::mentions::MAX_FILES)
-                    })
-                    .await;
+                let files =
+                    cx.background_executor()
+                        .spawn(async move {
+                            crate::mentions::walk_files(&root, crate::mentions::MAX_FILES)
+                        })
+                        .await;
                 let _ = this.update(cx, |c, cx| {
                     if let Some(form) = &mut c.template_form {
                         form.files = Some(Arc::new(files));
@@ -2114,24 +2350,20 @@ impl Composer {
             let saved = cx
                 .background_executor()
                 .spawn(async move {
-                    let dir = crate::templates::project_templates_dir(project.as_deref())
-                        .or(user_dir);
+                    let dir =
+                        crate::templates::project_templates_dir(project.as_deref()).or(user_dir);
                     match dir {
-                        Some(dir) => {
-                            crate::templates::save_template(&dir, &title, None, &body)
-                                .map_err(|e| e.to_string())
-                        }
+                        Some(dir) => crate::templates::save_template(&dir, &title, None, &body)
+                            .map_err(|e| e.to_string()),
                         None => Err("no hay una carpeta donde guardar la plantilla".to_string()),
                     }
                 })
                 .await;
             let _ = this.update(cx, move |c, cx| {
                 c.notice = Some(match saved {
-                    Ok(path) => format!(
-                        "Plantilla guardada en {}",
-                        crate::util::tail_path(&path, 4)
-                    )
-                    .into(),
+                    Ok(path) => {
+                        format!("Plantilla guardada en {}", crate::util::tail_path(&path, 4)).into()
+                    }
                     Err(e) => format!("No se pudo guardar la plantilla: {e}").into(),
                 });
                 c.reload_templates(cx);
@@ -2161,10 +2393,7 @@ impl Composer {
         self.catalog = None;
         let path = path.display().to_string();
         self.hub.update(cx, |h, cx| {
-            h.emit_event(
-                crate::hub::ChatEvent::OpenPath { path, line: None },
-                cx,
-            )
+            h.emit_event(crate::hub::ChatEvent::OpenPath { path, line: None }, cx)
         });
         cx.notify();
     }
@@ -2378,6 +2607,9 @@ impl Composer {
                 query: q,
                 items,
                 selected,
+                dronte_start: None,
+                dronte: Vec::new(),
+                loading_dronte: false,
             });
             self.field.update(cx, |f, _| f.set_capture_nav(true));
             cx.notify();
@@ -2389,10 +2621,8 @@ impl Composer {
         if git_open {
             self.ensure_git_log(cx);
         }
-        let mut items = context::mention_items(
-            &q.query,
-            self.git_log.as_ref().map(|log| log.as_slice()),
-        );
+        let mut items =
+            context::mention_items(&q.query, self.git_log.as_ref().map(|log| log.as_slice()));
         if let Some(root) = self.state.project_root.clone() {
             let files = self.hub.read(cx).files_for(&root);
             match files {
@@ -2402,28 +2632,53 @@ impl Composer {
                 }
             }
         }
-        let (selected, reset) = match &self.mention {
-            Some(m) if m.query.range.start == q.range.start && m.query.query == q.query => {
-                (m.selected.min(items.len().saturating_sub(1)), false)
+        let prev = self
+            .mention
+            .as_ref()
+            .filter(|m| m.query.range.start == q.range.start && m.query.query == q.query)
+            .cloned();
+        let mut dronte_start = None;
+        let mut dronte = Vec::new();
+        let mut loading_dronte = false;
+        if let Some(p) = &prev {
+            if p.dronte_start.is_some() {
+                dronte_start = Some(items.len());
+                dronte = p.dronte.clone();
+                for c in &dronte {
+                    items.push(c.label.clone());
+                }
             }
-            _ => (0, true),
+            loading_dronte = p.loading_dronte;
+        }
+        let (selected, reset) = match &prev {
+            Some(m) => (m.selected.min(items.len().saturating_sub(1)), false),
+            None => (0, true),
         };
         if reset {
             self.mention_scroll
                 .set_offset(gpui::point(px(0.0), px(0.0)));
             self.mention_reveal = false;
         }
-        let capture = !items.is_empty();
+        if prev.is_none() {
+            loading_dronte = self.spawn_dronte_complete(q.query.clone(), cx);
+        }
+        let capture = !items.is_empty() || loading_dronte;
         self.mention = Some(Mention {
             query: q,
             items,
             selected,
+            dronte_start,
+            dronte,
+            loading_dronte,
         });
         self.field.update(cx, |f, _| f.set_capture_nav(capture));
         cx.notify();
     }
 
     fn close_mention(&mut self, cx: &mut Context<Self>) {
+        // Typing on closes the picker and cancels the pending Dronte debounce.
+        self.dronte_complete_task = None;
+        self.dronte_seq = self.dronte_seq.wrapping_add(1);
         if self.mention.take().is_some() {
             self.field.update(cx, |f, _| f.set_capture_nav(false));
             cx.notify();
@@ -2436,6 +2691,25 @@ impl Composer {
         let Some(m) = self.mention.take() else { return };
         let ix = index.unwrap_or(m.selected);
         let Some(item) = m.items.get(ix) else { return };
+        if let Some(candidate) = m
+            .dronte_start
+            .and_then(|start| ix.checked_sub(start))
+            .and_then(|offset| m.dronte.get(offset))
+        {
+            let token = format!("@{}", candidate.label);
+            self.dronte_fichas
+                .insert(token.clone(), candidate.mention.clone());
+            self.dronte_cards.remove(&token);
+            let insert = format!("{token} ");
+            self.field.update(cx, |f, cx| {
+                f.set_capture_nav(false);
+                f.replace_range(m.query.range.clone(), &insert, cx);
+            });
+            self.mention = None;
+            self.refresh_skill_highlights(cx);
+            cx.notify();
+            return;
+        }
         // The ambient submenu root (`git`) stays open so its options can be picked next.
         if item == "ctx:git" {
             self.field.update(cx, |f, cx| {
@@ -2574,6 +2848,7 @@ impl Composer {
         };
         self.set_text(&merged, cx);
         self.attachments.retain(|a| a != path);
+        self.dronte_chips.remove(path);
         self.pasted.remove(path);
         cx.notify();
     }
@@ -2674,7 +2949,7 @@ fn format_ext(format: ImageFormat) -> &'static str {
 }
 
 pub(crate) fn save_pasted_image(bytes: &[u8], ext: &str) -> std::io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join("selachi-paste");
+    let dir = std::env::temp_dir().join(chat_core::pasted::PASTE_DIR);
     std::fs::create_dir_all(&dir)?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2713,13 +2988,14 @@ pub fn pasted_text_label(lines: usize) -> String {
 
 /// Saves `text` next to the pasted images (a temporary `.txt`).
 pub(crate) fn save_pasted_text(text: &str) -> std::io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join("selachi-paste");
+    let dir = std::env::temp_dir().join(chat_core::pasted::PASTE_DIR);
     std::fs::create_dir_all(&dir)?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("pasted-text-{ts}-{seq}.txt"));
+    let prefix = chat_core::pasted::PASTED_TEXT_PREFIX;
+    let path = dir.join(format!("{prefix}{ts}-{seq}.txt"));
     std::fs::write(&path, text)?;
     Ok(path)
 }
@@ -2975,19 +3251,13 @@ fn ambient_mention_row(
         "git:last" => Some(mk(Icon::GitBranch, "Último commit".to_string(), None)),
         _ => {
             let rest = item.strip_prefix("git:")?;
-            let commit = log.and_then(|l| {
-                l.iter()
-                    .find(|c| c.short_hash == rest || c.hash == rest)
-            });
+            let commit =
+                log.and_then(|l| l.iter().find(|c| c.short_hash == rest || c.hash == rest));
             let label = match commit {
                 Some(cmt) => format!("{} · {}", cmt.short_hash, cmt.subject),
                 None => rest.to_string(),
             };
-            Some(mk(
-                Icon::GitBranch,
-                label,
-                Some(format!("commit {rest}")),
-            ))
+            Some(mk(Icon::GitBranch, label, Some(format!("commit {rest}"))))
         }
     }
 }
@@ -3050,6 +3320,7 @@ impl Composer {
                     attachments: self.attachments.clone(),
                 };
                 self.attachments.clear();
+                self.dronte_chips.clear();
                 self.set_text("", cx);
                 let hub = self.hub.clone();
                 hub.update(cx, |h, cx| {
@@ -3068,6 +3339,8 @@ impl Composer {
                     budget::estimate_file_tokens(bytes, img) < budget::ATTACH_ADVICE_TOKENS / 2
                         && !(img && bytes >= budget::IMAGE_ADVICE_BYTES)
                 });
+                self.dronte_chips
+                    .retain(|p, _| self.attachments.contains(p));
             }
         }
         self.advice_closed |= advice_bit(a);
@@ -3436,6 +3709,7 @@ impl Composer {
         if m.items.is_empty() {
             let skills = m.query.query.to_ascii_lowercase().starts_with("skill:");
             let loading = !skills
+                && m.loading_dronte
                 && self
                     .state
                     .project_root
@@ -3443,6 +3717,8 @@ impl Composer {
                     .is_some_and(|r| self.hub.read(cx).files_for(r).is_none());
             let empty = if skills {
                 "Sin skills que coincidan"
+            } else if m.loading_dronte {
+                "Buscando en Dronte…"
             } else {
                 "Sin coincidencias"
             };
@@ -3465,16 +3741,60 @@ impl Composer {
                             .px(px(10.0))
                             .py(px(8.0))
                             .text_color(c.muted)
-                            .child(if loading { "Buscando archivos…" } else { empty }),
+                            .child(if loading {
+                                "Buscando archivos…"
+                            } else {
+                                empty
+                            }),
                     )
                     .into_any_element(),
             );
         }
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(m.items.len());
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(m.items.len() + 1);
         let mut selected_child = None;
         let index = crate::slash::index_for(self.state.project_root.as_deref());
+        let dronte_start = m.dronte_start;
         for (i, item) in m.items.iter().enumerate() {
-            let (lead, label, hint) = if let Some(name) = item.strip_prefix("skill:") {
+            if Some(i) == dronte_start {
+                rows.push(
+                    div()
+                        .debug_selector(|| "mention-dronte-header".to_string())
+                        .px(px(10.0))
+                        .pt(px(6.0))
+                        .pb(px(2.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(Icon::Grid, 12.0, c.muted))
+                        .child(
+                            div()
+                                .text_size(px(t.typography.ui_size_xs))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.muted)
+                                .child("Dronte"),
+                        )
+                        .into_any_element(),
+                );
+            }
+            let dronte_candidate = dronte_start
+                .filter(|start| i >= *start)
+                .and_then(|start| m.dronte.get(i - start));
+            let row_debug = match dronte_candidate {
+                Some(candidate) => format!("mention-dronte-{}", candidate.label),
+                None => format!("mention-{item}"),
+            };
+            let (lead, label, hint) = if let Some(candidate) = dronte_candidate {
+                (
+                    icon(Icon::Grid, 16.0, c.accent).into_any_element(),
+                    SharedString::from(candidate.label.clone()),
+                    candidate
+                        .detail
+                        .clone()
+                        .filter(|d| !d.trim().is_empty())
+                        .map(SharedString::from),
+                )
+            } else if let Some(name) = item.strip_prefix("skill:") {
                 let entry = index.get(name);
                 (
                     icon(Icon::Sparkle, 16.0, c.accent).into_any_element(),
@@ -3506,7 +3826,7 @@ impl Composer {
             }
             rows.push(
                 menu_row(
-                    SharedString::from(format!("mention-{item}")),
+                    SharedString::from(format!("mention-row-{i}")),
                     &t,
                     Some(lead),
                     label,
@@ -3517,6 +3837,7 @@ impl Composer {
                         this.accept_mention(Some(i), cx);
                     }),
                 )
+                .debug_selector(move || row_debug)
                 .block_mouse_except_scroll()
                 .into_any_element(),
             );
@@ -4707,6 +5028,7 @@ impl Composer {
         } else {
             slot.opacity(0.0)
                 .drag_over::<ui_viewer::DraggedPath>(|s, _, _, _| s.opacity(1.0))
+                .drag_over::<crate::dronte::DraggedTable>(|s, _, _, _| s.opacity(1.0))
         };
         let mut zone = div()
             .id("cmp-drop-internal")
@@ -4722,6 +5044,9 @@ impl Composer {
             zone
         } else {
             zone.drag_over::<ui_viewer::DraggedPath>(move |s, _, _, _| outline(s, accent, wash))
+                .drag_over::<crate::dronte::DraggedTable>(move |s, _, _, _| {
+                    outline(s, accent, wash)
+                })
                 .border_color(clear)
         }
     }
@@ -4797,6 +5122,7 @@ impl Render for Composer {
                                 let path = p.clone();
                                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.attachments.retain(|a| a != &path);
+                                    this.dronte_chips.remove(&path);
                                     this.pasted.remove(&path);
                                     cx.notify();
                                 })
@@ -4883,6 +5209,48 @@ impl Render for Composer {
                             .child(close)
                             .block_mouse_except_scroll()
                             .into_any_element()
+                    } else if let Some(label) = self.dronte_chips.get(p).cloned() {
+                        // A Dronte result (or SQL note): database glyph + its own label, and a
+                        // button to create a task with its SQL.
+                        let task_path = p.clone();
+                        let task = div()
+                            .id(SharedString::from(format!("attach-task-{}", p.display())))
+                            .debug_selector(|| "dronte-attach-task".to_string())
+                            .flex_none()
+                            .size(px(18.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(Radius::CONTROL))
+                            .cursor_pointer()
+                            .text_color(c.muted)
+                            .hover(move |s| s.bg(c.surface_2).text_color(c.text))
+                            .tooltip(Tooltip::text(&t, "Crear tarea con esta query"))
+                            .child(icon(Icon::Task, 12.0, c.muted))
+                            .on_click(cx.listener(move |_this, _: &ClickEvent, _, cx| {
+                                cx.emit(ComposerEvent::CreateTaskFromAttachment(task_path.clone()));
+                            }));
+                        div()
+                            .id(SharedString::from(format!("attach-{}", p.display())))
+                            .debug_selector(|| "dronte-attach-chip".to_string())
+                            .flex_none()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(Radius::CONTROL))
+                            .bg(c.surface_3)
+                            .text_size(px(ty.ui_size_sm))
+                            .text_color(c.text)
+                            .tooltip(Tooltip::text(&t, p.display().to_string()))
+                            .child(icon(Icon::Grid, 14.0, c.muted))
+                            .child(label)
+                            .child(task)
+                            .child(close)
+                            .block_mouse_except_scroll()
+                            .into_any_element()
                     } else {
                         file_chip(&t, &name, c.text)
                             .flex_none()
@@ -4902,7 +5270,11 @@ impl Render for Composer {
         let controls_w = compact.then(|| self.field_width()).flatten();
         let mut plus = Some(self.plus_popover(matches!(popup, Some(Popup::Plus)), cx));
         // Narrow: the plus button wraps with the other controls, which then get the whole width.
-        let outer_plus = if controls_w.is_none() { plus.take() } else { None };
+        let outer_plus = if controls_w.is_none() {
+            plus.take()
+        } else {
+            None
+        };
         let group_plus = plus.take();
         let controls = div()
             .w_full()
@@ -4963,8 +5335,10 @@ impl Render for Composer {
             .flex()
             .flex_col()
             .gap(px(8.0))
+            .children(self.dronte_strip_el())
             .children(chips)
             .children(self.skill_chips(cx))
+            .children(self.dronte_mention_chips(cx))
             .children(self.advice_bar(cx))
             .children(self.voice_bar(cx))
             .children(self.notice_bar(cx))
@@ -4987,10 +5361,16 @@ impl Render for Composer {
                     .child(self.field.clone()),
             )
             .child(controls)
+            .children(self.dronte_hover_card(cx))
             .children(self.mention_overlay(cx))
             .children(self.slash_overlay(cx))
             .on_drop::<ui_viewer::DraggedPath>(cx.listener(
                 |this, drag: &ui_viewer::DraggedPath, _, cx| this.add_dragged_path(&drag.path, cx),
+            ))
+            .on_drop::<crate::dronte::DraggedTable>(cx.listener(
+                |this, drag: &crate::dronte::DraggedTable, _, cx| {
+                    this.add_dragged_table(&drag.name, cx)
+                },
             ))
             .child({
                 let this = cx.entity();
@@ -5036,6 +5416,7 @@ impl Render for Composer {
         let skill_dialog = self.skill_dialog(cx);
         let catalog_dialog = self.catalog_dialog(cx);
         let template_dialog = self.template_dialog(cx);
+        let dronte_dialog = self.dronte_rows_dialog(cx);
 
         div()
             .relative()
@@ -5054,6 +5435,7 @@ impl Render for Composer {
             .children(skill_dialog)
             .children(catalog_dialog)
             .children(template_dialog)
+            .children(dronte_dialog)
     }
 }
 
@@ -5403,6 +5785,9 @@ mod tests {
                 },
                 items: (0..40).map(|i| format!("src/file-{i:02}.rs")).collect(),
                 selected: 0,
+                dronte_start: None,
+                dronte: Vec::new(),
+                loading_dronte: false,
             });
             cx.notify();
         });
@@ -5477,18 +5862,27 @@ mod tests {
                 },
                 cx,
             );
-            c.set_text("asa
+            c.set_text(
+                "asa
 /dotnet:dotnet-pinvoke
-/dot", cx);
+/dot",
+                cx,
+            );
         });
         vcx.run_until_parked();
         let names = c.read_with(vcx, |c, cx| {
-            c.cited_skills(cx).into_iter().map(|u| u.entry.name).collect::<Vec<_>>()
+            c.cited_skills(cx)
+                .into_iter()
+                .map(|u| u.entry.name)
+                .collect::<Vec<_>>()
         });
         assert_eq!(names, vec!["dotnet:dotnet-pinvoke".to_string()]);
         c.update(vcx, |c, cx| c.remove_skill("dotnet:dotnet-pinvoke", cx));
-        assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "asa
-/dot");
+        assert_eq!(
+            c.read_with(vcx, |c, cx| c.text(cx)),
+            "asa
+/dot"
+        );
         assert!(c.read_with(vcx, |c, cx| c.cited_skills(cx).is_empty()));
     }
 
@@ -5676,7 +6070,9 @@ mod tests {
             );
         });
         type_text(vcx, "@skill:pdf");
-        let (items, selected) = c.read_with(vcx, |c, _| c.mention_state().map(|(i, s)| (i.to_vec(), s))).expect("the skill picker opened");
+        let (items, selected) = c
+            .read_with(vcx, |c, _| c.mention_state().map(|(i, s)| (i.to_vec(), s)))
+            .expect("the skill picker opened");
         assert_eq!(items, vec!["skill:pdf".to_string()]);
         assert_eq!(selected, 0);
         press(vcx, "tab");
@@ -6103,7 +6499,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn dropping_files_mentions_inside_the_project_and_attaches_the_rest(cx: &mut TestAppContext) {
+    fn dropping_attaches_files_and_mentions_project_folders(cx: &mut TestAppContext) {
         let (dir, c, vcx, _events) = setup_composer(cx);
         let root = dir.path().join("proj");
         std::fs::create_dir_all(root.join("my docs")).unwrap();
@@ -6132,13 +6528,15 @@ mod tests {
                 cx,
             );
         });
-        assert_eq!(
-            c.read_with(vcx, |c, cx| c.text(cx)),
-            "mira @a.rs @\"my docs/\" @\"my docs/b c.md\" "
-        );
+        assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "mira @\"my docs/\" ");
         assert_eq!(
             c.read_with(vcx, |c, _| c.attachments().to_vec()),
-            vec![root.join("shot.png"), outside]
+            vec![
+                root.join("a.rs"),
+                root.join("my docs/b c.md"),
+                root.join("shot.png"),
+                outside
+            ]
         );
     }
 
@@ -6237,6 +6635,8 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("pasted-text-")
         );
+        // The prompt inlines it (chat_core) instead of sending its path.
+        assert_eq!(chat_core::pasted::read_inline(&path).as_deref(), Some(text));
         let _ = std::fs::remove_file(path);
     }
 }

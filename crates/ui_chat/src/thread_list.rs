@@ -153,8 +153,7 @@ pub fn date_bucket(updated_ms: i64, now_ms: i64) -> DateBucket {
         DateBucket::Today
     } else if Some(day) == today.pred_opt() {
         DateBucket::Yesterday
-    } else if day >= today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64)
-    {
+    } else if day >= today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64) {
         DateBucket::ThisWeek
     } else {
         DateBucket::Earlier
@@ -418,7 +417,13 @@ fn thread_menu_items(
             })
     };
     vec![
-        pin, rename, beside, archive, export, MenuItem::separator(), delete,
+        pin,
+        rename,
+        beside,
+        archive,
+        export,
+        MenuItem::separator(),
+        delete,
     ]
 }
 
@@ -557,19 +562,21 @@ impl ThreadListView {
                 .placeholder("Buscar por título o mensajes")
                 .font_size(theme.typography.ui_size_md)
         });
-        let history_sub = cx.subscribe(&history_field, |this, field, ev: &TextFieldEvent, cx| {
-            match ev {
-                TextFieldEvent::Changed => {
-                    let q = field.read(cx).text().to_string();
-                    this.on_history_query(q, cx);
-                }
-                TextFieldEvent::Cancel => {
-                    field.update(cx, |f, cx| f.set_text("", cx));
-                    this.on_history_query(String::new(), cx);
-                }
-                _ => {}
-            }
-        });
+        let history_sub =
+            cx.subscribe(
+                &history_field,
+                |this, field, ev: &TextFieldEvent, cx| match ev {
+                    TextFieldEvent::Changed => {
+                        let q = field.read(cx).text().to_string();
+                        this.on_history_query(q, cx);
+                    }
+                    TextFieldEvent::Cancel => {
+                        field.update(cx, |f, cx| f.set_text("", cx));
+                        this.on_history_query(String::new(), cx);
+                    }
+                    _ => {}
+                },
+            );
         let mut v = Self {
             hub,
             theme,
@@ -963,8 +970,7 @@ impl ThreadListView {
 
     /// Ctrl+Shift+T and the header button: reopen the last closed thread tab.
     fn reopen_last_closed(&mut self, cx: &mut Context<Self>) {
-        self.hub
-            .update(cx, |h, cx| h.reopen_last_closed(cx));
+        self.hub.update(cx, |h, cx| h.reopen_last_closed(cx));
         cx.notify();
     }
 
@@ -1804,34 +1810,28 @@ impl ThreadListView {
                             .icon(Icon::History)
                             .tooltip("Ctrl+Shift+T")
                             .disabled(!can_reopen)
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.reopen_last_closed(cx)
-                                }),
-                            ),
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.reopen_last_closed(cx)
+                            })),
                     ),
             )
             .child(
-                div()
-                    .w_full()
-                    .px(px(12.0))
-                    .pb(px(8.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(Radius::CHIP))
-                            .bg(c.surface_2)
-                            .border_1()
-                            .border_color(c.outline_soft)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icon(Icon::Search, 14.0, c.muted))
-                            .child(div().flex_1().min_w_0().child(self.history_field.clone())),
-                    ),
+                div().w_full().px(px(12.0)).pb(px(8.0)).child(
+                    div()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(Radius::CHIP))
+                        .bg(c.surface_2)
+                        .border_1()
+                        .border_color(c.outline_soft)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(Icon::Search, 14.0, c.muted))
+                        .child(div().flex_1().min_w_0().child(self.history_field.clone())),
+                ),
             )
             .child(
                 ScrollArea::new("history-list", &t)
@@ -2170,10 +2170,7 @@ impl Render for ThreadListView {
         } else {
             self.thread_list(cx)
         };
-        let footer_link = |id: &'static str,
-                           label: String,
-                           glyph: Icon,
-                           hint: &'static str| {
+        let footer_link = |id: &'static str, label: String, glyph: Icon, hint: &'static str| {
             div()
                 .id(id)
                 .debug_selector(move || id.to_string())
@@ -2230,11 +2227,14 @@ impl Render for ThreadListView {
             .font_family(ty.ui_family)
             .key_context(KEY_CONTEXT)
             .on_action(
-                cx.listener(|this, _: &crate::ReopenClosedThread, _, cx| this.reopen_last_closed(cx)),
+                cx.listener(|this, _: &crate::ReopenClosedThread, _, cx| {
+                    this.reopen_last_closed(cx)
+                }),
             )
-            .when(self.show_header && !self.show_archived && !self.show_history, |d| {
-                d.child(self.header_row(cx))
-            })
+            .when(
+                self.show_header && !self.show_archived && !self.show_history,
+                |d| d.child(self.header_row(cx)),
+            )
             .children(error.map(|e| {
                 div()
                     .id("threads-error")
@@ -2507,12 +2507,20 @@ mod tests {
             message_count: 2,
         };
         let sections = history_sections(
-            &[hit(1, at(2026, 3, 12, 11)), hit(2, at(2026, 3, 11, 8)), hit(3, at(2026, 1, 1, 8))],
+            &[
+                hit(1, at(2026, 3, 12, 11)),
+                hit(2, at(2026, 3, 11, 8)),
+                hit(3, at(2026, 1, 1, 8)),
+            ],
             now,
         );
         assert_eq!(
             sections.iter().map(|(b, _)| *b).collect::<Vec<_>>(),
-            [DateBucket::Today, DateBucket::Yesterday, DateBucket::Earlier]
+            [
+                DateBucket::Today,
+                DateBucket::Yesterday,
+                DateBucket::Earlier
+            ]
         );
         assert_eq!(sections[0].1.len(), 1);
     }
@@ -2766,7 +2774,10 @@ mod tests {
         let (_dir, view, vcx) = scroll_host(cx, n, 420.0);
         let hub = view.read_with(vcx, |v, _| v.hub.clone());
         let to_archive = view.read_with(vcx, |v, _| {
-            thread_ids(v.items()).into_iter().take(30).collect::<Vec<_>>()
+            thread_ids(v.items())
+                .into_iter()
+                .take(30)
+                .collect::<Vec<_>>()
         });
         for id in to_archive {
             vcx.update(|_, cx| hub.update(cx, |h, cx| h.archive_thread(id, cx)));
@@ -2783,10 +2794,13 @@ mod tests {
                 .map(|l| l.iter().map(|t| t.id).collect::<Vec<_>>())
                 .unwrap_or_default()
         });
-        assert!(ids.len() > 10, "archived threads loaded ({} found)", ids.len());
-        let first =
-            ui_kit::testing::bounds_of(vcx, &format!("archived-restore-{}", ids[0].0))
-                .expect("first archived row painted");
+        assert!(
+            ids.len() > 10,
+            "archived threads loaded ({} found)",
+            ids.len()
+        );
+        let first = ui_kit::testing::bounds_of(vcx, &format!("archived-restore-{}", ids[0].0))
+            .expect("first archived row painted");
         let last_id = ids.last().copied().unwrap().0;
         let last_before = ui_kit::testing::bounds_of(vcx, &format!("archived-restore-{last_id}"))
             .expect("last archived row painted");

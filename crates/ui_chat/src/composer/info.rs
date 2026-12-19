@@ -651,9 +651,9 @@ impl Composer {
             .label(format!("Reglas: {}", files.len()))
             .active(open)
             .tooltip("Instrucciones que se aplican a este proyecto")
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.toggle_popup(Popup::Rules, cx)
-            }));
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_popup(Popup::Rules, cx)),
+            );
         let rows: Vec<AnyElement> = files
             .iter()
             .enumerate()

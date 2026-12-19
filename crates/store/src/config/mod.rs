@@ -184,6 +184,9 @@ const OPEN_MAPS: &[&str] = &[
     "layout.overrides.titlebar",
 ];
 
+/// `Option` keys that Settings can clear; absent from the new config means "remove from the file".
+const OPTIONAL_KEYS: &[&str] = &["dronte.path"];
+
 fn merge_table(old: &mut Table, new: &Table, defaults: Option<&Table>, path: &str) {
     for (key, new_item) in new.iter() {
         let child_path = if path.is_empty() {
@@ -207,6 +210,15 @@ fn merge_table(old: &mut Table, new: &Table, defaults: Option<&Table>, path: &st
                 if !is_default {
                     old.insert(key, new_item.clone());
                 }
+            }
+        }
+    }
+    // Optional keys (`Option` fields skipped when `None`): clearing them in Settings must remove
+    // the key from the file, or the old value would come back on the next load.
+    for full in OPTIONAL_KEYS {
+        if let Some((parent, key)) = full.rsplit_once('.') {
+            if parent == path && !new.contains_key(key) {
+                old.remove(key);
             }
         }
     }
@@ -322,24 +334,38 @@ mod tests {
     #[test]
     fn sidebar_show_launchers_defaults_off_and_round_trips() {
         assert!(!Config::default().sidebar.show_launchers);
-        assert!(!Config::parse(TEMPLATE).unwrap().config.sidebar.show_launchers);
+        assert!(
+            !Config::parse(TEMPLATE)
+                .unwrap()
+                .config
+                .sidebar
+                .show_launchers
+        );
         let on = Config::parse("[sidebar]\nshow_launchers = true\n").unwrap();
         assert!(on.warnings.is_empty(), "{:?}", on.warnings);
         assert!(on.config.sidebar.show_launchers);
         assert!(Config::parse("[sidebar]\nshow_launchers = \"yes\"").is_err());
         // The layout the shell paints carries the switch.
-        assert!(Config::parse("[sidebar]\nshow_launchers = true\n")
-            .unwrap()
-            .config
-            .global_layout()
-            .sidebar
-            .show_launchers);
+        assert!(
+            Config::parse("[sidebar]\nshow_launchers = true\n")
+                .unwrap()
+                .config
+                .global_layout()
+                .sidebar
+                .show_launchers
+        );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut c = Config::default();
         c.sidebar.show_launchers = true;
         c.save_to(&path).unwrap();
-        assert!(Config::load_from(&path).unwrap().config.sidebar.show_launchers);
+        assert!(
+            Config::load_from(&path)
+                .unwrap()
+                .config
+                .sidebar
+                .show_launchers
+        );
     }
 
     #[test]
@@ -375,6 +401,46 @@ mod tests {
         // not a bool: rejected, not silently ignored
         assert!(Config::parse("[terminal]\nsmart_tint = \"yes\"\n").is_err());
         assert!(TEMPLATE.contains("smart_tint = true"));
+    }
+
+    #[test]
+    fn dronte_is_on_by_default_and_can_be_turned_off() {
+        assert!(Config::default().dronte.enabled);
+        assert!(Config::parse("[dronte]").unwrap().config.dronte.enabled);
+        let off = Config::parse("[dronte]\nenabled = false\n").unwrap();
+        assert!(off.warnings.is_empty(), "{:?}", off.warnings);
+        assert!(!off.config.dronte.enabled);
+        // survives a save / load round trip and keeps the user's comments
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "# mío\n[dronte]\nenabled = true # puente\n").unwrap();
+        let mut c = Config::load_from(&path).unwrap().config;
+        c.dronte.enabled = false;
+        c.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mío") && text.contains("# puente"),
+            "{text}"
+        );
+        assert!(!Config::load_from(&path).unwrap().config.dronte.enabled);
+        // not a bool: rejected, not silently ignored
+        assert!(Config::parse("[dronte]\nenabled = \"yes\"\n").is_err());
+        assert!(TEMPLATE.contains("enabled = true"));
+        // MCP switch is off by default; the executable path is optional.
+        let default = Config::default().dronte;
+        assert!(!default.mcp_enabled);
+        assert_eq!(default.path, None);
+        let with_path = Config::parse(
+            "[dronte]\npath = 'C:\\Program Files\\Dronte\\dronte.exe'\nmcp_enabled = true\n",
+        )
+        .unwrap()
+        .config
+        .dronte;
+        assert_eq!(
+            with_path.path.as_deref(),
+            Some(r"C:\Program Files\Dronte\dronte.exe")
+        );
+        assert!(with_path.mcp_enabled);
     }
 
     #[test]
@@ -866,11 +932,18 @@ icon_style = \"neon\""
         cfg.save_to(&path).unwrap();
         let back = Config::load_from(&path).unwrap().config;
         assert_eq!(back, cfg);
-        assert!(back.agents.claude_accounts[0].config_dir.ends_with(".claude-trabajo"));
+        assert!(back.agents.claude_accounts[0]
+            .config_dir
+            .ends_with(".claude-trabajo"));
         // removing them empties the list in the file too
         cfg.agents.claude_accounts.clear();
         cfg.save_to(&path).unwrap();
-        assert!(Config::load_from(&path).unwrap().config.agents.claude_accounts.is_empty());
+        assert!(Config::load_from(&path)
+            .unwrap()
+            .config
+            .agents
+            .claude_accounts
+            .is_empty());
     }
 
     #[test]

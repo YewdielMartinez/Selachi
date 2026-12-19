@@ -1,13 +1,15 @@
 //! "Redactar con agente" (backlog B3): one read-only turn of the user's agent to draft a commit
 //! message or a PR description.
 //!
-//! It runs as a short-lived chat thread (so it goes through the same driver, usage accounting and
-//! scripted agent as the chat: `SELACHI_CHAT_FAKE=1` answers without a model), is read-only, never
-//! uses a worktree, and the thread is **deleted** when the answer is in: a draft is not a
-//! conversation worth keeping. Tokens are spent only when the user pressed the button; the prompt
+//! It runs as a short-lived chat thread (so it goes through the same driver and scripted agent as
+//! the chat: `SELACHI_CHAT_FAKE=1` answers without a model), is read-only and never uses a
+//! worktree. The thread lives in a **private, temporary** `chat.db` that is removed when the answer
+//! is in: the chat hub never sees it, so it can't show up in the thread list, become the "last
+//! used" configuration of new chats or be picked up by a new tab. Tokens are spent only when the user pressed the button; the prompt
 //! (diff included) was already redacted by `ui_git`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agents_driver::{AgentKind, PermissionMode};
@@ -52,7 +54,19 @@ pub fn strip_fence(text: &str) -> String {
 /// Runs the draft synchronously (call it from the background executor). `Err` is a message for the
 /// user, in Spanish.
 pub fn run(
-    store: &ChatStore,
+    agent: AgentKind,
+    model: Option<String>,
+    root: PathBuf,
+    prompt: &str,
+) -> Result<String, String> {
+    let fake = crate::chat_host::fake_requested();
+    run_at(&private_db_path(), fake, agent, model, root, prompt)
+}
+
+/// [`run`] on the database at `path` (created, then removed), with the scripted agent when `fake`.
+fn run_at(
+    path: &Path,
+    fake: bool,
     agent: AgentKind,
     model: Option<String>,
     root: PathBuf,
@@ -70,6 +84,7 @@ pub fn run(
     spec.permission = PermissionMode::ReadOnly;
     spec.use_worktree = false;
     spec.checkpoint_before_turn = false;
+    let store = open_private_store(path, fake)?;
     let rec = store
         .create_thread(spec)
         .map_err(|e| format!("no se pudo crear el hilo del borrador: {e}"))?;
@@ -103,7 +118,42 @@ pub fn run(
         }
     })();
     let _ = store.delete_thread(id, DeleteOptions::default());
+    store.shutdown();
+    drop(store);
+    remove_db(path);
     result
+}
+
+/// A fresh database file per draft, under `%TEMP%\selachi-drafts`.
+fn private_db_path() -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::env::temp_dir()
+        .join("selachi-drafts")
+        .join(format!("draft-{}-{nanos}.db", std::process::id()))
+}
+
+fn open_private_store(path: &Path, fake: bool) -> Result<ChatStore, String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("no se pudo crear {}: {e}", dir.display()))?;
+    }
+    let mut b = ChatStore::builder().path(path);
+    if fake {
+        b = b.factory(Arc::new(crate::chat_host::FakeFactory));
+    }
+    b.open()
+        .map_err(|e| format!("no se pudo abrir la base del borrador: {e}"))
+}
+
+/// Removes the draft database and its SQLite side files.
+fn remove_db(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
 }
 
 #[cfg(test)]
@@ -119,5 +169,27 @@ mod tests {
             "fix: x\n\n```rs\ncode\n```"
         );
         assert_eq!(strip_fence("  plain  "), "plain");
+    }
+
+    #[test]
+    fn a_draft_leaves_no_thread_and_no_database_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("drafts").join("draft.db");
+        let text = run_at(
+            &db,
+            true,
+            AgentKind::OpenCode,
+            None,
+            dir.path().to_path_buf(),
+            "redacta",
+        )
+        .expect("draft");
+        assert!(text.contains("skip_comment"), "{text}");
+        let left: Vec<_> = std::fs::read_dir(db.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "files left: {left:?}");
     }
 }

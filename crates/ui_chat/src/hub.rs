@@ -77,6 +77,32 @@ pub enum ChatEvent {
     /// "Probar en API" on a code block: load `text` as a scratch request in the API Runner panel
     /// (nothing is written to disk and nothing is sent).
     OpenInApi { text: String, kind: ApiRequestKind },
+    /// «Abrir en Dronte» on a SQL code block: open `sql` in a new Dronte tab through the bridge
+    /// (never executes it). `root` is the folder of the chat the block belongs to, when known:
+    /// the host uses it to suggest the connection linked to that project.
+    OpenInDronte { sql: String, root: Option<PathBuf> },
+    /// «Comprobar contra la base (Dronte)» on a code block with a struct/class: compare the entity
+    /// (`check_entity`, never executes SQL). The host shows the report as a card in the chat.
+    CheckEntity {
+        code: String,
+        language: String,
+        root: Option<PathBuf>,
+    },
+    /// «Crear tarea con esta query» on a SQL code block: the host saves a task in Selachi's task
+    /// panel with the SQL and the connection linked to the project, when known.
+    CreateTaskWithQuery { sql: String, root: Option<PathBuf> },
+    /// «Crear tarea con esta query» on a Dronte result attachment of the composer: the host reads
+    /// the SQL (and alias) from the attachment file and adds the task.
+    CreateTaskFromAttachment {
+        path: PathBuf,
+        root: Option<PathBuf>,
+    },
+    /// A sent message mentioned `@diagrama:<table>`: the host asks Dronte for the diagram card
+    /// and shows it in this chat (D2).
+    ShowDiagram {
+        table: String,
+        root: Option<PathBuf>,
+    },
     /// "Restaurar…" on a checkpoint row. The host confirms and restores through `git_svc`.
     RestoreCheckpoint { thread: ThreadId, id: String },
     /// A thread was deleted: close its tab.
@@ -103,6 +129,8 @@ pub enum ChatEvent {
     },
     /// The "N programados" chip was clicked: the host opens the "Mensajes programados" list.
     OpenSchedules,
+    /// `/taste` without text: the host opens Ajustes › Taste.
+    OpenTasteSettings,
     /// The user scheduled a message in a chat thread; the host persists it and arms the timer.
     Schedule {
         thread: ThreadId,
@@ -277,8 +305,14 @@ pub struct ChatHub {
     /// Threads whose "Abrir al lado" is waiting for their tab to finish loading, with the page to
     /// open (the project's remembered columns plus the clicked thread).
     pending_columns: HashMap<ThreadId, Vec<ThreadId>>,
+    /// Plan version a thread's tab scrolls to once it has loaded (a click in the plans panel on a
+    /// plan of a thread that was not open).
+    pending_plan: HashMap<ThreadId, u32>,
     /// The chat tab in front (the host of "Abrir al lado" and "Comparar agentes").
     active_tab: Option<WeakEntity<ChatTab>>,
+    /// The user's taste files (`~/.selachi`). `None` without a home, and in tests, which give
+    /// their own with [`Self::set_taste_store`] (a test never reads the real home).
+    taste: Option<chat_core::taste::TasteStore>,
     error: Option<String>,
     _pump: Task<()>,
 }
@@ -407,7 +441,13 @@ impl ChatHub {
             active_claude_account: String::new(),
             columns: HashMap::new(),
             pending_columns: HashMap::new(),
+            pending_plan: HashMap::new(),
             active_tab: None,
+            taste: if cfg!(test) {
+                None
+            } else {
+                chat_core::taste::TasteStore::user()
+            },
             error: None,
             _pump: pump,
         };
@@ -419,6 +459,16 @@ impl ChatHub {
 
     pub fn store(&self) -> &ChatStore {
         &self.store
+    }
+
+    /// Where the user's taste lives (`~/.selachi`), if the app knows a home.
+    pub fn taste(&self) -> Option<&chat_core::taste::TasteStore> {
+        self.taste.as_ref()
+    }
+
+    /// Replaces the taste folder (tests; a host with a different home).
+    pub fn set_taste_store(&mut self, store: Option<chat_core::taste::TasteStore>) {
+        self.taste = store;
     }
 
     pub fn theme(&self) -> Theme {
@@ -794,6 +844,35 @@ impl ChatHub {
     /// chat open)? Consumes the pending request.
     pub(crate) fn take_pending_columns(&mut self, id: ThreadId) -> Option<Vec<ThreadId>> {
         self.pending_columns.remove(&id)
+    }
+
+    /// A plan of thread `id` was picked in the plans panel: bring that thread forward and scroll
+    /// to the plan (`version`, 1-based). An open tab scrolls now; a thread that is not open waits
+    /// for its tab to bind (see [`Self::take_pending_plan`]).
+    pub(crate) fn open_thread_at_plan(
+        &mut self,
+        id: ThreadId,
+        version: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self
+            .tabs
+            .get(&id)
+            .and_then(WeakEntity::upgrade)
+            .map(|tab| tab.read(cx).view().clone())
+            .filter(|v| v.read(cx).thread_id() == Some(id));
+        match view {
+            Some(v) => v.update(cx, |v, cx| v.show_plan(version, cx)),
+            None => {
+                self.pending_plan.insert(id, version);
+            }
+        }
+        self.emit_event(ChatEvent::OpenThread(id), cx);
+    }
+
+    /// The view of `id` finished binding: the plan it was opened for, if any (consumed).
+    pub(crate) fn take_pending_plan(&mut self, id: ThreadId) -> Option<u32> {
+        self.pending_plan.remove(&id)
     }
 
     /// "Enviar a varios…": creates one worktree-backed thread per agent, sends `spec.prompt` to
@@ -1590,10 +1669,7 @@ mod tests {
             vec![b, a],
             "no duplicates and newest last"
         );
-        assert_eq!(
-            hub.update(cx, |h, cx| h.reopen_last_closed(cx)),
-            Some(a)
-        );
+        assert_eq!(hub.update(cx, |h, cx| h.reopen_last_closed(cx)), Some(a));
         assert_eq!(cx.update(|cx| hub.read(cx).last_closed()), Some(b));
     }
 
@@ -1635,7 +1711,10 @@ mod tests {
         let hub = hub(cx);
         let id = ThreadId(4);
         let handle = hub.update(cx, |h, cx| h.open_beside(id, cx));
-        assert!(handle.is_none(), "no chat open: nothing to add the column to");
+        assert!(
+            handle.is_none(),
+            "no chat open: nothing to add the column to"
+        );
         assert_eq!(
             hub.update(cx, |h, _| h.take_pending_columns(id)),
             Some(vec![id]),
@@ -1663,7 +1742,10 @@ mod tests {
         ];
         hub.update(cx, |h, _| h.set_columns(Some(project.clone()), ids));
         let stored = cx.update(|cx| hub.read(cx).columns_for(Some(project.as_path())));
-        assert_eq!(stored, vec![ThreadId(1), ThreadId(2), ThreadId(3), ThreadId(4)]);
+        assert_eq!(
+            stored,
+            vec![ThreadId(1), ThreadId(2), ThreadId(3), ThreadId(4)]
+        );
         assert_eq!(stored.len(), MAX_COLUMNS);
         assert!(
             cx.update(|cx| hub.read(cx).columns_for(Some(Path::new("C:/otro"))))

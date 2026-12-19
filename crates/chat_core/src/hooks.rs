@@ -50,6 +50,12 @@ pub trait AgentControl: Send {
     fn send(&mut self, text: &str) -> agents_driver::Result<()>;
     fn interrupt(&mut self) -> agents_driver::Result<()>;
     fn approve(&mut self, id: &str, decision: ApprovalDecision) -> agents_driver::Result<()>;
+    /// Denies an approval with a message for the agent (see
+    /// [`agents_driver::AgentDriver::deny_with_message`]); the default is a plain deny.
+    fn reject_with_message(&mut self, id: &str, message: &str) -> agents_driver::Result<()> {
+        let _ = message;
+        self.approve(id, ApprovalDecision::Deny)
+    }
     /// Answers a structured question request (see [`agents_driver::AgentDriver::answer`]).
     fn answer(&mut self, id: &str, answers: &serde_json::Value) -> agents_driver::Result<()> {
         let _ = (id, answers);
@@ -112,6 +118,9 @@ impl AgentControl for Driver {
     }
     fn approve(&mut self, id: &str, decision: ApprovalDecision) -> agents_driver::Result<()> {
         self.0.approve_with(id, native_decision(decision))
+    }
+    fn reject_with_message(&mut self, id: &str, message: &str) -> agents_driver::Result<()> {
+        self.0.deny_with_message(id, message)
     }
     fn answer(&mut self, id: &str, answers: &serde_json::Value) -> agents_driver::Result<()> {
         self.0.answer(id, answers)

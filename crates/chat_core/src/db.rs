@@ -788,6 +788,18 @@ impl ChatDb {
         })
     }
 
+    /// Threads with a persisted `ExitPlanMode` tool run (`scope` narrows it to one thread).
+    pub fn plan_thread_ids(&self, scope: Option<ThreadId>) -> Result<Vec<ThreadId>> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT thread_id FROM tool_runs \
+                 WHERE kind LIKE 'other:ExitPlanMode' AND (?1 IS NULL OR thread_id = ?1)",
+            )?;
+            let rows = st.query_map([scope.map(|s| s.0)], |r| Ok(ThreadId(r.get(0)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
     // ----- approvals -------------------------------------------------------
 
     /// `decision == None` records a new pending request; `Some` answers it (inserting the row if

@@ -113,6 +113,11 @@ enum Cmd {
         request_id: String,
         decision: ApprovalDecision,
     },
+    /// Deny an approval with a message for the agent (plan "Seguir refinando").
+    RejectWithMessage {
+        request_id: String,
+        message: String,
+    },
     /// Answer a structured question request (Claude `AskUserQuestion`).
     AnswerQuestions {
         request_id: String,
@@ -168,6 +173,9 @@ pub(crate) struct Core {
     /// Tools the user answered "Always" for (agents without a native grant).
     always: Mutex<HashSet<String>>,
     last_emit: Mutex<Option<Instant>>,
+    /// Hidden context (the user's taste) for the next turn only: it goes in front of the prompt
+    /// the agent receives; the conversation never shows it.
+    next_context: Mutex<Option<String>>,
 }
 
 /// Handle to the live thread. Cheap to clone; all clones share the same runtime.
@@ -237,6 +245,7 @@ impl ThreadRuntime {
                 gen: AtomicU64::new(0),
                 always: Mutex::new(HashSet::new()),
                 last_emit: Mutex::new(None),
+                next_context: Mutex::new(None),
             }),
         })
     }
@@ -315,6 +324,13 @@ impl ThreadRuntime {
             return Err(ChatError::Invalid("empty message".into()));
         }
         self.core.dispatch(Cmd::Send { text, attachments })
+    }
+
+    /// Hidden context for the next turn (e.g. [`crate::taste::TasteStore::block`]): the agent gets
+    /// it in front of the message, the conversation shows only what the user typed. Call it right
+    /// before [`Self::send`]; it is used once.
+    pub fn set_next_context(&self, context: impl Into<String>) {
+        *self.core.next_context.lock() = Some(context.into());
     }
 
     /// Messages waiting for the current turn to finish, in delivery order.
@@ -443,6 +459,51 @@ impl ThreadRuntime {
         self.core.dispatch(Cmd::Approve {
             request_id: request_id.to_string(),
             decision,
+        })
+    }
+
+    /// Approves a plan (`ExitPlanMode`) and moves the thread to `mode` live (Claude
+    /// `set_permission_mode`). Unlike [`Self::set_permission_live`] it works while the turn waits
+    /// on that very approval. The mode switch is queued after the allow: Claude restores its own
+    /// mode when `ExitPlanMode` is accepted, so the later request is the one that sticks.
+    pub fn accept_plan(&self, request_id: &str, mode: PermissionMode) -> Result<()> {
+        let known = self
+            .core
+            .state
+            .read()
+            .pending_approvals()
+            .iter()
+            .any(|a| a.request_id == request_id);
+        if !known {
+            return Err(ChatError::NotFound(format!("approval {request_id}")));
+        }
+        let claude = self.core.record.lock().agent == AgentKind::ClaudeCode;
+        self.core.dispatch(Cmd::Approve {
+            request_id: request_id.to_string(),
+            decision: ApprovalDecision::Allow,
+        })?;
+        if claude {
+            self.core.dispatch(Cmd::LiveMode(mode))?;
+        }
+        Ok(())
+    }
+
+    /// Denies a pending approval with `message` for the agent (Claude carries it in the deny
+    /// response; other agents get a plain deny).
+    pub fn reject_with_message(&self, request_id: &str, message: &str) -> Result<()> {
+        let known = self
+            .core
+            .state
+            .read()
+            .pending_approvals()
+            .iter()
+            .any(|a| a.request_id == request_id);
+        if !known {
+            return Err(ChatError::NotFound(format!("approval {request_id}")));
+        }
+        self.core.dispatch(Cmd::RejectWithMessage {
+            request_id: request_id.to_string(),
+            message: message.to_string(),
         })
     }
 
@@ -894,19 +955,31 @@ struct Worker {
     pending_force: Option<(String, Vec<PathBuf>)>,
 }
 
-/// Prompt text plus the attachment paths.
+/// Prompt text plus the attachments: long pastes go inline (verbatim), the rest as paths.
 fn compose_prompt(text: &str, attachments: &[PathBuf]) -> String {
-    if attachments.is_empty() {
-        return text.to_string();
-    }
     let mut out = text.to_string();
+    let mut files = Vec::new();
+    for p in attachments {
+        match crate::pasted::read_inline(p) {
+            Some(pasted) => {
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                out.push_str(&crate::pasted::inline_block(&pasted));
+            }
+            None => files.push(p),
+        }
+    }
+    if files.is_empty() {
+        return out;
+    }
     if !out.is_empty() {
         out.push_str("\n\n");
     }
     // Drivers find image attachments by this header (`agents_driver::images`).
     out.push_str(agents_driver::images::ATTACHMENTS_HEADER);
     out.push('\n');
-    for p in attachments {
+    for p in files {
         out.push_str(&format!("- {}\n", p.display()));
     }
     out
@@ -925,6 +998,10 @@ impl Worker {
                     request_id,
                     decision,
                 } => self.on_approve(&request_id, decision),
+                Cmd::RejectWithMessage {
+                    request_id,
+                    message,
+                } => self.on_reject_with_message(&request_id, &message),
                 Cmd::AnswerQuestions {
                     request_id,
                     answers,
@@ -1012,6 +1089,9 @@ impl Worker {
             // The account is fixed per thread: its sessions live under that folder.
             let dir = shared.db.thread_config_dir(rec.id).unwrap_or_default();
             cfg.env.push(agents_driver::proc::claude_config_env(dir.as_deref()));
+            // `/chrome` is interactive-only; `-p` loads the Claude in Chrome tools only with the
+            // flag (verified live, 2.1.x). Chat threads only: delegated agents stay without it.
+            cfg.extra_args.push("--chrome".into());
         }
         let spawned = shared
             .factory
@@ -1127,6 +1207,10 @@ impl Worker {
         let prompt = match seed {
             Some(seed) => compose_prompt(&seed, &attachments),
             None => compose_prompt(&text, &attachments),
+        };
+        let prompt = match core.next_context.lock().take() {
+            Some(ctx) => format!("{ctx}\n\n{prompt}"),
+            None => prompt,
         };
         match self.deliver(&prompt) {
             Ok(()) => {
@@ -1291,6 +1375,32 @@ impl Worker {
         };
         if let Err(e) = d.control.approve(request_id, decision) {
             log::warn!("chat_core: approve failed: {e}");
+            self.fail(format!("No se pudo responder a la aprobación: {e}"));
+        }
+    }
+
+    fn on_reject_with_message(&mut self, request_id: &str, message: &str) {
+        let core = self.core.clone();
+        let known = core
+            .state
+            .read()
+            .pending_approvals()
+            .iter()
+            .any(|a| a.request_id == request_id);
+        if !known {
+            return;
+        }
+        core.run_state(
+            |st| match st.resolve_approval(request_id, ApprovalDecision::Deny, now_ms()) {
+                Some(fx) => (fx, ()),
+                None => (Effects::default(), ()),
+            },
+        );
+        let Some(d) = self.driver.as_mut() else {
+            return;
+        };
+        if let Err(e) = d.control.reject_with_message(request_id, message) {
+            log::warn!("chat_core: reject with message failed: {e}");
             self.fail(format!("No se pudo responder a la aprobación: {e}"));
         }
     }

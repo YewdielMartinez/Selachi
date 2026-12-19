@@ -73,6 +73,29 @@ fn approval_script() -> Arc<FakeFactory> {
     })
 }
 
+fn plan_script() -> Arc<FakeFactory> {
+    FakeFactory::new(|_, _| {
+        vec![
+            Step::now(AgentEvent::Status(AgentStatus::Working)),
+            Step::now(AgentEvent::ToolCall {
+                id: "plan-call".into(),
+                kind: agents_driver::ToolKind::Other("ExitPlanMode".into()),
+                title: "ExitPlanMode".into(),
+                input_json: serde_json::json!({"plan": "# Plan
+
+- revisar
+- editar"}),
+            }),
+            Step::now(AgentEvent::ApprovalRequest {
+                id: "plan-1".into(),
+                tool: "ExitPlanMode".into(),
+                detail: "{}".into(),
+            }),
+            Step::now(AgentEvent::Status(AgentStatus::WaitingForInput)),
+        ]
+    })
+}
+
 fn questions_script() -> Arc<FakeFactory> {
     let detail = r#"{"questions":[
         {"question":"¿Qué framework usamos?","header":"Framework",
@@ -457,6 +480,93 @@ fn deny_and_always_map_to_their_decisions(cx: &mut TestAppContext) {
     assert_eq!(e.factory.approvals().len(), 1);
 }
 
+fn plan_view<'a>(
+    cx: &'a mut TestAppContext,
+    e: &Env,
+) -> (
+    Entity<ChatView>,
+    &'a mut VisualTestContext,
+    chat_core::ThreadRuntime,
+    crate::rows::RowKey,
+) {
+    let (view, vcx, rt) = thread_view(cx, e);
+    vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(800.0)));
+    view.update(vcx, |v, cx| v.send("planea".into(), vec![], cx));
+    assert!(rt.wait_for(Duration::from_secs(10), |s| {
+        !s.pending_approvals().is_empty()
+    }));
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        view.update(vcx, |v, cx| v.sync(cx));
+        let key = view.read_with(vcx, |v, _| {
+            v.rows.iter().find_map(|r| match &r.kind {
+                crate::rows::RowKind::Plan {
+                    approval: Some(_), ..
+                } => Some(r.key.clone()),
+                _ => None,
+            })
+        });
+        if let Some(key) = key {
+            for _ in 0..3 {
+                vcx.update(|w, _| w.refresh());
+                vcx.run_until_parked();
+            }
+            return (view, vcx, rt, key);
+        }
+        assert!(Instant::now() < end, "plan row never got its approval");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[gpui::test]
+fn a_plan_approval_shows_accept_and_build_on_the_plan_card(cx: &mut TestAppContext) {
+    let e = env(cx, plan_script());
+    let (view, vcx, _rt, key) = plan_view(cx, &e);
+    let id = crate::row_view::row_id(&key);
+    // the footer with "Aceptar y construir" is on the plan card
+    assert!(ui_kit::testing::bounds_of(vcx, &format!("plan-actions-{id}")).is_some());
+    // the generic permission card is not shown for the plan's approval
+    assert!(view.read_with(vcx, |v, _| v.plan_owns_approval("plan-1")));
+}
+
+#[gpui::test]
+fn accepting_a_plan_allows_it_and_switches_the_thread_to_accept_edits(cx: &mut TestAppContext) {
+    let e = env(cx, plan_script());
+    let (view, vcx, rt, key) = plan_view(cx, &e);
+    assert_eq!(rt.record().permission, PermissionMode::Ask);
+    view.update(vcx, |v, cx| v.accept_plan(&key, "plan-1", cx));
+    let end = Instant::now() + Duration::from_secs(10);
+    while (e.factory.approvals().is_empty()
+        || rt.record().permission != PermissionMode::AcceptEdits)
+        && Instant::now() < end
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        e.factory.approvals(),
+        vec![("plan-1".to_string(), ApprovalDecision::Allow)]
+    );
+    assert_eq!(rt.record().permission, PermissionMode::AcceptEdits);
+}
+
+#[gpui::test]
+fn refining_a_plan_denies_the_approval(cx: &mut TestAppContext) {
+    let e = env(cx, plan_script());
+    let (view, vcx, _rt, key) = plan_view(cx, &e);
+    view.update(vcx, |v, cx| v.refine_plan(&key, "plan-1", cx));
+    let end = Instant::now() + Duration::from_secs(10);
+    while e.factory.approvals().is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // the fake agent has no custom message channel: it gets a plain deny
+    assert_eq!(
+        e.factory.approvals(),
+        vec![("plan-1".to_string(), ApprovalDecision::Deny)]
+    );
+}
+
 #[gpui::test]
 fn question_card_walks_from_question_one_to_two(cx: &mut TestAppContext) {
     let e = env(cx, questions_script());
@@ -838,10 +948,16 @@ fn a_parent_chat_lists_its_delegations_and_sums_their_cost(cx: &mut TestAppConte
 }
 
 mod card_tests;
+mod delegation_tests;
 mod copy_tests;
+mod dronte_fake;
+mod dronte_m3_tests;
+mod dronte_m4_tests;
+mod dronte_tests;
 mod layout_tests;
 mod mem_tests;
 mod model_picker_tests;
+mod taste_tests;
 mod threads_tests;
 mod welcome_tests;
 
@@ -889,7 +1005,7 @@ fn slash_mcp_and_context_open_the_info_popover_instead_of_being_sent(cx: &mut Te
 }
 
 #[gpui::test]
-fn a_drop_on_the_chat_mentions_project_files(cx: &mut TestAppContext) {
+fn a_drop_on_the_chat_attaches_files_and_mentions_folders(cx: &mut TestAppContext) {
     let e = env(cx, FakeFactory::silent());
     let (view, vcx, _rt) = thread_view(cx, &e);
     let paths = vec![
@@ -899,14 +1015,15 @@ fn a_drop_on_the_chat_mentions_project_files(cx: &mut TestAppContext) {
     view.update(vcx, |v, cx| v.drop_paths(&paths, cx));
     vcx.run_until_parked();
     let composer = view.read_with(vcx, |v, _| v.composer().clone());
+    assert_eq!(composer.read_with(vcx, |c, cx| c.text(cx)), "@src/ ");
     assert_eq!(
-        composer.read_with(vcx, |c, cx| c.text(cx)),
-        "@src/main.rs @src/ "
+        composer.read_with(vcx, |c, _| c.attachments().to_vec()),
+        vec![e.project().join("src").join("main.rs")]
     );
 }
 
 #[gpui::test]
-fn a_file_sent_from_the_tree_mentions_it_in_a_new_chat_of_its_project(cx: &mut TestAppContext) {
+fn a_file_sent_from_the_tree_is_attached_in_a_new_chat_of_its_project(cx: &mut TestAppContext) {
     // The host opens a new chat in the tree's project and drops the file on it ("Enviar al agente").
     let e = env(cx, FakeFactory::silent());
     let (hub, project) = (e.hub.clone(), e.project());
@@ -916,7 +1033,11 @@ fn a_file_sent_from_the_tree_mentions_it_in_a_new_chat_of_its_project(cx: &mut T
     view.update(vcx, |v, cx| v.drop_paths(std::slice::from_ref(&file), cx));
     vcx.run_until_parked();
     let composer = view.read_with(vcx, |v, _| v.composer().clone());
-    assert_eq!(composer.read_with(vcx, |c, cx| c.text(cx)), "@src/main.rs ");
+    assert_eq!(composer.read_with(vcx, |c, cx| c.text(cx)), "");
+    assert_eq!(
+        composer.read_with(vcx, |c, _| c.attachments().to_vec()),
+        vec![file]
+    );
 }
 
 #[gpui::test]
@@ -972,7 +1093,10 @@ fn the_chat_panel_hosts_a_draft_then_a_thread_and_forwards_drops(cx: &mut TestAp
     });
     vcx.run_until_parked();
     let composer = panel.read_with(vcx, |p, cx| p.view().read(cx).composer().clone());
-    assert_eq!(composer.read_with(vcx, |c, cx| c.text(cx)), "@README.md ");
+    assert_eq!(
+        composer.read_with(vcx, |c, _| c.attachments().to_vec()),
+        vec![e.project().join("README.md")]
+    );
     // an existing thread loads in the background
     let rec = e
         .store
@@ -1614,4 +1738,51 @@ fn selecting_text_keeps_the_row_layout_and_freezes_the_hover_bar(cx: &mut TestAp
         "releasing ends the selection drag"
     );
     assert_eq!(ui_kit::testing::bounds_of(vcx, &row_sel), Some(row_before));
+}
+
+#[gpui::test]
+fn slash_plans_opens_the_panel_with_the_plan_of_the_chat(cx: &mut TestAppContext) {
+    let e = env(cx, plan_script());
+    let (view, vcx, _rt, _key) = plan_view(cx, &e);
+    // `/planes` is the same command.
+    view.update(vcx, |v, cx| v.send("/planes".into(), vec![], cx));
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let shown = view.read_with(vcx, |v, cx| {
+            v.plans
+                .panel
+                .as_ref()
+                .map(|p| p.read(cx).shown().to_vec())
+                .unwrap_or_default()
+        });
+        if let Some(p) = shown.first() {
+            assert_eq!((p.title.as_str(), p.version), ("Plan", 1));
+            assert_eq!(p.status, chat_core::PlanStatus::Pending);
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "the plans panel never listed the plan"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ui_kit::testing::bounds_of(vcx, "plans-panel").is_some());
+    let plan = view.read_with(vcx, |v, cx| {
+        v.plans.panel.as_ref().unwrap().read(cx).shown()[0].clone()
+    });
+    // Showing the plan consumes the scroll target (its row exists; a list that fits the
+    // viewport has nothing to scroll, so only the target is observable here).
+    view.update(vcx, |v, cx| v.show_plan(plan.version, cx));
+    assert_eq!(view.read_with(vcx, |v, _| v.plans.reveal), None);
+    // A plan of a thread that is not open waits in the hub for its tab, then is consumed once.
+    let other = chat_core::ThreadId(9_999);
+    e.hub
+        .update(vcx, |h, cx| h.open_thread_at_plan(other, 2, cx));
+    assert_eq!(
+        e.hub.update(vcx, |h, _| h.take_pending_plan(other)),
+        Some(2)
+    );
+    assert_eq!(e.hub.update(vcx, |h, _| h.take_pending_plan(other)), None);
 }

@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 gpui.workspace = true
 mcp_svc = { path = "../mcp_svc" }
+store = { path = "../store" }
 panel_api = { version = "0.1.0", path = "../panel_api" }
 theme = { version = "0.1.0", path = "../theme" }
 ui_kit = { version = "0.1.0", path = "../ui_kit" }

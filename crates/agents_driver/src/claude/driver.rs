@@ -142,6 +142,15 @@ pub(super) fn permission_response(id: &str, req: &PendingRequest, decision: Appr
     })
 }
 
+/// The `control_response` denying a `can_use_tool` request with a custom message for the agent.
+pub(super) fn deny_message_response(id: &str, message: &str) -> Value {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": id,
+            "response": { "behavior": "deny", "message": message } }
+    })
+}
+
 /// The `control_response` answering an `AskUserQuestion`: the SDK contract is `allow` plus
 /// `updatedInput` with an `answers` object (question text -> chosen label(s); a `multiSelect`
 /// answer joins its labels with `", "`, and "Otra respuesta…" is the user's own text).
@@ -210,6 +219,16 @@ impl AgentDriver for ClaudeDriver {
             .remove(id)
             .ok_or_else(|| DriverError::Protocol(format!("unknown approval id {id}")))?;
         self.write_json(&permission_response(id, &req, decision))?;
+        self.emit(AgentEvent::Status(AgentStatus::Working));
+        Ok(())
+    }
+
+    fn deny_with_message(&mut self, id: &str, message: &str) -> Result<()> {
+        self.pending
+            .lock()
+            .remove(id)
+            .ok_or_else(|| DriverError::Protocol(format!("unknown approval id {id}")))?;
+        self.write_json(&deny_message_response(id, message))?;
         self.emit(AgentEvent::Status(AgentStatus::Working));
         Ok(())
     }

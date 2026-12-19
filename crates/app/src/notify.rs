@@ -82,8 +82,27 @@ pub fn long_command_toast(tab: u64, block: &Block) {
 /// A toast for an agent that needs the user (approval, waiting, failed). Clicking it brings the
 /// window and the tab forward, like the long-command one. `detail` must already be redacted.
 pub fn attention_toast(tab: u64, title: &str, line1: &str, line2: &str) {
-    toast(tab, title.to_string(), clip(line1, 90), clip(line2, 120));
+    let (line1, line2) = (clip(line1, 90), clip(line2, 120));
+    #[cfg(test)]
+    {
+        // Tests never reach the Windows notification service; they read what would be shown.
+        if let Ok(mut last) = LAST_TOAST.lock() {
+            *last = Some((tab, title.to_string(), line1, line2));
+        }
+    }
+    #[cfg(not(test))]
+    toast(tab, title.to_string(), line1, line2);
 }
+
+/// Last notification requested while testing (title, first and second line).
+#[cfg(test)]
+pub fn last_toast() -> Option<(u64, String, String, String)> {
+    LAST_TOAST.lock().ok().and_then(|last| last.clone())
+}
+
+#[cfg(test)]
+static LAST_TOAST: std::sync::Mutex<Option<(u64, String, String, String)>> =
+    std::sync::Mutex::new(None);
 
 /// `s` cut to `max` characters with an ellipsis, first line only.
 pub fn clip(s: &str, max: usize) -> String {

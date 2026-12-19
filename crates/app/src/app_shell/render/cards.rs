@@ -2,7 +2,9 @@
 //! Moved out of `render.rs`.
 
 use super::*;
-use crate::app_shell::layout::{BOTTOM_HOST_MAX, BOTTOM_HOST_MIN, SIDEBAR_HOST_MAX, SIDEBAR_HOST_MIN, zone_key};
+use crate::app_shell::layout::{
+    BOTTOM_HOST_MAX, BOTTOM_HOST_MIN, SIDEBAR_HOST_MAX, SIDEBAR_HOST_MIN, zone_key,
+};
 use crate::titlebar::window_controls;
 use ui_kit::{Align, Button, Card, Icon, IconButton, Positioned, ResizablePane, icon};
 
@@ -61,13 +63,7 @@ impl AppShell {
             // The panel's own buttons sit before the window controls, with a hairline between
             // them so the panel close is not confused with the far-right window close.
             if has_actions {
-                header = header.child(
-                    div()
-                        .w(px(1.0))
-                        .h(px(14.0))
-                        .flex_none()
-                        .bg(c.outline_soft),
-                );
+                header = header.child(div().w(px(1.0)).h(px(14.0)).flex_none().bg(c.outline_soft));
             }
             header = header.child(window_controls(&self.theme, window.is_maximized()));
         }
@@ -250,7 +246,6 @@ impl AppShell {
         .into_any_element()
     }
 
-
     /// The shared header of a panel host plus its move / close buttons. The panel's own buttons
     /// come before the window controls (`panel_header` always paints the controls last).
     #[allow(clippy::too_many_arguments)]
@@ -304,9 +299,7 @@ impl AppShell {
                 .icon_size(12.0)
                 .tooltip("Cerrar el panel")
                 .on_click(move |_, _, cx| {
-                    close_shell.update(cx, |s, cx| {
-                        s.close_panel_in(zone, &close_id, cx)
-                    });
+                    close_shell.update(cx, |s, cx| s.close_panel_in(zone, &close_id, cx));
                 }),
             )
             .into_any_element();
@@ -402,7 +395,12 @@ impl AppShell {
 
     /// The centre column with the Main host as a tab of the area: a strip with «Terminal» plus a
     /// tab per main-zone panel; picking a panel replaces the panes, «Terminal» brings them back.
-    pub(super) fn main_area(&self, panes: AnyElement, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn main_area(
+        &self,
+        panes: AnyElement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let hosts = &self.panel_hosts;
         let ids = hosts.ids(PanelZone::Main);
         if ids.is_empty() {
@@ -607,7 +605,11 @@ impl AppShell {
 
     /// The "move to…" menu opened from a host header: the zones the provider allows, except the
     /// one it is in. Esc or a click outside closes it.
-    pub(super) fn panel_move_menu(&self, _window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn panel_move_menu(
+        &self,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let menu = self
             .panel_hosts
             .move_menu
@@ -790,11 +792,7 @@ fn host_tab_el(
 ) -> AnyElement {
     let c = theme.colors;
     let ty = theme.typography;
-    let fg = if active {
-        theme.on_selected()
-    } else {
-        c.muted
-    };
+    let fg = if active { theme.on_selected() } else { c.muted };
     let label = match &pick {
         HostTabPick::Panel(id) => id.as_str().to_owned(),
         HostTabPick::Terminal => "terminal".to_owned(),

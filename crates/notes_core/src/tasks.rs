@@ -6,6 +6,14 @@
 
 use crate::note::Note;
 
+/// Query attached to a task: the SQL and the Dronte connection alias (only the alias, never
+/// credentials). Persisted with the task in the note as an indented ```sql block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskQuery {
+    pub sql: String,
+    pub connection: Option<String>,
+}
+
 /// One checklist item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Task {
@@ -20,6 +28,8 @@ pub struct Task {
     pub assigned: Option<String>,
     /// Numeric thread id parsed from the `(agente: …)` link (`selachi://thread/<id>`), when present.
     pub assigned_thread: Option<i64>,
+    /// SQL query attached to the task (read-only block with «Abrir en Dronte»), when any.
+    pub query: Option<TaskQuery>,
 }
 
 /// The tasks of `note`, in order of appearance.
@@ -29,10 +39,14 @@ pub fn tasks(note: &Note) -> Vec<Task> {
 
 /// The tasks of a raw Markdown body.
 pub fn tasks_in(body: &str) -> Vec<Task> {
+    let lines: Vec<&str> = body
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
     let mut out = Vec::new();
     let mut fence: Option<(char, usize)> = None;
-    for (line, raw) in body.split('\n').enumerate() {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    for (line, raw) in lines.iter().enumerate() {
+        let raw = *raw;
         if let Some((ch, n)) = fence {
             if fence_closes(raw, ch, n) {
                 fence = None;
@@ -45,6 +59,7 @@ pub fn tasks_in(body: &str) -> Vec<Task> {
         }
         if let Some((indent, done, text)) = task_parts(raw) {
             let (text, assigned, assigned_thread) = split_assigned(text);
+            let query = attached_query(&lines, line, indent);
             out.push(Task {
                 line,
                 indent,
@@ -52,7 +67,147 @@ pub fn tasks_in(body: &str) -> Vec<Task> {
                 text,
                 assigned,
                 assigned_thread,
+                query,
             });
+        }
+    }
+    out
+}
+
+/// Percent-encoding of the connection alias inside the fence info string (UTF-8, RFC 3986
+/// unreserved kept), so spaces, accents and quotes never break the Markdown fence.
+fn encode_component(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_component(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Reads the indented ```sql fence attached to the task on `line` (if any): its info string may
+/// carry `conexion:<alias>` and its body is the SQL. Lines after the task are only considered
+/// while they are indented deeper than the task itself.
+fn attached_query(lines: &[&str], line: usize, indent: usize) -> Option<TaskQuery> {
+    let mut i = line + 1;
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        let leading = raw.len() - raw.trim_start().len();
+        if leading <= indent {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            let info = rest.trim();
+            let mut words = info.split_whitespace();
+            let is_sql = words.next().is_some_and(|w| w.eq_ignore_ascii_case("sql"));
+            let connection = words.find_map(|w| {
+                w.strip_prefix("conexion:")
+                    .or_else(|| w.strip_prefix("conexión:"))
+                    .map(decode_component)
+                    .filter(|c| !c.trim().is_empty())
+            });
+            i += 1;
+            let mut sql_lines = Vec::new();
+            while i < lines.len() {
+                let l = lines[i];
+                if l.trim().starts_with("```") {
+                    i += 1;
+                    break;
+                }
+                // Remove the fence's own indentation from the SQL line when present.
+                let strip = leading.min(l.len() - l.trim_start().len());
+                sql_lines.push(&l[strip..]);
+                i += 1;
+            }
+            let sql = sql_lines.join("\n").trim().to_string();
+            if is_sql && !sql.is_empty() {
+                return Some(TaskQuery { sql, connection });
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Appends a checklist task `title` to `body` (creating the blank line before the list when
+/// needed). With `query`, the task carries its read-only SQL block (` ```sql conexion:<alias>`)
+/// indented under the item, so the query is persisted with the task in the note itself.
+pub fn append_task(body: &str, title: &str, query: Option<&TaskQuery>) -> String {
+    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = if title.is_empty() {
+        "Tarea".to_string()
+    } else {
+        title
+    };
+    let mut out = body.to_string();
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+    }
+    out.push_str("- [ ] ");
+    out.push_str(&title);
+    out.push('\n');
+    if let Some(query) = query {
+        let sql = query.sql.trim();
+        if !sql.is_empty() {
+            out.push_str("  ```sql");
+            if let Some(alias) = query
+                .connection
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+            {
+                out.push_str(" conexion:");
+                out.push_str(&encode_component(alias));
+            }
+            out.push('\n');
+            for sql_line in sql.lines() {
+                out.push_str("  ");
+                out.push_str(sql_line.trim_end());
+                out.push('\n');
+            }
+            out.push_str("  ```\n");
         }
     }
     out

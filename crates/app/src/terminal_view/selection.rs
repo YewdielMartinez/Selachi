@@ -2,8 +2,8 @@
 //! `terminal_view.rs`.
 
 use super::*;
-use std::time::Duration;
 use gpui::ClipboardItem;
+use std::time::Duration;
 use term_core::SelectionKind;
 
 impl TerminalView {

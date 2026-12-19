@@ -35,6 +35,8 @@ pub mod id {
     pub const FULLSCREEN: &str = "window.fullscreen";
     pub const REVIEW_OPEN: &str = "review.open";
     pub const ATTENTION_NEXT: &str = "attention.next";
+    /// «Ir a Dronte»: trae Dronte al frente (`focus` por la tubería, sin contexto).
+    pub const DRONTE_FOCUS: &str = "dronte.focus";
     pub const SETTINGS_OPEN: &str = "settings.open";
     pub const SIDEBAR_TOGGLE: &str = "sidebar.toggle";
     pub const AGENTMAP_OPEN: &str = "agentmap.open";
@@ -227,6 +229,9 @@ pub fn base_actions() -> Vec<ActionEntry> {
         ActionEntry::new(id::SETTINGS_OPEN, "Ajustes")
             .icon(Icon::Settings)
             .keywords("configuración opciones preferencias"),
+        ActionEntry::new(id::DRONTE_FOCUS, "Ir a Dronte")
+            .icon(Icon::Grid)
+            .keywords("dronte base de datos sql conexión traer foco"),
         ActionEntry::new(id::AGENTMAP_OPEN, "Mapa de subagentes")
             .icon(ui_agentmap::MAP_ICON)
             .keywords("delegaciones árbol grafo agentes harness orquestador"),

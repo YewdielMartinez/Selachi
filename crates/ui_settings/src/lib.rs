@@ -1,7 +1,7 @@
 //! `ui_settings`: Selachi's settings screen and the grammar plugin manager.
 //!
 //! * [`SettingsView`]: a full Main-zone view. A section list on the left (General, Apariencia,
-//!   Diseño, Terminal, Agentes, Git, Procesos, Plugins, Teclado, Acerca de) and a content column of at most
+//!   Diseño, Terminal, Agentes, Skills, Taste, Git, Procesos, Plugins, Teclado, Acerca de) and a content column of at most
 //!   860 px; below 720 px the list folds into a menu at the top. Every control edits the working
 //!   `store::Config`, is validated with `Config::validate()` (inline errors, invalid values are
 //!   never applied), applied live ([`SettingsEvent::ConfigChanged`]) and saved to `config.toml`
@@ -53,10 +53,15 @@ mod registration;
 mod render;
 mod save;
 mod sections;
+mod skill_overrides;
+mod skills;
+mod skills_ui;
+mod taste_ui;
 mod teams;
 mod teams_ui;
 mod terminal_ui;
 mod ui;
+mod updates_ui;
 mod validate;
 mod view;
 
@@ -89,6 +94,12 @@ pub use profiles_ui::{ProfilesEditor, ProfilesEvent};
 pub use registration::{CommandRunner, McpTarget, SystemRunner};
 pub use save::{SAVE_DEBOUNCE, SaveGate, merge_external};
 pub use sections::LANGUAGES;
+pub use skill_overrides::{
+    SETTING_KEY as SKILL_OVERRIDES_KEY, SkillState, effective_for_project, effective_state,
+    read_states as read_skill_states, set_state as set_skill_state, set_states as set_skill_states,
+};
+pub use skills::{SkillItem, SkillOrigin};
+pub use skills_ui::{PLUGIN_NOTE as SKILLS_PLUGIN_NOTE, SKILLS_NOTE};
 pub use teams::{
     Entry as TeamEntry, Issue as TeamIssue, MODES as TEAM_MODES, Role as TeamRole, Team,
     dry_run as team_dry_run, role_from_toml, role_prompt as team_role_prompt, role_to_toml,

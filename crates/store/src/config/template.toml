@@ -367,3 +367,14 @@ group_by_project = true
 # repintados por segundo. También se enciende con Ctrl+Shift+Alt+P o con la variable de entorno
 # SELACHI_FPS=1. Apagado por defecto y con coste cero cuando está apagado (no se pinta ni se mide).
 perf_hud = false
+
+[dronte]
+# Conexión con Dronte: puente local entre Selachi y Dronte (tubería con nombre por usuario) para
+# añadir resultados al borrador y abrir SQL en Dronte. Activada por defecto; false = Selachi no
+# abre ni usa la tubería.
+enabled = true
+# Ruta de Dronte: ejecutable alternativo si no está en %LOCALAPPDATA%\Programs\Dronte.
+# path = 'C:\Program Files\Dronte\dronte.exe'
+# Dronte (bases de datos) en el panel MCP: activado, registra el servidor MCP `dronte` para los
+# agentes. Apagado por defecto.
+mcp_enabled = false

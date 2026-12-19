@@ -16,6 +16,7 @@ use crate::model::{
     now_ms, path_key, Archived, ForkOrigin, ThreadFilter, ThreadGroups, ThreadId, ThreadLink,
     ThreadRecord, ThreadSpec, ThreadStatus,
 };
+use crate::plans::{sort_newest_first, thread_plans, PlanSummary};
 use crate::rewind::{fork_title, rewind_point, RewindPoint};
 use crate::runtime::{decode_messages, Shared, ThreadRuntime, ThreadUpdate};
 use crate::state::{Changed, CostPolicy};
@@ -326,6 +327,37 @@ impl ChatStore {
             }
         }
         Ok(hits)
+    }
+
+    /// The plans agents proposed (`ExitPlanMode`), newest first, optionally of one thread
+    /// (`scope`) and filtered by `query` (case-insensitive substring over the plan title and
+    /// text and the thread title; empty = all). Open threads are read from memory (a plan still
+    /// waiting in a live turn is not persisted yet), the rest from `chat.db`.
+    pub fn list_plans(&self, scope: Option<ThreadId>, query: &str) -> Result<Vec<PlanSummary>> {
+        let live: Vec<ThreadRuntime> = self
+            .inner
+            .runtimes
+            .lock()
+            .values()
+            .filter(|rt| !rt.is_closed() && scope.is_none_or(|s| s == rt.id()))
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        for rt in &live {
+            let rec = rt.record();
+            out.extend(rt.with_state(|s| thread_plans(&rec, &s.messages)));
+        }
+        let db = &self.inner.shared.db;
+        for id in db.plan_thread_ids(scope)? {
+            if live.iter().any(|rt| rt.id() == id) {
+                continue;
+            }
+            let Some(rec) = db.get_thread(id)? else { continue };
+            out.extend(thread_plans(&rec, &decode_messages(db.load_messages(id)?)));
+        }
+        out.retain(|p| p.matches(query));
+        sort_newest_first(&mut out);
+        Ok(out)
     }
 
     // ----- open / close ----------------------------------------------------

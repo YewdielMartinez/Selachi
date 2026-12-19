@@ -1,5 +1,5 @@
-use super::validate::context_path_error;
 use super::Profile;
+use super::validate::context_path_error;
 use std::path::Path;
 
 /// A context file as the dry run sees it.

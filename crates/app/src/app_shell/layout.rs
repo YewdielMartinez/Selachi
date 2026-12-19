@@ -16,14 +16,14 @@ use super::*;
 
 mod dock;
 mod hosts;
-mod panels_panel;
-mod sync;
 #[cfg(test)]
 mod layout_tests;
+mod panels_panel;
+mod sync;
 
-pub(crate) use panels_panel::{PanelsPanel, PanelsPanelEvent, PanelsUi, panel_target_zone};
 #[cfg(test)]
 pub(crate) use panels_panel::PanelsMode;
+pub(crate) use panels_panel::{PanelsPanel, PanelsPanelEvent, PanelsUi, panel_target_zone};
 
 /// Where each panel was opened last in the session (the palette and the picker reuse it). It is
 /// memory only; [`AppShell::session_panel_zones`] exports it to [`SessionState`] and

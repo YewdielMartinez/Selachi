@@ -17,6 +17,7 @@ mod block_ui;
 mod chat_host;
 mod cli;
 mod draft_agent;
+mod dronte;
 mod drop;
 mod env_host;
 mod git_monitor;
@@ -167,6 +168,14 @@ fn register_panels(panels: &store::config::Panels, cx: &mut App) {
     }
     if on(panel_ids::MCP) {
         registry.register(ui_mcp::McpPanelProvider::new());
+    }
+    // «Base de datos» (Dronte): the live link state is mirrored by the shell's Dronte bridge.
+    let dronte_shared = ui_dronte::DronteShared::default();
+    cx.set_global(dronte_shared.clone());
+    if on(panel_ids::DRONTE) {
+        registry.register(ui_dronte::DrontePanelProvider::new(std::sync::Arc::new(
+            dronte_shared.client(),
+        )));
     }
     // API Runner (ecosistema 5.5): available in the registry and the palette, not in the default rail.
     registry.register(ui_http::HttpPanelProvider);
@@ -352,6 +361,12 @@ mod panel_tests {
             assert!(
                 registry.get(&panel_api::PanelId::new("threads")).is_some(),
                 "chat is core"
+            );
+            assert!(
+                registry
+                    .get(&panel_api::PanelId::new(panel_ids::DRONTE))
+                    .is_some(),
+                "the Dronte database panel is registered like the others"
             );
 
             let services = cx.global::<Services>();

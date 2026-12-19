@@ -581,7 +581,7 @@ impl ChatView {
             }),
         ];
         let click = more.clone();
-        ContextMenu::new("thread-ctx", &t)
+        let menu = ContextMenu::new("thread-ctx", &t)
             .handle(&more.handle)
             .items(items)
             .target(
@@ -592,8 +592,9 @@ impl ChatView {
                         .tooltip("Más opciones")
                         .on_click(move |_, window, _| click.toggle(window)),
                 ),
-            )
-            .into_any_element()
+            );
+        // In a button-high box: the menu root would pin itself to the top of the header row.
+        crate::widgets::MoreMenu::slot(28.0, menu).into_any_element()
     }
 
     /// The "Copiar salida" / "Ocultar secretos" buttons of an expanded command.

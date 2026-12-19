@@ -267,7 +267,17 @@ impl AttentionView {
             );
         }
 
-        let mut main = div().flex_1().min_w_0().flex().flex_col().child(
+        let mut main = div()
+            .debug_selector({
+                let sel = format!("attention-main-{}", item.id);
+                move || sel.clone()
+            })
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
             div()
                 .w_full()
                 .overflow_hidden()
@@ -286,8 +296,19 @@ impl AttentionView {
                 .items_center()
                 .gap(px(6.0))
                 .child(
+                    // Shrinks (ellipsis) before it pushes the card wider: the tool name of an
+                    // approval has no length limit.
                     div()
-                        .flex_none()
+                        .debug_selector({
+                            let sel = format!("attention-kind-{}", item.id);
+                            move || sel.clone()
+                        })
+                        .flex_shrink()
+                        .min_w_0()
+                        .max_w_full()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
                         .px(px(6.0))
                         .py(px(1.0))
                         .rounded(px(Radius::CHIP))
@@ -299,6 +320,7 @@ impl AttentionView {
                 .when_some(project, |d, project| {
                     d.child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
@@ -341,6 +363,8 @@ impl AttentionView {
             main = main.child(
                 div()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .pt(px(4.0))
                     .child(field.clone()),
             );
@@ -348,7 +372,13 @@ impl AttentionView {
 
         div()
             .id(SharedString::from(format!("attention-row-{}", item.id)))
+            .debug_selector({
+                let sel = format!("attention-row-{}", item.id);
+                move || sel.clone()
+            })
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .min_h(px(if compact { 44.0 } else { 52.0 }))
             .px(px(10.0))
             .py(px(6.0))
@@ -362,7 +392,7 @@ impl AttentionView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.model.update(cx, |m, cx| m.jump(&id, cx));
             }))
-            .child(lead)
+            .child(div().flex_none().child(lead))
             .child(main)
             .child(
                 div()
@@ -444,6 +474,8 @@ impl Render for AttentionView {
 
         let mut rows = div()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -746,6 +778,66 @@ mod tests {
         );
         press(vcx, "home");
         assert_eq!(scroll.offset().y, gpui::px(0.0));
+    }
+
+    #[gpui::test]
+    fn very_long_texts_stay_inside_the_row_and_the_row_inside_the_panel(cx: &mut TestAppContext) {
+        use crate::attention::InboxMeta;
+        use ui_kit::testing::bounds_of;
+        let (model, _view, vcx) = setup(cx);
+        let width = 300.0_f32;
+        vcx.simulate_resize(gpui::size(px(width), px(700.0)));
+        let long = "x".repeat(400);
+        let path = "C:\\Users\\venta\\Desktop\\Terminal\\crates\\ui_review\\src\\a_very_long_unbroken_path_name.rs";
+        for (i, kind) in [
+            AttentionKind::Approval {
+                tool: long.clone(),
+                detail: format!("rm -rf {long} && {path}"),
+            },
+            AttentionKind::WaitingInput,
+            AttentionKind::Failed { exit_code: 137 },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("long{i}");
+            let mut item = waiting(&id, 5);
+            item.owner_label = format!("{long} · {path}").into();
+            item.kind = kind;
+            model.update(vcx, |m, cx| {
+                m.upsert(item, cx);
+                m.set_meta(
+                    &id,
+                    InboxMeta {
+                        project: Some(long.clone().into()),
+                        last_line: Some(format!("{path} {long}").into()),
+                        unread: true,
+                    },
+                    cx,
+                );
+            });
+        }
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        for i in 0..3 {
+            let row = bounds_of(vcx, &format!("attention-row-long{i}")).expect("row bounds");
+            assert!(
+                row.left() >= px(0.0) && row.right() <= px(width + 0.5),
+                "row {i} escaped the panel 0..{width}: {row:?}"
+            );
+            let main = bounds_of(vcx, &format!("attention-main-long{i}")).expect("main bounds");
+            let kind = bounds_of(vcx, &format!("attention-kind-long{i}")).expect("kind bounds");
+            assert!(
+                kind.right() <= main.right() + px(0.5) && kind.left() >= main.left() - px(0.5),
+                "the reason badge {i} spills out of the text column: {kind:?} vs {main:?}"
+            );
+            assert!(main.right() <= row.right(), "text column {i} overflows its row");
+            let x = bounds_of(vcx, &format!("attention-x-long{i}")).expect("dismiss bounds");
+            assert!(
+                x.right() <= row.right() + px(0.5),
+                "dismiss button {i} pushed out of its row: {x:?} vs {row:?}"
+            );
+        }
     }
 
     #[gpui::test]

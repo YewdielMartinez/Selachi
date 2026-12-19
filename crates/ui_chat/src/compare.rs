@@ -13,7 +13,7 @@ use agents_driver::AgentKind;
 use chat_core::{ChatStore, Role, ThreadId, ThreadSpec, ThreadStatus, should_checkpoint};
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, WeakEntity, Window, div, px, prelude::*,
+    Render, SharedString, Styled as _, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 use theme::{Radius, Theme};
 use ui_kit::{
@@ -111,13 +111,16 @@ pub fn prepare_runs(
     store: &ChatStore,
     spec: &CompareSpec,
 ) -> Result<CompareOutcome, chat_core::ChatError> {
-    spec.validate()
-        .map_err(chat_core::ChatError::Invalid)?;
+    spec.validate().map_err(chat_core::ChatError::Invalid)?;
     let title = short_title(&spec.prompt);
     let mut runs = Vec::with_capacity(spec.starts.len());
     for start in &spec.starts {
         let mut thread = ThreadSpec::new(&spec.project, start.agent.clone());
-        thread.title = Some(format!("{} · {}", chat_core::agent_label(&start.agent), title));
+        thread.title = Some(format!(
+            "{} · {}",
+            chat_core::agent_label(&start.agent),
+            title
+        ));
         thread.model = start.model.clone();
         thread.effort = start.effort.clone();
         thread.permission = start.permission;
@@ -282,7 +285,9 @@ pub fn load_diff(store: &ChatStore, id: ThreadId) -> Result<String, String> {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "El hilo no está en un repositorio git.".to_string())?;
     let mut text = repo.diff_head().unwrap_or_default();
-    if text.trim().is_empty() && let Some(committed) = committed_diff(&rec) {
+    if text.trim().is_empty()
+        && let Some(committed) = committed_diff(&rec)
+    {
         text = committed;
     }
     if text.len() > MAX_DIFF_CHARS {
@@ -404,8 +409,14 @@ struct Run {
 
 #[derive(Clone, Debug)]
 enum Confirm {
-    Merge { ix: usize, branch: String },
-    Cleanup { paths: Vec<PathBuf>, labels: Vec<String> },
+    Merge {
+        ix: usize,
+        branch: String,
+    },
+    Cleanup {
+        paths: Vec<PathBuf>,
+        labels: Vec<String>,
+    },
 }
 
 /// See the module docs.
@@ -536,15 +547,17 @@ impl CompareView {
 
     /// A run is finished when its last turn ended (a user message and a reply, or an error).
     fn reevaluate(&mut self, cx: &mut Context<Self>) {
-        let done = self.runs.iter().all(|r| match (&r.error, r.id, &r.metrics) {
-            (Some(_), _, _) => true,
-            (None, Some(_), Some(m)) => {
-                !m.status.is_busy()
-                    && (m.status == ThreadStatus::Error || m.messages >= 2)
-            }
-            (None, Some(_), None) => false,
-            (None, None, _) => true,
-        });
+        let done = self
+            .runs
+            .iter()
+            .all(|r| match (&r.error, r.id, &r.metrics) {
+                (Some(_), _, _) => true,
+                (None, Some(_), Some(m)) => {
+                    !m.status.is_busy() && (m.status == ThreadStatus::Error || m.messages >= 2)
+                }
+                (None, Some(_), None) => false,
+                (None, None, _) => true,
+            });
         if done && !self.all_done {
             self.all_done = true;
             self.show_columns = false;
@@ -577,7 +590,9 @@ impl CompareView {
             return;
         }
         run.expanded = true;
-        if matches!(run.diff, DiffState::Idle) && let Some(id) = run.id {
+        if matches!(run.diff, DiffState::Idle)
+            && let Some(id) = run.id
+        {
             run.diff = DiffState::Loading;
             let store = self.store.clone();
             let task = cx.background_spawn(async move { load_diff(&store, id) });
@@ -623,8 +638,7 @@ impl CompareView {
             let _ = this.update(cx, |view, cx| {
                 match res {
                     Ok(_) => {
-                        view.notice =
-                            Some(SharedString::from(format!("Fusionado {branch}.")));
+                        view.notice = Some(SharedString::from(format!("Fusionado {branch}.")));
                         // Offer to remove the other worktrees (their branches are kept).
                         let others: Vec<(PathBuf, String)> = view
                             .runs
@@ -644,8 +658,7 @@ impl CompareView {
                         }
                     }
                     Err(e) => {
-                        view.notice =
-                            Some(SharedString::from(format!("No se pudo fusionar: {e}")));
+                        view.notice = Some(SharedString::from(format!("No se pudo fusionar: {e}")));
                     }
                 }
                 cx.notify();
@@ -717,15 +730,16 @@ impl CompareView {
                     .items_center()
                     .gap(px(6.0))
                     .child(StatusGlyph::new(&t, RowStatus::Working))
-                    .child(SharedString::from(format!(
-                        "{} en curso",
-                        summary.running
-                    )))
+                    .child(SharedString::from(format!("{} en curso", summary.running)))
                     .into_any_element(),
             );
         }
         if summary.done > 0 {
-            chips.push(div().child(format!("{} listas", summary.done)).into_any_element());
+            chips.push(
+                div()
+                    .child(format!("{} listas", summary.done))
+                    .into_any_element(),
+            );
         }
         if summary.failed > 0 {
             chips.push(
@@ -758,7 +772,11 @@ impl CompareView {
             "Ver conversaciones"
         };
         let toggle = GhostButton::new("cmp-toggle", &t, toggle_label)
-            .icon(if self.show_columns { Icon::Grid } else { Icon::Chat })
+            .icon(if self.show_columns {
+                Icon::Grid
+            } else {
+                Icon::Chat
+            })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.show_columns = !this.show_columns;
                 cx.notify();
@@ -848,7 +866,11 @@ impl CompareView {
         }
         let mut meta: Vec<AnyElement> = Vec::new();
         if let Some(m) = &run.metrics {
-            meta.push(div().child(format_duration_ms(m.duration_ms)).into_any_element());
+            meta.push(
+                div()
+                    .child(format_duration_ms(m.duration_ms))
+                    .into_any_element(),
+            );
             meta.push(
                 div()
                     .child(format!(
@@ -872,11 +894,19 @@ impl CompareView {
                     .into_any_element(),
             );
             if let Some(b) = &m.branch {
-                meta.push(div().child(SharedString::from(b.clone())).into_any_element());
+                meta.push(
+                    div()
+                        .child(SharedString::from(b.clone()))
+                        .into_any_element(),
+                );
             }
         }
         let expandable = run.id.is_some();
-        let expand_label = if run.expanded { "Ocultar diff" } else { "Ver diff" };
+        let expand_label = if run.expanded {
+            "Ocultar diff"
+        } else {
+            "Ver diff"
+        };
         let diff_btn = GhostButton::new(format!("cmp-diff-{ix}"), &t, expand_label)
             .icon(Icon::Review)
             .disabled(!expandable)
@@ -1017,20 +1047,26 @@ impl CompareView {
                     .flex_row()
                     .justify_end()
                     .gap(px(8.0))
-                    .child(Button::tonal("cmp-cancel", &t, "Cancelar").on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.confirm = None;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(Button::primary("cmp-ok", &t, ok_label).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| match &confirm {
-                            Confirm::Merge { ix, branch } => {
-                                this.do_merge(*ix, branch.clone(), cx)
-                            }
-                            Confirm::Cleanup { paths, .. } => this.do_cleanup(paths.clone(), cx),
-                        },
-                    ))),
+                    .child(
+                        Button::tonal("cmp-cancel", &t, "Cancelar").on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.confirm = None;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        Button::primary("cmp-ok", &t, ok_label).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| match &confirm {
+                                Confirm::Merge { ix, branch } => {
+                                    this.do_merge(*ix, branch.clone(), cx)
+                                }
+                                Confirm::Cleanup { paths, .. } => {
+                                    this.do_cleanup(paths.clone(), cx)
+                                }
+                            },
+                        )),
+                    ),
             );
         Some(
             div()
@@ -1073,7 +1109,11 @@ impl Render for CompareView {
                 .child(self.columns.clone())
                 .into_any_element()
         } else {
-            div().flex_1().min_h_0().child(self.list(cx)).into_any_element()
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(self.list(cx))
+                .into_any_element()
         };
         div()
             .relative()
@@ -1282,7 +1322,8 @@ mod tests {
                 .count();
             if hits >= 2 || std::time::Instant::now() >= deadline {
                 assert_eq!(
-                    hits, 2,
+                    hits,
+                    2,
                     "the same prompt must reach both agents: {:?}",
                     factory.sent()
                 );

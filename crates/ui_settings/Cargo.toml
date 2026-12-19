@@ -18,12 +18,15 @@ test-support = ["ui_kit/test-support", "gpui/test-support"]
 gpui.workspace = true
 futures.workspace = true
 agents_driver = { version = "0.1.0", path = "../agents_driver" }
+chat_core = { version = "0.1.0", path = "../chat_core" }
 panel_api = { version = "0.1.0", path = "../panel_api" }
 store = { version = "0.0.1", path = "../store" }
 theme = { version = "0.1.0", path = "../theme" }
+ui_chat = { version = "0.1.0", path = "../ui_chat" }
 ui_kit = { version = "0.1.0", path = "../ui_kit" }
 ui_layout = { version = "0.1.0", path = "../ui_layout" }
 proc_svc = { path = "../proc_svc" }
+serde_json = { version = "1", features = ["preserve_order"] }
 viewer_svc = { version = "0.1.0", path = "../viewer_svc" }
 toml = "0.8"
 toml_edit = "0.22"

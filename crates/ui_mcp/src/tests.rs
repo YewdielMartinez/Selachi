@@ -18,6 +18,7 @@ fn server(name: &str, agent: Agent, transport: Transport) -> McpServer {
         transport,
         env_keys: Vec::new(),
         header_keys: Vec::new(),
+        managed: None,
     }
 }
 
@@ -139,4 +140,105 @@ async fn the_list_renders_and_the_search_filters(cx: &mut TestAppContext) {
         bounds_of(vcx, &format!("mcp-server-{database_key}")).is_some(),
         "the matching row is still painted"
     );
+}
+
+#[gpui::test]
+async fn dronte_entry_appears_disabled_and_toggle_registers_for_agents(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"mcpServers":{"mio":{"command":"x"}}}"#,
+    )
+    .unwrap();
+    let local = tmp.path().join("Local");
+    let exe = local.join("Programs").join("Dronte").join("dronte.exe");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, "fake").unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(&cfg_path, "[dronte]\nenabled = true\n").unwrap();
+
+    let model: Entity<McpModel> = cx.new(|_| McpModel::new());
+    model.update(cx, |m, _| m.set_config_path(cfg_path.clone()));
+    let paths = mcp_svc::DiscoveryPaths::new(Some(home.clone()), None).with_dronte(
+        None,
+        false,
+        Some(local),
+    );
+    model.update(cx, |m, cx| m.ensure_discovery(paths, cx));
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if model.read_with(cx, |m, _| m.is_discovered()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(model.read_with(cx, |m, _| m.is_discovered()));
+    let dronte = model
+        .read_with(cx, |m, _| {
+            m.servers().iter().find(|s| s.managed.is_some()).cloned()
+        })
+        .expect("Dronte entry when dronte.exe exists");
+    assert_eq!(dronte.name, mcp_svc::DRONTE_DISPLAY_NAME);
+    assert_eq!(
+        dronte.managed.map(|m| m.enabled),
+        Some(false),
+        "off by default"
+    );
+    assert_eq!(
+        dronte.transport,
+        mcp_svc::Transport::Stdio {
+            command: exe.display().to_string(),
+            args: vec!["--mcp".into()]
+        }
+    );
+
+    model.update(cx, |m, cx| {
+        m.set_managed_enabled(mcp_svc::ManagedKind::Dronte, true, cx)
+    });
+    for _ in 0..200 {
+        cx.run_until_parked();
+        let txt = std::fs::read_to_string(home.join(".claude.json")).unwrap();
+        if txt.contains("\"dronte\"") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    cx.run_until_parked();
+    assert!(
+        model.read_with(cx, |m, _| m
+            .servers()
+            .iter()
+            .any(|s| s.managed.is_some_and(|md| md.enabled))),
+        "row switch reflects on"
+    );
+    let claude = std::fs::read_to_string(home.join(".claude.json")).unwrap();
+    assert!(
+        claude.contains("\"dronte\"") && claude.contains("\"--mcp\""),
+        "{claude}"
+    );
+    assert!(
+        claude.contains("\"mio\""),
+        "other servers survive: {claude}"
+    );
+    let cfg = store::Config::load_from(&cfg_path).unwrap().config;
+    assert!(cfg.dronte.mcp_enabled);
+
+    model.update(cx, |m, cx| {
+        m.set_managed_enabled(mcp_svc::ManagedKind::Dronte, false, cx)
+    });
+    for _ in 0..200 {
+        cx.run_until_parked();
+        let txt = std::fs::read_to_string(home.join(".claude.json")).unwrap();
+        if !txt.contains("\"dronte\"") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let claude = std::fs::read_to_string(home.join(".claude.json")).unwrap();
+    assert!(!claude.contains("\"dronte\""), "{claude}");
+    assert!(claude.contains("\"mio\""));
+    let cfg = store::Config::load_from(&cfg_path).unwrap().config;
+    assert!(!cfg.dronte.mcp_enabled);
 }

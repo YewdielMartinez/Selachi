@@ -31,6 +31,7 @@ impl SettingsView {
             return;
         }
         self.agents = AgentsState::Detecting;
+        self.load_updates_cache();
         cx.notify();
         self.agents_task = Some(cx.spawn(async move |this, cx| {
             let found = cx
@@ -104,6 +105,13 @@ impl SettingsView {
 
         let recheck = GhostButton::new("agents-recheck", &t, "Volver a comprobar")
             .on_click(cx.listener(|s, _, _, cx| s.ensure_agents(true, cx)));
+        let recheck = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(self.updates_check_button(cx))
+            .child(recheck);
         let mut list: Vec<AnyElement> = Vec::new();
         match &self.agents {
             AgentsState::Unknown | AgentsState::Detecting => {
@@ -122,7 +130,8 @@ impl SettingsView {
                 );
             }
             AgentsState::Done(rows) => {
-                for r in rows {
+                let rows = rows.clone();
+                for r in &rows {
                     let tone = match r.status {
                         AgentStatus::Ready => PillTone::Ok,
                         AgentStatus::Installed => PillTone::Neutral,
@@ -135,47 +144,55 @@ impl SettingsView {
                         (None, Some(p)) => p.display().to_string(),
                         _ => "No se encontró en el PATH.".to_string(),
                     };
+                    let extra = self.update_extra(r, cx);
+                    let main = div()
+                        .id(SharedString::from(format!("agent-{}", r.name)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .child(agent_icon(
+                            r.mark,
+                            18.0,
+                            if muted_out { c.outline } else { c.text },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_size(px(ty.ui_size_md))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if muted_out { c.muted } else { c.text })
+                                        .child(SharedString::from(r.name.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(ty.ui_size_sm))
+                                        .text_color(c.muted)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(SharedString::from(detail)),
+                                ),
+                        )
+                        .child(status_pill(&t, r.status.label(), tone));
                     list.push(
                         div()
-                            .id(SharedString::from(format!("agent-{}", r.name)))
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.0))
+                            .flex_col()
                             .w_full()
                             .min_w_0()
-                            .px(px(16.0))
-                            .py(px(10.0))
-                            .child(agent_icon(
-                                r.mark,
-                                18.0,
-                                if muted_out { c.outline } else { c.text },
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(ty.ui_size_md))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if muted_out { c.muted } else { c.text })
-                                            .child(SharedString::from(r.name.clone())),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(ty.ui_size_sm))
-                                            .text_color(c.muted)
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
-                                            .child(SharedString::from(detail)),
-                                    ),
-                            )
-                            .child(status_pill(&t, r.status.label(), tone))
+                            .child(main)
+                            .children(extra)
                             .into_any_element(),
                     );
                 }

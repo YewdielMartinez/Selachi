@@ -55,6 +55,12 @@ pub enum NotesEvent {
     OpenThread { thread: i64 },
     /// The palette's "Atajos de Markdown": the notes panel opens its shortcuts sheet.
     ShowShortcuts,
+    /// «Abrir en Dronte» on the SQL block attached to a task: the host opens it in Dronte (never
+    /// executes it).
+    OpenInDronte {
+        sql: String,
+        connection: Option<String>,
+    },
 }
 
 /// Result of one read of both folders.
@@ -217,6 +223,66 @@ impl NotesModel {
         let path = notes_core::append_to_note(&dir, target, text, &source)?;
         self.reload(cx);
         Ok((path, scope))
+    }
+
+    /// Adds a checklist task to `note_name` of `scope` (creating the note when missing). With
+    /// `query`, the task is persisted together with its read-only SQL block. Returns the note path.
+    pub fn add_task(
+        &mut self,
+        scope: NoteScope,
+        note_name: &str,
+        title: &str,
+        query: Option<&notes_core::TaskQuery>,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf, NoteError> {
+        let dir = self.dir_of(scope).ok_or(NoteError::InvalidName)?;
+        let existing = self
+            .entries
+            .iter()
+            .find(|e| e.scope == scope && e.note.title.eq_ignore_ascii_case(note_name.trim()))
+            .map(|e| e.note.path.clone());
+        let path = match existing {
+            Some(path) => path,
+            None => notes_core::create(&dir, note_name)?,
+        };
+        let note = notes_core::read(&path)?;
+        let body = notes_core::append_task(&note.body, title, query);
+        notes_core::save(&path, &body, note.pinned)?;
+        self.reload(cx);
+        Ok(path)
+    }
+
+    /// Adds a checklist task with an attached SQL query (`sql` + optional Dronte connection
+    /// alias; never credentials) to `note_name` of `scope`, creating the note when missing.
+    /// Persisted with the task in the note itself.
+    pub fn add_query_task(
+        &mut self,
+        scope: NoteScope,
+        note_name: &str,
+        title: &str,
+        sql: &str,
+        connection: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf, NoteError> {
+        let query = notes_core::TaskQuery {
+            sql: sql.to_string(),
+            connection: connection.map(str::to_string),
+        };
+        self.add_task(scope, note_name, title, Some(&query), cx)
+    }
+
+    /// Asks the host to open `sql` in Dronte (never executes it). Empty SQL is ignored.
+    pub fn open_in_dronte(
+        &mut self,
+        sql: impl Into<String>,
+        connection: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = sql.into();
+        if sql.trim().is_empty() {
+            return;
+        }
+        cx.emit(NotesEvent::OpenInDronte { sql, connection });
     }
 
     /// Marks the task at `note:line` with `(agente: <title>)` and a link to its thread, then

@@ -290,7 +290,12 @@ impl NotesPanel {
     }
 
     /// A `[[target]]` link: opens the note it names, or creates it in the same folder.
-    pub(super) fn follow_link(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn follow_link(
+        &mut self,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.flush(cx);
         let found = self
             .model

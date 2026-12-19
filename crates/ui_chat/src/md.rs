@@ -10,12 +10,15 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, ElementId, FontStyle, FontWeight, HighlightStyle,
-    InteractiveText, IntoElement, ParentElement as _, SharedString, StrikethroughStyle,
-    Styled as _, StyledText, TextRun, Window, div, prelude::*, px, relative,
+    AnyElement, App, Bounds, ClipboardItem, ElementId, FontStyle, FontWeight, HighlightStyle,
+    InteractiveText, IntoElement, ParentElement as _, Pixels, SharedString, StrikethroughStyle,
+    Styled as _, StyledText, TextRun, Window, canvas, div, prelude::*, px, relative,
 };
 use theme::{Mode, Radius, Rgba, Theme, rgb};
-use ui_kit::{Gap, Icon, Segments, SelectableText, SelectionGroup, icon};
+use ui_kit::{
+    ContextMenu, ContextMenuHandle, Gap, Icon, MenuItem, Segments, SelectableText, SelectionGroup,
+    icon,
+};
 
 use crate::tint::{self, Tone};
 use viewer_svc::{
@@ -25,6 +28,24 @@ use viewer_svc::{
 
 /// Code blocks bigger than this are shown without colors (keeps streaming cheap).
 const MAX_HIGHLIGHT_BYTES: usize = 24 * 1024;
+
+thread_local! {
+    /// One persistent `ContextMenuHandle` per code block `(row id base, code ordinal)`, so the
+    /// "⋯" button opens the block's menu across repaints without keeping it in `ChatView`.
+    static CODE_MENUS: RefCell<HashMap<(usize, usize), ContextMenuHandle>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The `⋯` menu handle of the code block `ordinal` of the row `id_base`.
+fn code_menu_handle(id_base: usize, ordinal: usize) -> ContextMenuHandle {
+    CODE_MENUS.with(|menus| {
+        let mut menus = menus.borrow_mut();
+        if menus.len() > 1024 {
+            menus.clear();
+        }
+        menus.entry((id_base, ordinal)).or_default().clone()
+    })
+}
 
 /// Which candidate paths exist. The first time a path is seen it is checked once (`stat`) and the
 /// answer is kept for the life of the view, so a frame never stats the same path twice and the
@@ -176,6 +197,21 @@ pub fn api_block_kind(lang: Option<&str>, text: &str) -> Option<crate::hub::ApiR
     } else {
         None
     }
+}
+
+/// SQL dialects whose code blocks offer «Abrir en Dronte»: `sql`, `mysql`, `postgresql`,
+/// `tsql` and `sqlite` (first word of the block's language, case-insensitive).
+pub fn dronte_sql_block(lang: Option<&str>) -> bool {
+    let name = lang
+        .unwrap_or("")
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "sql" | "mysql" | "postgresql" | "tsql" | "sqlite"
+    )
 }
 
 /// `(ordinal, language, text)` of every code block, depth first in document order.
@@ -489,6 +525,9 @@ pub struct MdRender<'a> {
     run: Option<RunCode>,
     /// "Buscar en el hilo": occurrences of the query get the match tint (see `crate::find_bar`).
     highlight: Option<crate::find_bar::Highlight>,
+    /// Whether Dronte is present: SQL blocks offer «Abrir en Dronte» (disabled with a tooltip
+    /// otherwise).
+    dronte_present: bool,
 }
 
 /// Sends the command of a code block to a terminal (the host's `OpenInTerminal`). Given to the
@@ -511,6 +550,7 @@ impl<'a> MdRender<'a> {
             cache: None,
             run: None,
             highlight: None,
+            dronte_present: false,
         }
     }
 
@@ -530,6 +570,12 @@ impl<'a> MdRender<'a> {
     /// Tints the occurrences of the find query where the text is painted.
     pub fn with_highlight(mut self, highlight: Option<crate::find_bar::Highlight>) -> Self {
         self.highlight = highlight;
+        self
+    }
+
+    /// Whether Dronte is present: SQL code blocks then offer «Abrir en Dronte».
+    pub fn with_dronte(mut self, present: bool) -> Self {
+        self.dronte_present = present;
         self
     }
 
@@ -614,10 +660,11 @@ pub fn render_md_selectable_in(
     cache: &Rc<PathCache>,
     run: Option<RunCode>,
 ) -> AnyElement {
-    render_md_selectable_in_hl(parsed, theme, id_base, group, cwd, cache, run, None)
+    render_md_selectable_in_hl(parsed, theme, id_base, group, cwd, cache, run, None, false)
 }
 
-/// [`render_md_selectable_in`] with the find-bar tint over the matching spans.
+/// [`render_md_selectable_in`] with the find-bar tint over the matching spans and whether
+/// Dronte is present (SQL blocks' «Abrir en Dronte» action).
 #[allow(clippy::too_many_arguments)]
 pub fn render_md_selectable_in_hl(
     parsed: &ParsedMd,
@@ -628,12 +675,14 @@ pub fn render_md_selectable_in_hl(
     cache: &Rc<PathCache>,
     run: Option<RunCode>,
     highlight: Option<crate::find_bar::Highlight>,
+    dronte_present: bool,
 ) -> AnyElement {
     let r = MdRender::new(theme, parsed, id_base)
         .with_group(group.clone())
         .with_links(cwd.to_path_buf(), cache.clone())
         .with_run(run)
-        .with_highlight(highlight);
+        .with_highlight(highlight)
+        .with_dronte(dronte_present);
     let blocks: Vec<AnyElement> = parsed.blocks.iter().map(|b| render_block(b, &r)).collect();
     group.set_segments(r.segs.take());
     group
@@ -1393,6 +1442,54 @@ fn code_block(lang: Option<&str>, text: &str, r: &MdRender<'_>) -> AnyElement {
     };
     let copy_text = body.to_string();
     let copy_group = r.group.clone();
+    let dronte_btn = dronte_sql_block(lang).then(|| {
+        let sql = body.to_string();
+        let root = r.cwd.clone();
+        let enabled = r.dronte_present;
+        let mut btn = div()
+            .id(r.id("md-dronte"))
+            .debug_selector(|| "md-dronte".to_string())
+            .occlude()
+            .flex_none()
+            .h(px(22.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .rounded(px(Radius::CONTROL))
+            .text_size(px(ty.ui_size_xs));
+        if enabled {
+            btn = btn
+                .cursor_pointer()
+                .text_color(c.muted)
+                .hover(move |s| s.bg(c.surface_3).text_color(c.text))
+                .tooltip(ui_kit::Tooltip::text(
+                    &theme,
+                    "Abrir este SQL en Dronte (sin ejecutarlo)",
+                ))
+                .on_click(move |_, _window, cx: &mut App| {
+                    if let Some(bus) = cx.try_global::<crate::hub::ChatEventBus>().cloned() {
+                        bus.emit(
+                            crate::hub::ChatEvent::OpenInDronte {
+                                sql: sql.clone(),
+                                root: root.clone(),
+                            },
+                            cx,
+                        );
+                    }
+                })
+                .child(icon(Icon::Grid, 12.0, c.muted))
+                .child("Abrir en Dronte");
+        } else {
+            // Disabled without Dronte: greyed out, no click, and it says why on hover.
+            btn = btn
+                .text_color(c.outline)
+                .tooltip(ui_kit::Tooltip::text(&theme, "Abre Dronte para usar esto"))
+                .child(icon(Icon::Grid, 12.0, c.outline))
+                .child("Abrir en Dronte");
+        }
+        btn.into_any_element()
+    });
     let api_btn = r
         .run
         .as_ref()
@@ -1432,6 +1529,90 @@ fn code_block(lang: Option<&str>, text: &str, r: &MdRender<'_>) -> AnyElement {
                 })
                 .into_any_element()
         });
+    // The block's "⋯" menu: «Crear tarea con esta query» for SQL and «Comprobar contra la base
+    // (Dronte)» for code blocks that declare a struct/class.
+    let mut menu_items: Vec<MenuItem> = Vec::new();
+    if dronte_sql_block(lang) {
+        let sql = body.to_string();
+        let root = r.cwd.clone();
+        menu_items.push(
+            MenuItem::action("code-task", "Crear tarea con esta query")
+                .icon(Icon::Task)
+                .on_select(move |_, cx| {
+                    if let Some(bus) = cx.try_global::<crate::hub::ChatEventBus>().cloned() {
+                        bus.emit(
+                            crate::hub::ChatEvent::CreateTaskWithQuery {
+                                sql: sql.clone(),
+                                root: root.clone(),
+                            },
+                            cx,
+                        );
+                    }
+                }),
+        );
+    }
+    if let Some(language) = crate::dronte::entity_block_language(lang, body) {
+        let code = body.to_string();
+        let root = r.cwd.clone();
+        menu_items.push(
+            MenuItem::action("code-entity", "Comprobar contra la base (Dronte)")
+                .icon(Icon::Grid)
+                .on_select(move |_, cx| {
+                    if let Some(bus) = cx.try_global::<crate::hub::ChatEventBus>().cloned() {
+                        bus.emit(
+                            crate::hub::ChatEvent::CheckEntity {
+                                code: code.clone(),
+                                language: language.to_string(),
+                                root: root.clone(),
+                            },
+                            cx,
+                        );
+                    }
+                }),
+        );
+    }
+    let code_menu = (!menu_items.is_empty()).then(|| {
+        let handle = code_menu_handle(r.id_base, ordinal);
+        let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
+        let track = bounds.clone();
+        let click_handle = handle.clone();
+        let button = div()
+            .relative()
+            .flex_none()
+            .child(
+                div()
+                    .id(r.id("md-more-btn"))
+                    .debug_selector(|| "md-more".to_string())
+                    .occlude()
+                    .size(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(Radius::CONTROL))
+                    .cursor_pointer()
+                    .text_color(c.muted)
+                    .hover(move |s| s.bg(c.surface_3).text_color(c.text))
+                    .tooltip(ui_kit::Tooltip::text(&theme, "Más acciones"))
+                    .child(icon(Icon::Dots, 12.0, c.muted))
+                    .on_click(move |_, window, _| {
+                        if let Some(b) = bounds.get() {
+                            click_handle.toggle_below(b, window);
+                        }
+                    }),
+            )
+            .child(
+                canvas(move |b, _, _| track.set(Some(b)), |_, (), _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            );
+        ContextMenu::new(format!("md-more-ctx-{}-{ordinal}", r.id_base), &theme)
+            .handle(&handle)
+            .items(menu_items)
+            .target(button)
+            .into_any_element()
+    });
     let copy = div()
         .id(r.id("md-copy"))
         .occlude()
@@ -1453,6 +1634,36 @@ fn code_block(lang: Option<&str>, text: &str, r: &MdRender<'_>) -> AnyElement {
             Some(g) => g.copy_text(copy_text.clone(), window, cx),
             None => cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone())),
         });
+    let sql_dot: Option<AnyElement> =
+        if r.dronte_present && dronte_sql_block(lang) && !body.trim().is_empty() {
+            match crate::dronte_sql::cached_sql(body) {
+                Some(crate::dronte_sql::SqlCheck::Ready(status, issues)) => {
+                    let color = match status {
+                        crate::dronte::SqlStatus::Ok => Some(c.success),
+                        crate::dronte::SqlStatus::Warning => Some(c.warning),
+                        crate::dronte::SqlStatus::Error => Some(c.error),
+                        crate::dronte::SqlStatus::Unknown => None,
+                    };
+                    color.map(|color| {
+                        let hash = crate::dronte_sql::sql_hash(body);
+                        let mut dot = div()
+                            .id(r.id("md-sql-dot"))
+                            .debug_selector(move || format!("sql-dot-{hash:x}"))
+                            .flex_none()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(color);
+                        if let Some(tip) = crate::dronte_sql::validation_tip(status, &issues) {
+                            dot = dot.tooltip(ui_kit::Tooltip::text(&theme, tip));
+                        }
+                        dot.into_any_element()
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
     div()
         .w_full()
         .min_w_0()
@@ -1475,12 +1686,20 @@ fn code_block(lang: Option<&str>, text: &str, r: &MdRender<'_>) -> AnyElement {
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(ty.ui_size_xs))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c.outline)
-                        .child(SharedString::from(
-                            lang.filter(|l| !l.is_empty()).unwrap_or("texto").to_owned(),
-                        )),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .children(sql_dot)
+                        .child(
+                            div()
+                                .text_size(px(ty.ui_size_xs))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.outline)
+                                .child(SharedString::from(
+                                    lang.filter(|l| !l.is_empty()).unwrap_or("texto").to_owned(),
+                                )),
+                        ),
                 )
                 .child(
                     div()
@@ -1489,7 +1708,9 @@ fn code_block(lang: Option<&str>, text: &str, r: &MdRender<'_>) -> AnyElement {
                         .items_center()
                         .gap(px(2.0))
                         .children(api_btn)
+                        .children(dronte_btn)
                         .children(run_btn)
+                        .children(code_menu)
                         .child(copy),
                 ),
         )

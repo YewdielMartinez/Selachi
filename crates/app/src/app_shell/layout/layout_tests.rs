@@ -693,3 +693,37 @@ fn the_picker_anchors_to_the_paneles_button_even_with_more_panel_buttons(cx: &mu
         PanelsMode::Centered => panic!("the button must open the picker anchored, not centered"),
     }
 }
+
+#[gpui::test]
+fn the_free_titlebar_drags_the_window_and_the_controls_do_not(cx: &mut TestAppContext) {
+    let (_shell, vcx) = rig(cx);
+    vcx.run_until_parked();
+    let width = vcx.update(|window, _| f32::from(window.viewport_size().width));
+    let area_at = |vcx: &mut VisualTestContext, x: f32, y: f32| {
+        vcx.update(|window, _| window.window_control_area_at(gpui::point(gpui::px(x), gpui::px(y))))
+    };
+    // Every row of the bar, from its top pixel down, drags on its free space.
+    for y in [1.0f32, 10.0, 20.0, 38.0] {
+        let samples: Vec<_> = (0..)
+            .map(|i| 2.0 + i as f32 * 10.0)
+            .take_while(|x| *x < width)
+            .map(|x| area_at(vcx, x, y))
+            .collect();
+        let drag = samples
+            .iter()
+            .filter(|a| **a == Some(gpui::WindowControlArea::Drag))
+            .count();
+        assert!(
+            drag * 10 >= samples.len() * 7,
+            "at y={y} only {drag} of {} points drag the window",
+            samples.len()
+        );
+    }
+    // The window buttons answer as themselves, not as a drag area.
+    let close = testing::bounds_of(vcx, "ctl-close").expect("window controls");
+    let c = close.center();
+    assert_eq!(
+        area_at(vcx, f32::from(c.x), f32::from(c.y)),
+        Some(gpui::WindowControlArea::Close)
+    );
+}

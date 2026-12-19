@@ -377,19 +377,25 @@ impl AppShell {
             );
             return;
         };
-        let (store, agent) = {
+        let agent = {
             let h = hub.read(cx);
-            // The agent picked next to the sparkle, else the first installed one.
+            // The agent picked next to the sparkle, else the one new chats start with, else the
+            // first installed one.
             let chosen = picked.as_deref().and_then(|key| {
                 h.agents()
                     .iter()
                     .find(|a| a.available && draft_agent_key(&a.kind) == key)
             });
-            let agent = chosen
+            let chat_agent = h.effective_start().agent;
+            chosen
+                .or_else(|| {
+                    h.agents()
+                        .iter()
+                        .find(|a| a.available && a.kind == chat_agent)
+                })
                 .or_else(|| h.agents().iter().find(|a| a.available))
                 .or_else(|| h.agents().first())
-                .map(|a| a.kind.clone());
-            (h.store().clone(), agent)
+                .map(|a| a.kind.clone())
         };
         let Some(agent) = agent else {
             fail(cx, "No hay ningún agente instalado para redactar");
@@ -405,7 +411,7 @@ impl AppShell {
         let model = model.filter(|_| picked.as_deref() == Some(draft_agent_key(&agent).as_str()));
         let job = cx
             .background_executor()
-            .spawn(async move { crate::draft_agent::run(&store, agent, model, root, &prompt) });
+            .spawn(async move { crate::draft_agent::run(agent, model, root, &prompt) });
         cx.spawn(async move |this, cx| {
             let res = job.await;
             this.update(cx, |_, cx| {

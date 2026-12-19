@@ -67,9 +67,9 @@ fn inspect_stdio(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     hide_window(&mut cmd);
-    let mut child = cmd.spawn().map_err(|error| {
-        classify(format!("No se pudo iniciar «{command}»: {error}"))
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| classify(format!("No se pudo iniciar «{command}»: {error}")))?;
     let pid = child.id();
 
     let Some(stdin) = child.stdin.take() else {
@@ -230,8 +230,7 @@ impl HttpTransport {
             ..ClientOptions::default()
         };
         let cancel = AtomicBool::new(false);
-        let response = execute(&prepared, &options, &cancel)
-            .map_err(|error| error.to_string())?;
+        let response = execute(&prepared, &options, &cancel).map_err(|error| error.to_string())?;
         if response.status == 401 || response.status == 403 {
             return Err(format!(
                 "HTTP {}: el servidor requiere login",
@@ -282,7 +281,9 @@ fn parse_body(headers: &[(String, String)], body: &[u8]) -> Vec<Value> {
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map(|(_, value)| value.as_str())
         .unwrap_or_default();
-    if content_type.to_ascii_lowercase().contains("text/event-stream")
+    if content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
         || text.lines().any(|line| line.starts_with("data:"))
     {
         return sse_values(&text);
@@ -385,8 +386,7 @@ pub(crate) fn handshake(transport: &mut dyn RpcTransport) -> Result<Inspection, 
 
     notify(transport, "notifications/initialized")?;
 
-    let tool_items =
-        list_all(transport, 10, "tools/list", "tools", deadline).map_err(classify)?;
+    let tool_items = list_all(transport, 10, "tools/list", "tools", deadline).map_err(classify)?;
     let tools = tool_items.iter().filter_map(tool_info).collect();
 
     let prompts = if has_capability(&capabilities, "prompts") {

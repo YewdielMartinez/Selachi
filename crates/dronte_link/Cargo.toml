@@ -1,0 +1,26 @@
+[package]
+name = "dronte_link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Selachi side of the Dronte <-> Selachi bridge: protocol types, line codec, named-pipe server and on-demand client (no GPUI)"
+
+[lints]
+workspace = true
+
+[dependencies]
+futures.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

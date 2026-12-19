@@ -7,15 +7,15 @@ use std::path::PathBuf;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, ClipboardItem, Context, Entity, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, px,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use mcp_svc::{Inspection, McpServer, ToolInfo};
 use panel_api::{Icon, PanelCtx, PanelId, PanelProvider, PanelZone, WidthClass};
 use theme::{Radius, Theme};
 use ui_kit::{
-    Button, ButtonSize, IconButton, ScrollArea, Spinner, TextField, TextFieldEvent, WireFill,
-    WireRect, Wireframe, icon,
+    Button, ButtonSize, IconButton, ScrollArea, Spinner, TextField, TextFieldEvent, Toggle,
+    WireFill, WireRect, Wireframe, icon,
 };
 
 use crate::model::{McpModel, Status};
@@ -181,7 +181,10 @@ impl McpPanel {
         let c = theme.colors;
         let ty = theme.typography;
         let project = project_root(&self.ctx)
-            .and_then(|root| root.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .and_then(|root| {
+                root.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
             .unwrap_or_else(|| "Sin proyecto".to_string());
         let discovering = self.model.read(cx).is_discovering();
         div()
@@ -323,25 +326,20 @@ impl McpPanel {
             ))
             .child(self.meta_line(theme, "Transporte", server.transport.summary()));
         if !server.env_keys.is_empty() {
-            column = column.child(self.meta_line(
-                theme,
-                "Variables",
-                server.env_keys.join(", "),
-            ));
+            column = column.child(self.meta_line(theme, "Variables", server.env_keys.join(", ")));
         }
         if !server.header_keys.is_empty() {
-            column = column.child(self.meta_line(
-                theme,
-                "Cabeceras",
-                server.header_keys.join(", "),
-            ));
+            column =
+                column.child(self.meta_line(theme, "Cabeceras", server.header_keys.join(", ")));
         }
         column
             .child(
                 div()
                     .text_size(px(ty.ui_size_xs))
                     .text_color(c.muted)
-                    .child("Solo se muestran los nombres; los valores nunca se leen en la interfaz."),
+                    .child(
+                        "Solo se muestran los nombres; los valores nunca se leen en la interfaz.",
+                    ),
             )
             .into_any_element()
     }
@@ -395,7 +393,11 @@ impl McpPanel {
             );
         }
         for param in &tool.params {
-            let required = if param.required { " · obligatorio" } else { "" };
+            let required = if param.required {
+                " · obligatorio"
+            } else {
+                ""
+            };
             row = row.child(
                 div()
                     .pl(px(18.0))
@@ -536,8 +538,7 @@ impl McpPanel {
                 .size(ButtonSize::Sm)
                 .disabled(matches!(status, Status::Loading))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.model
-                        .update(cx, |model, cx| model.reinspect(&key, cx));
+                    this.model.update(cx, |model, cx| model.reinspect(&key, cx));
                 })),
         )
         .into_any_element()
@@ -590,19 +591,45 @@ impl McpPanel {
                     .text_size(px(ty.ui_size_md))
                     .child(server.name.clone()),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(Radius::CHIP))
-                    .bg(c.surface_3)
-                    .text_size(px(ty.ui_size_xs))
-                    .text_color(c.muted)
-                    .child(server.transport.label()),
-            )
-            .child(self.status_chip(theme, status));
+            .when_some(server.managed, |row, managed| {
+                let model = self.model.clone();
+                let kind = managed.kind;
+                let toggle_id = format!("mcp-managed-toggle-{key}");
+                let toggle_selector = toggle_id.clone();
+                row.child(
+                    div()
+                        .flex_none()
+                        .id(SharedString::from(toggle_id))
+                        .debug_selector(move || toggle_selector)
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            Toggle::new(format!("mcp-toggle-{key}"), theme)
+                                .on(managed.enabled)
+                                .on_change(move |on, _, cx| {
+                                    model.update(cx, |model, cx| {
+                                        model.set_managed_enabled(kind, on, cx)
+                                    });
+                                }),
+                        ),
+                )
+            })
+            .when(server.managed.is_none(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(Radius::CHIP))
+                        .bg(c.surface_3)
+                        .text_size(px(ty.ui_size_xs))
+                        .text_color(c.muted)
+                        .child(server.transport.label()),
+                )
+            })
+            .when(server.managed.is_none(), |row| {
+                row.child(self.status_chip(theme, status))
+            });
 
         let body = self.body(theme, server, &key, status, cx);
         div()
@@ -709,14 +736,7 @@ impl Render for McpPanel {
             .font_family(ty.ui_family)
             .text_color(c.text)
             .child(self.header(&theme, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .child(body),
-            )
+            .child(div().flex_1().min_h(px(0.0)).flex().flex_col().child(body))
             .child(
                 div()
                     .flex_none()

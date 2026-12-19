@@ -97,6 +97,36 @@ fn the_smart_tint_toggle_is_saved_to_the_terminal_table(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn the_dronte_connection_toggle_is_saved_to_the_dronte_table(cx: &mut TestAppContext) {
+    let f = fixture(cx, TEMPLATE);
+    assert!(f.view.read_with(cx, |v, _| v.config().dronte.enabled));
+    f.view.update(cx, |v, cx| {
+        v.edit_cfg(cx, |c| c.dronte.enabled = false);
+    });
+    settle(cx);
+    let saved = disk(&f);
+    assert!(saved.contains("[dronte]"), "{saved}");
+    assert!(saved.contains("enabled = false"), "{saved}");
+    assert!(!Config::parse(&saved).unwrap().config.dronte.enabled);
+
+    // «Ruta de Dronte» is saved in the same table and applies on Enter/leave.
+    f.view.update(cx, |v, cx| {
+        crate::fields::apply(v, "dronte_path", r"C:\Dronte\dronte.exe", cx);
+    });
+    settle(cx);
+    let saved = disk(&f);
+    assert_eq!(
+        Config::parse(&saved).unwrap().config.dronte.path.as_deref(),
+        Some(r"C:\Dronte\dronte.exe")
+    );
+    f.view.update(cx, |v, cx| {
+        crate::fields::apply(v, "dronte_path", "   ", cx);
+    });
+    settle(cx);
+    assert_eq!(Config::parse(&disk(&f)).unwrap().config.dronte.path, None);
+}
+
+#[gpui::test]
 fn a_burst_of_edits_is_one_write(cx: &mut TestAppContext) {
     let f = fixture(cx, TEMPLATE);
     let saved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -507,6 +537,123 @@ fn flush_writes_immediately(cx: &mut TestAppContext) {
         v.flush();
     });
     assert!(disk(&f).contains("confirm_sensitive = false"));
+}
+
+#[gpui::test]
+fn skills_section_writes_the_chosen_scope_and_preserves_the_files(cx: &mut TestAppContext) {
+    use crate::SkillState;
+    use crate::skills_ui::SkillScope;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, TEMPLATE).unwrap();
+    let config = Config::load_from(&path).unwrap().config;
+
+    let project = dir.path().join("project");
+    let claude = dir.path().join("claude");
+    let skill = |base: &std::path::Path, name: &str, desc: &str| {
+        let file = base.join(name).join("SKILL.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            format!("---\nname: {name}\ndescription: {desc}\n---\n"),
+        )
+        .unwrap();
+    };
+    skill(
+        &project.join(".claude/skills"),
+        "deploy",
+        "Despliega el servicio",
+    );
+    skill(&claude.join("skills"), "pdf", "Lee y revisa PDFs");
+    let install = claude.join("plugins/cache/mkt/superpowers/1.0");
+    skill(&install.join("skills"), "brainstorm", "Lluvia de ideas");
+    std::fs::write(
+        claude.join("plugins/installed_plugins.json"),
+        format!(
+            r#"{{"version":2,"plugins":{{"superpowers@mkt":[{{"scope":"user","installPath":{:?}}}]}}}}"#,
+            install.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let project_settings = project.join(".claude/settings.local.json");
+    std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
+    std::fs::write(&project_settings, r#"{"permissions":{"allow":["Read"]}}"#).unwrap();
+    let global_settings = claude.join("settings.json");
+    std::fs::write(
+        &global_settings,
+        r#"{"theme":"dark","skillOverrides":{"legacy":"name-only"}}"#,
+    )
+    .unwrap();
+
+    let options = SettingsOptions {
+        registry: Some(Arc::new(GrammarRegistry::new(dir.path().join("plugins")))),
+        fetcher: Some(Arc::new(LocalFetcher {
+            archives_dir: dist(),
+        })),
+        project_root: Some(project),
+        claude_dir: Some(claude),
+        ..SettingsOptions::new(path, "0.0.1")
+    };
+    let view = cx.new(|cx| SettingsView::new(config, Theme::dark(), options, cx));
+    view.update(cx, |v, cx| v.set_section(Section::Skills, cx));
+    let states = view.read_with(cx, |v, _| {
+        (
+            v.skills.scope,
+            v.skills.entries.len(),
+            v.skills.error.clone(),
+        )
+    });
+    assert_eq!(states.0, SkillScope::Project);
+    assert_eq!(states.1, 3, "project, user and plugin skills are listed");
+    assert_eq!(states.2, None);
+
+    view.update(cx, |v, cx| {
+        v.set_skill_state("deploy", SkillState::Off, SkillScope::Project, cx)
+    });
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&project_settings).unwrap()).unwrap();
+    assert_eq!(doc["skillOverrides"]["deploy"], "off");
+    assert_eq!(doc["permissions"]["allow"][0], "Read");
+    let global_text = std::fs::read_to_string(&global_settings).unwrap();
+    assert!(
+        !global_text.contains("deploy"),
+        "project scope leaves global alone"
+    );
+
+    view.update(cx, |v, cx| {
+        v.set_skills_scope(SkillScope::Global, cx);
+        v.set_skill_state("pdf", SkillState::NameOnly, SkillScope::Global, cx);
+    });
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&global_settings).unwrap()).unwrap();
+    assert_eq!(doc["theme"], "dark");
+    assert_eq!(doc["skillOverrides"]["legacy"], "name-only");
+    assert_eq!(doc["skillOverrides"]["pdf"], "name-only");
+
+    view.update(cx, |v, cx| {
+        v.disable_user_skills(SkillScope::Global, cx);
+    });
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&global_settings).unwrap()).unwrap();
+    assert_eq!(doc["skillOverrides"]["pdf"], "off");
+
+    view.update(cx, |v, cx| {
+        v.enable_all_skills(SkillScope::Global, cx);
+    });
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&global_settings).unwrap()).unwrap();
+    assert_eq!(doc["theme"], "dark");
+    assert!(doc["skillOverrides"].get("pdf").is_none());
+    assert_eq!(
+        doc["skillOverrides"]["legacy"], "name-only",
+        "unknown entries of the same file are preserved"
+    );
+
+    // Plugin skills cannot be toggled from here: the view has no method that touches them, and
+    // the written files never contain a plugin key.
+    let project_text = std::fs::read_to_string(&project_settings).unwrap();
+    assert!(!project_text.contains("superpowers"));
 }
 
 // ----- keyboard and pointer contracts (ui_kit::testing: no real input is injected) ---------------

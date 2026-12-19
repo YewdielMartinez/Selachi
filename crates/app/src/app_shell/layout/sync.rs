@@ -12,7 +12,11 @@ impl AppShell {
 
     /// Creates the picker entity and the placement memory. Called once when the shell mounts its
     /// panels; the `Ctrl+Shift+P` chord itself is bound by `keybindings` (`panels.toggle`).
-    pub(in crate::app_shell) fn init_panels_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app_shell) fn init_panels_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if cx.try_global::<PanelsUi>().is_some() {
             return;
         }

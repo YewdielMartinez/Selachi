@@ -12,6 +12,8 @@ agents_driver = { version = "0.1.0", path = "../agents_driver" }
 agents_svc = { version = "0.0.1", path = "../agents_svc" }
 anyhow.workspace = true
 chat_core = { version = "0.1.0", path = "../chat_core" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dronte_link = { version = "0.0.1", path = "../dronte_link" }
 env_logger.workspace = true
 futures.workspace = true
 git_svc = { version = "0.1.0", path = "../git_svc" }
@@ -31,6 +33,7 @@ toml = "0.8"
 ui_agentmap = { version = "0.1.0", path = "../ui_agentmap" }
 ui_chat = { version = "0.1.0", path = "../ui_chat" }
 ui_doctor = { path = "../ui_doctor" }
+ui_dronte = { version = "0.1.0", path = "../ui_dronte" }
 ui_git = { path = "../ui_git" }
 ui_layout = { version = "0.1.0", path = "../ui_layout" }
 ui_mcp = { path = "../ui_mcp" }

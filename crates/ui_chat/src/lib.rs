@@ -61,9 +61,15 @@ mod chat_view;
 mod columns;
 mod compare;
 mod composer;
+mod context_meter;
 pub mod copy;
 mod copy_ui;
-mod context_meter;
+mod dronte;
+mod dronte_cards;
+mod dronte_mentions;
+mod dronte_sql;
+mod dronte_table;
+mod dronte_table_view;
 mod find_bar;
 mod hub;
 pub mod limit_card;
@@ -73,13 +79,16 @@ mod mentions;
 mod options;
 mod panel;
 mod paths;
+mod permission;
+mod plans_panel;
 mod questions;
 mod resume_card;
 mod row_view;
 pub mod rows;
-mod slash;
+pub mod slash;
 mod status_bar;
 mod tab;
+mod taste_ui;
 mod templates;
 mod thread_list;
 mod thumb;
@@ -106,6 +115,11 @@ pub use compare::{
 pub use composer::{
     ButtonMode, Composer, ComposerEvent, ComposerState, Popup, Preview, button_mode, is_image_path,
 };
+pub use dronte::{
+    DraggedTable, DronteApi, DronteClient, DronteDiagram, DronteIssue, DrontePresence,
+    DronteReport, contains_entity, diagram_mentions, dronte_origin_label, entity_block_language,
+    entity_language, issue_kind_label, production_strip_text, rows_chip_label,
+};
 pub use hub::{
     ApiRequestKind, ChatEvent, ChatEventBus, ChatHub, DraftPrefill, ExportFormat, FilesReady,
     LimitOptions, LimitOptionsChanged, ModelsReady, PathAction, ScheduleGlobal, SchedulesChanged,
@@ -116,22 +130,22 @@ pub use lineage::{
     delegation_cost, delegation_line, external_note_line, files_label, nest, run_state_label,
     subagents_summary, task_title_of, visible_rows,
 };
-pub use md::{MdBody, ParsedMd, parse_markdown, render_md, render_md_selectable};
+pub use md::{MdBody, ParsedMd, dronte_sql_block, parse_markdown, render_md, render_md_selectable};
 pub use mentions::{MentionQuery, filter_files, mention_at, walk_files};
 pub use options::{
     AgentOption, ChatStart, EFFORTS, ModelOption, PERMISSION_ORDER, agent_from_name, agent_mark,
-    claude_catalog, default_agents, effort_label, efforts_for, model_effort_label, model_label,
-    models_for, permission_from_key, permission_hint, permission_key, permission_label,
-    pretty_model,
+    agent_name, claude_catalog, default_agents, effort_label, efforts_for, model_effort_label,
+    model_label, models_for, permission_from_key, permission_hint, permission_key,
+    permission_label, pretty_model,
 };
 pub use panel::{CHAT_PANEL_ID, ChatPanel, ChatPanelEvent, ChatPanelProvider};
 pub use tab::ChatTab;
-pub use widgets::menu_row;
 pub use thread_list::{
     DeleteDialog, GroupKey, GroupMode, ListItem, PANEL_ID as THREADS_PANEL_ID, ThreadListView,
     ThreadsPanelProvider, build_items, subtitle,
 };
 pub use util::{format_cost, format_duration_ms, format_tokens, read_branch};
+pub use widgets::menu_row;
 
 gpui::actions!(ui_chat, [ReopenClosedThread, FindInThread]);
 

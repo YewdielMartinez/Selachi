@@ -62,11 +62,10 @@ impl AppShell {
         // Closed tabs keep their job until it is empty (orphans); the process model notifies on job
         // events, which is when to check. Only when the procs panel is on.
         if let Some(procs) = services.procs() {
-            self._subs
-                .push(cx.observe(&procs, |this, _, cx| {
-                    this.prune_closed_owners(cx);
-                    this.sync_task_feed(cx);
-                }));
+            self._subs.push(cx.observe(&procs, |this, _, cx| {
+                this.prune_closed_owners(cx);
+                this.sync_task_feed(cx);
+            }));
             // "Tareas" tab: a problem's file opens in the viewer, "Mandar al agente" opens the chat.
             self._subs.push(cx.subscribe_in(
                 &procs,

@@ -19,6 +19,7 @@ use chat_core::{
 use serde_json::Value;
 
 use crate::artifacts::{ArtifactIndex, ArtifactSpec, TodoItem};
+use crate::dronte_table::DronteTable;
 use crate::limit_card::LimitCard;
 use crate::md::MdBody;
 
@@ -69,6 +70,8 @@ pub enum RowKind {
     User {
         text: String,
         attachments: Vec<PathBuf>,
+        /// Parsed Dronte result attachments of this message (mini tables, M4).
+        dronte_tables: Vec<Rc<DronteTable>>,
         /// Checkpoint taken before the turn ("Restaurar hasta aquí" needs it).
         checkpoint: Option<chat_core::CheckpointRef>,
     },
@@ -110,6 +113,8 @@ pub enum RowKind {
         status: ToolStatus,
         duration_ms: Option<i64>,
         summary: Option<String>,
+        /// The MCP server and tool when the call went to an MCP server (shown as a chip).
+        mcp: Option<(String, String)>,
     },
     /// A skill the agent invoked (Claude Code's `Skill` tool): shown as a chip, not raw JSON.
     Skill {
@@ -145,6 +150,9 @@ pub enum RowKind {
     Plan {
         body: MdBody,
         version: u32,
+        /// The `ExitPlanMode` approval that goes with this plan (id and state), when the agent
+        /// asked for one: it drives the "Aceptar y construir" footer and the status label.
+        approval: Option<(String, ApprovalState)>,
     },
     /// The agent's task list (`TodoWrite`) with status icons and progress.
     Todos {
@@ -214,7 +222,6 @@ pub fn command_text(run: &ToolRun) -> String {
     }
     run.title.clone()
 }
-
 
 /// The skill a Claude Code `Skill` tool call invokes (`{"skill": "pdf"}`), if this is one.
 fn skill_name(run: &ToolRun) -> Option<String> {
@@ -334,6 +341,7 @@ fn artifact_row(seq: u32, ix: u16, spec: &ArtifactSpec) -> Rc<ChatRow> {
             RowKind::Plan {
                 body: MdBody::new(markdown.clone()),
                 version: *version,
+                approval: None,
             }
         }
         ArtifactSpec::Todos { items, latest } => {
@@ -352,13 +360,7 @@ fn artifact_row(seq: u32, ix: u16, spec: &ArtifactSpec) -> Rc<ChatRow> {
     ChatRow::new(key, h.finish(), kind)
 }
 
-fn run_row(
-    seq: u32,
-    ix: u16,
-    fp: u64,
-    block: &Block,
-    arts: &ArtifactIndex,
-) -> Option<Rc<ChatRow>> {
+fn run_row(seq: u32, ix: u16, fp: u64, block: &Block, arts: &ArtifactIndex) -> Option<Rc<ChatRow>> {
     let key = RowKey::Block(seq, ix);
     if let Some(spec) = arts.get(seq, ix) {
         return Some(artifact_row(seq, ix, spec));
@@ -409,6 +411,10 @@ fn run_row(
                     status: r.status,
                     duration_ms: r.duration_ms(),
                     summary: r.summary.clone().filter(|s| !s.trim().is_empty()),
+                    mcp: match &r.kind {
+                        ToolKind::Other(name) => crate::slash::mcp_parts(name),
+                        _ => None,
+                    },
                 },
             )),
         },
@@ -434,9 +440,17 @@ fn message_rows(m: &Message, arts: &ArtifactIndex) -> Vec<Rc<ChatRow>> {
                 ));
             }
             let text = m.plain_text();
+            let dronte_tables: Vec<Rc<DronteTable>> = m
+                .attachments
+                .iter()
+                .filter_map(|p| DronteTable::from_attachment(p).map(Rc::new))
+                .collect();
             let mut h = DefaultHasher::new();
             hash_text(&mut h, &text);
             m.attachments.len().hash(&mut h);
+            for table in &dronte_tables {
+                table.content_hash().hash(&mut h);
+            }
             m.checkpoint.as_ref().map(|c| c.id.clone()).hash(&mut h);
             out.push(ChatRow::new(
                 RowKey::User(seq),
@@ -444,6 +458,7 @@ fn message_rows(m: &Message, arts: &ArtifactIndex) -> Vec<Rc<ChatRow>> {
                 RowKind::User {
                     text,
                     attachments: m.attachments.clone(),
+                    dronte_tables,
                     checkpoint: m.checkpoint.clone(),
                 },
             ));
@@ -539,13 +554,14 @@ fn message_rows(m: &Message, arts: &ArtifactIndex) -> Vec<Rc<ChatRow>> {
 /// An absolute image path in `raw` (`C:\x.png`, `/c/x.png` from Git Bash), when the file exists.
 fn existing_image(raw: &str) -> Option<PathBuf> {
     let raw = raw.trim().trim_matches(['"', '\'']);
-    let path = match raw.as_bytes() {
-        // Git Bash spells `C:\x` as `/c/x`.
-        [b'/', d, b'/', ..] if cfg!(windows) && d.is_ascii_alphabetic() => {
-            PathBuf::from(format!("{}:{}", (*d as char).to_ascii_uppercase(), &raw[2..]))
-        }
-        _ => PathBuf::from(raw),
-    };
+    let path =
+        match raw.as_bytes() {
+            // Git Bash spells `C:\x` as `/c/x`.
+            [b'/', d, b'/', ..] if cfg!(windows) && d.is_ascii_alphabetic() => PathBuf::from(
+                format!("{}:{}", (*d as char).to_ascii_uppercase(), &raw[2..]),
+            ),
+            _ => PathBuf::from(raw),
+        };
     (path.is_absolute() && crate::composer::is_image_path(&path) && path.is_file()).then_some(path)
 }
 
@@ -627,9 +643,7 @@ pub fn build_rows(st: &ThreadState, cache: &mut RowCache) -> Vec<Rc<ChatRow>> {
         // older cards even though those messages themselves did not change.
         let pinned = arts.contains_seq(m.seq);
         match cache.msgs.get(&m.seq) {
-            Some((cached, rows)) if *cached == fp && !pinned => {
-                out.extend(rows.iter().cloned())
-            }
+            Some((cached, rows)) if *cached == fp && !pinned => out.extend(rows.iter().cloned()),
             _ => {
                 let rows = message_rows(m, &arts);
                 out.extend(rows.iter().cloned());
@@ -637,6 +651,7 @@ pub fn build_rows(st: &ThreadState, cache: &mut RowCache) -> Vec<Rc<ChatRow>> {
             }
         }
     }
+    link_plan_approvals(&mut out);
     let count = st.messages.len() as u32;
     cache.msgs.retain(|seq, _| *seq < count);
     match st.status {
@@ -667,6 +682,39 @@ pub fn build_rows(st: &ThreadState, cache: &mut RowCache) -> Vec<Rc<ChatRow>> {
         ));
     }
     out
+}
+
+/// Pairs every plan row with the first `ExitPlanMode` approval after it (before the next plan):
+/// the plan card then owns the accept / refine buttons and the approval row stays silent.
+fn link_plan_approvals(rows: &mut [Rc<ChatRow>]) {
+    for i in 0..rows.len() {
+        let RowKind::Plan { body, version, .. } = &rows[i].kind else {
+            continue;
+        };
+        let found = rows[i + 1..]
+            .iter()
+            .take_while(|r| !matches!(r.kind, RowKind::Plan { .. }))
+            .find_map(|r| match &r.kind {
+                RowKind::Approval {
+                    request_id,
+                    tool,
+                    state,
+                    ..
+                } if tool == crate::artifacts::PLAN_TOOL => Some((request_id.clone(), *state)),
+                _ => None,
+            });
+        let Some(found) = found else { continue };
+        let mut h = DefaultHasher::new();
+        rows[i].fp.hash(&mut h);
+        found.0.hash(&mut h);
+        found.1.hash(&mut h);
+        let kind = RowKind::Plan {
+            body: body.clone(),
+            version: *version,
+            approval: Some(found),
+        };
+        rows[i] = ChatRow::new(rows[i].key.clone(), h.finish(), kind);
+    }
 }
 
 /// The row of a usage limit card (its fingerprint is the card itself).
@@ -957,12 +1005,12 @@ mod tests {
             .find(|m| m.role == Role::Assistant)
             .expect("assistant message");
         // In order, once each; the missing file and the Markdown image are not added.
-        assert_eq!(message_images(assistant), vec![shot.clone(), spaced.clone()]);
-        let rows = build_rows(&s, &mut RowCache::default());
         assert_eq!(
-            kinds(&rows).iter().filter(|k| **k == "images").count(),
-            1
+            message_images(assistant),
+            vec![shot.clone(), spaced.clone()]
         );
+        let rows = build_rows(&s, &mut RowCache::default());
+        assert_eq!(kinds(&rows).iter().filter(|k| **k == "images").count(), 1);
         let paths = rows
             .iter()
             .find_map(|r| match &r.kind {
@@ -1017,7 +1065,7 @@ mod tests {
         let (version, markdown) = rows
             .iter()
             .find_map(|r| match &r.kind {
-                RowKind::Plan { body, version } => Some((*version, body.text().to_string())),
+                RowKind::Plan { body, version, .. } => Some((*version, body.text().to_string())),
                 _ => None,
             })
             .expect("a plan row");

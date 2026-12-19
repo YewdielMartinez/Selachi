@@ -186,6 +186,8 @@ impl SettingsView {
             Section::Design => self.design(narrow, cx),
             Section::Terminal => self.terminal(narrow, cx),
             Section::Agents => self.agents_section(narrow, cx),
+            Section::Skills => self.skills_section(narrow, cx),
+            Section::Taste => self.taste_section(narrow, cx),
             Section::Git => self.git(narrow, cx),
             Section::Processes => self.processes(narrow, cx),
             Section::Plugins => self.plugins_section(narrow, cx),

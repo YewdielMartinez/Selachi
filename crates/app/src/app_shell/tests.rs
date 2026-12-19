@@ -1016,8 +1016,15 @@ mod window {
         });
     }
 
+    /// Serializes the tests that open the real chat store: `chat.db` is one SQLite file per
+    /// data dir, and several parallel opens of a brand-new schema contend on its lock.
+    static CHAT_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     mod agentmap_layout;
     mod chat_send;
+    mod dronte;
+    mod dronte_peer;
+    mod dronte_rev12;
     mod keys;
     mod panel_drag;
     mod projects;

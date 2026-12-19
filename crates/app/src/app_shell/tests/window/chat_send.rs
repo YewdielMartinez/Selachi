@@ -48,8 +48,14 @@ fn sending_a_file_mentions_it_in_a_new_chat_then_in_the_chat_in_front(cx: &mut T
     std::fs::write(&main, "fn main() {}").unwrap();
     let readme = project.join("README.md");
     std::fs::write(&readme, "# x").unwrap();
-    vcx.update(|_, cx| shell.update(cx, |s, cx| s.chat.update(cx, |c, cx| c.ensure(cx))));
-    wait_for_chat(&shell, vcx);
+    {
+        // `chat.db` is one SQLite file per data dir: serialize the brand-new schema open.
+        let _guard = super::CHAT_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.chat.update(cx, |c, cx| c.ensure(cx))));
+        wait_for_chat(&shell, vcx);
+    }
 
     // No chat open: a new one opens in the project, with the mention in its composer.
     send(&shell, vcx, main, project.clone());

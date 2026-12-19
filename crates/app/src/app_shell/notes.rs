@@ -99,6 +99,9 @@ impl AppShell {
                     NotesEvent::OpenThread { thread } => {
                         this.open_chat_thread(ThreadId(*thread), window, cx)
                     }
+                    NotesEvent::OpenInDronte { sql, connection } => {
+                        this.dronte_open_sql(sql.clone(), connection.clone(), cx)
+                    }
                     NotesEvent::Changed | NotesEvent::ShowShortcuts => {}
                 },
             ),

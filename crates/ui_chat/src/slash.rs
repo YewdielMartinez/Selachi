@@ -297,10 +297,38 @@ pub struct SkillEntry {
 }
 
 impl SkillEntry {
-    /// The discrete scope badge of the catalog and the chip: `Proyecto`, `Usuario`, the plugin name.
+    /// The discrete scope badge of the catalog and the chip: `Proyecto`, `Usuario`, the plugin name
+    /// (`MCP` for an MCP prompt).
     pub fn scope_badge(&self) -> String {
+        if self.mcp().is_some() {
+            return "MCP".into();
+        }
         source_badge(&self.source)
     }
+
+    /// The server and prompt of an MCP prompt (`/mcp__server__prompt`), `None` for a skill.
+    pub fn mcp(&self) -> Option<(String, String)> {
+        mcp_parts(&self.name)
+    }
+
+    /// What its chip shows: the skill's name, or `server · prompt` for an MCP prompt.
+    pub fn chip_label(&self) -> String {
+        match self.mcp() {
+            Some((server, prompt)) => format!("{server} · {prompt}"),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// The server and tool (or prompt) an MCP name points at: `mcp__server__tool` (Claude Code's
+/// tools and prompts) or `server/tool` (Codex's MCP calls). `None` for anything else.
+pub fn mcp_parts(name: &str) -> Option<(String, String)> {
+    let (server, tool) = match name.strip_prefix("mcp__") {
+        Some(rest) => rest.split_once("__")?,
+        None => name.split_once('/')?,
+    };
+    let ok = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace) && !s.contains('/');
+    (ok(server) && ok(tool)).then(|| (server.to_string(), tool.to_string()))
 }
 
 /// The label of a command/skill source (`Proyecto`, `Usuario`, the plugin name).
@@ -375,7 +403,12 @@ impl SkillIndex {
             .map(Path::to_path_buf)
             .or_else(|| home.map(|h| h.join(".claude")));
         if let Some(user) = user {
-            push_skill_dir(&mut entries, &user.join("skills"), &CommandSource::User, None);
+            push_skill_dir(
+                &mut entries,
+                &user.join("skills"),
+                &CommandSource::User,
+                None,
+            );
             for (name, install) in plugin_roots(&user) {
                 push_skill_dir(
                     &mut entries,
@@ -478,10 +511,7 @@ fn push_skill_dir(
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut folders: Vec<_> = rd
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .collect();
+    let mut folders: Vec<_> = rd.flatten().filter(|e| e.path().is_dir()).collect();
     folders.sort_by_key(|e| e.file_name());
     for e in folders {
         let file = e.path().join("SKILL.md");
@@ -815,9 +845,23 @@ pub fn skill_uses(text: &str, index: &SkillIndex, commands: &[&[SlashCommand]]) 
         .collect()
 }
 
-/// A skill the agent reported under `name` (exact, else its bare name), as a path-less entry.
+/// A skill the agent reported under `name` (exact, else its bare name), as a path-less entry. An
+/// MCP prompt the agent reported (`mcp__server__prompt`, exact name only) counts too, so it gets
+/// a chip like a skill.
 fn reported_skill(commands: &[&[SlashCommand]], name: &str) -> Option<SkillEntry> {
     let want = name.trim();
+    if want.starts_with("mcp__") {
+        let found = commands
+            .iter()
+            .flat_map(|list| list.iter())
+            .find(|c| c.name.eq_ignore_ascii_case(want) && mcp_parts(&c.name).is_some())?;
+        return Some(SkillEntry {
+            name: found.name.clone(),
+            description: found.description.clone(),
+            path: PathBuf::new(),
+            source: found.source.clone(),
+        });
+    }
     let base = want.rsplit(':').next().unwrap_or(want);
     let skills = || {
         commands
@@ -851,7 +895,11 @@ pub fn remove_skill_tokens(text: &str, ranges: &[Range<usize>]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
     for r in sorted {
-        if r.start < last || r.end > text.len() || !text.is_char_boundary(r.start) || !text.is_char_boundary(r.end) {
+        if r.start < last
+            || r.end > text.len()
+            || !text.is_char_boundary(r.start)
+            || !text.is_char_boundary(r.end)
+        {
             continue;
         }
         out.push_str(&text[last..r.start]);
@@ -980,7 +1028,11 @@ pub fn filter_commands(commands: &[SlashCommand], query: &str, limit: usize) -> 
 
 /// The best `limit` skills for `query` (the mid-message palette, where a `/` after whitespace may
 /// only invoke a skill: built-in and custom commands stay start-only).
-pub fn filter_skills_only(commands: &[SlashCommand], query: &str, limit: usize) -> Vec<SlashCommand> {
+pub fn filter_skills_only(
+    commands: &[SlashCommand],
+    query: &str,
+    limit: usize,
+) -> Vec<SlashCommand> {
     let skills: Vec<SlashCommand> = commands
         .iter()
         .filter(|c| section_of(c) == Section::Skills)
@@ -1010,9 +1062,14 @@ pub fn native_commands(agent: &AgentKind) -> Vec<SlashCommand> {
             mk("model", "Cambiar de modelo"),
         ],
     };
+    out.push(mk("plans", "Planes de este chat y de todos los hilos"));
     out.push(mk(
         agents_driver::commands::RELOAD_COMMAND,
         "Vuelve a leer las skills y comandos del disco",
+    ));
+    out.push(mk(
+        "taste",
+        "Guarda una preferencia tuya (sin texto: abre Ajustes › Taste)",
     ));
     out
 }
@@ -1066,7 +1123,10 @@ mod tests {
         assert!(at_space.leading, "leading spaces still count as the start");
         // A second `/` after whitespace opens the palette too, but it is not leading.
         let later = slash_at("hola /x", 7).unwrap();
-        assert_eq!((later.range, later.query.as_str(), later.leading), (5..7, "x", false));
+        assert_eq!(
+            (later.range, later.query.as_str(), later.leading),
+            (5..7, "x", false)
+        );
         // caret already in the arguments, not a command at all, or a path
         assert!(slash_at("/compact now", 9).is_none());
         assert!(slash_at("/usr/bin", 4).is_none());
@@ -1228,7 +1288,7 @@ mod tests {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        assert_eq!(codex, ["reload-skills"]);
+        assert_eq!(codex, ["plans", "reload-skills", "taste"]);
     }
 
     #[test]
@@ -1367,7 +1427,12 @@ mod tests {
         let proj = root.join("proj");
         let home = root.join("home");
         let index = SkillIndex::scan(Some(&proj), Some(&home), None);
-        let get = |n: &str| index.get(n).cloned().unwrap_or_else(|| panic!("missing {n}"));
+        let get = |n: &str| {
+            index
+                .get(n)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing {n}"))
+        };
         assert_eq!(get("deploy").scope_badge(), "Proyecto");
         assert_eq!(get("pdf").description, "Lee y revisa PDFs");
         assert_eq!(get("pdf").scope_badge(), "Usuario");
@@ -1477,10 +1542,7 @@ mod tests {
     #[test]
     fn skill_tokens_split_on_whitespace_and_only_keep_slash_words() {
         let toks = skill_tokens("  /a b\t/c\n/d/e /f");
-        let got: Vec<(&str, bool)> = toks
-            .iter()
-            .map(|t| (t.name.as_str(), t.leading))
-            .collect();
+        let got: Vec<(&str, bool)> = toks.iter().map(|t| (t.name.as_str(), t.leading)).collect();
         assert_eq!(got, [("a", true), ("c", false), ("f", false)]);
         // multi-byte neighbours keep byte ranges exact
         let t = skill_tokens("ñ /é").pop().unwrap();
@@ -1552,7 +1614,10 @@ mod tests {
         let root = skill_fixture();
         let proj = root.join("proj");
         let home = root.join("home");
-        put_index(Some(&proj), SkillIndex::scan(Some(&proj), Some(&home), None));
+        put_index(
+            Some(&proj),
+            SkillIndex::scan(Some(&proj), Some(&home), None),
+        );
         let out = prepare_message(
             "/deploy revisa /pdf y /superpowers:brainstorm y no /desconocida",
             Some(&proj),
@@ -1569,7 +1634,10 @@ mod tests {
             out.contains("superpowers:brainstorm (lee su SKILL.md: @"),
             "{out}"
         );
-        assert!(!out.contains("deploy (lee"), "the first skill stays /name only");
+        assert!(
+            !out.contains("deploy (lee"),
+            "the first skill stays /name only"
+        );
         assert!(out.contains("/desconocida"), "unknown words are plain text");
         // A single leading skill sends exactly what was typed.
         assert_eq!(
@@ -1578,7 +1646,11 @@ mod tests {
         );
         // Repeating a skill appends it once.
         let repeated = prepare_message("/deploy /pdf /pdf /pdf fix", Some(&proj));
-        assert_eq!(repeated.matches("pdf (lee su SKILL.md:").count(), 1, "{repeated}");
+        assert_eq!(
+            repeated.matches("pdf (lee su SKILL.md:").count(),
+            1,
+            "{repeated}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1595,7 +1667,11 @@ mod tests {
         assert_eq!(base, "/deploy revisa /pdf y /pdf esto");
         let uses = unique_skill_uses(index.invocations(base));
         let names: Vec<&str> = uses.iter().map(|u| u.entry.name.as_str()).collect();
-        assert_eq!(names, ["deploy", "pdf"], "one chip per skill, no duplicates");
+        assert_eq!(
+            names,
+            ["deploy", "pdf"],
+            "one chip per skill, no duplicates"
+        );
         let ranges: Vec<Range<usize>> = index
             .invocations(base)
             .into_iter()
@@ -1636,7 +1712,10 @@ mod tests {
         let text = "asa
 /dotnet:dotnet-pinvoke
 /dot";
-        let reported = [skill("dotnet:dotnet-pinvoke", CommandSource::Plugin("dotnet".into()))];
+        let reported = [skill(
+            "dotnet:dotnet-pinvoke",
+            CommandSource::Plugin("dotnet".into()),
+        )];
         let none = SkillIndex::default();
         let uses = skill_uses(text, &none, &[&reported]);
         assert_eq!(uses.len(), 1, "the unfinished /dot is not a skill");
@@ -1648,6 +1727,36 @@ mod tests {
         assert!(skill_uses(text, &none, &[]).is_empty());
         // The bare name finds the plugin skill too.
         assert_eq!(skill_uses("/dotnet-pinvoke", &none, &[&reported]).len(), 1);
+    }
+
+    #[test]
+    fn a_reported_mcp_prompt_is_cited_as_a_chip() {
+        let reported = [mcp("mcp__github__review")];
+        let none = SkillIndex::default();
+        let uses = skill_uses("/mcp__github__review 42", &none, &[&reported]);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].entry.chip_label(), "github · review");
+        assert_eq!(uses[0].entry.scope_badge(), "MCP");
+        // Only the exact name: no bare-name fallback, nothing for an unreported prompt.
+        assert!(skill_uses("/review", &none, &[&reported]).is_empty());
+        assert!(skill_uses("/mcp__github__other", &none, &[&reported]).is_empty());
+    }
+
+    #[test]
+    fn mcp_names_split_into_server_and_tool() {
+        let parts = |n: &str| mcp_parts(n);
+        assert_eq!(
+            parts("mcp__github__create_issue"),
+            Some(("github".into(), "create_issue".into()))
+        );
+        assert_eq!(
+            parts("figma/get_file"),
+            Some(("figma".into(), "get_file".into()))
+        );
+        assert_eq!(parts("mcp__solo"), None);
+        assert_eq!(parts("Bash"), None);
+        assert_eq!(parts("a/b/c"), None);
+        assert_eq!(parts("/x"), None);
     }
 
     #[test]
@@ -1671,17 +1780,32 @@ mod tests {
 /dotnet:dotnet-pinvoke
 /dot";
         let r = skill_tokens(t)[0].range.clone();
-        assert_eq!(remove_skill_tokens(t, &[r]), "asa
-/dot");
-        assert_eq!(remove_skill_tokens("/a hola", std::slice::from_ref(&(0..2))), "hola");
-        assert_eq!(remove_skill_tokens("hola /a", std::slice::from_ref(&(5..7))), "hola");
-        assert_eq!(remove_skill_tokens("uno /a dos /a", &[4..6, 11..13]), "uno dos");
+        assert_eq!(
+            remove_skill_tokens(t, &[r]),
+            "asa
+/dot"
+        );
+        assert_eq!(
+            remove_skill_tokens("/a hola", std::slice::from_ref(&(0..2))),
+            "hola"
+        );
+        assert_eq!(
+            remove_skill_tokens("hola /a", std::slice::from_ref(&(5..7))),
+            "hola"
+        );
+        assert_eq!(
+            remove_skill_tokens("uno /a dos /a", &[4..6, 11..13]),
+            "uno dos"
+        );
         assert_eq!(remove_skill_tokens("sin nada", &[]), "sin nada");
     }
 
     #[test]
     fn a_skills_only_palette_has_only_the_skills_header() {
-        let items = vec![skill("a", CommandSource::User), skill("p:b", CommandSource::Plugin("p".into()))];
+        let items = vec![
+            skill("a", CommandSource::User),
+            skill("p:b", CommandSource::Plugin("p".into())),
+        ];
         let counts = palette_counts(&items);
         assert_eq!(counts, vec![(Section::Skills, 2)]);
         assert_eq!(section_label(Section::Skills), "Skills");

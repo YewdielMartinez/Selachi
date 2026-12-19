@@ -5,6 +5,32 @@ use super::*;
 use gpui::{ClipboardItem, KeyDownEvent, ScrollWheelEvent};
 use term_core::{KeyInput, encode_key};
 
+/// Longest pause between two Ctrl+C that still counts as insisting.
+pub(super) const CTRL_C_STREAK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The programs the shell `shell` is running: its direct children (validated by start time, so
+/// a reused pid is never taken), without the shell itself or console hosts.
+fn shell_children(shell: u32) -> Vec<u32> {
+    let procs = proc_svc::snapshot_with(proc_svc::SnapshotOptions { cmdline: false });
+    let Some(born) = procs
+        .iter()
+        .find(|p| p.pid == shell)
+        .and_then(|p| p.start_time)
+    else {
+        return Vec::new();
+    };
+    procs
+        .iter()
+        .filter(|p| p.ppid == shell && p.pid != shell)
+        .filter(|p| p.start_time.is_some_and(|t| t > born))
+        .filter(|p| {
+            !p.name.eq_ignore_ascii_case("conhost.exe")
+                && !p.name.eq_ignore_ascii_case("OpenConsole.exe")
+        })
+        .map(|p| p.pid)
+        .collect()
+}
+
 impl TerminalView {
     /// Types `text` at the prompt (newlines become Enter); `enter` presses Enter at the end. Used
     /// by the command palette: run a command, insert a snippet, `cd` into a project.
@@ -115,7 +141,12 @@ impl TerminalView {
         self.send(vec![0x0c], cx);
     }
 
-    pub(super) fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ks = &event.keystroke;
         let m = ks.modifiers;
         if self.hint.take().is_some() {
@@ -156,6 +187,9 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
+        if m.control && !m.shift && !m.alt && !m.platform && ks.key == "c" {
+            self.note_ctrl_c(cx);
+        }
         if m.control && !m.alt && !m.platform {
             match (ks.key.as_str(), m.shift) {
                 ("v", shift) if shift || TermSettings::current(cx).paste_ctrl_v => {
@@ -192,7 +226,52 @@ impl TerminalView {
         }
     }
 
-    pub(super) fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// A `^C` is about to go to the program. Some ignore it while they block (`aws login` waiting
+    /// for the browser: Python on Windows only sees Ctrl+C between calls), so insisting escalates:
+    /// the second one in a row says how to force it, the third terminates what the shell runs
+    /// (the shell stays, with its prompt back).
+    fn note_ctrl_c(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        let (count, last) = self.ctrl_c_streak;
+        let count = match last {
+            Some(t) if now.duration_since(t) <= CTRL_C_STREAK => count.saturating_add(1),
+            _ => 1,
+        };
+        self.ctrl_c_streak = (count, Some(now));
+        if count < 2 {
+            return;
+        }
+        let Some(shell) = self.session.as_ref().and_then(Session::pid) else {
+            return;
+        };
+        let running = shell_children(shell);
+        if running.is_empty() {
+            return;
+        }
+        if count == 2 {
+            self.hint = Some("¿No se detiene? Pulsa Ctrl+C otra vez para forzar el cierre.".into());
+            cx.notify();
+            return;
+        }
+        self.ctrl_c_streak = (0, None);
+        self.hint = Some("Programa forzado a cerrar.".into());
+        cx.notify();
+        cx.background_spawn(async move {
+            for pid in running {
+                if let Err(e) = proc_svc::terminate_tree(pid, std::time::Duration::ZERO) {
+                    log::warn!("terminal: could not force-close {pid}: {e}");
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn on_scroll(
+        &mut self,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let line_h = self.metrics(window).height;
         let dy = event.delta.pixel_delta(line_h).y;
         // Positive wheel delta = scroll up into history, which is also session.scroll's sign.

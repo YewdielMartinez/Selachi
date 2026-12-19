@@ -326,6 +326,11 @@ impl AppShell {
                 Default::default()
             },
             tab_menu: self.tab_menu_facts(shared),
+            dronte_notes: if unified {
+                self.dronte_project_notes()
+            } else {
+                HashMap::new()
+            },
             margin: Metrics::of(sl.density).margin,
         }
     }
@@ -484,6 +489,8 @@ impl AppShell {
             theme: self.theme,
             infos: shared.infos.clone(),
             flags: shared.flags.clone(),
+            tab_notice: self.dronte.tab_notice.clone(),
+            tab_pulse: self.dronte.tab_pulse.clone(),
             folded: self.tabstate.folded.clone(),
             group_by_project: self.config.tabs.group_by_project,
             known: self.spaces.known.clone(),

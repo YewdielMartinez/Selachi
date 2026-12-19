@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::managed;
 use crate::model::{Agent, DiscoveryPaths, McpServer, McpSource, Transport};
 
 /// Every configured server, sorted by file, project entry and name. No file is created or
@@ -45,10 +46,7 @@ pub fn discover(paths: &DiscoveryPaths) -> Vec<McpServer> {
         let codex = home.join(".codex").join("config.toml");
         out.extend(codex_servers(&codex));
 
-        let opencode = home
-            .join(".config")
-            .join("opencode")
-            .join("opencode.json");
+        let opencode = home.join(".config").join("opencode").join("opencode.json");
         if let Some(value) = read_json(&opencode) {
             let source = McpSource::new(Agent::Opencode, opencode, None);
             out.extend(json_servers(value.get("mcp"), &source));
@@ -59,6 +57,10 @@ pub fn discover(paths: &DiscoveryPaths) -> Vec<McpServer> {
             let source = McpSource::new(Agent::Gemini, gemini, None);
             out.extend(json_servers(value.get("mcpServers"), &source));
         }
+    }
+
+    if let Some(dronte) = managed::dronte_server(paths) {
+        out.push(dronte);
     }
 
     out.sort_by(|a, b| {
@@ -112,6 +114,7 @@ fn json_server(name: &str, value: &Value, source: &McpSource) -> Option<McpServe
         transport,
         env_keys: sorted_unique(env_keys),
         header_keys: sorted_unique(header_keys),
+        managed: None,
     })
 }
 
@@ -227,6 +230,7 @@ fn codex_server(name: &str, value: &toml::Value, source: &McpSource) -> Option<M
         transport,
         env_keys: sorted_unique(env_keys),
         header_keys: sorted_unique(header_keys),
+        managed: None,
     })
 }
 

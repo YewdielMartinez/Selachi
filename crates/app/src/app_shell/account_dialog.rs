@@ -104,13 +104,15 @@ impl AppShell {
                 .bare()
                 .placeholder("Pega aquí el código")
         });
-        let sub = cx.subscribe_in(&code, window, |this, _, ev: &TextFieldEvent, window, cx| {
-            match ev {
+        let sub = cx.subscribe_in(
+            &code,
+            window,
+            |this, _, ev: &TextFieldEvent, window, cx| match ev {
                 TextFieldEvent::Submit => this.account_submit_code(cx),
                 TextFieldEvent::Cancel => this.account_close(window, cx),
                 _ => {}
-            }
-        });
+            },
+        );
         self.prompts.account = Some(AccountDialog {
             id,
             name,
@@ -255,7 +257,10 @@ impl AppShell {
         if code.is_empty() || !matches!(d.login.phase, LoginPhase::WaitingCode { .. }) {
             return;
         }
-        let sent = d.session.as_ref().is_some_and(|s| s.send_code(&code).is_ok());
+        let sent = d
+            .session
+            .as_ref()
+            .is_some_and(|s| s.send_code(&code).is_ok());
         if sent {
             d.login.code_submitted();
             d.notice = None;
@@ -325,7 +330,9 @@ impl AppShell {
         };
         let signed = match &d.status {
             StatusView::Loading => muted("Comprobando la sesión…".into()),
-            StatusView::Unknown => muted("No se pudo consultar la sesión (¿está instalado `claude`?).".into()),
+            StatusView::Unknown => {
+                muted("No se pudo consultar la sesión (¿está instalado `claude`?).".into())
+            }
             StatusView::Known(s) if s.logged_in => div()
                 .text_size(px(ty.ui_size_md))
                 .text_color(c.success)
@@ -360,9 +367,9 @@ impl AppShell {
         }
 
         let mut buttons: Vec<AnyElement> = Vec::new();
-        let close = Button::ghost("acct-close", &t, "Cerrar").on_click(cx.listener(
-            |this, _: &ClickEvent, window, cx| this.account_close(window, cx),
-        ));
+        let close = Button::ghost("acct-close", &t, "Cerrar").on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| this.account_close(window, cx)),
+        );
         match &d.login.phase {
             LoginPhase::WaitingUrl => {
                 form = form.child(muted("Preparando el inicio de sesión…".into()));
@@ -389,9 +396,9 @@ impl AppShell {
                 buttons.push(self.cancel_login_button(cx));
                 buttons.push(
                     Button::primary("acct-send", &t, "Enviar código")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.account_submit_code(cx)
-                        }))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.account_submit_code(cx)),
+                        )
                         .into_any_element(),
                 );
             }
@@ -438,9 +445,9 @@ impl AppShell {
                     );
                     buttons.push(
                         Button::primary("acct-logout-yes", &t, "Cerrar sesión")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.account_logout(cx)
-                            }))
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.account_logout(cx)),
+                            )
                             .into_any_element(),
                     );
                 } else {
@@ -461,7 +468,11 @@ impl AppShell {
                         Button::primary(
                             "acct-login",
                             &t,
-                            if logged { "Cambiar de cuenta" } else { "Iniciar sesión" },
+                            if logged {
+                                "Cambiar de cuenta"
+                            } else {
+                                "Iniciar sesión"
+                            },
                         )
                         .disabled(d.busy.is_some())
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -486,7 +497,12 @@ impl AppShell {
             move |window, cx| {
                 backdrop.update(cx, |s, cx| {
                     // A click outside never abandons a login by accident.
-                    if !s.prompts.account.as_ref().is_some_and(|d| d.login.is_active()) {
+                    if !s
+                        .prompts
+                        .account
+                        .as_ref()
+                        .is_some_and(|d| d.login.is_active())
+                    {
                         s.account_close(window, cx)
                     }
                 })
@@ -508,12 +524,7 @@ impl AppShell {
     }
 
     /// The link with "Abrir en el navegador" and "Copiar enlace".
-    fn link_block(
-        &self,
-        form: Card,
-        url: &str,
-        cx: &mut Context<Self>,
-    ) -> Card {
+    fn link_block(&self, form: Card, url: &str, cx: &mut Context<Self>) -> Card {
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;

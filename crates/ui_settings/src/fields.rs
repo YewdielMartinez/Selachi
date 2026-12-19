@@ -21,6 +21,7 @@ pub(crate) fn commits_on_leave(key: &str) -> bool {
             | "deleg_weekly"
             | "deleg_approval"
             | "index_url"
+            | "dronte_path"
     )
 }
 
@@ -110,8 +111,15 @@ pub(crate) fn apply(
             view.errors.remove(key);
             view.sync_invalid(cx);
         }
+        // the Skills search filters the list while typing: repaint it
+        "skills_search" => {
+            cx.notify();
+        }
         "external_editor" => view.edit_field(key, cx, |c| c.git.external_editor = trimmed),
         "index_url" => view.edit_field(key, cx, |c| c.plugins.index_url = trimmed),
+        "dronte_path" => view.edit_field(key, cx, |c| {
+            c.dronte.path = (!trimmed.is_empty()).then_some(trimmed);
+        }),
         k if k.starts_with("profile.") => profile_field(view, k, text, cx),
         k if k.starts_with("acct.") => crate::accounts_ui::apply_account_field(view, k, text, cx),
         // typing in the add field only clears its error; Enter adds (see `add_claude_account`)

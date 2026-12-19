@@ -37,6 +37,9 @@ use crate::rows::{ChatRow, RowCache, RowKey, build_rows, diff_rows, keys_of, lim
 use crate::util::{format_cost, format_tokens, project_name, read_branch};
 use crate::welcome;
 
+mod delegations;
+use delegations::delegation_running;
+
 /// Widest reading column at XL (docs/DESIGN.md, Responsive).
 /// Where the "¿Qué construimos?" block starts, as a share of the height: a fixed anchor so the
 /// composer can grow downward without moving the title or the selectors.
@@ -148,7 +151,7 @@ pub struct ChatView {
     pub(crate) runtime: Option<ThreadRuntime>,
     pub(crate) record: Option<ThreadRecord>,
     pub(crate) meta: Meta,
-    composer: Entity<Composer>,
+    pub(crate) composer: Entity<Composer>,
     pub(crate) rows: Vec<Rc<ChatRow>>,
     pub(crate) keys: Vec<(RowKey, u64)>,
     cache: RowCache,
@@ -160,15 +163,15 @@ pub struct ChatView {
     pub(crate) expanded: HashSet<RowKey>,
     synced_rev: u64,
     dirty: bool,
-    snap_bottom: bool,
-    cstate_dirty: bool,
+    pub(crate) snap_bottom: bool,
+    pub(crate) cstate_dirty: bool,
     /// Commands found on disk for the agent and folder of this view (until the agent reports its own).
     pub(crate) discovered: Vec<agents_driver::SlashCommand>,
     disc_key: Option<(AgentKind, PathBuf, Option<String>)>,
     title_edit: Option<Entity<ui_kit::TextField>>,
     title_subs: Vec<Subscription>,
     branch: Option<String>,
-    pending_perm: Option<PermissionMode>,
+    pub(crate) pending_perm: Option<PermissionMode>,
     pending_model: Option<Option<String>>,
     pending_effort: Option<Option<String>>,
     /// Claude account folder of the bound thread (`None` = the default account).
@@ -193,6 +196,8 @@ pub struct ChatView {
     project_menu_open: bool,
     /// Selection group of each selectable block, by `(row, block)` (see `copy_ui`).
     pub(crate) selections: HashMap<(RowKey, u8), ui_kit::SelectionGroup>,
+    /// Sort/order of each Dronte mini table, by row and attachment path (computed on click).
+    pub(crate) table_states: HashMap<(RowKey, PathBuf), crate::dronte_table::TableState>,
     /// Which file paths of the rows exist (relative ones resolved against the thread's cwd), so a
     /// path is a link only when it is real and the check never runs on the paint path.
     pub(crate) paths: Rc<crate::md::PathCache>,
@@ -223,6 +228,8 @@ pub struct ChatView {
     pub(crate) msg_menus: HashMap<RowKey, crate::widgets::MoreMenu>,
     /// The `⋯` menu of the thread header.
     pub(crate) thread_more: crate::widgets::MoreMenu,
+    /// Taste: the consent card, what was sent, saved preferences (see `taste_ui`).
+    pub(crate) taste: crate::taste_ui::TasteUi,
     pub(crate) toast: Option<crate::copy_ui::Toast>,
     pub(crate) toast_task: Option<Task<()>>,
     /// The message queue card above the composer is expanded (the collapse is a view preference).
@@ -246,8 +253,15 @@ pub struct ChatView {
     send_now_pending: bool,
     /// Delegation rows that are expanded.
     open_delegations: HashSet<ThreadId>,
+    /// The delegation block is folded to its header row.
+    delegations_collapsed: bool,
+    /// Finished delegations the user removed from the block (the threads themselves stay).
+    dismissed_delegations: HashSet<ThreadId>,
+    /// Delegation rows painted by the last render (tests only: gpui keeps stale debug bounds).
+    #[cfg(test)]
+    painted_delegations: Vec<ThreadId>,
     /// Width of the chat zone itself (measured while painting; the window's before that).
-    viewport_w: f32,
+    pub(crate) viewport_w: f32,
     /// Width this view was laid out with last render (see `resize_probe`): the conversation gets
     /// that width as a definite constraint, never an indefinite one that collapses to 0 px.
     laid_out_w: Rc<Cell<f32>>,
@@ -259,8 +273,18 @@ pub struct ChatView {
     pub(crate) find: crate::find_bar::FindState,
     pub(crate) find_field: Option<Entity<ui_kit::TextField>>,
     pub(crate) find_subs: Vec<Subscription>,
+    /// The "Planes" panel (`/plans`, the header button) and the plan to scroll to.
+    pub(crate) plans: crate::plans_panel::PlansState,
     /// The "Compactar" suggestion was already offered (it shows once).
     pub(crate) compact_suggested: bool,
+    /// Header label of a chat created by Dronte (`new_chat`): «Desde Dronte · <alias>».
+    pub(crate) dronte_origin: Option<SharedString>,
+    /// Report of «Comprobar contra la base (Dronte)» shown above the composer.
+    pub(crate) dronte_report: Option<crate::dronte::DronteReport>,
+    /// Diagram card of a `@diagrama:tabla` mention, rendered as SVG.
+    pub(crate) dronte_diagram: Option<crate::dronte::DronteDiagram>,
+    /// Zoom of the diagram viewer while it is open (`None` = closed).
+    pub(crate) diagram_zoom: Option<f32>,
     thread_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
@@ -331,6 +355,7 @@ impl ChatView {
             near_limit: None,
             project_menu_open: false,
             selections: HashMap::new(),
+            table_states: HashMap::new(),
             paths: Rc::new(crate::md::PathCache::new()),
             frame_rows: HashSet::new(),
             send_mark: None,
@@ -345,6 +370,7 @@ impl ChatView {
             menu: None,
             msg_menus: HashMap::new(),
             thread_more: Default::default(),
+            taste: Default::default(),
             toast: None,
             toast_task: None,
             queue_open: true,
@@ -357,6 +383,10 @@ impl ChatView {
             shot_thumbs: HashMap::new(),
             send_now_pending: false,
             open_delegations: HashSet::new(),
+            delegations_collapsed: false,
+            dismissed_delegations: HashSet::new(),
+            #[cfg(test)]
+            painted_delegations: Vec::new(),
             viewport_w: 1200.0,
             laid_out_w: Rc::new(Cell::new(1200.0)),
             window_w: 1200.0,
@@ -365,7 +395,12 @@ impl ChatView {
             find: crate::find_bar::FindState::default(),
             find_field: None,
             find_subs: Vec::new(),
+            plans: Default::default(),
             compact_suggested: false,
+            dronte_origin: None,
+            dronte_report: None,
+            dronte_diagram: None,
+            diagram_zoom: None,
             thread_sub: None,
             _subs: subs,
         }
@@ -702,6 +737,7 @@ impl ChatView {
     /// The thread finished loading (or was created): show it.
     pub fn bind_runtime(&mut self, rt: ThreadRuntime, cx: &mut Context<Self>) {
         let id = rt.id();
+        self.taste_on_bind(rt.with_state(|st| st.messages.len()));
         self.record = Some(rt.record());
         self.thread_account = rt.config_dir();
         self.runtime = Some(rt);
@@ -735,6 +771,8 @@ impl ChatView {
         }
         self.load_resume_summary(cx);
         self.refresh_branch(cx);
+        // A plan picked in the plans panel while this thread was not open: scroll to it.
+        self.plans.reveal = self.hub.update(cx, |h, _| h.take_pending_plan(id));
         // A limit that ended a turn before this view existed still needs its alternatives.
         self.announce_limit(cx);
         cx.emit(ChatViewEvent::Bound(id));
@@ -757,6 +795,7 @@ impl ChatView {
         self.find.reset();
         self.find_subs.clear();
         self.find_field = None;
+        self.plans.panel = None;
         self.title_edit = None;
         self.title_subs.clear();
     }
@@ -764,7 +803,9 @@ impl ChatView {
     /// Computes the "¿En qué me quedé?" summary of a restored thread once, off the UI thread, and
     /// caches it per thread id.
     fn load_resume_summary(&mut self, cx: &mut Context<Self>) {
-        let Some(rt) = self.runtime.clone() else { return };
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
         let id = rt.id();
         if self.resume_cache.contains_key(&id) {
             return;
@@ -800,10 +841,7 @@ impl ChatView {
         };
         !self.meta.status.is_busy()
             && !self.resume_hidden.contains(&id)
-            && self
-                .resume_cache
-                .get(&id)
-                .is_some_and(|s| s.is_some())
+            && self.resume_cache.get(&id).is_some_and(|s| s.is_some())
     }
 
     /// The user continued in this thread (sent a message, prefill, or dismissed the card).
@@ -1000,6 +1038,7 @@ impl ChatView {
                 self.keys = new_keys;
                 // The conversation changed: refresh the open find bar against the new text.
                 self.find_refresh();
+                self.reveal_plan();
                 if std::mem::take(&mut self.snap_bottom) {
                     // Jump to the end and follow it again.
                     self.list.reset(self.rows.len());
@@ -1191,17 +1230,43 @@ impl ChatView {
         if self.handle_slash(&text, cx) {
             return;
         }
+        // `@diagrama:<tabla>`: ask the host for Dronte's diagram card (only when Dronte is there).
+        if crate::dronte::present(cx) {
+            let tables = crate::dronte::diagram_mentions(&text);
+            if !tables.is_empty() {
+                let root = Some(self.cwd());
+                self.hub.update(cx, |h, cx| {
+                    for table in tables {
+                        h.emit_event(
+                            crate::hub::ChatEvent::ShowDiagram {
+                                table,
+                                root: root.clone(),
+                            },
+                            cx,
+                        );
+                    }
+                });
+            }
+        }
         if !text.trim().is_empty() || !attachments.is_empty() {
             self.hide_resume();
         }
         if let Some(rt) = self.runtime.clone() {
             self.snap_bottom = true;
-            if let Err(e) = rt.send(text, attachments) {
-                self.set_notice(format!("No se pudo enviar: {e}"), cx);
+            let taste = self.taste_for_first_message(cx);
+            let with_taste = taste.is_some();
+            if let Some(block) = taste {
+                rt.set_next_context(block);
+            }
+            match rt.send(text, attachments) {
+                Ok(()) => self.taste_sent(with_taste),
+                Err(e) => self.set_notice(format!("No se pudo enviar: {e}"), cx),
             }
             cx.notify();
             return;
         }
+        // Decided now (the draft is about to become a thread), delivered once the thread exists.
+        let taste = self.taste_for_first_message(cx);
         let ViewMode::Draft {
             spec,
             creating,
@@ -1246,8 +1311,13 @@ impl ChatView {
             let res: Result<ThreadRuntime, ChatError> = task.await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(rt) => {
+                    let with_taste = taste.is_some();
+                    if let Some(block) = taste {
+                        rt.set_next_context(block);
+                    }
                     let sent = rt.send(text.clone(), attachments);
                     this.snap_bottom = true;
+                    this.taste_sent(with_taste && sent.is_ok());
                     this.bind_runtime(rt, cx);
                     if let Err(e) = sent {
                         this.set_notice(format!("No se pudo enviar: {e}"), cx);
@@ -1275,6 +1345,9 @@ impl ChatView {
     /// was consumed (nothing is sent to the agent).
     fn handle_slash(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         use chat_core::slash::{Native, SlashAction, classify};
+        if self.taste_slash(text, cx) {
+            return true;
+        }
         let agent = match (&self.mode, &self.record) {
             (ViewMode::Draft { spec, .. }, _) => spec.agent.clone(),
             (_, Some(r)) => r.agent.clone(),
@@ -1295,12 +1368,16 @@ impl ChatView {
                 cx.notify();
                 true
             }
+            SlashAction::Native(Native::Plans) => {
+                self.request_plans(cx);
+                true
+            }
             SlashAction::Native(n) => {
                 self.composer.update(cx, |c, cx| match n {
                     Native::Mcp | Native::Context => c.open_info(cx),
                     Native::Mode => c.open_popup_named("permission", cx),
                     Native::Model => c.open_popup_named("model", cx),
-                    Native::Reload => {}
+                    Native::Reload | Native::Plans => {}
                 });
                 true
             }
@@ -1352,6 +1429,15 @@ impl ChatView {
             ComposerEvent::OpenImage(path) => {
                 self.pending_image = Some(path);
                 cx.notify();
+            }
+            ComposerEvent::CreateTaskFromAttachment(path) => {
+                let root = Some(self.cwd());
+                self.hub.update(cx, |h, cx| {
+                    h.emit_event(
+                        crate::hub::ChatEvent::CreateTaskFromAttachment { path, root },
+                        cx,
+                    );
+                });
             }
             ComposerEvent::Schedule { text, at_ms } => {
                 if let Some(thread) = self.thread_id() {
@@ -1676,6 +1762,12 @@ impl ChatView {
                 })
             });
         let menu = rec.is_some().then(|| self.thread_menu(window, cx));
+        let plans_button = rec.is_some().then(|| {
+            IconButton::new("thread-plans", &t, Icon::List)
+                .size(28.0)
+                .tooltip("Planes (/plans)")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.request_plans(cx)))
+        });
         let narrow = self.viewport_w < 640.0;
         let inner = div()
             .h(px(52.0))
@@ -1687,6 +1779,7 @@ impl ChatView {
             .gap(px(10.0))
             .font_family(ty.ui_family)
             .child(title)
+            .children(self.dronte_origin_chip())
             .when(!narrow, |d| {
                 d.children(crumb.map(|b| {
                     div()
@@ -1743,6 +1836,7 @@ impl ChatView {
                     .child(agent_icon(mark, 16.0, c.muted))
                     .child(model)
             }))
+            .children(plans_button)
             .children(menu);
         div()
             .w_full()
@@ -2262,10 +2356,7 @@ impl ChatView {
         let t = self.theme;
         let c = t.colors;
         let header = self.header(window, cx);
-        let find_bar = self
-            .find
-            .open
-            .then(|| self.render_find_bar(cx));
+        let find_bar = self.find.open.then(|| self.render_find_bar(cx));
         let deleg = self.delegation_block(cx);
         let body: AnyElement = if self.rows.is_empty() {
             div()
@@ -2311,6 +2402,9 @@ impl ChatView {
             .into_any_element()
         };
         let compact_hint = self.compact_suggestion(cx);
+        let taste_card = self.taste_card(cx);
+        let dronte_report = self.dronte_report_card(cx);
+        let dronte_diagram = self.dronte_diagram_card(cx);
         let composer = div().w_full().flex_none().pt(px(8.0)).pb(px(14.0)).child(
             self.column(
                 div()
@@ -2325,6 +2419,9 @@ impl ChatView {
                     .children(self.queue_card(cx))
                     .children(self.scheduled_chip())
                     .children(self.near_limit_chip())
+                    .children(dronte_report)
+                    .children(dronte_diagram)
+                    .children(taste_card)
                     .child(self.composer.clone()),
             ),
         );
@@ -3125,6 +3222,7 @@ impl ChatView {
                     .text_color(c.muted)
                     .child(SharedString::from(subtitle)),
             )
+            .children(self.dronte_origin_chip())
             .child(
                 div()
                     .w_full()
@@ -3144,6 +3242,9 @@ impl ChatView {
                     )
                     .children(self.notice_line(cx))
                     .children(self.toast_line())
+                    .children(self.dronte_report_card(cx))
+                    .children(self.dronte_diagram_card(cx))
+                    .children(self.taste_card(cx))
                     .child(self.composer.clone())
                     .child(
                         div()
@@ -3185,6 +3286,12 @@ impl Render for ChatView {
             self.open_image_at(path, window, cx);
         }
         self.prune_selections(window, cx);
+        if std::mem::take(&mut self.plans.pending_open) {
+            self.open_plans(window, cx);
+        }
+        if std::mem::take(&mut self.plans.pending_close) {
+            self.close_plans(window, cx);
+        }
         self.viewport_w = self.measured.width().unwrap_or(self.window_w);
         self.laid_out_w.set(self.viewport_w);
         // `Esc` inside the find field asks for the close: do it with the window at hand so the
@@ -3228,15 +3335,15 @@ impl Render for ChatView {
             ViewMode::Draft { .. } => self.render_draft(cx),
             ViewMode::Thread => self.render_thread(window, cx),
         };
-        div()
+        let main = div()
             .size_full()
             .min_w_0()
             .overflow_hidden()
             .relative()
             .key_context(crate::find_bar::KEY_CONTEXT)
-            .on_action(cx.listener(
-                |this, _: &crate::FindInThread, window, cx| this.open_find(window, cx),
-            ))
+            .on_action(
+                cx.listener(|this, _: &crate::FindInThread, window, cx| this.open_find(window, cx)),
+            )
             .font_family(ty.ui_family)
             .text_color(c.text)
             .line_height(relative(1.4))
@@ -3244,6 +3351,9 @@ impl Render for ChatView {
             .child(self.resize_probe())
             .child(self.drag_probe(cx))
             .child(content)
+            .children(self.diagram_overlay(cx))
+            .into_any_element();
+        self.with_plans_panel(main, cx)
     }
 }
 
@@ -3354,6 +3464,9 @@ impl ChatView {
             hub.children_of(parent)
                 .into_iter()
                 .map(|t| (t.clone(), hub.delegation_run(t.id).cloned()))
+                .filter(|(t, run)| {
+                    !self.dismissed_delegations.contains(&t.id) || delegation_running(t, run.as_ref())
+                })
                 .collect()
         };
         let external = self.hub.read(cx).external_note(parent).cloned();
@@ -3363,8 +3476,20 @@ impl ChatView {
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
-        let hidden = kids.len().saturating_sub(MAX_DELEGATION_ROWS);
         let mut col = div().w_full().flex().flex_col().pb(px(6.0));
+        if !kids.is_empty() {
+            col = col.child(self.delegation_header(&kids, cx));
+        }
+        let kids = if self.delegations_collapsed {
+            Vec::new()
+        } else {
+            kids
+        };
+        let hidden = kids.len().saturating_sub(MAX_DELEGATION_ROWS);
+        #[cfg(test)]
+        {
+            self.painted_delegations = kids.iter().skip(hidden).map(|(t, _)| t.id).collect();
+        }
         if hidden > 0 {
             col = col.child(
                 div()
@@ -3426,6 +3551,18 @@ impl ChatView {
                         .child(SharedString::from(line)),
                 )
                 .children(status.map(|s| ui_kit::StatusGlyph::new(&t, s)))
+                .when(!delegation_running(&child, run.as_ref()), |d| {
+                    d.child(
+                        IconButton::new(format!("deleg-x-{}", id.0), &t, Icon::Close)
+                            .size(22.0)
+                            .icon_size(10.0)
+                            .tooltip("Quitar de la lista")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.dismiss_delegation(id, cx);
+                            })),
+                    )
+                })
                 .child(ui_kit::icon_rotated(
                     Icon::ChevronRight,
                     if open {

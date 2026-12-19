@@ -61,7 +61,47 @@ impl SettingsView {
                     },
                 )),
             );
+        let dronte = self.toggle(
+            cx,
+            "dronte-enabled",
+            self.cfg.dronte.enabled,
+            |s, on, cx| {
+                s.edit_cfg(cx, |c| c.dronte.enabled = on);
+            },
+        );
+        let dronte_path = self.input(
+            cx,
+            "dronte_path",
+            r"C:\Programa\Dronte\dronte.exe",
+            300.0,
+            true,
+        );
         let updates = self.updates_group(narrow, cx);
+        let dronte_group = ui::group(
+            &t,
+            Some("Integraciones"),
+            vec![
+                row(
+                    &t,
+                    narrow,
+                    "Conexión con Dronte",
+                    Some("Puente local con Dronte: añade resultados de consultas al borrador y abre SQL en Dronte sin ejecutarlo. Apagado, Selachi no abre ni usa la tubería.".into()),
+                    dronte,
+                    None,
+                )
+                .into_any_element(),
+                row(
+                    &t,
+                    narrow,
+                    "Ruta de Dronte",
+                    Some("Ruta a dronte.exe si no está en la carpeta de instalación habitual. Se usa para la entrada MCP de Dronte.".into()),
+                    dronte_path,
+                    None,
+                )
+                .into_any_element(),
+            ],
+        )
+        .into_any_element();
         vec![
             ui::group(
                 &t,
@@ -97,6 +137,7 @@ impl SettingsView {
                 ],
             )
             .into_any_element(),
+            dronte_group,
             updates,
         ]
     }
@@ -589,7 +630,11 @@ impl SettingsView {
                 &t,
                 None,
                 vec![
-                    row(&t, narrow, "Selachi", Some("Terminal para agentes de IA.".into()), status_pill(&t, format!("v{}", self.version), PillTone::Neutral), None)
+                    row(&t, narrow, "Selachi", Some("Terminal para agentes de IA.".into()), status_pill(&t, version_label(&self.version, self.build_date.as_deref()), PillTone::Neutral), None)
+                        .into_any_element(),
+                    row(&t, narrow, "Desarrollador", None, status_pill(&t, DEVELOPER, PillTone::Neutral), None)
+                        .into_any_element(),
+                    row(&t, narrow, "motion-kit-gpui", Some("Biblioteca de interfaz (GPUI).".into()), status_pill(&t, self.ui_lib.clone().unwrap_or_else(|| "—".into()), PillTone::Neutral), None)
                         .into_any_element(),
                     row(&t, narrow, "Configuración", Some("config.toml; se recarga en caliente.".into()), path_text(&self.path), None)
                         .into_any_element(),
@@ -620,6 +665,17 @@ impl SettingsView {
     }
 }
 
+/// Who makes Selachi, in "Acerca de".
+const DEVELOPER: &str = "Yewdiel Martinez";
+
+/// `v0.1.0 · 2026-12-14`, or just the version when the build date is unknown.
+fn version_label(version: &str, date: Option<&str>) -> String {
+    match date {
+        Some(d) => format!("v{version} · {d}"),
+        None => format!("v{version}"),
+    }
+}
+
 /// Open a folder in the platform file manager.
 fn open_folder(dir: &std::path::Path) {
     #[cfg(windows)]
@@ -646,6 +702,15 @@ fn font_hint(family: &str, default: &str, what: &str) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_carries_its_build_date() {
+        assert_eq!(
+            version_label("0.1.0", Some("2026-12-14")),
+            "v0.1.0 · 2026-12-14"
+        );
+        assert_eq!(version_label("0.1.0", None), "v0.1.0");
+    }
 
     #[test]
     fn restore_says_when_it_applies() {

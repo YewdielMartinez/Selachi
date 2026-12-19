@@ -17,8 +17,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FocusHandle, Hsla,
-    InteractiveElement, IntoElement, MouseButton, Pixels, Point, Render, Stateful, Subscription,
-    Window, actions, div, prelude::*, px,
+    InteractiveElement, IntoElement, MouseButton, Pixels, Point, Render, SharedString, Stateful,
+    Subscription, Window, actions, div, prelude::*, px,
 };
 use panel_api::{TabId, TabInfo};
 use store::{ResolvedLayout, SidebarSide, TabsPosition};
@@ -125,6 +125,9 @@ pub struct SidebarModel {
     pub lineage: Lineage,
     /// What each tab's menu depends on.
     pub tab_menu: HashMap<TabId, crate::menus::TabMenuFacts>,
+    /// Projects linked to Dronte: a small note under their header («Base de datos: <alias>
+    /// (Dronte)» or «Dronte encontró datos de conexión en este proyecto — revisa Dronte»).
+    pub dronte_notes: HashMap<PathBuf, SharedString>,
 }
 
 impl SidebarModel {
@@ -148,6 +151,7 @@ impl SidebarModel {
             margin: 8.0,
             lineage: Lineage::default(),
             tab_menu: HashMap::new(),
+            dronte_notes: HashMap::new(),
         }
     }
 }
@@ -571,6 +575,7 @@ impl Render for SidebarView {
                 usage: self.usage_summary(cx),
                 menus: &self.menus,
                 tab_menu: &m.tab_menu,
+                dronte_notes: &m.dronte_notes,
             };
             let panel_items: Vec<RailItem> = m.panel_items.clone();
             if opts.collapsed {

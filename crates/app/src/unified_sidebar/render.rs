@@ -1,10 +1,10 @@
 //! The full sidebar body and the icon-only collapsed column. Moved out of `unified_sidebar.rs`.
 
-use super::*;
-use std::time::Instant;
 use super::launcher::launcher_block;
 use super::spaces::{add_project_button, empty_projects, footer, space_header};
 use super::tabs::{kids_block, tab_row};
+use super::*;
+use std::time::Instant;
 use ui_kit::SectionLabel;
 
 /// The full sidebar body: scrolling middle plus the pinned footer.
@@ -95,6 +95,25 @@ pub fn unified_content(p: &UnifiedProps, panel_items: Vec<RailItem>) -> Stateful
             continue;
         }
         block = block.child(space_header(p, s, folded));
+        // V1: Dronte's link for this project («Base de datos: <alias> (Dronte)» or the env hint).
+        if let Some(note) = p.dronte_notes.get(&s.root) {
+            block = block.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "dronte-note-{}",
+                        s.key().to_string_lossy()
+                    )))
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(30.0))
+                    .pr(px(8.0))
+                    .pb(px(4.0))
+                    .text_size(px(t.typography.ui_size_xs))
+                    .text_color(t.colors.muted)
+                    .whitespace_normal()
+                    .child(note.clone()),
+            );
+        }
         if s.is_open() && !folded {
             block = block.child(rows_of(true));
         }

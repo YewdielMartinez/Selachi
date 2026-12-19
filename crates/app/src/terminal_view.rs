@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 use gpui::{
     App, Bounds, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hsla,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Render, SharedString, Task,
-    UTF16Selection, Window, div, font, prelude::*, px,
+    Render, SharedString, Task, UTF16Selection, Window, div, font, prelude::*, px,
 };
 use store::config::{Config, CursorStyle, Profile};
 use term_core::{Block, Palette, Rgb8, Session, SessionConfig, SpawnOptions};
@@ -382,6 +381,9 @@ pub struct TerminalView {
     /// The selection drag is past the top or bottom edge and the auto-scroll timer runs.
     autoscroll_active: bool,
     _autoscroll: Option<Task<()>>,
+    /// `^C`s sent in a row (each within [`CTRL_C_STREAK`] of the last) and when the last one went:
+    /// the third one force-closes a program that ignores them.
+    ctrl_c_streak: (u8, Option<std::time::Instant>),
 }
 
 impl TerminalView {

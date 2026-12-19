@@ -301,7 +301,13 @@ impl NotesPanel {
         }
     }
 
-    pub(super) fn assign_task(&mut self, note: PathBuf, line: usize, text: String, cx: &mut Context<Self>) {
+    pub(super) fn assign_task(
+        &mut self,
+        note: PathBuf,
+        line: usize,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
         self.model
             .update(cx, |m, cx| m.request_assign_task(note, line, text, cx));
     }

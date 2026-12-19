@@ -269,8 +269,8 @@ impl AppShell {
         let body_split = self.shell_body_split(&z, center_el, window, cx);
 
         // ---- bottom bar (its mode follows the layout: see `sync_chrome`)
-        let status_el =
-            (bar_height(l.bottom_bar) > 0.0 || bar_height(z.from.bottom_bar) > 0.0).then(|| {
+        let status_el = (bar_height(l.bottom_bar) > 0.0 || bar_height(z.from.bottom_bar) > 0.0)
+            .then(|| {
                 self.zone(
                     "zone-status",
                     false,
@@ -490,6 +490,7 @@ impl AppShell {
                     .then(|| self.new_tab_menu_el(window, cx)),
             )
             .children(self.project_overlays(window, cx))
+            .children(self.dronte_overlays(cx))
             .children(whats_new_el)
             .children(
                 self.sched

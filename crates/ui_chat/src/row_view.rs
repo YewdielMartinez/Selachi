@@ -5,7 +5,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use chat_core::{ApprovalDecision, ApprovalState, CostSource, ToolClass, ToolStatus};
+use chat_core::{ApprovalState, CostSource, ToolClass, ToolStatus};
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, IntoElement, ObjectFit, ParentElement as _,
     SharedString, Styled as _, Window, canvas, div, img, prelude::*, px, relative,
@@ -25,6 +25,37 @@ use crate::widgets::{file_chip, file_glyph, tool_line, working_bars};
 /// A compact skill chip: the skill icon and its name (a message chip, the palette's catalog, the
 /// composer's "skills in this message" row).
 pub(crate) fn skill_pill(theme: &Theme, name: &str) -> gpui::Div {
+    pill(theme, Icon::Sparkle, name)
+}
+
+/// The chip of a skill or of an MCP prompt (plug icon, `server · prompt`).
+pub(crate) fn entry_pill(theme: &Theme, entry: &crate::slash::SkillEntry) -> gpui::Div {
+    let glyph = if entry.mcp().is_some() {
+        Icon::Plugin
+    } else {
+        Icon::Sparkle
+    };
+    pill(theme, glyph, &entry.chip_label())
+}
+
+/// The chip of an MCP tool call: the plug icon and `server · tool`.
+pub(crate) fn mcp_pill(theme: &Theme, server: &str, tool: &str) -> gpui::Div {
+    pill(theme, Icon::Plugin, &format!("{server} · {tool}"))
+}
+
+/// The tooltip of a skill or MCP prompt chip: its description, else where it comes from.
+pub(crate) fn entry_tip(entry: &crate::slash::SkillEntry) -> String {
+    if !entry.description.trim().is_empty() {
+        return entry.description.clone();
+    }
+    match entry.mcp() {
+        Some((server, prompt)) => format!("Prompt «{prompt}» del servidor MCP «{server}»"),
+        None if entry.path.as_os_str().is_empty() => format!("Skill de {}", entry.scope_badge()),
+        None => entry.path.display().to_string(),
+    }
+}
+
+fn pill(theme: &Theme, glyph: Icon, name: &str) -> gpui::Div {
     let c = theme.colors;
     let ty = theme.typography;
     div()
@@ -40,7 +71,7 @@ pub(crate) fn skill_pill(theme: &Theme, name: &str) -> gpui::Div {
         .bg(c.surface_3)
         .text_size(px(ty.ui_size_sm))
         .text_color(c.text)
-        .child(icon(Icon::Sparkle, 14.0, c.accent))
+        .child(icon(glyph, 14.0, c.accent))
         .child(
             div()
                 .min_w_0()
@@ -211,6 +242,7 @@ impl ChatView {
             .when(!selecting, |d| d.child(self.hover_probe(&key, cx)))
             .child(body)
             .children(self.rewind_panel(&row, id, cx))
+            .children(self.taste_under_user(&row, id, cx))
             .children(selection_bar)
             .children(bar)
             .children(history)
@@ -329,7 +361,10 @@ impl ChatView {
         };
         match &row.kind {
             RowKind::User {
-                text, attachments, ..
+                text,
+                attachments,
+                dronte_tables,
+                ..
             } => {
                 let cwd = self.cwd();
                 let paths = self.paths.clone();
@@ -363,20 +398,12 @@ impl ChatView {
                     .map(|use_| {
                         let entry = &use_.entry;
                         let path = entry.path.display().to_string();
-                        let tip = if entry.description.trim().is_empty() {
-                            if path.is_empty() {
-                                format!("Skill de {}", entry.scope_badge())
-                            } else {
-                                path.clone()
-                            }
-                        } else {
-                            entry.description.clone()
-                        };
+                        let tip = entry_tip(entry);
                         let name = entry.name.clone();
                         let chip_id = SharedString::from(format!("user-skill-{id}-{name}"));
-                        skill_pill(&t, &name)
+                        entry_pill(&t, entry)
                             .id(chip_id)
-                            .cursor_pointer()
+                            .when(!path.is_empty(), |d| d.cursor_pointer())
                             .tooltip(Tooltip::text(&t, tip))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 if path.is_empty() {
@@ -448,7 +475,44 @@ impl ChatView {
                                                 .file_name()
                                                 .map(|n| n.to_string_lossy().to_string())
                                                 .unwrap_or_default();
-                                            if crate::composer::is_image_path(p) {
+                                            if chat_core::pasted::is_pasted_text(p) {
+                                                // Sent inline to the agent; the chip opens it.
+                                                let open = p.display().to_string();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "msg-paste-{}",
+                                                        p.display()
+                                                    )))
+                                                    .h(px(24.0))
+                                                    .px(px(8.0))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .rounded(px(Radius::CONTROL))
+                                                    .bg(c.surface_3)
+                                                    .text_size(px(ty.ui_size_sm))
+                                                    .text_color(c.text)
+                                                    .cursor_pointer()
+                                                    .tooltip(Tooltip::text(
+                                                        &t,
+                                                        "Texto pegado · enviado completo al agente · clic para abrirlo",
+                                                    ))
+                                                    .child(icon(Icon::Note, 14.0, c.muted))
+                                                    .child("Texto pegado")
+                                                    .on_click(cx.listener(
+                                                        move |this, _: &ClickEvent, _, cx| {
+                                                            let ev = crate::hub::ChatEvent::OpenPath {
+                                                                path: open.clone(),
+                                                                line: None,
+                                                            };
+                                                            this.hub.update(cx, |h, cx| {
+                                                                h.emit_event(ev, cx)
+                                                            });
+                                                        },
+                                                    ))
+                                                    .into_any_element()
+                                            } else if crate::composer::is_image_path(p) {
                                                 let open = p.clone();
                                                 file_chip(&t, &name, c.muted)
                                                     .id(SharedString::from(format!(
@@ -463,10 +527,34 @@ impl ChatView {
                                                     ))
                                                     .into_any_element()
                                             } else {
-                                                file_chip(&t, &name, c.muted).into_any_element()
+                                                let open = p.display().to_string();
+                                                file_chip(&t, &name, c.text)
+                                                    .id(SharedString::from(format!(
+                                                        "msg-att-{}",
+                                                        p.display()
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .tooltip(Tooltip::text(&t, open.clone()))
+                                                    .on_click(cx.listener(
+                                                        move |this, _: &ClickEvent, _, cx| {
+                                                            let ev = crate::hub::ChatEvent::OpenPath {
+                                                                path: open.clone(),
+                                                                line: None,
+                                                            };
+                                                            this.hub.update(cx, |h, cx| {
+                                                                h.emit_event(ev, cx)
+                                                            });
+                                                        },
+                                                    ))
+                                                    .into_any_element()
                                             }
                                         })),
                                 )
+                            })
+                            .when(!dronte_tables.is_empty(), |d| {
+                                d.children(dronte_tables.iter().map(|table| {
+                                    self.render_mini_table(&key, table, cx)
+                                }))
                             }),
                     )
                     .into_any_element()
@@ -509,6 +597,10 @@ impl ChatView {
                 let md_images = crate::md::local_images(body.parsed(), &cwd);
                 // The command blocks of a thread's text run through the same hook as the tool
                 // rows' "Abrir en terminal".
+                let dronte_present = crate::dronte::present(cx);
+                if dronte_present {
+                    self.ensure_sql_validations(body.parsed(), cx);
+                }
                 let run = self.thread_id().map(|thread| {
                     let hub = self.hub.clone();
                     let cwd = cwd.clone();
@@ -535,6 +627,7 @@ impl ChatView {
                         &paths,
                         run,
                         self.find_highlight(),
+                        dronte_present,
                     ))
                     .when(!md_images.is_empty(), |d| {
                         d.child(
@@ -586,6 +679,8 @@ impl ChatView {
                     (!text.trim().is_empty()).then_some(expanded),
                     handler(cx),
                 );
+                // An empty block (thinking omitted by the agent) must not open an empty box.
+                let expanded = expanded && !text.trim().is_empty();
                 let sel_el =
                     expanded.then(|| self.selectable_block(&key, 0, CopyKind::Text, text, id, cx));
                 div()
@@ -980,6 +1075,7 @@ impl ChatView {
                 status,
                 duration_ms,
                 summary,
+                mcp,
             } => {
                 let lead: AnyElement = match status {
                     ToolStatus::Running => Spinner::new(c.accent).into_any_element(),
@@ -988,6 +1084,7 @@ impl ChatView {
                     }
                     _ => icon(
                         match class {
+                            _ if mcp.is_some() => Icon::Plugin,
                             ToolClass::Web => Icon::Search,
                             ToolClass::Task => Icon::Task,
                             _ => Icon::Snippet,
@@ -1006,18 +1103,49 @@ impl ChatView {
                         .into_any_element()
                 });
                 let expandable = summary.is_some();
-                let line = tool_line(
-                    ("tool", id),
-                    &t,
-                    lead,
+                let title_el = |text: String| {
                     div()
                         .min_w_0()
                         .max_w(px(640.0))
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .child(SharedString::from(title.clone()))
-                        .into_any_element(),
+                        .child(SharedString::from(text))
+                };
+                // An MCP call reads "MCP [server · tool] title": the chip names the server, the
+                // title stays only when it says more than the tool's own name.
+                let label = match mcp {
+                    Some((server, tool)) => {
+                        let extra = title.trim();
+                        let redundant = extra.is_empty()
+                            || extra.eq_ignore_ascii_case(tool)
+                            || crate::slash::mcp_parts(extra).is_some();
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_none().child("MCP"))
+                            .child(
+                                mcp_pill(&t, server, tool)
+                                    .flex_none()
+                                    .id(("mcp-chip", id))
+                                    .tooltip(Tooltip::text(
+                                        &t,
+                                        format!("Herramienta «{tool}» del servidor MCP «{server}»"),
+                                    )),
+                            )
+                            .when(!redundant, |d| d.child(title_el(extra.to_string())))
+                            .into_any_element()
+                    }
+                    None => title_el(title.clone()).into_any_element(),
+                };
+                let line = tool_line(
+                    ("tool", id),
+                    &t,
+                    lead,
+                    label,
                     meta,
                     expandable.then_some(expanded),
                     if expandable { handler(cx) } else { None },
@@ -1064,7 +1192,9 @@ impl ChatView {
                     .as_ref()
                     .map(|e| e.description.clone())
                     .filter(|d| !d.trim().is_empty())
-                    .unwrap_or_else(|| "Skill del agente · clic para abrir su SKILL.md".to_string());
+                    .unwrap_or_else(|| {
+                        "Skill del agente · clic para abrir su SKILL.md".to_string()
+                    });
                 let known = entry.as_ref().map(|e| e.path.clone());
                 let fallback = name.clone();
                 let resolve_cwd = cwd;
@@ -1086,10 +1216,7 @@ impl ChatView {
                             .tooltip(Tooltip::text(&t, tip))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 let found = known.clone().or_else(|| {
-                                    crate::slash::resolve_skill_path(
-                                        Some(&resolve_cwd),
-                                        &fallback,
-                                    )
+                                    crate::slash::resolve_skill_path(Some(&resolve_cwd), &fallback)
                                 });
                                 if let Some(path) = found {
                                     this.hub.update(cx, |h, cx| {
@@ -1119,76 +1246,12 @@ impl ChatView {
                 {
                     return el;
                 }
+                // A plan approval belongs to the plan card (its footer accepts or refines).
+                if tool == crate::artifacts::PLAN_TOOL && self.plan_owns_approval(request_id) {
+                    return div().w_full().h(px(0.0)).into_any_element();
+                }
                 if *state == ApprovalState::Pending {
-                    let (a, d, s) = (request_id.clone(), request_id.clone(), request_id.clone());
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .my(px(8.0))
-                        .p(px(14.0))
-                        .rounded(px(Radius::MD))
-                        .bg(c.surface_1)
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c.text)
-                                .child(icon(Icon::Alert, 16.0, t.colors.warning))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(SharedString::from(format!(
-                                            "El agente pide permiso: {tool}"
-                                        ))),
-                                ),
-                        )
-                        .when(!detail.trim().is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .max_h(px(120.0))
-                                    .overflow_hidden()
-                                    .px(px(12.0))
-                                    .py(px(8.0))
-                                    .rounded(px(Radius::PILL))
-                                    .bg(c.surface_2)
-                                    .font_family(ty.mono_family)
-                                    .text_size(px(ty.ui_size_sm))
-                                    .text_color(c.muted)
-                                    .child(SharedString::from(detail.clone())),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(Button::action(format!("approve-{id}"), &t, "Permitir").icon(Icon::Check).on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _, cx| this.approve(&a, ApprovalDecision::Allow, cx),
-                                )))
-                                .child(Button::tonal(format!("deny-{id}"), &t, "Rechazar").on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _, cx| this.approve(&d, ApprovalDecision::Deny, cx),
-                                )))
-                                .child(
-                                    Button::ghost(format!("always-{id}"), &t, "Siempre")
-                                        .tooltip("Permitir y no volver a preguntar por esta herramienta en este hilo")
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.approve(&s, ApprovalDecision::Always, cx))),
-                                ),
-                        )
-                        .into_any_element()
+                    self.permission_card(&row.key, id, request_id, tool, detail, window, cx)
                 } else {
                     let ok = matches!(state, ApprovalState::Allowed | ApprovalState::AlwaysAllowed);
                     div()
@@ -1307,10 +1370,15 @@ impl ChatView {
                         )
                 }))
                 .into_any_element(),
-            RowKind::Plan { body, version } => self.plan_artifact_el(
+            RowKind::Plan {
+                body,
+                version,
+                approval,
+            } => self.plan_artifact_el(
                 &row.key,
                 body.text(),
                 *version,
+                approval.clone(),
                 expanded,
                 window,
                 cx,
@@ -1404,8 +1472,18 @@ impl ChatView {
             return out;
         };
         if matches!(row.kind, RowKind::User { .. }) {
-            let has_checkpoint = matches!(&row.kind, RowKind::User { checkpoint: Some(_), .. });
-            let pending = self.hub.read(cx).rewind_confirm(self.thread_id(), seq).is_some();
+            let has_checkpoint = matches!(
+                &row.kind,
+                RowKind::User {
+                    checkpoint: Some(_),
+                    ..
+                }
+            );
+            let pending = self
+                .hub
+                .read(cx)
+                .rewind_confirm(self.thread_id(), seq)
+                .is_some();
             if !pending {
                 let mut button = Button::ghost(format!("rewind-{id}"), &t, "Restaurar")
                     .icon(Icon::History)
@@ -1414,8 +1492,8 @@ impl ChatView {
                          archivos a este punto",
                     );
                 if has_checkpoint {
-                    button = button
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    button =
+                        button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.request_rewind(seq, cx)
                         }));
                 } else {
@@ -1516,7 +1594,11 @@ impl ChatView {
         }
         let seq = row.key.seq()?;
         let thread = self.thread_id()?;
-        let confirm = self.hub.read(cx).rewind_confirm(Some(thread), seq).cloned()?;
+        let confirm = self
+            .hub
+            .read(cx)
+            .rewind_confirm(Some(thread), seq)
+            .cloned()?;
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
@@ -1599,16 +1681,15 @@ impl ChatView {
         let Some(rt) = self.runtime() else {
             return;
         };
-        let (prompt, attachments, discarded) = rt.with_state(|st| {
-            match st.messages.get(seq as usize) {
+        let (prompt, attachments, discarded) =
+            rt.with_state(|st| match st.messages.get(seq as usize) {
                 Some(m) => (
                     m.plain_text(),
                     m.attachments.clone(),
                     st.messages.len() - seq as usize,
                 ),
                 None => (String::new(), Vec::new(), 0),
-            }
-        });
+            });
         if prompt.trim().is_empty() && attachments.is_empty() {
             return;
         }
@@ -1698,7 +1779,10 @@ mod send_anim_tests {
         let _r = ui_kit::motion::testing::reduced_motion_override(false);
         let (a, start) = anim();
         let first = a.pose(start + Duration::from_millis(1));
-        assert!(first.running && first.opacity < 0.5, "starts hidden and running");
+        assert!(
+            first.running && first.opacity < 0.5,
+            "starts hidden and running"
+        );
         let mid = a.pose(start + Duration::from_millis(300));
         assert!(mid.running && mid.opacity > first.opacity);
         let end = a.pose(start + Duration::from_millis(800));

@@ -2,9 +2,9 @@
 //! `terminal_view.rs`.
 
 use super::*;
-use futures::StreamExt;
 use crate::app_shell::{RAIL_W, TAB_H};
 use crate::status_bar::STATUS_H;
+use futures::StreamExt;
 use term_core::{JobAttachment, SessionEvent};
 
 impl TerminalView {
@@ -110,6 +110,7 @@ impl TerminalView {
             has_selection: false,
             autoscroll_active: false,
             _autoscroll: None,
+            ctrl_c_streak: (0, None),
         };
 
         if defer {
@@ -283,7 +284,6 @@ impl TerminalView {
             }
         }
     }
-
 
     /// Drops the session (kills the shell, stops its threads). The view stays as an inert surface.
     pub fn shutdown(&mut self) {

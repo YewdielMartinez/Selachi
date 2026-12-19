@@ -1,5 +1,5 @@
-use super::*;
 use super::widgets::{agent_options, mono_preview};
+use super::*;
 
 impl TeamsEditor {
     pub(super) fn form_groups(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {

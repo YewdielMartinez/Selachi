@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, AnyView, Bounds, Context, Entity, EventEmitter, IntoElement, MouseButton, Pixels,
@@ -52,6 +53,11 @@ pub struct TitleBarModel {
     pub infos: Vec<TabInfo>,
     /// Pinned / preview flags of the tabs that have any.
     pub flags: HashMap<TabId, TabFlags>,
+    /// Dronte notice of a tab that got an attachment while not in front: a soft one-shot ring
+    /// (`ring_pulse`, only asks for frames while the 1 s animation runs) until the tab is opened.
+    pub tab_notice: HashSet<TabId>,
+    /// When each of those soft rings started.
+    pub tab_pulse: HashMap<TabId, Instant>,
     /// Project groups of the strip that are folded (keys of [`tab_state::StripGroup`]).
     pub folded: HashSet<PathBuf>,
     /// `[tabs] group_by_project`.
@@ -715,6 +721,8 @@ impl TitleBarView {
                     continue;
                 }
                 let flags = m.flags.get(&id).copied().unwrap_or_default();
+                let noticed = m.tab_notice.contains(&id);
+                let pulsed_at = m.tab_pulse.get(&id).copied();
                 let (s1, s2, s3, s4) = (me.clone(), me.clone(), me.clone(), me.clone());
                 let measure = (Some(id) == active).then(|| self.active_probe(&handle));
                 kids.push((
@@ -748,6 +756,12 @@ impl TitleBarView {
                             },
                             move |_, _, cx| s3.update(cx, |_, cx| cx.emit(TitleBarEvent::Pin(id))),
                         ))
+                        .when(noticed, |d| {
+                            d.child(
+                                ui_kit::motion::ring_pulse(pulsed_at, theme.selected_fill())
+                                    .rounded(px(10.0)),
+                            )
+                        })
                         .into_any_element(),
                 ));
             }
@@ -980,6 +994,8 @@ impl TitleBarModel {
             theme,
             infos: Vec::new(),
             flags: HashMap::new(),
+            tab_notice: HashSet::new(),
+            tab_pulse: HashMap::new(),
             folded: HashSet::new(),
             group_by_project: true,
             known: Vec::new(),

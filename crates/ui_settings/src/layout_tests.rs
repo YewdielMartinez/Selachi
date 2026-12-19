@@ -75,11 +75,48 @@ fn rig(cx: &mut TestAppContext, theme: Theme) -> (Rig, &mut VisualTestContext) {
             env: [("TERM".to_string(), "xterm-256color".to_string())].into(),
         },
     ];
+    // Isolated skill fixtures so the layout of Ajustes › Skills is deterministic (never the
+    // machine's real ~/.claude).
+    let project = data.join("project");
+    let claude = data.join("claude");
+    let write_skill = |path: PathBuf, name: &str, description: &str| {
+        let file = path.join(name).join("SKILL.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            format!("---\nname: {name}\ndescription: {description}\n---\n"),
+        )
+        .unwrap();
+    };
+    write_skill(
+        project.join(".claude/skills"),
+        "deploy",
+        "Despliega el servicio en producción y comprueba las migraciones antes de publicar",
+    );
+    for i in 1..=8 {
+        write_skill(
+            claude.join("skills"),
+            &format!("user-skill-{i}"),
+            "Una descripción de usuario bastante larga para comprobar que se recorta en una sola línea con puntos suspensivos",
+        );
+    }
+    let install = claude.join("plugins/cache/mkt/superpowers/1.0");
+    write_skill(install.join("skills"), "brainstorm", "Lluvia de ideas");
+    std::fs::write(
+        claude.join("plugins/installed_plugins.json"),
+        format!(
+            r#"{{"version":2,"plugins":{{"superpowers@mkt":[{{"scope":"user","installPath":{:?}}}]}}}}"#,
+            install.to_string_lossy()
+        ),
+    )
+    .unwrap();
     let dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packaging/grammars/dist");
     let options = SettingsOptions {
         registry: Some(Arc::new(GrammarRegistry::new(data.join("plugins")))),
         fetcher: Some(Arc::new(LocalFetcher { archives_dir: dist })),
         agent_exe: Some(PathBuf::from(r"C:\Selachi\selachi-agent.exe")),
+        project_root: Some(project),
+        claude_dir: Some(claude),
         ..SettingsOptions::new(path, "0.0.1")
     };
     let (view, vcx) = testing::open_window(cx, move |_, cx| {

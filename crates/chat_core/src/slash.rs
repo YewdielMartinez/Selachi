@@ -28,6 +28,8 @@ pub enum Native {
     Model,
     /// `/reload-skills`: drop the cached skills and commands and read the disk again.
     Reload,
+    /// `/plans`, `/planes`: the panel with the plans of this chat and of every thread.
+    Plans,
 }
 
 /// The decision for one composer line.
@@ -64,6 +66,9 @@ pub fn classify(text: &str, agent: &AgentKind, info: &AgentInfo) -> SlashAction 
     // Selachi's own: it answers for every agent, the agent never sees it.
     if name == commands::RELOAD_COMMAND {
         return SlashAction::Native(Native::Reload);
+    }
+    if matches!(name, "plans" | "planes") {
+        return SlashAction::Native(Native::Plans);
     }
     match agent {
         AgentKind::ClaudeCode => {
@@ -207,6 +212,19 @@ mod tests {
                 classify("/reload-skills", &agent, &st),
                 SlashAction::Native(Native::Reload)
             );
+        }
+    }
+
+    #[test]
+    fn plans_and_planes_open_the_plans_panel_for_every_agent() {
+        for agent in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::OpenCode] {
+            let st = state(agent.clone());
+            for text in ["/plans", "/planes"] {
+                assert_eq!(
+                    classify(text, &agent, &st),
+                    SlashAction::Native(Native::Plans)
+                );
+            }
         }
     }
 

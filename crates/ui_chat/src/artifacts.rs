@@ -7,8 +7,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use agents_driver::TaskState;
-use chat_core::{Block, Message, ToolRun};
+use agents_driver::{PermissionMode, TaskState};
+use chat_core::{ApprovalState, Block, Message, ToolRun};
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, ParentElement as _,
     SharedString, Styled as _, Subscription, Window, div, prelude::*, px,
@@ -18,10 +18,14 @@ use theme::{Radius, Theme};
 use ui_kit::{Button, Icon, IconButton, TextField, TextFieldEvent, icon};
 
 use crate::chat_view::ChatView;
-use crate::rows::RowKey;
+use crate::rows::{RowKey, RowKind};
 
 pub const PLAN_TOOL: &str = "ExitPlanMode";
 pub const TODO_TOOL: &str = "TodoWrite";
+
+/// Sent to the agent when the user refines a plan without writing comments.
+pub const REFINE_FALLBACK: &str =
+    "El usuario quiere seguir refinando el plan; espera sus comentarios.";
 
 // ---------------------------------------------------------------------------
 // Pure extraction
@@ -449,6 +453,11 @@ impl ChatView {
         if text.trim().is_empty() {
             return;
         }
+        // A plan waiting for approval takes its comments as the refusal's message.
+        if let Some(request_id) = self.pending_plan_approval(key) {
+            self.refine_plan(key, &request_id, cx);
+            return;
+        }
         COMMENTS.with(|m| {
             if let Some(s) = m.borrow_mut().get_mut(&k) {
                 s.pending.clear();
@@ -457,6 +466,66 @@ impl ChatView {
         });
         self.send(text, Vec::new(), cx);
         self.refresh_comment_row(k, cx);
+    }
+
+    /// The `ExitPlanMode` approval of the plan row `key` while it is still waiting for an answer.
+    fn pending_plan_approval(&self, key: &RowKey) -> Option<String> {
+        self.rows.iter().find_map(|r| match &r.kind {
+            RowKind::Plan {
+                approval: Some((id, ApprovalState::Pending)),
+                ..
+            } if &r.key == key => Some(id.clone()),
+            _ => None,
+        })
+    }
+
+    /// Whether some plan card owns the approval `request_id` (its row then paints nothing).
+    pub(crate) fn plan_owns_approval(&self, request_id: &str) -> bool {
+        self.rows.iter().any(|r| {
+            matches!(&r.kind, RowKind::Plan { approval: Some((id, _)), .. } if id == request_id)
+        })
+    }
+
+    /// "Aceptar y construir": the thread moves to the edit mode and the plan is allowed.
+    pub(crate) fn accept_plan(&mut self, key: &RowKey, request_id: &str, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        if let Err(e) = rt.accept_plan(request_id, PermissionMode::AcceptEdits) {
+            self.set_notice(format!("No se pudo aprobar el plan: {e}"), cx);
+            return;
+        }
+        self.pending_perm = Some(PermissionMode::AcceptEdits);
+        self.cstate_dirty = true;
+        self.refresh_row(key, cx);
+    }
+
+    /// "Seguir refinando": refuses the plan with the pending comments (or a stock line) as the
+    /// reason, so the agent revises it instead of building.
+    pub(crate) fn refine_plan(&mut self, key: &RowKey, request_id: &str, cx: &mut Context<Self>) {
+        let Some(rt) = self.runtime.clone() else {
+            return;
+        };
+        let k = self.comment_key(key);
+        let text = k
+            .map(|k| comments_message(&pending_of(k)))
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| REFINE_FALLBACK.to_string());
+        if let Err(e) = rt.reject_with_message(request_id, &text) {
+            self.set_notice(format!("No se pudo enviar al agente: {e}"), cx);
+            return;
+        }
+        if let Some(k) = k {
+            COMMENTS.with(|m| {
+                if let Some(s) = m.borrow_mut().get_mut(&k) {
+                    s.pending.clear();
+                    s.target = None;
+                    s.draft.clear();
+                }
+            });
+        }
+        self.snap_bottom = true;
+        self.refresh_row(key, cx);
     }
 
     fn remove_comment(&mut self, k: (i64, u32, u16), at: usize, cx: &mut Context<Self>) {
@@ -480,6 +549,7 @@ impl ChatView {
         key: &RowKey,
         markdown: &str,
         version: u32,
+        approval: Option<(String, ApprovalState)>,
         expanded: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -508,6 +578,14 @@ impl ChatView {
             .flex_col()
             .overflow_hidden();
 
+        let status = match approval.as_ref().map(|a| a.1) {
+            Some(ApprovalState::Pending) => Some(("Listo para revisar", c.accent)),
+            Some(ApprovalState::Allowed | ApprovalState::AlwaysAllowed) => {
+                Some(("Aprobado", c.success))
+            }
+            Some(ApprovalState::Denied) => Some(("Descartado", c.muted)),
+            _ => None,
+        };
         let head = div()
             .id(("plan-head", id))
             .w_full()
@@ -518,9 +596,7 @@ impl ChatView {
             .items_center()
             .gap(px(8.0))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.toggle(&toggle_key, cx)
-            }))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(&toggle_key, cx)))
             .child(icon(
                 if expanded {
                     Icon::ChevronDown
@@ -549,6 +625,15 @@ impl ChatView {
                         .text_color(c.muted)
                         .child(SharedString::from(format!("v{version}"))),
                 )
+            })
+            .when_some(status, |d, (label, color)| {
+                d.child(div().flex_1().min_w_0()).child(
+                    div()
+                        .flex_none()
+                        .text_size(px(ty.ui_size_sm))
+                        .text_color(color)
+                        .child(label),
+                )
             });
         card = card.child(head);
 
@@ -572,12 +657,7 @@ impl ChatView {
                             .size(22.0)
                             .tooltip("Comentar esta línea")
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.start_comment(
-                                    &start_key,
-                                    start_text.clone(),
-                                    window,
-                                    cx,
-                                )
+                                this.start_comment(&start_key, start_text.clone(), window, cx)
                             })),
                     );
                 card = card.child(
@@ -599,28 +679,59 @@ impl ChatView {
                 }
             }
         }
+        let waiting = match &approval {
+            Some((rid, ApprovalState::Pending)) => Some(rid.clone()),
+            _ => None,
+        };
 
         if let Some(k) = k {
-            card = card
-                .children(self.comment_chips(k, &t, id, cx))
-                .when(!pending.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .px(px(12.0))
-                            .pb(px(10.0))
-                            .child(
+            card =
+                card.children(self.comment_chips(k, &t, id, cx))
+                    .when(!pending.is_empty(), |d| {
+                        d.child(
+                            div().w_full().px(px(12.0)).pb(px(10.0)).child(
                                 Button::primary(
                                     format!("plan-send-comments-{id}"),
                                     &t,
                                     format!("Enviar comentarios ({})", pending.len()),
                                 )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.send_artifact_comments(&send_key, cx)
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.send_artifact_comments(&send_key, cx)
+                                    },
+                                )),
                             ),
+                        )
+                    });
+        }
+        if let Some(rid) = waiting {
+            let (accept_key, refine_key) = (key.clone(), key.clone());
+            let (accept_id, refine_id) = (rid.clone(), rid);
+            card = card.child(
+                div()
+                    .debug_selector(move || format!("plan-actions-{id}"))
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Button::primary(format!("plan-accept-{id}"), &t, "Aceptar y construir")
+                            .icon(Icon::Check)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.accept_plan(&accept_key, &accept_id, cx)
+                            })),
                     )
-                });
+                    .child(
+                        Button::tonal(format!("plan-refine-{id}"), &t, "Seguir refinando")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.refine_plan(&refine_key, &refine_id, cx)
+                            })),
+                    ),
+            );
         }
         card.into_any_element()
     }
@@ -702,12 +813,8 @@ impl ChatView {
             for (i, item) in items.iter().enumerate() {
                 let group = format!("todo-comment-{id}-{i}");
                 let lead: AnyElement = match item.state {
-                    TaskState::Done => {
-                        icon(Icon::CheckCircle, 14.0, c.success).into_any_element()
-                    }
-                    TaskState::InProgress => {
-                        ui_kit::Spinner::new(c.accent).into_any_element()
-                    }
+                    TaskState::Done => icon(Icon::CheckCircle, 14.0, c.success).into_any_element(),
+                    TaskState::InProgress => ui_kit::Spinner::new(c.accent).into_any_element(),
                     TaskState::Pending => icon(Icon::Dots, 14.0, c.outline).into_any_element(),
                 };
                 let color = if item.done() { c.muted } else { c.text };
@@ -722,12 +829,7 @@ impl ChatView {
                             .size(20.0)
                             .tooltip("Comentar esta tarea")
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.start_comment(
-                                    &start_key,
-                                    start_text.clone(),
-                                    window,
-                                    cx,
-                                )
+                                this.start_comment(&start_key, start_text.clone(), window, cx)
                             })),
                     );
                 card = card.child(
@@ -760,26 +862,25 @@ impl ChatView {
             }
         }
         if let Some(k) = self.comment_key(key) {
-            card = card
-                .children(self.comment_chips(k, &t, id + 2, cx))
-                .when(!pending.is_empty(), |d| {
+            card = card.children(self.comment_chips(k, &t, id + 2, cx)).when(
+                !pending.is_empty(),
+                |d| {
                     d.child(
-                        div()
-                            .w_full()
-                            .px(px(12.0))
-                            .pb(px(10.0))
-                            .child(
-                                Button::primary(
-                                    format!("todo-send-comments-{id}"),
-                                    &t,
-                                    format!("Enviar comentarios ({})", pending.len()),
-                                )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        div().w_full().px(px(12.0)).pb(px(10.0)).child(
+                            Button::primary(
+                                format!("todo-send-comments-{id}"),
+                                &t,
+                                format!("Enviar comentarios ({})", pending.len()),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
                                     this.send_artifact_comments(&send_key, cx)
-                                })),
-                            ),
+                                },
+                            )),
+                        ),
                     )
-                });
+                },
+            );
         }
         card.into_any_element()
     }
@@ -824,16 +925,18 @@ impl ChatView {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        Button::tonal(format!("comment-save-{id}"), t, "Añadir")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        Button::tonal(format!("comment-save-{id}"), t, "Añadir").on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.commit_comment(k2, cx)
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        Button::ghost(format!("comment-cancel-{id}"), t, "Cancelar")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        Button::ghost(format!("comment-cancel-{id}"), t, "Cancelar").on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.cancel_comment_key(k2, cx)
-                            })),
+                            }),
+                        ),
                     ),
             )
             .into_any_element()
@@ -1022,7 +1125,13 @@ mod tests {
         let md = "# Título\n\nPárrafo uno\nsigue.\n\n- uno\n- dos\n\n1. tres";
         assert_eq!(
             split_markdown(md),
-            vec!["# Título", "Párrafo uno\nsigue.", "- uno", "- dos", "1. tres"]
+            vec![
+                "# Título",
+                "Párrafo uno\nsigue.",
+                "- uno",
+                "- dos",
+                "1. tres"
+            ]
         );
     }
 
@@ -1038,7 +1147,7 @@ mod tests {
         use crate::hub::ChatHub;
         use agents_driver::{AgentEvent, AgentKind, AgentStatus, PermissionMode, ToolKind};
         use chat_core::{ChatStore, ThreadSpec};
-        use gpui::{size, px};
+        use gpui::{px, size};
         use std::sync::Arc;
 
         cx.update(crate::init);
@@ -1093,9 +1202,8 @@ mod tests {
         let rt = store.open(rec.id).unwrap();
         rt.send("hazlo", vec![]).unwrap();
 
-        let (view, vcx) = cx.add_window_view(move |_, cx| {
-            ChatView::loading(hub, theme::Theme::dark(), cx)
-        });
+        let (view, vcx) =
+            cx.add_window_view(move |_, cx| ChatView::loading(hub, theme::Theme::dark(), cx));
         view.update(vcx, |v, cx| v.bind_runtime(rt, cx));
         vcx.simulate_resize(size(px(1000.0), px(800.0)));
 
@@ -1136,12 +1244,8 @@ mod tests {
             v.rows
                 .iter()
                 .filter_map(|r| match r.kind {
-                    crate::rows::RowKind::Plan { .. } => {
-                        Some(crate::row_view::row_id(&r.key))
-                    }
-                    crate::rows::RowKind::Todos { .. } => {
-                        Some(crate::row_view::row_id(&r.key))
-                    }
+                    crate::rows::RowKind::Plan { .. } => Some(crate::row_view::row_id(&r.key)),
+                    crate::rows::RowKind::Todos { .. } => Some(crate::row_view::row_id(&r.key)),
                     _ => None,
                 })
                 .collect()

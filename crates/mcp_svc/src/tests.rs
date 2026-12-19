@@ -295,7 +295,12 @@ impl FakeTransport {
         self.sent
             .iter()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter_map(|value| value.get("method").and_then(Value::as_str).map(str::to_string))
+            .filter_map(|value| {
+                value
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
             .collect()
     }
 
@@ -379,7 +384,10 @@ fn handshake_lists_tools_with_pagination_and_optional_lists() {
     let inspection: Inspection = handshake(&mut fake).unwrap();
     assert_eq!(inspection.server_name.as_deref(), Some("fake"));
     assert_eq!(inspection.server_version.as_deref(), Some("1.2.3"));
-    assert_eq!(inspection.instructions.as_deref(), Some("usa estas herramientas"));
+    assert_eq!(
+        inspection.instructions.as_deref(),
+        Some("usa estas herramientas")
+    );
     assert_eq!(inspection.prompts, vec!["review".to_string()]);
     assert_eq!(inspection.resources, vec!["a".to_string()]);
     assert_eq!(inspection.tools.len(), 2);
@@ -475,9 +483,7 @@ fn server_key_includes_file_project_and_name() {
         },
         env_keys: Vec::new(),
         header_keys: Vec::new(),
+        managed: None,
     };
-    assert_eq!(
-        server.key(),
-        "C:/home/.claude.json::C:/work::demo"
-    );
+    assert_eq!(server.key(), "C:/home/.claude.json::C:/work::demo");
 }

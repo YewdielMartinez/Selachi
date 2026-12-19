@@ -33,7 +33,10 @@ pub use links::{find_link, links};
 pub use name::sanitize_name;
 pub use note::{Note, parse, serialize};
 pub use search::{fuzzy_score, search};
-pub use tasks::{Task, assign, assign_with_link, set_task_done, tasks, tasks_in, toggle_task};
+pub use tasks::{
+    Task, TaskQuery, append_task, assign, assign_with_link, set_task_done, tasks, tasks_in,
+    toggle_task,
+};
 
 #[cfg(test)]
 mod tests;

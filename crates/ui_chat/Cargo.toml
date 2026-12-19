@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 agents_driver = { version = "0.1.0", path = "../agents_driver" }
 chat_core = { version = "0.1.0", path = "../chat_core" }
+dronte_link = { path = "../dronte_link" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures.workspace = true
 git_svc = { version = "0.1.0", path = "../git_svc" }

@@ -743,14 +743,22 @@ pub fn dry_run(
                 eff.worktree = true;
                 eff.worktree_forced = true;
             }
-            let body = role_prompt(&team.name, role, task, extra, role_share(team, role, planned));
+            let body = role_prompt(
+                &team.name,
+                role,
+                task,
+                extra,
+                role_share(team, role, planned),
+            );
             let prompt = match profile {
                 Some(pr) => profiles::final_prompt(pr, &body, &[]),
-                None => store::redact(&format!(
-                    "{}\n\n=== TASK ===\n{body}",
-                    profiles::PROBLEMS_BLOCK
-                ))
-                .text,
+                None => {
+                    store::redact(&format!(
+                        "{}\n\n=== TASK ===\n{body}",
+                        profiles::PROBLEMS_BLOCK
+                    ))
+                    .text
+                }
             };
             RoleDryRun {
                 role: role.name.clone(),

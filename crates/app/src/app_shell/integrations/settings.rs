@@ -65,8 +65,16 @@ impl AppShell {
         }
         let path = store::paths::config_path().unwrap_or_default();
         let mut options = ui_settings::SettingsOptions::new(path, env!("CARGO_PKG_VERSION"));
+        options.build_date = Some(env!("SELACHI_BUILD_DATE").into());
+        options.ui_lib = Some(env!("SELACHI_UI_LIB").into());
         // "Registrar en Claude Code / Antigravity" points the MCP clients at the CLI next to us.
         options.agent_exe = crate::cli::agent_exe().ok().filter(|p| p.is_file());
+        // Ajustes › Skills: the current project and the user's Claude folder.
+        options.project_root = self
+            .active_info(cx)
+            .and_then(|i| i.project_root.or(i.cwd))
+            .or_else(|| self.active_cwd(cx));
+        options.claude_dir = agents_driver::claude_account::default_config_dir();
         let view = ui_settings::settings_view((*self.config).clone(), self.theme, options, cx);
         let status = self.update_status_for_settings(cx);
         view.update(cx, |s, cx| s.set_update_status(status, cx));
@@ -185,7 +193,11 @@ impl AppShell {
     }
 
     /// Shows the wizard instead of the shell (first run, or "Volver a configurar").
-    pub(in crate::app_shell) fn start_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app_shell) fn start_onboarding(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.modes.onboarding.is_some() {
             return;
         }

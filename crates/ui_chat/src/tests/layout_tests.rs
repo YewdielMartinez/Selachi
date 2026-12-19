@@ -657,3 +657,93 @@ fn composer_text_stays_inside_a_zone_squeezed_by_a_wide_neighbour(cx: &mut TestA
         assert_field_inside(&view, vcx, &format!("squeeze neighbour {n}"), 1200.0 - n);
     }
 }
+
+fn center_y(b: gpui::Bounds<gpui::Pixels>) -> f32 {
+    f32::from(b.origin.y) + f32::from(b.size.height) / 2.0
+}
+
+/// Opens the plans panel and waits until it has painted.
+fn open_plans_panel(
+    view: &Entity<ChatView>,
+    vcx: &mut VisualTestContext,
+) -> gpui::Bounds<gpui::Pixels> {
+    view.update(vcx, |v, cx| v.request_plans(cx));
+    settle(vcx, "plans panel painted", |vcx| {
+        vcx.update(|w, _| w.refresh());
+        ui_kit::testing::bounds_of(vcx, "plans-panel").is_some()
+    });
+    vcx.update(|w, _| w.refresh());
+    vcx.run_until_parked();
+    ui_kit::testing::bounds_of(vcx, "plans-panel").expect("plans panel bounds")
+}
+
+#[gpui::test]
+fn header_items_share_one_center_line_including_the_more_menu(cx: &mut TestAppContext) {
+    let e = env(cx, plan_script());
+    let (view, vcx, _rt, _key) = plan_view(cx, &e);
+    vcx.update(|w, _| w.refresh());
+    vcx.run_until_parked();
+    let plans = ui_kit::testing::bounds_of(vcx, "thread-plans").expect("plans button");
+    let more = ui_kit::testing::bounds_of(vcx, "thread-more").expect("more button");
+    let d = (center_y(plans) - center_y(more)).abs();
+    assert!(
+        d <= 1.0,
+        "⋯ rides off the header line: plans {plans:?} more {more:?}"
+    );
+    // Both sit in the 52 px header row.
+    assert!(
+        f32::from(more.origin.y) >= 0.0 && f32::from(more.bottom()) <= 52.5,
+        "{more:?}"
+    );
+    drop(view);
+}
+
+#[gpui::test]
+fn plans_panel_docks_on_the_right_and_narrows_the_conversation(cx: &mut TestAppContext) {
+    let e = env(cx, plan_script());
+    let (view, vcx, _rt, _key) = plan_view(cx, &e);
+    let window_w = 1000.0;
+    let before = view.read_with(vcx, |v, _| v.viewport_w);
+    let panel = open_plans_panel(&view, vcx);
+    let w = f32::from(panel.size.width);
+    assert!(
+        (w - 340.0).abs() <= 8.0,
+        "docked panel is ~340 px wide (minus the splitter handle): {panel:?}"
+    );
+    assert!(
+        (f32::from(panel.right()) - window_w).abs() <= 1.5,
+        "docked on the right edge: {panel:?}"
+    );
+    let after = view.read_with(vcx, |v, _| v.viewport_w);
+    assert!(
+        after < before - 300.0,
+        "the conversation gives the panel its room: {before} -> {after}"
+    );
+    // The header button toggles it closed again.
+    view.update(vcx, |v, cx| v.request_plans(cx));
+    vcx.update(|w, _| w.refresh());
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(vcx, |v, _| v.plans.panel.is_none()),
+        "the button closes it"
+    );
+    // The conversation takes its room back.
+    assert!(view.read_with(vcx, |v, _| (v.viewport_w - before).abs() <= 1.0));
+}
+
+#[gpui::test]
+fn plans_panel_is_a_drawer_over_a_narrow_chat(cx: &mut TestAppContext) {
+    let e = env(cx, plan_script());
+    let (view, vcx, _rt, _key) = plan_view(cx, &e);
+    vcx.simulate_resize(size(px(600.0), px(800.0)));
+    vcx.run_until_parked();
+    let before = view.read_with(vcx, |v, _| v.viewport_w);
+    let panel = open_plans_panel(&view, vcx);
+    assert!(f32::from(panel.size.width) <= 341.0, "{panel:?}");
+    assert!((f32::from(panel.right()) - 600.0).abs() <= 1.5, "{panel:?}");
+    let after = view.read_with(vcx, |v, _| v.viewport_w);
+    assert!(
+        (after - before).abs() <= 1.0,
+        "a drawer does not narrow the chat: {before} -> {after}"
+    );
+}

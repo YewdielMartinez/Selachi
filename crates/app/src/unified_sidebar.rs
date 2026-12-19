@@ -81,6 +81,8 @@ pub struct UnifiedProps<'a> {
     pub menus: &'a RowMenus,
     /// What each tab's menu depends on (computed by the shell).
     pub tab_menu: &'a HashMap<TabId, TabMenuFacts>,
+    /// Notes under linked projects (Dronte): «Base de datos: <alias> (Dronte)», by project root.
+    pub dronte_notes: &'a HashMap<PathBuf, SharedString>,
 }
 
 /// What the «Lanzador» list of one project shows.

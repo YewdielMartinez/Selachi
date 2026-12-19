@@ -34,6 +34,9 @@ pub struct ChatTab {
     thread_sub: Option<Subscription>,
     /// Opaque tag of a draft started for a task (see [`ChatEvent::ThreadStarted`]).
     origin: Option<String>,
+    /// Title proposed for a draft before it has a thread (`new_chat` from Dronte shows it on the
+    /// tab until the first message names the thread). Ignored once `record` exists.
+    draft_title: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -136,8 +139,20 @@ impl ChatTab {
             thread: None,
             thread_sub: None,
             origin,
+            draft_title: None,
             _subs: vec![bound],
         }
+    }
+
+    /// Names a draft tab before it has a thread (Dronte's `new_chat` title). The first message
+    /// gives the thread its own title as usual.
+    pub fn set_draft_title(&mut self, title: String, cx: &mut Context<Self>) {
+        let title = title.trim();
+        if title.is_empty() || self.thread.is_some() || self.draft_title.as_deref() == Some(title) {
+            return;
+        }
+        self.draft_title = Some(title.to_string());
+        cx.emit(TabEvent::TitleChanged);
     }
 
     fn listen(&mut self, id: ThreadId, cx: &mut Context<Self>) {
@@ -180,7 +195,12 @@ impl ChatTab {
             .read(cx)
             .record()
             .map(|r| r.project_root.clone())
-            .or_else(|| self.view.read(cx).draft_spec().and_then(|s| s.project.clone()))
+            .or_else(|| {
+                self.view
+                    .read(cx)
+                    .draft_spec()
+                    .and_then(|s| s.project.clone())
+            })
     }
 
     /// A columns page says which threads it now shows: remember them for the project.
@@ -256,9 +276,8 @@ impl ChatTab {
     ) {
         let tab = cx.entity().downgrade();
         let hub = self.hub.clone();
-        let view = cx.new(|cx| {
-            CompareView::new(hub, theme, store, project, prompt, outcome, tab, cx)
-        });
+        let view =
+            cx.new(|cx| CompareView::new(hub, theme, store, project, prompt, outcome, tab, cx));
         if let Some(old) = self.columns.take() {
             old.update(cx, |c, cx| c.release(cx));
         }
@@ -300,7 +319,11 @@ impl TabModel for ChatTab {
         }
         match self.record(cx) {
             Some(r) => r.display_title().to_string().into(),
-            None => UNTITLED.into(),
+            None => self
+                .draft_title
+                .clone()
+                .unwrap_or_else(|| UNTITLED.to_string())
+                .into(),
         }
     }
 

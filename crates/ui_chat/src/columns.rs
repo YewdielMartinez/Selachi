@@ -14,7 +14,7 @@ use chat_core::{ChatStore, ThreadId, ThreadRecord, ThreadStatus};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, Focusable as _, IntoElement,
     MouseButton, MouseDownEvent, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, WeakEntity, Window, div, px, prelude::*,
+    Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 use theme::{Radius, Theme};
 use ui_kit::{
@@ -537,7 +537,10 @@ impl Render for ColumnsView {
             let header = self.column_header(ix, cx);
             let view = self.columns[ix].view.clone();
             let body = div()
-                .id(SharedString::from(format!("column-{}", self.columns[ix].thread.0)))
+                .id(SharedString::from(format!(
+                    "column-{}",
+                    self.columns[ix].thread.0
+                )))
                 .size_full()
                 .min_w_0()
                 .min_h_0()
@@ -562,17 +565,12 @@ impl Render for ColumnsView {
         };
         let id = SharedString::from(format!("cols-split-{:?}", cx.entity().entity_id()));
         root = root.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .flex()
-                .child(
-                    Resizable::new(id, &t, self.ratios.clone())
-                        .direction(SplitDirection::Horizontal)
-                        .panes(panes)
-                        .on_resize(on_resize),
-                ),
+            div().flex_1().min_h_0().min_w_0().flex().child(
+                Resizable::new(id, &t, self.ratios.clone())
+                    .direction(SplitDirection::Horizontal)
+                    .panes(panes)
+                    .on_resize(on_resize),
+            ),
         );
         root
     }
@@ -616,7 +614,12 @@ pub(crate) fn diff_block(theme: &Theme, id: &str, text: &str, max_h: f32) -> Any
         );
     }
     if lines.is_empty() {
-        lines.push(div().text_color(c.muted).child("Sin cambios.").into_any_element());
+        lines.push(
+            div()
+                .text_color(c.muted)
+                .child("Sin cambios.")
+                .into_any_element(),
+        );
     }
     ScrollArea::new(SharedString::from(format!("diff-{id}")), theme)
         .max_h(px(max_h))

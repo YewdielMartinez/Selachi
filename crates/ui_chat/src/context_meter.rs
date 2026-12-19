@@ -5,11 +5,11 @@
 //! 70 % and red above 85 %. Past 80 % the view offers to compact once, using the thread's existing
 //! `compact()`.
 
-use gpui::{
-    AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div, prelude::*,
-    px, relative,
-};
 use chat_core::ContextUsage;
+use gpui::{
+    AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div,
+    prelude::*, px, relative,
+};
 use theme::{Radius, Theme};
 use ui_kit::{Button, Icon, Tooltip, icon};
 
@@ -147,12 +147,9 @@ impl ChatView {
                         .min_w_0()
                         .child("El contexto está casi lleno"),
                 )
-                .child(
-                    Button::ghost("compact-now", &t, "Compactar")
-                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                            this.compact_now(cx)
-                        })),
-                )
+                .child(Button::ghost("compact-now", &t, "Compactar").on_click(
+                    cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.compact_now(cx)),
+                ))
                 .child(
                     div()
                         .id("compact-dismiss")

@@ -33,11 +33,14 @@ pub mod handoff;
 mod hooks;
 pub mod limit;
 mod model;
+pub mod pasted;
+mod plans;
 pub mod resume;
 mod rewind;
 mod runtime;
 pub mod slash;
 pub mod state;
+pub mod taste;
 pub mod turn_summary;
 
 pub use chat_store::{
@@ -63,6 +66,7 @@ pub use model::{
     ApprovalDecision, Archived, CostSource, ForkOrigin, Role, ThreadFilter, ThreadGroup,
     ThreadGroups, ThreadId, ThreadLink, ThreadRecord, ThreadSpec, ThreadStatus, UNTITLED,
 };
+pub use plans::{PlanStatus, PlanSummary};
 pub use rewind::{fork_title, rewind_point, seed_prompt, RewindPoint};
 pub use runtime::{ThreadHandle, ThreadRuntime, ThreadUpdate, MIN_UPDATE_INTERVAL};
 pub use state::{

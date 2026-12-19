@@ -62,7 +62,11 @@ impl AppShell {
     // Command palette
     // ------------------------------------------------------------------------------------
 
-    pub(in crate::app_shell) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app_shell) fn toggle_palette(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let info = self.active_info(cx);
         let ctx = ui_palette::OpenContext {
             cwd: info.as_ref().and_then(|i| i.cwd.clone()),
@@ -75,7 +79,12 @@ impl AppShell {
     }
 
     /// Types `text` in the active terminal.
-    pub(in crate::app_shell) fn type_in_active(&mut self, text: &str, enter: bool, cx: &mut Context<Self>) {
+    pub(in crate::app_shell) fn type_in_active(
+        &mut self,
+        text: &str,
+        enter: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(tab) = self.active_terminal() {
             tab.update(cx, |t, cx| t.input(text, enter, cx));
         }
@@ -356,6 +365,7 @@ impl AppShell {
                 }
             }
             action_id::SETTINGS_OPEN => self.open_settings(window, cx),
+            action_id::DRONTE_FOCUS => self.dronte_focus_app(cx),
             action_id::CLAUDE_ACCOUNT_NEXT => self.cycle_claude_account(cx),
             action_id::SIDEBAR_TOGGLE => self.toggle_sidebar_collapsed(cx),
             action_id::AGENTMAP_OPEN => {

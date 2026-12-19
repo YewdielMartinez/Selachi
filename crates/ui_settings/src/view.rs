@@ -41,6 +41,8 @@ pub enum Section {
     Design,
     Terminal,
     Agents,
+    Skills,
+    Taste,
     Git,
     Processes,
     Plugins,
@@ -49,12 +51,14 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 10] = [
+    pub const ALL: [Section; 12] = [
         Section::General,
         Section::Appearance,
         Section::Design,
         Section::Terminal,
         Section::Agents,
+        Section::Skills,
+        Section::Taste,
         Section::Git,
         Section::Processes,
         Section::Plugins,
@@ -69,6 +73,8 @@ impl Section {
             Section::Design => "Diseño",
             Section::Terminal => "Terminal",
             Section::Agents => "Agentes",
+            Section::Skills => "Skills",
+            Section::Taste => "Taste",
             Section::Git => "Git",
             Section::Processes => "Procesos",
             Section::Plugins => "Complementos",
@@ -79,11 +85,13 @@ impl Section {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Section::General => "Idioma, sesión, cierre y actualizaciones.",
+            Section::General => "Idioma, sesión, cierre, integraciones y actualizaciones.",
             Section::Appearance => "Temas, acento, tipografía y densidad.",
             Section::Design => "Presets, pestañas, barra lateral, paneles y zonas.",
             Section::Terminal => "Shell, perfiles, cursor y completado.",
             Section::Agents => "CLI detectados, permisos, uso y delegación.",
+            Section::Skills => "Qué skills ve el agente y cuáles están activas.",
+            Section::Taste => "Tus preferencias para los agentes: qué se envía y a qué proyectos.",
             Section::Git => "Confirmaciones, editor externo y estado del PR.",
             Section::Processes => "Qué pasa con los procesos de un hilo al cerrarlo.",
             Section::Plugins => "Paneles opcionales y resaltado de código.",
@@ -100,6 +108,8 @@ impl Section {
             Section::Design => Icon::Layout,
             Section::Terminal => Icon::Terminal,
             Section::Agents => Icon::Agents,
+            Section::Skills => Icon::Sparkle,
+            Section::Taste => Icon::Heart,
             Section::Git => Icon::GitBranch,
             Section::Processes => Icon::Procs,
             Section::Plugins => Icon::Plugin,
@@ -138,6 +148,17 @@ pub struct SettingsOptions {
     pub config_path: PathBuf,
     /// App version shown in "Acerca de".
     pub version: String,
+    /// Build date of this version (`YYYY-MM-DD`), shown next to it.
+    pub build_date: Option<String>,
+    /// UI library version (motion-kit-gpui), shown in "Acerca de".
+    pub ui_lib: Option<String>,
+    /// Current project root: `.claude/skills` and `.claude/settings.local.json` (Ajustes › Skills).
+    pub project_root: Option<PathBuf>,
+    /// Claude's user config folder (`~/.claude`), for user/plugin skills and `settings.json`.
+    /// `None` uses `~/.claude` from the home directory when the Skills section is opened.
+    pub claude_dir: Option<PathBuf>,
+    /// Folder of the user's taste files (`taste.md`, `taste.json`). `None` is `~/.selachi`.
+    pub taste_dir: Option<PathBuf>,
     /// Plugin registry (default: the process-wide one, else `<data dir>/plugins/grammars`).
     pub registry: Option<Arc<GrammarRegistry>>,
     /// HTTP client for the plugin index and archives (default: [`HttpFetcher`], https only).
@@ -157,6 +178,11 @@ impl SettingsOptions {
         Self {
             config_path: config_path.into(),
             version: version.into(),
+            build_date: None,
+            ui_lib: None,
+            project_root: None,
+            claude_dir: None,
+            taste_dir: None,
             registry: None,
             fetcher: None,
             key_catalog: None,
@@ -243,6 +269,10 @@ pub struct SettingsView {
     base: Config,
     pub(crate) path: PathBuf,
     pub(crate) version: String,
+    pub(crate) build_date: Option<String>,
+    pub(crate) ui_lib: Option<String>,
+    pub(crate) skills: crate::skills_ui::SkillsState,
+    pub(crate) taste: crate::taste_ui::TasteState,
     pub(crate) section: Section,
     gate: SaveGate,
     save_task: Option<Task<()>>,
@@ -263,6 +293,8 @@ pub struct SettingsView {
     pub(crate) confirm: Option<(String, ConfirmKind)>,
     pub(crate) agents: AgentsState,
     pub(crate) agents_task: Option<Task<()>>,
+    /// Pending CLI updates (cached check, running update, last output).
+    pub(crate) updates: crate::updates_ui::UpdatesState,
     /// Agentes: the detected-CLI page or the profile editor.
     pub(crate) agents_tab: AgentsTab,
     pub(crate) profiles: Option<Entity<crate::profiles_ui::ProfilesEditor>>,
@@ -379,6 +411,10 @@ impl SettingsView {
             cfg: config,
             path: options.config_path,
             version: options.version,
+            build_date: options.build_date,
+            ui_lib: options.ui_lib,
+            skills: crate::skills_ui::SkillsState::new(options.project_root, options.claude_dir),
+            taste: crate::taste_ui::TasteState::new(options.taste_dir),
             section: Section::General,
             gate: SaveGate::default(),
             save_task: None,
@@ -397,6 +433,7 @@ impl SettingsView {
             confirm: None,
             agents: AgentsState::Unknown,
             agents_task: None,
+            updates: Default::default(),
             agents_tab: AgentsTab::General,
             profiles: None,
             teams: None,
@@ -501,6 +538,8 @@ impl SettingsView {
         match section {
             Section::Plugins => self.plugins.update(cx, |m, cx| m.ensure_index(cx)),
             Section::Agents => self.ensure_agents(false, cx),
+            Section::Skills => self.ensure_skills(cx),
+            Section::Taste => self.ensure_taste(cx),
             _ => {}
         }
         cx.notify();
@@ -740,6 +779,7 @@ impl SettingsView {
             "accept_word_key",
             "external_editor",
             "index_url",
+            "dronte_path",
             "deleg_concurrent",
             "deleg_timeout",
             "deleg_budget",
@@ -870,6 +910,7 @@ pub(crate) fn config_field_value(cfg: &Config, key: &str) -> Option<String> {
         "accept_word_key" => cfg.terminal.completion.accept_word_key.clone(),
         "external_editor" => cfg.git.external_editor.clone(),
         "index_url" => cfg.plugins.index_url.clone(),
+        "dronte_path" => cfg.dronte.path.clone().unwrap_or_default(),
         "deleg_concurrent" => cfg.delegation.max_concurrent.to_string(),
         "deleg_timeout" => crate::delegation_ui::minutes_text(cfg.delegation.timeout_secs),
         "deleg_budget" => cfg.delegation.daily_token_budget.to_string(),

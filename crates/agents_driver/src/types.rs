@@ -512,6 +512,12 @@ pub trait AgentDriver: Send {
     fn approve_with(&mut self, id: &str, decision: ApprovalDecision) -> Result<()> {
         self.approve(id, decision.allows())
     }
+    /// Denies an approval telling the agent why (`message`, e.g. the user's plan comments). The
+    /// default is a plain deny: only Claude Code carries a custom message.
+    fn deny_with_message(&mut self, id: &str, message: &str) -> Result<()> {
+        let _ = message;
+        self.approve_with(id, ApprovalDecision::Deny)
+    }
     /// Answers a structured question request (Claude Code `AskUserQuestion`). `answers` maps the
     /// question text to the chosen label(s) or the user's own text. Default: `Unsupported` (the
     /// agent asks questions as plain text or its driver has no such channel).

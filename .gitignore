@@ -43,6 +43,9 @@ desktop.ini
 # Librería de UI (repositorio aparte: github.com/YewdielMartinez/motion-kit-gpui)
 /motion-kit-gpui/
 
+# Dronte, administrador de bases de datos (repositorio aparte, dentro de esta carpeta para dar contexto)
+/dronte/
+
 # Override local de la biblioteca de UI (ver .cargo/config.toml.example)
 /.cargo/config.toml
 mk-wt

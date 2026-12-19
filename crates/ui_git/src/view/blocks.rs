@@ -378,7 +378,7 @@ impl GitPanel {
         };
         col = col.child(row(
             "git-draft-auto".into(),
-            "Automático (primer agente instalado)".into(),
+            "Automático (el agente del chat)".into(),
             false,
             pick.0.is_none(),
             None,

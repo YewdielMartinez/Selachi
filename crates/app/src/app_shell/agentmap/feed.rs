@@ -2,17 +2,21 @@
 //! sessions that finished and the usage of each external process. Moved out of `agentmap.rs`.
 
 use super::*;
-use std::collections::HashSet;
-use std::path::PathBuf;
-use chat_core::ThreadId;
-use gpui::Window;
-use ui_agentmap::{AgentMapEvent, ExternalMeta, PrefsChanged};
 use crate::agentmap_feed;
 use crate::hint::Hint;
+use chat_core::ThreadId;
+use gpui::Window;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use ui_agentmap::{AgentMapEvent, ExternalMeta, PrefsChanged};
 
 impl AppShell {
     /// Subscribes to the map's events (once, at startup).
-    pub(in crate::app_shell) fn init_agentmap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app_shell) fn init_agentmap(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(model) = self.agentmap_model(cx) else {
             return;
         };

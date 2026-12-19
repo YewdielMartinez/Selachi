@@ -79,13 +79,8 @@ struct RepoEnv {
 
 #[derive(Clone, Debug)]
 enum Pending {
-    Pr {
-        cwd: PathBuf,
-    },
-    Merge {
-        main: PathBuf,
-        branch: String,
-    },
+    Pr { cwd: PathBuf },
+    Merge { main: PathBuf, branch: String },
 }
 
 fn changes_cache() -> &'static Mutex<HashMap<i64, (i64, Changes)>> {
@@ -514,7 +509,6 @@ pub(crate) fn thread_bar(data: BarData, cx: &mut Context<ChatView>) -> AnyElemen
         .child(right)
         .into_any_element()
 }
-
 
 #[cfg(test)]
 mod tests {

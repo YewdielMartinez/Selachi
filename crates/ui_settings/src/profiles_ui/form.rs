@@ -238,7 +238,6 @@ impl ProfilesEditor {
             (_, true) => "Global: todos tus proyectos. Proyecto: .selachi\\agents, se puede versionar con git.".to_string(),
         };
 
-
         let category_sel = self.select(
             cx,
             "profile-category",
@@ -276,7 +275,6 @@ impl ProfilesEditor {
         });
         let is_acp = d.profile.agent.starts_with("acp");
 
-
         let mut effort_opts: Vec<(String, String, bool)> =
             std::iter::once(("".to_string(), "Por defecto".to_string(), false))
                 .chain(
@@ -304,7 +302,6 @@ impl ProfilesEditor {
                 s.edit(cx, |d| d.profile.effort = v);
             },
         );
-
 
         let max = self.limits.max_permission.clone();
         let perm_opts: Vec<(String, String, bool)> = profiles::PERMISSIONS
@@ -343,7 +340,6 @@ impl ProfilesEditor {
             base
         };
 
-
         let worktree = {
             let this = cx.entity();
             ui_kit::Toggle::new("profile-worktree", &t)
@@ -352,7 +348,6 @@ impl ProfilesEditor {
                     this.update(cx, |s, cx| s.edit(cx, |d| d.profile.worktree = on))
                 })
         };
-
 
         let fmt_opts: Vec<(String, String, bool)> =
             [("text", "Texto"), ("json", "JSON"), ("diff", "Diff")]
@@ -369,7 +364,6 @@ impl ProfilesEditor {
                 s.edit(cx, |d| d.profile.output_format = v);
             },
         );
-
 
         let mut identity_rows = vec![
             row(
@@ -617,7 +611,6 @@ impl ProfilesEditor {
             profiles::approvals_label(global_approvals)
         );
 
-
         // ---- approvals ----
         let commands_err = self
             .add_errors
@@ -819,7 +812,6 @@ impl ProfilesEditor {
             }
             col
         };
-
 
         // ---- scope, checks and role memory ----
         let mut scope_rows = vec![

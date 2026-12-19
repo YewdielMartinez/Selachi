@@ -65,6 +65,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "ureq",
  "windows 0.61.3",
 ]
 
@@ -1618,6 +1619,17 @@ name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
+
+[[package]]
+name = "dronte_link"
+version = "0.0.1"
+dependencies = [
+ "futures",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows-sys 0.59.0",
+]
 
 [[package]]
 name = "dtor"
@@ -5410,6 +5422,8 @@ dependencies = [
  "agents_svc",
  "anyhow",
  "chat_core",
+ "chrono",
+ "dronte_link",
  "embed-resource",
  "env_logger",
  "futures",
@@ -5432,6 +5446,7 @@ dependencies = [
  "ui_agentmap",
  "ui_chat",
  "ui_doctor",
+ "ui_dronte",
  "ui_env",
  "ui_git",
  "ui_http",
@@ -6764,6 +6779,7 @@ dependencies = [
  "agents_svc",
  "chat_core",
  "chrono",
+ "dronte_link",
  "futures",
  "git_svc",
  "gpui",
@@ -6795,6 +6811,19 @@ dependencies = [
  "theme",
  "ui_kit",
  "windows 0.61.3",
+]
+
+[[package]]
+name = "ui_dronte"
+version = "0.1.0"
+dependencies = [
+ "dronte_link",
+ "gpui",
+ "panel_api",
+ "tempfile",
+ "theme",
+ "ui_chat",
+ "ui_kit",
 ]
 
 [[package]]
@@ -6884,6 +6913,7 @@ dependencies = [
  "gpui",
  "mcp_svc",
  "panel_api",
+ "store",
  "tempfile",
  "theme",
  "ui_kit",
@@ -6992,15 +7022,18 @@ name = "ui_settings"
 version = "0.1.0"
 dependencies = [
  "agents_driver",
+ "chat_core",
  "futures",
  "gpui",
  "panel_api",
  "proc_svc",
+ "serde_json",
  "store",
  "tempfile",
  "theme",
  "toml 0.8.23",
  "toml_edit 0.22.27",
+ "ui_chat",
  "ui_kit",
  "ui_layout",
  "ureq",

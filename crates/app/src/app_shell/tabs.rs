@@ -456,6 +456,12 @@ impl AppShell {
         self.clear_attention_of_active(cx);
         self.sync_chat_projects(cx);
         self.sync_chat_active(cx);
+        // The tab in front changed: its notice is done and the production strip follows the
+        // focused chat when there is no project link.
+        if let Some(active) = self.active_id() {
+            self.dronte_clear_notice(active);
+        }
+        self.refresh_dronte_strip(cx);
         self.recompute_layout(true, cx);
         self.mark_session_dirty(cx);
         self.sync_layout_panel_cwd(cx);
@@ -517,6 +523,8 @@ impl AppShell {
         // procs panel and the status bar. It is dropped once the job is empty.
         self.closed_owners.push(id.as_u64());
         self.prune_closed_owners(cx);
+        self.dronte_clear_notice(id);
+        self.refresh_dronte_strip(cx);
         self.update_doctor_stats(cx);
         slot.handle.close(cx);
         drop(slot);

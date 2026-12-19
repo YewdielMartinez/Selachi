@@ -503,6 +503,49 @@ fn ctrl_c_copies_a_selection_and_clears_it_else_it_is_the_programs_ctrl_c(cx: &m
 }
 
 #[gpui::test]
+fn a_third_ctrl_c_in_a_row_force_closes_a_program_that_ignores_it(cx: &mut TestAppContext) {
+    let (view, vcx) = open(cx, plain_cmd(), false);
+    wait_for(vcx, &view, |t| t.contains('>'));
+    // Like `aws login` waiting for the browser: ^C reaches it and nothing happens.
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.send_text(
+                "powershell -NoProfile -Command \"[Console]::TreatControlCAsInput=$true; 'deaf'+'-ready'; Start-Sleep 60\"",
+                true,
+                cx,
+            )
+        })
+    });
+    wait_for(vcx, &view, |t| t.contains("deaf-ready"));
+    let pump = |vcx: &mut VisualTestContext, ms: u64| {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < until {
+            vcx.run_until_parked();
+        }
+    };
+    testing::press(vcx, "ctrl-c");
+    pump(vcx, 300);
+    testing::press(vcx, "ctrl-c");
+    pump(vcx, 300);
+    let hint = vcx.update(|_, cx| view.read(cx).hint.clone());
+    assert!(
+        hint.as_deref().is_some_and(|h| h.contains("forzar")),
+        "the second ^C says how to force it: {hint:?}"
+    );
+    testing::press(vcx, "ctrl-c");
+    pump(vcx, 1500);
+    // The test program read its ^Cs as typed text; an empty line flushes them from the prompt.
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.send_text("", true, cx)));
+    pump(vcx, 300);
+    vcx.update(|_, cx| view.update(cx, |v, cx| v.send_text("echo back-at-prompt", true, cx)));
+    let text = wait_for(vcx, &view, |t| t.matches("back-at-prompt").count() >= 2);
+    assert!(
+        text.matches("back-at-prompt").count() >= 2,
+        "the program was not closed and the shell did not get its prompt back:\n{text}"
+    );
+}
+
+#[gpui::test]
 fn ctrl_shift_c_and_ctrl_shift_v_always_copy_and_paste(cx: &mut TestAppContext) {
     let (view, vcx) = open(cx, plain_cmd(), false);
     wait_for(vcx, &view, |t| t.contains('>'));

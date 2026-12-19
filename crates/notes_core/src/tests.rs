@@ -382,3 +382,63 @@ fn assign_with_link_marks_title_and_thread_and_parses_them_back() {
     assert!(note.body.contains("[#7](selachi://thread/7)"));
     assert!(!note.body.contains("#42"));
 }
+
+#[test]
+fn attached_query_is_parsed_and_persisted_with_the_task() {
+    let body = "## Plan\n\n- [ ] revisar pedidos\n  ```sql conexion:Local%20facturaci%C3%B3n\n  SELECT id, total\n  FROM pedidos\n  WHERE total > 0\n  ```\n- [ ] sin query\n- [ ] otra\n  ```sql\n  SELECT 1\n  ```\n";
+    let tasks = tasks_in(body);
+    assert_eq!(tasks.len(), 3);
+    assert_eq!(tasks[0].text, "revisar pedidos");
+    let q = tasks[0].query.as_ref().expect("first task has a query");
+    assert_eq!(q.connection.as_deref(), Some("Local facturación"));
+    assert_eq!(q.sql, "SELECT id, total\nFROM pedidos\nWHERE total > 0");
+    assert!(
+        tasks[1].query.is_none(),
+        "the fence under task 3 is not task 2's"
+    );
+    assert_eq!(
+        tasks[2].query.as_ref().map(|q| q.sql.as_str()),
+        Some("SELECT 1")
+    );
+    assert_eq!(
+        tasks[2]
+            .query
+            .as_ref()
+            .and_then(|q| q.connection.as_deref()),
+        None
+    );
+
+    // append_task writes a task with its SQL block that parses back identically.
+    let query = TaskQuery {
+        sql: "SELECT count(*) FROM clientes\nWHERE activo = 1".into(),
+        connection: Some("Local facturación".into()),
+    };
+    let out = append_task("# Nota\n", "Contar clientes activos", Some(&query));
+    let parsed = tasks_in(&out);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].text, "Contar clientes activos");
+    assert_eq!(parsed[0].query.as_ref(), Some(&query));
+    // Appending a second task without query keeps the first one untouched.
+    let out2 = append_task(&out, "Otra tarea", None);
+    let parsed = tasks_in(&out2);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].query.as_ref(), Some(&query));
+    assert_eq!(parsed[1].query, None);
+    // Plain code blocks at column 0 are not attached to the previous task.
+    let plain = "- [ ] a\n\n```sql\nSELECT 2\n```\n";
+    assert!(tasks_in(plain)[0].query.is_none());
+
+    // Toggling and assigning keep the attached block intact.
+    let line = parsed[0].line;
+    let mut note = Note {
+        path: "x/Lista.md".into(),
+        title: "Lista".into(),
+        body: out2,
+        pinned: false,
+    };
+    assert!(assign(&mut note, line, "Hilo 3"));
+    assert!(toggle_task(&mut note, line));
+    let parsed = tasks_in(&note.body);
+    assert_eq!(parsed[0].query.as_ref(), Some(&query));
+    assert_eq!(parsed[0].assigned.as_deref(), Some("Hilo 3"));
+}

@@ -578,6 +578,23 @@ impl AppShell {
                 self.open_viewer(abs, None, true, None, window, cx);
             }
             ChatEvent::OpenInApi { text, kind } => self.open_in_api(&text, kind, cx),
+            ChatEvent::OpenInDronte { sql, root } => self.dronte_open_in_dronte(sql, root, cx),
+            ChatEvent::CheckEntity {
+                code,
+                language,
+                root,
+            } => self.dronte_check_entity(code, language, root, cx),
+            ChatEvent::CreateTaskWithQuery { sql, root } => {
+                let connection = root
+                    .as_deref()
+                    .and_then(|p| self.dronte.link_for(p))
+                    .and_then(|l| l.connection_label.clone());
+                self.create_task_with_query(&sql, connection.as_deref(), "", root, cx);
+            }
+            ChatEvent::CreateTaskFromAttachment { path, root } => {
+                self.create_task_from_attachment(path, root, cx)
+            }
+            ChatEvent::ShowDiagram { table, root } => self.dronte_show_diagram(table, root, cx),
             ChatEvent::RestoreCheckpoint { thread, id } => self.request_restore(thread, id, cx),
             ChatEvent::OpenAgentMap(child) => self.open_agentmap_for_run(child, cx),
             ChatEvent::CopySettingsChanged(s) => self.save_copy_settings(s, cx),
@@ -588,6 +605,12 @@ impl AppShell {
                 at_ms,
             } => self.schedule_chat(thread, text, at_ms, cx),
             ChatEvent::OpenSchedules => self.open_schedule_list(window, cx),
+            ChatEvent::OpenTasteSettings => {
+                self.open_settings(window, cx);
+                if let Some(view) = self.settings_view() {
+                    view.update(cx, |v, cx| v.set_section(ui_settings::Section::Taste, cx));
+                }
+            }
             ChatEvent::LimitReached { thread, hit } => self.request_limit_options(thread, hit, cx),
             ChatEvent::ThreadRemoved(id) => {
                 if let Some((tab, _)) = self.chat_tab_of(id, cx) {
@@ -992,11 +1015,7 @@ impl AppShell {
         };
         view.update(cx, |view, cx| {
             let request = view.runtime().and_then(|rt| {
-                rt.with_state(|s| {
-                    s.pending_approvals()
-                        .first()
-                        .map(|a| a.request_id.clone())
-                })
+                rt.with_state(|s| s.pending_approvals().first().map(|a| a.request_id.clone()))
             });
             if let Some(request) = request {
                 view.approve(&request, decision, cx);

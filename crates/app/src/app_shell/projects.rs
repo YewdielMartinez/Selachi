@@ -118,6 +118,10 @@ impl AppShell {
         self.projects.selected = project;
         self.persist_selected(cx);
         self.sync_chat_projects(cx);
+        // V1: tell Dronte which project is now open/focused (once per change) and refresh the
+        // production strip, which depends on the chat/project link.
+        self.dronte_project_changed(cx);
+        self.refresh_dronte_strip(cx);
         self.refresh(cx);
     }
 

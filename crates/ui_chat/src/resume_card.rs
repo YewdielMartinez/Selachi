@@ -22,11 +22,7 @@ const CONTINUE_PREFILL: &str = "Continúa donde te quedaste: ";
 
 impl ChatView {
     /// Paints the resume card of `s`.
-    pub(crate) fn resume_card_el(
-        &self,
-        s: &ResumeSummary,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(crate) fn resume_card_el(&self, s: &ResumeSummary, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
@@ -126,16 +122,14 @@ impl ChatView {
                 )
                 .child(div().flex_1())
                 .child(
-                    div()
-                        .debug_selector(|| "resume-dismiss".to_string())
-                        .child(
-                            GhostButton::new("resume-hide", &t, "Ocultar")
-                                .icon(Icon::Close)
-                                .tooltip("Oculta la tarjeta para este hilo")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.dismiss_resume(cx)
-                                })),
-                        ),
+                    div().debug_selector(|| "resume-dismiss".to_string()).child(
+                        GhostButton::new("resume-hide", &t, "Ocultar")
+                            .icon(Icon::Close)
+                            .tooltip("Oculta la tarjeta para este hilo")
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_resume(cx)),
+                            ),
+                    ),
                 ),
         )
         .into_any_element()
@@ -175,7 +169,12 @@ impl ChatView {
                         } else {
                             cwd.join(p)
                         };
-                        this.open_path(abs.to_string_lossy().to_string(), None, PathAction::Open, cx);
+                        this.open_path(
+                            abs.to_string_lossy().to_string(),
+                            None,
+                            PathAction::Open,
+                            cx,
+                        );
                     }))
                     .child(icon(Icon::Edit, 12.0, c.muted))
                     .child(
@@ -288,12 +287,7 @@ impl ChatView {
     }
 }
 
-fn request_block(
-    t: &Theme,
-    text: &str,
-    expanded: bool,
-    cx: &mut Context<ChatView>,
-) -> AnyElement {
+fn request_block(t: &Theme, text: &str, expanded: bool, cx: &mut Context<ChatView>) -> AnyElement {
     let c = t.colors;
     let ty = t.typography;
     let long = text.chars().count() > REQUEST_PREVIEW_CHARS;
@@ -312,15 +306,25 @@ fn request_block(
     if long {
         body = body.child(
             div().flex().flex_row().child(
-                GhostButton::new("resume-more", t, if expanded { "Ver menos" } else { "Ver más" })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.resume_expanded = !this.resume_expanded;
-                        cx.notify();
-                    })),
+                GhostButton::new(
+                    "resume-more",
+                    t,
+                    if expanded { "Ver menos" } else { "Ver más" },
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.resume_expanded = !this.resume_expanded;
+                    cx.notify();
+                })),
             ),
         );
     }
-    section(t, "Último pedido", Icon::Reply, c.muted, body.into_any_element())
+    section(
+        t,
+        "Último pedido",
+        Icon::Reply,
+        c.muted,
+        body.into_any_element(),
+    )
 }
 
 fn section(
@@ -428,9 +432,8 @@ mod tests {
         // Restart: close the live thread and reopen it as the view would from history.
         store.close_thread(rec.id);
         let rt = store.open(rec.id).unwrap();
-        let (view, vcx) = cx.add_window_view(move |_, cx| {
-            ChatView::loading(hub, Theme::dark(), cx)
-        });
+        let (view, vcx) =
+            cx.add_window_view(move |_, cx| ChatView::loading(hub, Theme::dark(), cx));
         view.update(vcx, |v, cx| v.bind_runtime(rt, cx));
 
         settle(vcx, "the resume card", |vcx| {

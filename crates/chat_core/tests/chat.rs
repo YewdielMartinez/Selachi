@@ -192,6 +192,10 @@ fn claude_tools_fixture_groups_plan_and_approvals() {
         rt.approve("nope", ApprovalDecision::Allow),
         Err(ChatError::NotFound(_))
     ));
+    assert!(matches!(
+        rt.reject_with_message("nope", "no"),
+        Err(ChatError::NotFound(_))
+    ));
     rt.approve("req_1", ApprovalDecision::Always).unwrap();
     factory.wait("approval forwarded", |r| r.approvals.len() == 1);
     assert_eq!(
@@ -584,6 +588,30 @@ fn attachments_are_appended_to_the_prompt() {
         assert_eq!(s.messages[0].attachments, vec![file.clone()]);
     });
     assert!(rt.send("  ", vec![]).is_err());
+    rt.close();
+}
+
+#[test]
+fn next_context_goes_in_front_of_one_prompt_and_stays_out_of_the_bubble() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = done_script();
+    let store = store_at(dir.path(), &factory, None);
+    let rec = store
+        .create_thread(spec(dir.path(), AgentKind::ClaudeCode))
+        .unwrap();
+    let rt = store.open(rec.id).unwrap();
+    rt.set_next_context("<user_preferences>\n- tabs\n</user_preferences>");
+    rt.send("hola", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Done));
+    rt.send("otra", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.messages.len() >= 4 && s.status == ThreadStatus::Done));
+    let sent = factory.sent();
+    assert_eq!(
+        sent[0],
+        "<user_preferences>\n- tabs\n</user_preferences>\n\nhola"
+    );
+    assert_eq!(sent[1], "otra", "the context is used once");
+    rt.with_state(|s| assert_eq!(s.messages[0].plain_text(), "hola"));
     rt.close();
 }
 

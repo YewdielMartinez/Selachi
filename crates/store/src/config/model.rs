@@ -48,6 +48,33 @@ pub struct Config {
     pub sidebar: Sidebar,
     /// Developer aids (`[debug]`): the live performance HUD.
     pub debug: DebugConfig,
+    /// Puente con Dronte (`[dronte]`): activado por defecto.
+    pub dronte: DronteConfig,
+}
+
+/// `[dronte]`: conexión con la aplicación Dronte por la tubería local.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DronteConfig {
+    /// «Conexión con Dronte»: abre la tubería `\\.\pipe\selachi-bridge-<usuario>` y permite
+    /// enviar SQL a Dronte. Apagado, Selachi no abre ni usa la tubería.
+    pub enabled: bool,
+    /// «Ruta de Dronte»: ruta al ejecutable si no está en la carpeta de instalación habitual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Interruptor de «Dronte (bases de datos)» en el panel MCP: activado, registra el servidor
+    /// MCP `dronte` para los agentes. Apagado por defecto.
+    pub mcp_enabled: bool,
+}
+
+impl Default for DronteConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: None,
+            mcp_enabled: false,
+        }
+    }
 }
 
 /// `[debug]`: developer aids that are off unless asked for.
@@ -415,6 +442,12 @@ pub const PANEL_CATALOG: &[PanelSpec] = &[
         id: "mcp",
         title: "MCP",
         description: "Servidores MCP configurados y las herramientas que exponen.",
+        core: false,
+    },
+    PanelSpec {
+        id: "dronte",
+        title: "Base de datos",
+        description: "Árbol de conexiones, bases y tablas de Dronte, con arrastre al chat.",
         core: false,
     },
     PanelSpec {
@@ -1027,7 +1060,11 @@ impl ClaudeAccount {
             .filter(|p| !p.is_empty())
             .collect::<Vec<_>>()
             .join("-");
-        let base = if slug.is_empty() { "cuenta".to_string() } else { slug };
+        let base = if slug.is_empty() {
+            "cuenta".to_string()
+        } else {
+            slug
+        };
         let mut id = base.clone();
         let mut n = 2;
         while existing.iter().any(|a| a.id == id) {
@@ -1403,8 +1440,10 @@ last = { agent = "opencode", model = "", effort = "", permission = "ask" }
     #[test]
     fn an_empty_start_config_is_ignored() {
         assert!(ChatStartConfig::default().is_empty());
-        let t: ChatConfig = toml::from_str("default = { agent = \"\", model = \"\", effort = \"\", permission = \"\" }")
-            .unwrap();
+        let t: ChatConfig = toml::from_str(
+            "default = { agent = \"\", model = \"\", effort = \"\", permission = \"\" }",
+        )
+        .unwrap();
         assert!(t.default.unwrap().is_empty());
     }
 }

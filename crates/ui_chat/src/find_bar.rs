@@ -165,9 +165,7 @@ pub fn find_all(text: &str, query: &str, match_case: bool) -> Vec<Range<usize>> 
     while i + needle.len() <= folded.len() {
         if (0..needle.len()).all(|k| folded[i + k].1 == needle[k]) {
             let start = folded[i].0;
-            let end = folded
-                .get(i + needle.len())
-                .map_or(text.len(), |(b, _)| *b);
+            let end = folded.get(i + needle.len()).map_or(text.len(), |(b, _)| *b);
             out.push(start..end);
             i += needle.len();
         } else {
@@ -216,9 +214,7 @@ fn search_text(row: &ChatRow) -> Option<String> {
             }
             Some(s)
         }
-        RowKind::Tool {
-            title, summary, ..
-        } => {
+        RowKind::Tool { title, summary, .. } => {
             let mut s = title.clone();
             if let Some(sm) = summary {
                 s.push('\n');
@@ -261,8 +257,7 @@ impl ChatView {
         self.find.open = true;
         if self.find_field.is_none() {
             let theme = self.theme;
-            let field =
-                cx.new(|cx| TextField::new(theme, cx).placeholder("Buscar en el hilo"));
+            let field = cx.new(|cx| TextField::new(theme, cx).placeholder("Buscar en el hilo"));
             let sub = cx.subscribe(&field, |this, field, ev: &TextFieldEvent, cx| match ev {
                 TextFieldEvent::Changed => {
                     this.find.query = field.read(cx).text().to_string();
@@ -378,7 +373,10 @@ impl ChatView {
                     .hover(move |s| s.bg(c.surface_2))
                     .text_size(px(ty.ui_size_sm))
                     .text_color(if case_on { c.text } else { c.muted })
-                    .tooltip(ui_kit::Tooltip::text(&t, "Distinguir mayúsculas y minúsculas"))
+                    .tooltip(ui_kit::Tooltip::text(
+                        &t,
+                        "Distinguir mayúsculas y minúsculas",
+                    ))
                     .child("Aa")
                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                         this.find.match_case = !this.find.match_case;
@@ -392,26 +390,24 @@ impl ChatView {
                     .size(26.0)
                     .disabled(total == 0)
                     .tooltip("Anterior (Shift+Enter)")
-                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.find_step(false, cx)
-                    })),
+                    .on_click(
+                        cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.find_step(false, cx)),
+                    ),
             )
             .child(
                 IconButton::new("find-next", &t, Icon::ArrowDown)
                     .size(26.0)
                     .disabled(total == 0)
                     .tooltip("Siguiente (Enter)")
-                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.find_step(true, cx)
-                    })),
+                    .on_click(
+                        cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.find_step(true, cx)),
+                    ),
             )
             .child(
                 IconButton::new("find-close", &t, Icon::Close)
                     .size(26.0)
                     .tooltip("Cerrar (Esc)")
-                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.close_find(cx)
-                    })),
+                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.close_find(cx))),
             );
         div()
             .w_full()

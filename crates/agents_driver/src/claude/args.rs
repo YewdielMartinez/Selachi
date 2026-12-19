@@ -37,12 +37,19 @@ pub fn build_args(cfg: &ThreadConfig) -> Vec<String> {
                 PermissionMode::Full => unreachable!(),
             };
             a.extend(["--permission-mode".into(), pm.into()]);
-            // Route approvals to us as control_request messages instead of auto-denying.
-            a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
         }
     }
+    // Route approvals to us as control_request messages instead of auto-denying. Also in `Full`:
+    // without a prompt tool `-p` drops `AskUserQuestion` from the session (verified live, 2.1.x),
+    // so the agent asks in plain text; bypass still runs every other tool without a request.
+    a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
     if let Some(s) = &cfg.resume_session {
         a.extend(["--resume".into(), s.clone()]);
+    }
+    // Recent models omit thinking text unless asked (blocks arrive with `"thinking":""`, so the
+    // "Pensamiento" row stayed empty). An explicit `--thinking-display` in extra_args wins.
+    if !cfg.extra_args.iter().any(|x| x.starts_with("--thinking-display")) {
+        a.extend(["--thinking-display".into(), "summarized".into()]);
     }
     a.extend(cfg.extra_args.iter().cloned());
     a

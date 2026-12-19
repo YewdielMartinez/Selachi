@@ -36,6 +36,7 @@ pub mod images;
 mod job;
 pub mod opencode;
 pub mod proc;
+pub mod updates;
 pub mod shell_safety;
 mod types;
 

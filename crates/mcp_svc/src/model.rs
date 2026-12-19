@@ -11,6 +11,8 @@ pub enum Agent {
     Codex,
     Opencode,
     Gemini,
+    /// A server that Selachi itself offers (managed in the MCP panel).
+    Selachi,
 }
 
 impl Agent {
@@ -21,6 +23,7 @@ impl Agent {
             Agent::Codex => "Codex",
             Agent::Opencode => "opencode",
             Agent::Gemini => "Gemini",
+            Agent::Selachi => "Selachi",
         }
     }
 }
@@ -48,13 +51,8 @@ impl McpSource {
 /// How the process/endpoint is reached. Env and header **values** are intentionally absent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transport {
-    Stdio {
-        command: String,
-        args: Vec<String>,
-    },
-    Http {
-        url: String,
-    },
+    Stdio { command: String, args: Vec<String> },
+    Http { url: String },
 }
 
 impl Transport {
@@ -81,6 +79,20 @@ impl Transport {
     }
 }
 
+/// A built-in server Selachi offers in the MCP panel and can register for the agents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagedKind {
+    /// `Dronte (bases de datos)`: `<dronte.exe> --mcp`.
+    Dronte,
+}
+
+/// Management state of a built-in server. `enabled` is off by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagedServer {
+    pub kind: ManagedKind,
+    pub enabled: bool,
+}
+
 /// One configured MCP server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServer {
@@ -91,6 +103,8 @@ pub struct McpServer {
     pub env_keys: Vec<String>,
     /// Names of the HTTP headers the declaration references. Never the values.
     pub header_keys: Vec<String>,
+    /// `Some` for the servers Selachi offers itself (the panel shows their switch).
+    pub managed: Option<ManagedServer>,
 }
 
 impl McpServer {
@@ -160,6 +174,12 @@ impl std::error::Error for InspectError {}
 pub struct DiscoveryPaths {
     pub home: Option<PathBuf>,
     pub project_root: Option<PathBuf>,
+    /// `%LOCALAPPDATA%` (where Dronte's installer puts `dronte.exe`), if known.
+    pub local_app_data: Option<PathBuf>,
+    /// «Ruta de Dronte» setting (`[dronte] path`), if set.
+    pub dronte_path: Option<PathBuf>,
+    /// Whether the Dronte MCP switch is on (off by default).
+    pub dronte_enabled: bool,
 }
 
 impl DiscoveryPaths {
@@ -167,13 +187,32 @@ impl DiscoveryPaths {
         Self {
             home,
             project_root,
+            local_app_data: None,
+            dronte_path: None,
+            dronte_enabled: false,
         }
+    }
+
+    /// Adds the Dronte lookup inputs: the configured executable path, whether its MCP server is
+    /// enabled, and the local app data folder (`%LOCALAPPDATA%`).
+    pub fn with_dronte(
+        mut self,
+        dronte_path: Option<PathBuf>,
+        dronte_enabled: bool,
+        local_app_data: Option<PathBuf>,
+    ) -> Self {
+        self.dronte_path = dronte_path;
+        self.dronte_enabled = dronte_enabled;
+        self.local_app_data = local_app_data;
+        self
     }
 
     /// The real user folders: `USERPROFILE` (Windows) or `HOME`, plus the project root passed by
     /// the host.
     pub fn from_env(project_root: Option<PathBuf>) -> Self {
-        Self::new(default_home(), project_root)
+        let mut paths = Self::new(default_home(), project_root);
+        paths.local_app_data = default_local_app_data();
+        paths
     }
 }
 
@@ -181,6 +220,13 @@ impl DiscoveryPaths {
 pub fn default_home() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+/// `%LOCALAPPDATA%` on Windows, if it is set.
+pub fn default_local_app_data() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
 }

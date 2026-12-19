@@ -421,6 +421,88 @@ fn panel_lists_the_open_tasks_of_the_project(cx: &mut TestAppContext) {
     assert_eq!(panel.read_with(vcx, |p, app| p.open_task_count(app)), 2);
 }
 
+#[gpui::test]
+fn task_with_attached_query_persists_and_paints_sql_with_open_in_dronte(cx: &mut TestAppContext) {
+    let d = dirs();
+    let m = model(cx, &d);
+    m.update(cx, |m, cx| {
+        m.add_query_task(
+            NoteScope::Project,
+            "Tareas",
+            "Revisar pedidos",
+            "SELECT * FROM pedidos WHERE total > 0",
+            Some("Local facturación"),
+            cx,
+        )
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let path = d.project.join(".selachi").join("notes").join("Tareas.md");
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("- [ ] Revisar pedidos"), "{raw}");
+    assert!(
+        raw.contains("```sql conexion:Local%20facturaci%C3%B3n"),
+        "{raw}"
+    );
+    assert!(
+        raw.contains("SELECT * FROM pedidos WHERE total > 0"),
+        "{raw}"
+    );
+    // A second task with the same note appends to it instead of creating another note.
+    m.update(cx, |m, cx| {
+        m.add_query_task(
+            NoteScope::Project,
+            "Tareas",
+            "Contar clientes",
+            "SELECT count(*) FROM clientes",
+            None,
+            cx,
+        )
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read_dir(d.project.join(".selachi").join("notes"))
+            .unwrap()
+            .count(),
+        1
+    );
+    // The rendered Tareas section has the read-only SQL block and its «Abrir en Dronte» button.
+    let global = d.global.clone();
+    let root = d.project.clone();
+    let fresh = cx.new(|_| NotesModel::new(global));
+    fresh.update(cx, |m, cx| m.set_project_root(Some(root), cx));
+    cx.run_until_parked();
+    let (panel, vcx) = open_panel(cx, &fresh);
+    assert!(ui_kit::testing::bounds_of(vcx, "notes-task-query").is_some());
+    assert!(ui_kit::testing::bounds_of(vcx, "notes-task-dronte-0").is_some());
+    let seen: Rc<RefCell<Vec<NotesEvent>>> = Rc::default();
+    let sink = seen.clone();
+    let _sub = vcx.update(|_, cx| {
+        cx.subscribe(&fresh, move |_, ev: &NotesEvent, _| {
+            sink.borrow_mut().push(ev.clone())
+        })
+    });
+    let presence = ui_chat::DrontePresence::new();
+    presence.set(true);
+    vcx.update(|_, cx| cx.set_global(presence));
+    panel.update(vcx, |_, cx| cx.notify());
+    vcx.update(|w, _| w.refresh());
+    vcx.run_until_parked();
+    ui_kit::testing::click_id(vcx, "notes-task-dronte-0");
+    vcx.run_until_parked();
+    assert!(
+        seen.borrow().iter().any(|ev| matches!(
+            ev,
+            NotesEvent::OpenInDronte { sql, connection }
+                if sql == "SELECT * FROM pedidos WHERE total > 0"
+                    && connection.as_deref() == Some("Local facturación")
+        )),
+        "expected OpenInDronte, got {:?}",
+        seen.borrow()
+    );
+}
+
 #[test]
 fn send_action_parser_reads_the_picker_rows() {
     use ui_palette::PaletteSource as _;

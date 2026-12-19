@@ -1,6 +1,6 @@
     use super::*;
     use super::args::control_body;
-    use super::driver::{answer_response, permission_response};
+    use super::driver::{answer_response, deny_message_response, permission_response};
     use serde_json::json;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
@@ -154,6 +154,17 @@
     }
 
     #[test]
+    fn deny_with_message_carries_the_custom_message() {
+        let r = deny_message_response("r2", "Cambia el paso 2");
+        assert_eq!(r["type"], "control_response");
+        assert_eq!(r["response"]["request_id"], "r2");
+        assert_eq!(
+            r["response"]["response"],
+            json!({"behavior":"deny","message":"Cambia el paso 2"})
+        );
+    }
+
+    #[test]
     fn answer_response_puts_the_answers_in_updated_input() {
         let req = PendingRequest {
             tool: "AskUserQuestion".into(),
@@ -219,7 +230,10 @@
         cfg.permission_mode = PermissionMode::Full;
         let a = build_args(&cfg);
         assert!(a.contains(&"--dangerously-skip-permissions".to_string()));
-        assert!(!a.contains(&"--permission-prompt-tool".to_string()));
+        // `AskUserQuestion` only exists in the session with a prompt tool.
+        assert!(a
+            .windows(2)
+            .any(|w| w == ["--permission-prompt-tool", "stdio"]));
         assert_eq!(a[0], "-p");
     }
 

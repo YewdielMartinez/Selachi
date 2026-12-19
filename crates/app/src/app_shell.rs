@@ -85,6 +85,7 @@ mod chrome;
 mod delegation;
 mod demos;
 mod dock;
+mod dronte;
 mod history;
 mod integrations;
 mod launchers;
@@ -431,6 +432,8 @@ struct Delegation {
 #[derive(Default)]
 struct Tasks {
     _toast: Option<Task<()>>,
+    /// Dronte bridge requests handled on the UI thread (idle while nothing arrives).
+    _dronte: Option<Task<()>>,
     viewer: Option<Task<()>>,
     grammar: Option<Task<()>>,
     /// Background refresh of tree-tracked process owners; only alive while it is useful.
@@ -491,6 +494,8 @@ pub struct AppShell {
     modes: Modes,
     prompts: Prompts,
     chat: Entity<ChatHost>,
+    /// Puente con Dronte (`[dronte] enabled`): tubería, contexto, vínculos y aviso de producción.
+    dronte: crate::dronte::DronteBridge,
     deleg: Delegation,
     /// Auto-update (6b.2) and the "Novedades" screen.
     updates: Entity<crate::update_host::UpdateHost>,
@@ -620,6 +625,40 @@ fn dedupes_usage(eff: &AdaptedLayout) -> bool {
 /// are notified, not every time the shell renders).
 fn cached<V: Render>(entity: &Entity<V>) -> AnyView {
     AnyView::from(entity.clone()).cached(StyleRefinement::default().size_full())
+}
+
+/// One sleeping thread (first check ~20 s after start, then at most every 12 h, cached on disk):
+/// a new agent CLI version is announced once with a toast. Nothing runs while idle.
+fn start_agent_update_check() {
+    if cfg!(test)
+        || std::env::var_os("SELACHI_DEMO").is_some()
+        || std::env::var_os(store::paths::TEST_ENV).is_some()
+    {
+        return;
+    }
+    let Ok(dir) = store::paths::app_data_dir_path() else {
+        return;
+    };
+    agents_driver::updates::spawn_scheduler(agents_driver::updates::cache_path(&dir), |found| {
+        let line1 = found
+            .iter()
+            .map(|e| {
+                format!(
+                    "{} {} → {}",
+                    e.name,
+                    e.installed.as_deref().unwrap_or("?"),
+                    e.latest.as_deref().unwrap_or("?")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        notify::attention_toast(
+            0,
+            "Actualización de agentes disponible",
+            &line1,
+            "Ajustes → Agentes → Actualizar",
+        );
+    });
 }
 
 impl AppShell {
@@ -873,6 +912,38 @@ impl AppShell {
             .try_global::<Services>()
             .and_then(|s| s.approvals_rx.borrow_mut().take());
         let approvals = cx.new(|cx| crate::approval_queue::ApprovalQueue::new(approvals_rx, cx));
+        // Dronte bridge: the pipe threads hand their requests to this UI task (a waker: nothing
+        // runs while none arrives). The server pipe is opened by `apply_dronte_link` when the
+        // «Conexión con Dronte» setting is on.
+        let (dronte_tx, mut dronte_rx) =
+            futures::channel::mpsc::unbounded::<crate::dronte::DronteJob>();
+        let dronte_present = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        cx.set_global(ui_chat::DrontePresence::shared(Arc::clone(&dronte_present)));
+        cx.set_global(ui_chat::DronteClient::none());
+        let dronte_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(job) = dronte_rx.next().await {
+                let updated = this.update_in(cx, |shell, window, cx| {
+                    shell.on_dronte_job(job, window, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
+        let dronte_shared = cx
+            .try_global::<ui_dronte::DronteShared>()
+            .cloned()
+            .unwrap_or_else(|| {
+                let shared = ui_dronte::DronteShared::default();
+                cx.set_global(shared.clone());
+                shared
+            });
+        let dronte = crate::dronte::DronteBridge::new(
+            crate::dronte::link_config(),
+            dronte_tx,
+            dronte_present,
+            dronte_shared,
+        );
         let updates_host = cx.new(|_| {
             crate::update_host::UpdateHost::new(updates::CURRENT_VERSION, &config.updates)
         });
@@ -970,6 +1041,7 @@ impl AppShell {
                 hint_task: None,
             },
             chat,
+            dronte,
             deleg: Delegation {
                 approvals,
                 _watcher: None,
@@ -989,6 +1061,7 @@ impl AppShell {
             sched: scheduler::Sched::new(cx.focus_handle()),
             tasks: Tasks {
                 _toast: Some(toast_task),
+                _dronte: Some(dronte_task),
                 _config: config_task,
                 _watcher: watcher,
                 ..Tasks::default()
@@ -1008,6 +1081,8 @@ impl AppShell {
     /// What follows the first tab: panels, known projects, the wizard and the demo.
     fn finish_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mount_panels(window, cx);
+        // «Conexión con Dronte» (on by default): opens the link pipe unless the setting is off.
+        self.apply_dronte_link(cx);
         self.load_known_projects(cx);
         self.refresh_missing(cx);
         let db = self.session.read(cx).db().cloned();
@@ -1017,6 +1092,7 @@ impl AppShell {
         {
             self.start_onboarding(window, cx);
         }
+        start_agent_update_check();
         self.init_delegation(window, cx);
         self.init_agentmap(window, cx);
         self.apply_copy_settings(cx);

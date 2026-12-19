@@ -13,6 +13,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod discover;
+mod managed;
 mod model;
 mod rpc;
 
@@ -20,8 +21,12 @@ mod rpc;
 mod tests;
 
 pub use discover::discover;
+pub use managed::{
+    DRONTE_DISPLAY_NAME, DRONTE_SERVER_KEY, RegistrationReport, dronte_exe, register_dronte,
+    unregister_dronte,
+};
 pub use model::{
-    Agent, DiscoveryPaths, InspectError, Inspection, McpServer, McpSource, ParamInfo, ToolInfo,
-    Transport, default_home,
+    Agent, DiscoveryPaths, InspectError, Inspection, ManagedKind, ManagedServer, McpServer,
+    McpSource, ParamInfo, ToolInfo, Transport, default_home, default_local_app_data,
 };
 pub use rpc::{INSPECT_TIMEOUT, inspect, looks_like_login};

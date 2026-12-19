@@ -1,10 +1,10 @@
 //! Tab rows and the subagent rows nested under them. Moved out of `unified_sidebar.rs`.
 
 use super::*;
-use std::time::Instant;
 use crate::menus::{MenuItem, child_items, to_mk_items};
 use crate::sidebar_view::{ChildRow, CloseFocusedRow};
 use crate::spaces::{row_subtitle, row_time};
+use std::time::Instant;
 use ui_kit::StatusGlyph;
 
 /// A tab as a nested row: mark, title and model / branch · state, elapsed time and status glyph.

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{Context, Task};
-use mcp_svc::{DiscoveryPaths, InspectError, Inspection, McpServer};
+use mcp_svc::{DiscoveryPaths, InspectError, Inspection, ManagedKind, McpServer};
 
 /// What the panel knows about one server.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -61,6 +61,10 @@ pub struct McpModel {
     generation: u64,
     discovery: Option<Task<()>>,
     inspections: HashMap<String, Task<()>>,
+    /// Test seam: config file used to read/save `[dronte]` (defaults to `%APPDATA%\Selachi`).
+    config_path: Option<std::path::PathBuf>,
+    /// Paths used by the last discovery (to locate the home folder when registering Dronte).
+    last_paths: Option<DiscoveryPaths>,
 }
 
 impl McpModel {
@@ -97,7 +101,9 @@ impl McpModel {
     }
 
     pub fn status(&self, key: &str) -> &Status {
-        self.statuses.get(key).map_or(&Status::Uninspected, |status| status)
+        self.statuses
+            .get(key)
+            .map_or(&Status::Uninspected, |status| status)
     }
 
     /// A cheap shared handle to the status, for the view's per-render snapshot.
@@ -179,7 +185,8 @@ impl McpModel {
                 haystack.push_str(name);
             }
         }
-        self.haystacks.insert(key.to_string(), haystack.to_lowercase());
+        self.haystacks
+            .insert(key.to_string(), haystack.to_lowercase());
     }
 
     /// Expands or collapses a row. Expanding a never-inspected server starts the inspection.
@@ -223,18 +230,116 @@ impl McpModel {
         cx.notify();
     }
 
+    /// Test seam: use `path` for the `[dronte]` config instead of the real app data folder.
+    pub fn set_config_path(&mut self, path: std::path::PathBuf) {
+        self.config_path = Some(path);
+    }
+
     fn start_discovery(&mut self, cx: &mut Context<Self>) {
         self.discovering = true;
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let paths = self.paths.clone();
+        let mut paths = self.paths.clone();
+        let config_path = self
+            .config_path
+            .clone()
+            .or_else(|| store::paths::config_path().ok());
+        if paths.local_app_data.is_none() {
+            paths.local_app_data = mcp_svc::default_local_app_data();
+        }
+        let load_config = config_path;
         self.discovery = Some(cx.spawn(async move |this, cx| {
-            let servers = cx
+            let (servers, effective) = cx
                 .background_executor()
-                .spawn(async move { mcp_svc::discover(&paths) })
+                .spawn(async move {
+                    let mut effective = paths.clone();
+                    if let Some(cfg_path) = load_config {
+                        let loaded = store::Config::load_or_default_at(&cfg_path).config;
+                        effective.dronte_path = loaded
+                            .dronte
+                            .path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .map(std::path::PathBuf::from);
+                        effective.dronte_enabled = loaded.dronte.mcp_enabled;
+                    }
+                    let servers = mcp_svc::discover(&effective);
+                    (servers, effective)
+                })
                 .await;
-            let _ = this.update(cx, |this, cx| this.finish_discovery(generation, servers, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.last_paths = Some(effective);
+                this.finish_discovery(generation, servers, cx)
+            });
         }));
+    }
+
+    /// Turns a managed server (Dronte) on or off: updates the row, saves `[dronte] mcp_enabled`
+    /// and registers/unregisters the server for the agents, off the UI thread.
+    pub fn set_managed_enabled(
+        &mut self,
+        kind: ManagedKind,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self
+            .servers
+            .iter_mut()
+            .find(|s| s.managed.as_ref().is_some_and(|m| m.kind == kind))
+        else {
+            return;
+        };
+        if let Some(managed) = server.managed.as_mut() {
+            if managed.enabled == enabled {
+                return;
+            }
+            managed.enabled = enabled;
+        }
+        let exe = match &server.transport {
+            mcp_svc::Transport::Stdio { command, .. } => std::path::PathBuf::from(command),
+            mcp_svc::Transport::Http { .. } => return,
+        };
+        let key = server.key();
+        self.reindex(&key);
+        let paths = self
+            .last_paths
+            .clone()
+            .unwrap_or_else(|| self.paths.clone());
+        let config_path = self
+            .config_path
+            .clone()
+            .or_else(|| store::paths::config_path().ok());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(cfg_path) = config_path {
+                        let mut cfg = store::Config::load_or_default_at(&cfg_path).config;
+                        cfg.dronte.mcp_enabled = enabled;
+                        cfg.save_to(&cfg_path).map_err(|e| e.to_string())?;
+                    }
+                    let Some(home) = paths.home.as_deref() else {
+                        return Ok::<(), String>(());
+                    };
+                    if enabled {
+                        mcp_svc::register_dronte(home, paths.project_root.as_deref(), &exe)?;
+                    } else {
+                        mcp_svc::unregister_dronte(home, paths.project_root.as_deref())?;
+                    }
+                    Ok(())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.statuses
+                        .insert(key.clone(), Rc::new(Status::Error(error)));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn finish_discovery(

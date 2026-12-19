@@ -3,9 +3,9 @@
 //! Moved out of `layout.rs`.
 
 use super::*;
-use std::rc::Rc;
-use gpui::WeakEntity;
 use crate::layout_host::{LayoutPanelArgs, build_layout_panel};
+use gpui::WeakEntity;
+use std::rc::Rc;
 
 impl AppShell {
     // ------------------------------------------------------------------------------------
@@ -94,7 +94,11 @@ impl AppShell {
         self.refresh(cx);
     }
 
-    pub(in crate::app_shell) fn on_config_event(&mut self, event: ConfigEvent, cx: &mut Context<Self>) {
+    pub(in crate::app_shell) fn on_config_event(
+        &mut self,
+        event: ConfigEvent,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             ConfigEvent::Reloaded { config, warnings } => {
                 for w in warnings {
@@ -283,7 +287,11 @@ impl AppShell {
 
     /// A new configuration (hot reload, settings screen, wizard): layout, completion settings and
     /// theme follow it. Nothing happens for what did not change.
-    pub(in crate::app_shell) fn adopt_config(&mut self, config: Arc<Config>, cx: &mut Context<Self>) {
+    pub(in crate::app_shell) fn adopt_config(
+        &mut self,
+        config: Arc<Config>,
+        cx: &mut Context<Self>,
+    ) {
         let layout_moved = layout_changed(&self.config, &config);
         let icons_moved = self.config.appearance.icon_style != config.appearance.icon_style;
         let theme_moved = self.config.appearance.mode != config.appearance.mode
@@ -299,6 +307,7 @@ impl AppShell {
         let pr_moved = self.config.git.pr_status != config.git.pr_status;
         let git_confirm_moved = self.config.git.confirm_sensitive != config.git.confirm_sensitive;
         let updates_moved = self.config.updates != config.updates;
+        let dronte_moved = self.config.dronte != config.dronte;
         let keys_moved = self.config.keybindings != config.keybindings;
         let chat_moved = self.config.chat != config.chat
             || self.config.agents.permission_default != config.agents.permission_default
@@ -324,6 +333,10 @@ impl AppShell {
         }
         if updates_moved {
             self.on_updates_config_changed(cx);
+        }
+        if dronte_moved {
+            // «Conexión con Dronte»: off closes the pipe and forgets the link; on opens it.
+            self.apply_dronte_link(cx);
         }
         if completion_moved {
             cx.set_global(TermEnv(self.config.completion_env()));
@@ -355,7 +368,11 @@ impl AppShell {
         }
     }
 
-    pub(in crate::app_shell) fn toggle_layout_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app_shell) fn toggle_layout_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.layout_panel.is_some() {
             self.layout_panel = None;
         } else {
@@ -571,7 +588,11 @@ impl AppShell {
         self.splits.drag_moved = false;
     }
 
-    pub(in crate::app_shell) fn on_mouse_move(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub(in crate::app_shell) fn on_mouse_move(
+        &mut self,
+        e: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
         let Some(drag) = self.splits.drag else { return };
         if e.pressed_button != Some(MouseButton::Left) {
             self.end_drag(cx);
