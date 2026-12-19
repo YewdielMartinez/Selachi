@@ -8,17 +8,38 @@
   A native Windows desktop terminal and AI-agent workspace, built in Rust with GPUI.
 </p>
 
+<p align="center">
+  <a href="https://github.com/YewdielMartinez/Selachi/actions/workflows/ci.yml"><img src="https://github.com/YewdielMartinez/Selachi/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/YewdielMartinez/Selachi/releases/latest"><img src="https://img.shields.io/github/v/release/YewdielMartinez/Selachi?include_prereleases" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6" alt="Platform: Windows">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#build--run">Build</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
 Selachi is a lightweight GPU terminal for Windows that puts AI coding agents, file viewing and editing, git, search and project tooling in one fast, local-first app. It drives real agent CLIs (Claude Code, Codex, OpenCode, Gemini, ACP), can launch teams of specialised agents, and exposes its agent harness over MCP — all without an account or a cloud dependency.
 
 ## Screenshots
 
 | Shell | Agent chat |
 |---|---|
-| ![Selachi shell](docs/screenshots/tabs-sidebar-groups-dark.png) | ![Agent chat thread](docs/screenshots/chat-12e-thread.png) |
+| ![Selachi shell](assets/screenshots/tabs-sidebar-groups-dark.png) | ![Agent chat thread](assets/screenshots/chat-12e-thread.png) |
 
 | Agent teams & map | File viewer |
 |---|---|
-| ![Agent teams and subagent map](docs/screenshots/w12-agentmap-team.png) | ![File viewer](docs/screenshots/viewer-code-dark.png) |
+| ![Agent teams and subagent map](assets/screenshots/w12-agentmap-team.png) | ![File viewer](assets/screenshots/viewer-code-dark.png) |
+
+## Install
+
+Download `Selachi-Setup-<version>.exe` from the [latest release](https://github.com/YewdielMartinez/Selachi/releases/latest) and run it. It installs per user, needs no admin rights and updates itself from GitHub releases (SHA256 and Authenticode checked).
+
+The installer is not code-signed yet, so Windows SmartScreen warns the first time: choose **More info → Run anyway**.
 
 ## Features
 
@@ -89,6 +110,11 @@ pwsh -File bench/check-baseline.ps1
 ```
 
 The seeded run skips onboarding, measures the release binary and fails if startup or private memory is more than 15 % worse than the baseline. See [`bench/README.md`](bench/README.md) for the full set of scripts (`measure`, `compare`, `flood`, `threads`, `bursts`, `vmregions`, `chat-ram`).
+
+## Related projects
+
+- [motion-kit-gpui](https://github.com/YewdielMartinez/motion-kit-gpui) — the GPUI component, theme and icon kit Selachi is built on.
+- [Dronte](https://github.com/YewdielMartinez/Dronte) — a fast native database manager for Windows with the same design line, which plugs into Selachi's agents.
 
 ## License
 
