@@ -44,6 +44,7 @@ skills-lock.json
 
 # Landing (repositorio aparte: github.com/YewdielMartinez/selachi-landing)
 /selachi-landing/
+/dronte-landing/
 
 # Librería de UI (repositorio aparte: github.com/YewdielMartinez/motion-kit-gpui)
 /motion-kit-gpui/

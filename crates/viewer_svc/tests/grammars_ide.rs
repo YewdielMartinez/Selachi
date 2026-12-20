@@ -129,6 +129,7 @@ fn real_registry(name: &str) -> (Global, Arc<GrammarRegistry>) {
             "batch",
             "ini",
             "properties",
+            "astro",
         ],
     );
     Global::with(&root)
@@ -209,6 +210,46 @@ fn real_php_highlights_code_html_heredocs_and_attributes() {
     let d = open_text("ide_php_phtml", "view.phtml", "<p><?= $x ?></p>\n");
     assert_eq!(d.grammar_id().as_deref(), Some("php"));
     assert_has(&d, "phtml", &[(HighlightKind::Tag, "p")]);
+}
+
+#[test]
+#[ignore = "needs packaging/grammars/build.ps1 output"]
+fn real_astro_highlights_markup_components_frontmatter_script_and_style() {
+    let (_g, _reg) = real_registry("ide_astro");
+    let d = open_text("ide_astro_doc", "index.astro", &sample("sample.astro"));
+    assert_eq!(d.grammar_id().as_deref(), Some("astro"));
+    assert!(
+        d.highlight_warning().is_none(),
+        "{:?}",
+        d.highlight_warning()
+    );
+    assert_has(
+        &d,
+        "markup",
+        &[
+            (HighlightKind::Tag, "main"),
+            (HighlightKind::Comment, "<!-- a comment -->"),
+            // capitalised tags are components
+            (HighlightKind::Type, "Layout"),
+            (HighlightKind::Type, "Counter"),
+            // Astro directives
+            (HighlightKind::Keyword, "client:load"),
+            (HighlightKind::String, "hero"),
+        ],
+    );
+    // the frontmatter, the <script> and {expressions} go to the TypeScript plugin, the
+    // <style> to the compiled-in CSS grammar
+    assert_has(
+        &d,
+        "injections",
+        &[
+            (HighlightKind::Keyword, "import"),
+            (HighlightKind::Keyword, "interface"),
+            (HighlightKind::Keyword, "function"),
+            (HighlightKind::Function, "toUpperCase"),
+            (HighlightKind::Property, "color"),
+        ],
+    );
 }
 
 #[test]

@@ -40,11 +40,11 @@ struct Classifier<'a> {
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
 /// Extensions that make a bare `name.ext` (no folder, no line number) look like a file.
-const KNOWN_EXT: [&str; 40] = [
+const KNOWN_EXT: [&str; 41] = [
     "rs", "php", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "json", "toml",
-    "yaml", "yml", "md", "css", "scss", "html", "vue", "svelte", "ps1", "sh", "bat", "cmd", "cs",
-    "cpp", "c", "h", "rb", "xml", "sql", "env", "ini", "lock", "kt", "swift", "dart", "twig",
-    "dll",
+    "yaml", "yml", "md", "css", "scss", "html", "vue", "svelte", "astro", "ps1", "sh", "bat",
+    "cmd", "cs", "cpp", "c", "h", "rb", "xml", "sql", "env", "ini", "lock", "kt", "swift", "dart",
+    "twig", "dll",
 ];
 
 const ERRNO: [&str; 13] = [

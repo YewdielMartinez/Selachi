@@ -492,7 +492,14 @@ pub(crate) fn is_known_extension(ext: &str) -> bool {
         "proto", "graphql", "wasm", "dll", "exe", "pdb", "lnk", "db", "sqlite",
     ];
     // Extensions that come with grammar plugins (see `grammars`).
-    const PLUGIN_EXTRA: &[&str] = &["phtml", "dockerfile", "containerfile", "mk", "properties"];
+    const PLUGIN_EXTRA: &[&str] = &[
+        "phtml",
+        "dockerfile",
+        "containerfile",
+        "mk",
+        "properties",
+        "astro",
+    ];
     let lower = ext.to_ascii_lowercase();
     Lang::from_extension(ext).is_some()
         || EXTRA.contains(&lower.as_str())

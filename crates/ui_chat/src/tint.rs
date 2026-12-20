@@ -190,6 +190,7 @@ const EXTS: &[&str] = &[
     "html",
     "vue",
     "svelte",
+    "astro",
     "py",
     "ipynb",
     "cs",

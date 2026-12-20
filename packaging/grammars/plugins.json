@@ -477,5 +477,33 @@
     ],
     "injections": [],
     "locals": []
+  },
+  {
+    "id": "astro",
+    "symbol": "tree_sitter_astro",
+    "display_name": "Astro",
+    "extensions": [
+      "astro"
+    ],
+    "names": [
+      "astro"
+    ],
+    "crate": "tree-sitter-astro-next",
+    "license_crate": "tree-sitter-astro-next",
+    "highlights": [
+      {
+        "crate": "tree-sitter-astro-next",
+        "file": "queries/highlights.scm"
+      },
+      {
+        "local": "queries/astro-extra.scm"
+      }
+    ],
+    "injections": [
+      {
+        "local": "queries/astro-injections.scm"
+      }
+    ],
+    "locals": []
   }
 ]

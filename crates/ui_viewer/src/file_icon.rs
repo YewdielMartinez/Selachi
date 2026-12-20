@@ -76,7 +76,7 @@ impl FileGlyph {
             "md" | "mdx" | "markdown" => FileGlyph::Markdown,
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "avif" => FileGlyph::Image,
             "sh" | "bash" | "zsh" | "ps1" | "psm1" | "bat" | "cmd" => FileGlyph::Shell,
-            "html" | "htm" | "css" | "scss" | "svg" => FileGlyph::Web,
+            "html" | "htm" | "css" | "scss" | "svg" | "astro" | "vue" | "svelte" => FileGlyph::Web,
             "exe" | "dll" | "bin" | "zip" | "7z" | "gz" | "tar" | "pdf" | "wasm" | "pdb" | "so"
             | "o" => FileGlyph::Binary,
             "txt" | "log" | "csv" | "tsv" => FileGlyph::Text,

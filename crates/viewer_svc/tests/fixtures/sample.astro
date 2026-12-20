@@ -1,0 +1,33 @@
+---
+// Frontmatter is TypeScript.
+import Layout from "../layouts/Layout.astro";
+interface Props {
+  title: string;
+}
+const { title } = Astro.props;
+const items: string[] = ["uno", "dos"];
+---
+
+<Layout title={title}>
+  <!-- a comment -->
+  <main class="hero">
+    <h1>{title.toUpperCase()}</h1>
+    <Counter client:load count={items.length} />
+    <ul>
+      {items.map((item) => <li>{item}</li>)}
+    </ul>
+  </main>
+</Layout>
+
+<script>
+  function greet(name: string): void {
+    console.log(`hola ${name}`);
+  }
+  greet("astro");
+</script>
+
+<style>
+  .hero {
+    color: #e0b96a;
+  }
+</style>
