@@ -569,6 +569,7 @@ impl AppShell {
             MenuAction::CloseTabAt(id) => self.request_close(id, window, cx),
             MenuAction::RenameTab(id) => self.begin_rename_tab(id, anchor, window, cx),
             MenuAction::RenameProject(root) => self.begin_rename_project(root, anchor, window, cx),
+            MenuAction::ProjectConnections(root) => self.open_connections(root, cx),
             MenuAction::DockChat(id, place) => self.dock_chat(id, place, window, cx),
             MenuAction::CloseScoped(id, scope) => self.close_scope(id, scope, window, cx),
             MenuAction::CloseProjectTabs(root) => {

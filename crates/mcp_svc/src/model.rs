@@ -84,6 +84,8 @@ impl Transport {
 pub enum ManagedKind {
     /// `Dronte (bases de datos)`: `<dronte.exe> --mcp`.
     Dronte,
+    /// `Quetzal (tareas y notas)`: `<quetzal.exe> --mcp`.
+    Quetzal,
 }
 
 /// Management state of a built-in server. `enabled` is off by default.
@@ -180,6 +182,10 @@ pub struct DiscoveryPaths {
     pub dronte_path: Option<PathBuf>,
     /// Whether the Dronte MCP switch is on (off by default).
     pub dronte_enabled: bool,
+    /// «Ruta de Quetzal», when set.
+    pub quetzal_path: Option<PathBuf>,
+    /// Whether the Quetzal MCP switch is on (off by default).
+    pub quetzal_enabled: bool,
 }
 
 impl DiscoveryPaths {
@@ -190,7 +196,17 @@ impl DiscoveryPaths {
             local_app_data: None,
             dronte_path: None,
             dronte_enabled: false,
+            quetzal_path: None,
+            quetzal_enabled: false,
         }
+    }
+
+    /// [`DiscoveryPaths::with_dronte`] for Quetzal. Its default folder hangs from the same
+    /// `local_app_data`.
+    pub fn with_quetzal(mut self, path: Option<PathBuf>, enabled: bool) -> Self {
+        self.quetzal_path = path;
+        self.quetzal_enabled = enabled;
+        self
     }
 
     /// Adds the Dronte lookup inputs: the configured executable path, whether its MCP server is

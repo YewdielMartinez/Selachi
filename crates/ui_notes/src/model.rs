@@ -53,6 +53,8 @@ pub enum NotesEvent {
     },
     /// A task assigned to a thread was clicked: open that chat thread.
     OpenThread { thread: i64 },
+    /// «Abrir en Quetzal» on a note: the host opens it there (launching it if needed).
+    OpenInQuetzal { path: PathBuf, scope: NoteScope },
     /// The palette's "Atajos de Markdown": the notes panel opens its shortcuts sheet.
     ShowShortcuts,
     /// «Abrir en Dronte» on the SQL block attached to a task: the host opens it in Dronte (never
@@ -269,6 +271,11 @@ impl NotesModel {
             connection: connection.map(str::to_string),
         };
         self.add_task(scope, note_name, title, Some(&query), cx)
+    }
+
+    /// Asks the host to show the note at `path` in Quetzal.
+    pub fn open_in_quetzal(&mut self, path: PathBuf, scope: NoteScope, cx: &mut Context<Self>) {
+        cx.emit(NotesEvent::OpenInQuetzal { path, scope });
     }
 
     /// Asks the host to open `sql` in Dronte (never executes it). Empty SQL is ignored.

@@ -109,6 +109,13 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\selachi.ico"; Tasks: desktopicon
 
 [Registry]
+; selachi:// links (per user); removed on uninstall.
+Root: HKCU; Subkey: "Software\Classes\selachi"; ValueType: string; ValueName: ""; ValueData: "URL:selachi Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\selachi"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\selachi\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe},0"
+Root: HKCU; Subkey: "Software\Classes\selachi\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""
+; Name and icon of the notifications: the app writes the key, the uninstaller removes it.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Selachi"; Flags: dontcreatekey uninsdeletekey
 ; PATH (HKCU\Environment, opt-in). Removed again in CurUninstallStepChanged.
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath(ExpandConstant('{app}')); Tasks: addtopath
 #ifndef NoContextMenu

@@ -84,6 +84,8 @@ mod chat;
 mod chrome;
 mod delegation;
 mod demos;
+mod eco;
+mod eco_dialogs;
 mod dock;
 mod dronte;
 mod history;
@@ -496,6 +498,8 @@ pub struct AppShell {
     chat: Entity<ChatHost>,
     /// Puente con Dronte (`[dronte] enabled`): tubería, contexto, vínculos y aviso de producción.
     dronte: crate::dronte::DronteBridge,
+    /// The ecosystem dialogs ("Crear tarea", folder choice, connections).
+    bridge: eco_dialogs::EcoUi,
     deleg: Delegation,
     /// Auto-update (6b.2) and the "Novedades" screen.
     updates: Entity<crate::update_host::UpdateHost>,
@@ -1042,6 +1046,7 @@ impl AppShell {
             },
             chat,
             dronte,
+            bridge: eco_dialogs::EcoUi::default(),
             deleg: Delegation {
                 approvals,
                 _watcher: None,

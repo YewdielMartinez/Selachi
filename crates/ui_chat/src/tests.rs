@@ -954,8 +954,10 @@ mod dronte_fake;
 mod dronte_m3_tests;
 mod dronte_m4_tests;
 mod dronte_tests;
+mod eco_tests;
 mod layout_tests;
 mod mem_tests;
+mod memory_tests;
 mod model_picker_tests;
 mod taste_tests;
 mod threads_tests;
@@ -1124,9 +1126,11 @@ fn scheduling_from_a_thread_reaches_the_host_and_the_chip_shows_what_is_pending(
             if let crate::hub::ChatEvent::Schedule {
                 thread,
                 text,
+                attachments,
                 at_ms,
             } = ev
             {
+                assert_eq!(attachments, &[std::path::PathBuf::from("a.png")]);
                 log.borrow_mut().push((thread.0, text.clone(), *at_ms));
             }
         })
@@ -1143,6 +1147,7 @@ fn scheduling_from_a_thread_reaches_the_host_and_the_chip_shows_what_is_pending(
     composer.update(vcx, |_, cx| {
         cx.emit(ComposerEvent::Schedule {
             text: "revisa el PR".into(),
+            attachments: vec!["a.png".into()],
             at_ms: 777,
         })
     });
@@ -1785,4 +1790,30 @@ fn slash_plans_opens_the_panel_with_the_plan_of_the_chat(cx: &mut TestAppContext
         Some(2)
     );
     assert_eq!(e.hub.update(vcx, |h, _| h.take_pending_plan(other)), None);
+}
+
+#[gpui::test]
+fn the_plan_card_asks_for_a_task_without_folding(cx: &mut TestAppContext) {
+    let e = env(cx, plan_script());
+    let (view, vcx, rt, key) = plan_view(cx, &e);
+    let id = crate::row_view::row_id(&key);
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let seen = asked.clone();
+    let hub = e.hub.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&hub, move |_, ev: &crate::hub::ChatEvent, _| {
+            if let crate::hub::ChatEvent::CreateTask { thread, text } = ev {
+                seen.borrow_mut().push((*thread, text.clone()));
+            }
+        })
+        .detach();
+    });
+    ui_kit::testing::click_id(vcx, &format!("plan-task-{id}"));
+    vcx.run_until_parked();
+    let asked = asked.borrow();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, rt.id());
+    assert!(!asked[0].1.trim().is_empty());
+    assert!(ui_kit::testing::bounds_of(vcx, &format!("plan-actions-{id}")).is_some());
+    let _ = view;
 }

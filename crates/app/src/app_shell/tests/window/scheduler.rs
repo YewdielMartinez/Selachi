@@ -7,6 +7,7 @@ use super::projects::{hint, rig_db};
 use super::*;
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use store::{Destination, Schedule, ScheduleState, Schedules};
@@ -99,6 +100,49 @@ fn on_chat(id: u64, thread: i64, at: i64, state: ScheduleState) -> Schedule {
     }
 }
 
+fn on_terminal(tab_id: u64) -> Destination {
+    Destination::Terminal { tab_id }
+}
+
+#[gpui::test]
+fn files_reach_the_terminal_and_a_missing_one_waits_for_the_user(cx: &mut TestAppContext) {
+    set_clock(T0);
+    let dir = tempfile::tempdir().unwrap();
+    let (here, gone) = (dir.path().join("mi log.txt"), dir.path().join("no.txt"));
+    std::fs::write(&here, "x").unwrap();
+    let list = Schedules::transient();
+    let (shell, vcx) = rig_with(cx, list.clone());
+    let (_, tab) = add_terminal(&shell, vcx);
+    vcx.update(|_, cx| {
+        shell.update(cx, |s, cx| {
+            let dest = || on_terminal(tab);
+            s.schedule_message(dest(), "mira".into(), vec![here.clone()], T0 + MIN, cx);
+            let both = vec![here.clone(), gone.clone()];
+            s.schedule_message(dest(), "compara".into(), both, T0 + 2 * MIN, cx);
+        })
+    });
+    pass(vcx, MIN);
+    let first = format!("mira '{}'\r", here.display());
+    assert_eq!(typed(&shell, vcx, tab), first);
+
+    // One file is gone: nothing is sent on its own, and the hint says why.
+    pass(vcx, MIN);
+    assert_eq!(typed(&shell, vcx, tab), first);
+    assert_eq!(states(&list)[1], (2, ScheduleState::Expired));
+    let said = hint(&shell, vcx);
+    assert!(said.contains("falta no.txt"), "{said}");
+
+    // "Enviar ahora" sends it with what is left.
+    vcx.update(|window, cx| shell.update(cx, |s, cx| s.open_schedule_list(window, cx)));
+    vcx.run_until_parked();
+    testing::click_id(vcx, "sched-now-2");
+    vcx.run_until_parked();
+    assert_eq!(
+        typed(&shell, vcx, tab),
+        format!("{first}compara '{}'\r", here.display())
+    );
+}
+
 #[gpui::test]
 fn a_scheduled_terminal_message_is_typed_when_its_time_comes(cx: &mut TestAppContext) {
     set_clock(T0);
@@ -109,7 +153,7 @@ fn a_scheduled_terminal_message_is_typed_when_its_time_comes(cx: &mut TestAppCon
     assert!(!armed(&shell, vcx), "nothing pending, so no timer at all");
     vcx.update(|_, cx| {
         shell.update(cx, |s, cx| {
-            s.schedule_terminal(tab, "cargo test".into(), T0 + 30 * MIN, cx)
+            s.schedule_message(on_terminal(tab), "cargo test".into(), Vec::new(), T0 + 30 * MIN, cx)
         })
     });
     assert!(armed(&shell, vcx), "one timer for the next deadline");
@@ -146,9 +190,9 @@ fn the_timer_follows_the_nearest_deadline(cx: &mut TestAppContext) {
     let (_, tab) = add_terminal(&shell, vcx);
     vcx.update(|_, cx| {
         shell.update(cx, |s, cx| {
-            s.schedule_terminal(tab, "tarde".into(), T0 + 5 * MIN, cx);
+            s.schedule_message(on_terminal(tab), "tarde".into(), Vec::new(), T0 + 5 * MIN, cx);
             // Scheduled later but due first: the timer must be re-armed for it.
-            s.schedule_terminal(tab, "pronto".into(), T0 + 2 * MIN, cx);
+            s.schedule_message(on_terminal(tab), "pronto".into(), Vec::new(), T0 + 2 * MIN, cx);
         })
     });
     pass(vcx, 2 * MIN);
@@ -166,7 +210,7 @@ fn a_destination_that_is_gone_becomes_sin_destino_and_is_kept(cx: &mut TestAppCo
     vcx.update(|_, cx| {
         shell.update(cx, |s, cx| {
             // A terminal tab that does not exist (closed before its time).
-            s.schedule_terminal(424_242, "hola".into(), T0 + MIN, cx)
+            s.schedule_message(on_terminal(424_242), "hola".into(), Vec::new(), T0 + MIN, cx)
         })
     });
     pass(vcx, MIN);
@@ -284,17 +328,20 @@ fn the_dialog_schedules_edits_and_validates(cx: &mut TestAppContext) {
     let fill = |vcx: &mut VisualTestContext, message: &str, time: &str| {
         vcx.update(|_, cx| {
             let d = shell.read(cx).sched.dialog.as_ref().expect("dialog open");
-            let (m, t) = (d.text.clone(), d.time.clone());
+            let (m, w) = (d.text.clone(), d.when.clone());
             m.update(cx, |f, cx| f.set_text(message, cx));
-            t.update(cx, |f, cx| f.set_text(time, cx));
+            w.update(cx, |w, cx| w.set_expr(time, cx));
         });
     };
     let submit = |vcx: &mut VisualTestContext| {
-        vcx.update(|window, cx| shell.update(cx, |s, cx| s.dialog_submit(None, window, cx)));
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.dialog_submit(window, cx)));
         vcx.run_until_parked();
     };
     let error = |vcx: &mut VisualTestContext| {
-        vcx.update(|_, cx| shell.read(cx).sched.dialog.as_ref().and_then(|d| d.error))
+        vcx.update(|_, cx| {
+            let d = shell.read(cx).sched.dialog.as_ref()?;
+            d.error.or_else(|| d.when.read(cx).error(cx))
+        })
     };
 
     // Empty message, then a time nobody understands: the dialog stays open and says why.
@@ -307,7 +354,14 @@ fn the_dialog_schedules_edits_and_validates(cx: &mut TestAppContext) {
     assert!(error(vcx).is_some_and(|e| e.contains("Hora no válida")));
     assert!(list.lock().schedules().is_empty());
 
-    // A good one closes the dialog and stores it.
+    // Files alone would be a command in a terminal.
+    let file = PathBuf::from("informe.pdf");
+    fill(vcx, "", "en 1 h");
+    vcx.update(|_, cx| shell.update(cx, |s, cx| s.dialog_attach(vec![file.clone()], cx)));
+    submit(vcx);
+    assert!(error(vcx).is_some_and(|e| e.contains("mensaje")));
+
+    // A good one closes the dialog and stores it with its files.
     fill(vcx, "hola", "en 1 h");
     submit(vcx);
     assert!(vcx.update(|_, cx| shell.read(cx).sched.dialog.is_none()));
@@ -317,8 +371,18 @@ fn the_dialog_schedules_edits_and_validates(cx: &mut TestAppContext) {
         "one hour from the injected clock"
     );
 
-    // Editing it keeps its id, changes the message and the time.
+    assert_eq!(list.lock().schedules()[0].attachments, std::slice::from_ref(&file));
+
+    // Editing it keeps its id, starts from what it had and changes the message and the time.
     open(vcx, Some(1));
+    let (files, at) = vcx.update(|_, cx| {
+        let d = shell.read(cx).sched.dialog.as_ref().unwrap();
+        (d.files.clone(), d.when.read(cx).at_ms(cx))
+    });
+    assert_eq!((files, at), (vec![file], Ok(T0 + 60 * MIN)));
+    // The file never existed: without it the message can leave on its own.
+    testing::click_id(vcx, "sched-file-0-remove");
+    vcx.run_until_parked();
     let prefilled = vcx.update(|_, cx| {
         let d = shell.read(cx).sched.dialog.as_ref().unwrap();
         d.text.read(cx).text().to_string()
@@ -346,8 +410,8 @@ fn the_list_shows_pending_messages_and_cancels_them(cx: &mut TestAppContext) {
     let (_, tab) = add_terminal(&shell, vcx);
     vcx.update(|_, cx| {
         shell.update(cx, |s, cx| {
-            s.schedule_terminal(tab, "uno".into(), T0 + 10 * MIN, cx);
-            s.schedule_terminal(tab, "dos".into(), T0 + 20 * MIN, cx);
+            s.schedule_message(on_terminal(tab), "uno".into(), Vec::new(), T0 + 10 * MIN, cx);
+            s.schedule_message(on_terminal(tab), "dos".into(), Vec::new(), T0 + 20 * MIN, cx);
         })
     });
     vcx.update(|window, cx| shell.update(cx, |s, cx| s.open_schedule_list(window, cx)));
@@ -380,7 +444,7 @@ fn the_list_shows_pending_messages_and_cancels_them(cx: &mut TestAppContext) {
     // "Enviar ahora" on a new one delivers immediately.
     vcx.update(|_, cx| {
         shell.update(cx, |s, cx| {
-            s.schedule_terminal(tab, "ya".into(), T0 + 600 * MIN, cx)
+            s.schedule_message(on_terminal(tab), "ya".into(), Vec::new(), T0 + 600 * MIN, cx)
         })
     });
     vcx.run_until_parked();

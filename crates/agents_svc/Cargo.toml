@@ -13,6 +13,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 log.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
+store = { version = "0.0.1", path = "../store" }
 zstd = "0.13"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde = { version = "1", features = ["derive"] }

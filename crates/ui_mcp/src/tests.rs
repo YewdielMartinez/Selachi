@@ -242,3 +242,61 @@ async fn dronte_entry_appears_disabled_and_toggle_registers_for_agents(cx: &mut 
     let cfg = store::Config::load_from(&cfg_path).unwrap().config;
     assert!(!cfg.dronte.mcp_enabled);
 }
+
+#[gpui::test]
+fn quetzal_is_listed_off_and_its_switch_registers_and_removes_it(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join(".claude.json"), "{}").unwrap();
+    let local = tmp.path().join("Local");
+    let exe = local.join("Programs").join("Quetzal").join("quetzal.exe");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, "fake").unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(&cfg_path, "").unwrap();
+
+    let model: Entity<McpModel> = cx.new(|_| McpModel::new());
+    model.update(cx, |m, _| m.set_config_path(cfg_path.clone()));
+    let paths = mcp_svc::DiscoveryPaths::new(Some(home.clone()), None).with_dronte(
+        None,
+        false,
+        Some(local),
+    );
+    model.update(cx, |m, cx| m.ensure_discovery(paths, cx));
+    let wait = |cx: &mut TestAppContext, done: &dyn Fn(&mut TestAppContext) -> bool| {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("timed out");
+    };
+    wait(cx, &|cx| model.read_with(cx, |m, _| m.is_discovered()));
+    let row = model
+        .read_with(cx, |m, _| {
+            m.servers().iter().find(|s| s.managed.is_some()).cloned()
+        })
+        .expect("Quetzal entry when quetzal.exe exists");
+    assert_eq!(row.name, mcp_svc::QUETZAL_DISPLAY_NAME);
+    assert_eq!(row.managed.map(|m| m.enabled), Some(false), "off by default");
+
+    let claude = home.join(".claude.json");
+    let registered = |_: &mut TestAppContext| {
+        std::fs::read_to_string(&claude).is_ok_and(|t| t.contains("\"quetzal\""))
+    };
+    model.update(cx, |m, cx| {
+        m.set_managed_enabled(mcp_svc::ManagedKind::Quetzal, true, cx)
+    });
+    wait(cx, &registered);
+    let cfg = store::Config::load_from(&cfg_path).unwrap().config;
+    assert!(cfg.quetzal.mcp_enabled && !cfg.dronte.mcp_enabled);
+
+    model.update(cx, |m, cx| {
+        m.set_managed_enabled(mcp_svc::ManagedKind::Quetzal, false, cx)
+    });
+    wait(cx, &|cx| !registered(cx));
+    assert!(!store::Config::load_from(&cfg_path).unwrap().config.quetzal.mcp_enabled);
+}

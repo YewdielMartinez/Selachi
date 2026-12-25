@@ -22,6 +22,7 @@ pub(crate) fn commits_on_leave(key: &str) -> bool {
             | "deleg_approval"
             | "index_url"
             | "dronte_path"
+            | "quetzal_path"
     )
 }
 
@@ -119,6 +120,9 @@ pub(crate) fn apply(
         "index_url" => view.edit_field(key, cx, |c| c.plugins.index_url = trimmed),
         "dronte_path" => view.edit_field(key, cx, |c| {
             c.dronte.path = (!trimmed.is_empty()).then_some(trimmed);
+        }),
+        "quetzal_path" => view.edit_field(key, cx, |c| {
+            c.quetzal.path = (!trimmed.is_empty()).then_some(trimmed);
         }),
         k if k.starts_with("profile.") => profile_field(view, k, text, cx),
         k if k.starts_with("acct.") => crate::accounts_ui::apply_account_field(view, k, text, cx),

@@ -62,6 +62,7 @@ pub use activity::{
     ActivityEvent, ActivityFeed, ActivityFilter, ActivityKind, ApprovalOutcome, CommandEntry,
     CommandStatus, ExternalChild, LiveHint, LiveTrack, MAX_EVENTS, MAX_EXTERNAL_CHILDREN,
     build_feed, chat_events, external_feed, external_live_line, live_hint, live_line, log_events,
+    session_feed,
 };
 pub use events::AgentMapEvent;
 pub use events_log::{LogBatch, LogEvent, LogReader, parse_line};

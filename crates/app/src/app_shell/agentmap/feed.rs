@@ -4,11 +4,30 @@
 use super::*;
 use crate::agentmap_feed;
 use crate::hint::Hint;
+use agents_svc::SessionSummary;
 use chat_core::ThreadId;
 use gpui::Window;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use ui_agentmap::{AgentMapEvent, ExternalMeta, PrefsChanged};
+use ui_agentmap::{AgentMapEvent, PrefsChanged};
+
+/// The OpenCode sessions of the project folders, unless nothing changed since `last`. Blocking.
+fn read_sessions(
+    projects: &[(PathBuf, NodeKey)],
+    last: Option<agentmap_feed::SessionsRead>,
+) -> Option<(agentmap_feed::SessionsRead, Vec<SessionSummary>)> {
+    let mut folders: Vec<PathBuf> = projects.iter().map(|(p, _)| p.clone()).collect();
+    folders.sort();
+    folders.dedup();
+    let db = agentmap_feed::opencode_db()?;
+    let read = (folders, agentmap_feed::db_stamp(&db));
+    if last.as_ref() == Some(&read) {
+        return None;
+    }
+    let since = chat_core::now_ms() - agentmap_feed::SESSION_WINDOW_MS;
+    let sessions = agents_svc::sessions_in_projects(&db, &read.0, since);
+    Some((read, sessions))
+}
 
 impl AppShell {
     /// Subscribes to the map's events (once, at startup).
@@ -66,6 +85,8 @@ impl AppShell {
         match (visible, self.agentmap_feed.is_running()) {
             (true, false) => self.start_agentmap_feed(cx),
             (false, true) => self.agentmap_feed.stop(),
+            // a node was just opened: do not wait for the next round
+            (true, true) => self.read_session_activity(false, cx),
             _ => {}
         }
     }
@@ -88,12 +109,26 @@ impl AppShell {
                     break;
                 };
                 let (t, c) = (tracker.clone(), cpu.clone());
-                let sample = cx
+                let Ok(read) = this.update(cx, |s, _| s.agentmap_feed.sessions_read.clone()) else {
+                    break;
+                };
+                let (sample, sessions) = cx
                     .background_executor()
-                    .spawn(async move { agentmap_feed::sample(&t, &c, &extra, &projects) })
+                    .spawn(async move {
+                        let sessions = read_sessions(&projects, read);
+                        let sample = agentmap_feed::sample(&t, &c, &extra, &projects);
+                        (sample, sessions)
+                    })
                     .await;
                 if this
-                    .update(cx, |shell, cx| shell.apply_sample(sample, cx))
+                    .update(cx, |shell, cx| {
+                        if let Some((read, sessions)) = sessions {
+                            shell.agentmap_feed.sessions_read = Some(read);
+                            shell.agentmap_feed.sessions = sessions;
+                        }
+                        shell.apply_sample(sample, cx);
+                        shell.read_session_activity(true, cx);
+                    })
                     .is_err()
                 {
                     break;
@@ -160,155 +195,104 @@ impl AppShell {
                 }
             });
         }
+        self.apply_sessions(cx);
         self.sync_external_usage(cx);
-        // The finished OpenCode sessions of the open projects are read once, as soon as the map
-        // has loaded (they do not depend on the process snapshot).
-        if !self.agentmap_feed.sessions_loaded
-            && self
-                .agentmap_model(cx)
-                .is_some_and(|m| m.read(cx).is_loaded())
-        {
-            self.agentmap_feed.sessions_loaded = true;
-            self.load_agentmap_sessions(cx);
-        }
     }
 
-    /// Reads the OpenCode sessions that finished in the last 24 h in an open project and feeds
-    /// them to the map under their project's root, so they appear under «Terminados» even though
-    /// their process is gone. Read on the background executor, once per run of the feed.
-    fn load_agentmap_sessions(&mut self, cx: &mut Context<Self>) {
-        if self.agentmap_model(cx).is_none() {
+    /// Puts the OpenCode sessions of the open projects on the map: the running ones as live
+    /// nodes (one with their process when it is seen), the others under «Terminados».
+    fn apply_sessions(&mut self, cx: &mut Context<Self>) {
+        let Some(model) = self.agentmap_model(cx) else {
             return;
-        }
+        };
         let projects = self.agentmap_projects(cx);
-        let folders: Vec<PathBuf> = {
-            let mut v: Vec<PathBuf> = projects.iter().map(|(p, _)| p.clone()).collect();
-            v.sort_by(|a, b| {
-                a.to_string_lossy()
-                    .to_lowercase()
-                    .cmp(&b.to_string_lossy().to_lowercase())
-            });
-            v.dedup_by(|a, b| {
-                a.to_string_lossy()
-                    .eq_ignore_ascii_case(&b.to_string_lossy())
-            });
-            v
+        let procs: Vec<(NodeKey, ExternalProc)> = self
+            .agentmap_feed
+            .fed
+            .iter()
+            .flat_map(|k| {
+                let list = model.read(cx).external_procs(k);
+                list.iter().map(|p| (k.clone(), p.clone()))
+            })
+            .collect();
+        let mut rows = agentmap_feed::session_rows(
+            &self.agentmap_feed.sessions,
+            &projects,
+            &procs,
+            &mut self.agentmap_feed.bound,
+            chat_core::now_ms(),
+        );
+        // parents that no longer have sessions get an empty list, which drops their nodes
+        for parent in &self.agentmap_feed.session_parents {
+            rows.history.entry(parent.clone()).or_default();
+        }
+        self.agentmap_feed.session_parents = rows
+            .history
+            .iter()
+            .filter(|(_, l)| !l.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        model.update(cx, |m, cx| {
+            for (parent, key) in rows.superseded {
+                m.remove_external(&parent, &key, cx);
+            }
+            for (parent, list) in rows.history {
+                m.set_external_history(parent, list, cx);
+            }
+            for (key, meta) in rows.metas {
+                m.set_external_meta(key, meta, cx);
+            }
+            for (key, usage) in rows.usage {
+                m.set_external_usage(key, Some(usage), cx);
+            }
+        });
+    }
+
+    /// Reads the OpenCode session the inspector shows, in the background; only that one.
+    /// `recheck`: also when it is already shown, to follow it while it works.
+    fn read_session_activity(&mut self, recheck: bool, cx: &mut Context<Self>) {
+        let Some(model) = self.agentmap_model(cx) else {
+            return;
         };
-        if folders.is_empty() {
+        let Some((key, session)) = model.read(cx).watched_session() else {
+            return;
+        };
+        let loaded = model.read(cx).activity_loaded(&key);
+        if self.agentmap_feed.activity_busy || (loaded && !recheck) {
             return;
         }
-        let Some(data) = agents_svc::opencode::default_data_dir() else {
-            return;
-        };
-        let since = chat_core::now_ms() - 24 * 60 * 60 * 1000;
+        let last = self.agentmap_feed.activity_read.clone().filter(|_| loaded);
+        self.agentmap_feed.activity_busy = true;
         let job = cx.background_executor().spawn(async move {
-            let db = agents_svc::opencode::find_dbs(&data).into_iter().next()?;
-            Some(agents_svc::sessions_in_projects(&db, &folders, since))
+            let db = agentmap_feed::opencode_db();
+            let stamp = db
+                .as_deref()
+                .map(agentmap_feed::db_stamp)
+                .unwrap_or_default();
+            let read = (session, stamp);
+            if last.as_ref() == Some(&read) {
+                return None;
+            }
+            let entries = db.map(|db| agents_svc::session_activity(&db, &read.0));
+            Some((
+                read,
+                agentmap_feed::activity_events(entries.unwrap_or_default()),
+            ))
         });
         cx.spawn(async move |this, cx| {
-            let Some(sessions) = job.await else {
-                return;
-            };
+            let found = job.await;
             this.update(cx, |shell, cx| {
                 if !shell.agentmap_feed.is_running() {
                     return;
                 }
-                let Some(model) = shell.agentmap_model(cx) else {
+                shell.agentmap_feed.activity_busy = false;
+                let Some((read, events)) = found else {
                     return;
                 };
-                // Parent per session: the deepest open project that contains its directory.
-                let parent_of = |dir: &std::path::Path| -> Option<NodeKey> {
-                    projects
-                        .iter()
-                        .filter(|(p, _)| {
-                            let r = p.to_string_lossy().replace('\\', "/").to_lowercase();
-                            let d = dir.to_string_lossy().replace('\\', "/").to_lowercase();
-                            let r = r.trim_end_matches('/');
-                            d == r || d.strip_prefix(r).is_some_and(|rest| rest.starts_with('/'))
-                        })
-                        .max_by_key(|(p, _)| p.components().count())
-                        .map(|(_, k)| k.clone())
-                };
-                let by_id: HashMap<String, String> =
-                    sessions.iter().map(|s| (s.id.clone(), s.name())).collect();
-                let mut grouped: HashMap<NodeKey, Vec<ExternalProc>> = HashMap::new();
-                let mut metas: Vec<(NodeKey, ExternalMeta, (u64, Option<f64>))> = Vec::new();
-                for s in &sessions {
-                    let Some(parent) = parent_of(&s.directory) else {
-                        continue;
-                    };
-                    if !s.finished {
-                        // A session still working shows through its live process: give that node
-                        // its last step (matched by the title the live row already carries).
-                        if let Some(step) = s.last_step.clone()
-                            && let Some(ext) = model
-                                .read(cx)
-                                .external_procs(&parent)
-                                .iter()
-                                .find(|e| {
-                                    e.pid > 0
-                                        && e.agent == "opencode"
-                                        && model
-                                            .read(cx)
-                                            .external_meta(&e.key())
-                                            .and_then(|m| m.title.as_deref())
-                                            == Some(s.name().as_str())
-                                })
-                                .cloned()
-                        {
-                            metas.push((
-                                ext.key(),
-                                ExternalMeta {
-                                    last_step: Some(step),
-                                    ..ExternalMeta::default()
-                                },
-                                (0, None),
-                            ));
-                        }
-                        continue;
-                    }
-                    let ext = ExternalProc {
-                        agent: "opencode".into(),
-                        pid: 0,
-                        cmdline_redacted: format!(
-                            "opencode run --title {} --dir {}",
-                            s.name(),
-                            s.directory.display()
-                        ),
-                        cwd: Some(s.directory.clone()),
-                        model: s.model.clone(),
-                        effort: None,
-                        started_ms: s.created_ms,
-                        ended_ms: Some(s.updated_ms.max(s.created_ms)),
-                        exit_code: None,
-                        cpu_pct: None,
-                        rss_bytes: 0,
-                    };
-                    let key = ext.key();
-                    grouped.entry(parent).or_default().push(ext);
-                    metas.push((
-                        key,
-                        ExternalMeta {
-                            title: Some(s.name()),
-                            last_step: s.last_step.clone(),
-                            log_path: None,
-                            parent_title: s.parent_id.as_ref().and_then(|p| by_id.get(p)).cloned(),
-                        },
-                        (s.tokens, s.cost_usd),
-                    ));
+                shell.agentmap_feed.activity_read = Some(read);
+                if let Some(model) = shell.agentmap_model(cx) {
+                    model.update(cx, |m, cx| m.set_external_activity(key, events, cx));
                 }
-                model.update(cx, |m, cx| {
-                    for (parent, procs) in grouped {
-                        // History only: never mark the live processes of the parent as ended.
-                        m.set_external_history(parent, procs, cx);
-                    }
-                    for (key, meta, usage) in metas {
-                        m.set_external_meta(key.clone(), meta, cx);
-                        if usage.0 > 0 || usage.1.is_some() {
-                            m.set_external_usage(key, Some(usage), cx);
-                        }
-                    }
-                });
             })
             .ok();
         })
@@ -454,6 +438,10 @@ impl AppShell {
         for parent in parents {
             let procs = model.read(cx).external_procs(&parent).to_vec();
             for p in agentmap_feed::usage_todo(&self.agentmap_feed.usage, &procs) {
+                // a session knows its own tokens
+                if p.pid == 0 || self.agentmap_feed.bound.values().any(|k| *k == p.key()) {
+                    continue;
+                }
                 let Some(cwd) = p.cwd.clone().or_else(|| self.parent_cwd(&parent, cx)) else {
                     continue;
                 };

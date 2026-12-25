@@ -102,7 +102,15 @@ impl AppShell {
                     NotesEvent::OpenInDronte { sql, connection } => {
                         this.dronte_open_sql(sql.clone(), connection.clone(), cx)
                     }
-                    NotesEvent::Changed | NotesEvent::ShowShortcuts => {}
+                    NotesEvent::OpenInQuetzal { path, scope } => {
+                        this.open_note_in_quetzal(path.clone(), *scope, cx)
+                    }
+                    NotesEvent::Changed => {
+                        if let Some(hub) = this.chat.read(cx).hub() {
+                            hub.update(cx, |h, cx| h.notes_changed(cx));
+                        }
+                    }
+                    NotesEvent::ShowShortcuts => {}
                 },
             ),
         );

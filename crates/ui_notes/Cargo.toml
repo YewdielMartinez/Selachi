@@ -2,7 +2,7 @@
 name = "ui_notes"
 version = "0.1.0"
 edition = "2024"
-description = "Selachi notes panel (ECOSISTEMA 5.1): per-project and global Markdown notes with instant search, autosave, [[links]], Markdown preview and 'send to agent'. Pure data in notes_core"
+description = "Selachi notes panel (ECOSISTEMA 5.1): per-project and global Markdown notes with instant search, autosave, [[links]], Markdown preview and 'send to agent'. Pure data in eco_notes (repo eco)"
 
 [lints]
 workspace = true
@@ -11,7 +11,7 @@ workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 gpui.workspace = true
 log.workspace = true
-notes_core = { version = "0.1.0", path = "../notes_core" }
+notes_core = { package = "eco_notes", version = "0.1.0", path = "../../eco/crates/eco_notes" }
 panel_api = { version = "0.1.0", path = "../panel_api" }
 store = { version = "0.0.1", path = "../store" }
 theme = { version = "0.1.0", path = "../theme" }

@@ -125,6 +125,39 @@ impl ChatView {
         cx.notify();
     }
 
+    /// "Guardar en Quetzal": one message (`Some`) or the whole thread.
+    /// `memory`: "Guardar como memoria".
+    pub(crate) fn save_to_quetzal(
+        &mut self,
+        message: Option<String>,
+        memory: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self.thread_id() else {
+            return;
+        };
+        self.hub.update(cx, |_, cx| {
+            cx.emit(ChatEvent::SaveToQuetzal {
+                thread,
+                message,
+                memory,
+            })
+        });
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// "Crear tarea": the host opens its dialog with `text`.
+    pub(crate) fn create_task(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread_id() else {
+            return;
+        };
+        self.hub
+            .update(cx, |_, cx| cx.emit(ChatEvent::CreateTask { thread, text }));
+        self.menu = None;
+        cx.notify();
+    }
+
     /// "Enviar a la terminal": the host types it in the active terminal.
     pub(crate) fn send_to_terminal(&mut self, text: String, cx: &mut Context<Self>) {
         self.hub
@@ -537,6 +570,14 @@ impl ChatView {
                 let this = this.clone();
                 move |_, cx| this.update(cx, |v, cx| v.copy_conversation(cx))
             }),
+            act("thread-quetzal", "Guardar en Quetzal", Icon::Download).on_select({
+                let this = this.clone();
+                move |_, cx| this.update(cx, |v, cx| v.save_to_quetzal(None, false, cx))
+            }),
+            act("thread-memory", "Guardar como memoria", Icon::Note).on_select({
+                let this = this.clone();
+                move |_, cx| this.update(cx, |v, cx| v.save_to_quetzal(None, true, cx))
+            }),
             MenuItem::separator(),
             MenuItem::label("Exportar"),
             export(
@@ -717,6 +758,36 @@ impl ChatView {
                     }),
             );
         }
+        if let Some((text, _)) = self.row_text(key) {
+            let (task_text, task_this) = (text.clone(), this.clone());
+            items.push(
+                MenuItem::action("msg-ctx-task", "Crear tarea")
+                    .icon(Icon::Task)
+                    .on_select(move |_, cx| {
+                        let text = task_text.clone();
+                        task_this.update(cx, |v, cx| v.create_task(text, cx))
+                    }),
+            );
+            let (memory_text, memory_this) = (text.clone(), this.clone());
+            let this = this.clone();
+            items.push(
+                MenuItem::action("msg-ctx-quetzal", "Guardar en Quetzal")
+                    .icon(Icon::Download)
+                    .on_select(move |_, cx| {
+                        let text = text.clone();
+                        this.update(cx, |v, cx| v.save_to_quetzal(Some(text), false, cx))
+                    }),
+            );
+            items.push(
+                MenuItem::action("msg-ctx-memory", "Guardar como memoria")
+                    .icon(Icon::Note)
+                    .on_select(move |_, cx| {
+                        let text = memory_text.clone();
+                        memory_this
+                            .update(cx, |v, cx| v.save_to_quetzal(Some(text), true, cx))
+                    }),
+            );
+        }
         items.push(MenuItem::separator());
         let this = this.clone();
         items.push(
@@ -763,6 +834,7 @@ impl ChatView {
             this.clone(),
             this.clone(),
         );
+        let (s_task, t_task) = (sel.clone(), this.clone());
         let mut items = vec![
             MenuItem::action("msg-ctx-copy", "Copiar")
                 .icon(Icon::Copy)
@@ -783,6 +855,12 @@ impl ChatView {
                 .on_select(move |_, cx| {
                     let s = s_note.clone();
                     t_note.update(cx, |v, cx| v.send_to_note(s, cx))
+                }),
+            MenuItem::action("msg-ctx-task", "Crear tarea")
+                .icon(Icon::Task)
+                .on_select(move |_, cx| {
+                    let s = s_task.clone();
+                    t_task.update(cx, |v, cx| v.create_task(s, cx))
                 }),
             MenuItem::action("msg-ctx-terminal", "Enviar a la terminal")
                 .icon(Icon::Terminal)
@@ -835,7 +913,8 @@ impl ChatView {
         let t = self.theme;
         let c = t.colors;
         let button = |name: &'static str, label: &'static str| Button::ghost(name, &t, label);
-        let (s_copy, s_cite, s_note, s_term) = (sel.clone(), sel.clone(), sel.clone(), sel);
+        let (s_copy, s_cite, s_note, s_task, s_term) =
+            (sel.clone(), sel.clone(), sel.clone(), sel.clone(), sel);
         Some(
             div()
                 .id(("sel-bar", id))
@@ -869,6 +948,12 @@ impl ChatView {
                     move |this, _: &ClickEvent, _, cx| {
                         let s = s_note.clone();
                         this.send_to_note(s, cx);
+                    },
+                )))
+                .child(button("sel-task", "Tarea").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let s = s_task.clone();
+                        this.create_task(s, cx);
                     },
                 )))
                 .child(button("sel-term", "Terminal").on_click(cx.listener(

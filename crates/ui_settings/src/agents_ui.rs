@@ -254,6 +254,28 @@ impl SettingsView {
             },
         );
 
+        let memory_value = self.cfg.agents.memory_kb.to_string();
+        let memory_cap = self.select(
+            cx,
+            "memory-kb",
+            [0u32, 2, 4, 8, 16, 32]
+                .iter()
+                .map(|kb| {
+                    let label = match kb {
+                        0 => "Desactivada".to_string(),
+                        _ => format!("{kb} KB"),
+                    };
+                    (kb.to_string(), label)
+                })
+                .collect(),
+            memory_value.as_str(),
+            |s, v, cx| {
+                if let Ok(kb) = v.parse::<u32>() {
+                    s.edit_cfg(cx, |c| c.agents.memory_kb = kb);
+                }
+            },
+        );
+
         // Compactación automática (Claude Code: `/compact` al terminar un turno por encima del umbral).
         let ac = self
             .cfg
@@ -338,6 +360,15 @@ impl SettingsView {
                         "Mostrar estimados",
                         Some("Cuando no hay datos oficiales, muestra una estimación marcada como tal (costes, pronóstico y el total semanal local). Desactivado, solo se ven cifras oficiales o declaradas por el agente. Nunca se inventa un porcentaje.".into()),
                         estimates,
+                        None,
+                    )
+                    .into_any_element(),
+                    row(
+                        &t,
+                        narrow,
+                        "Memoria del proyecto: tope",
+                        Some("Las notas «type: memory» del proyecto se envían al agente al empezar cada sesión de chat, hasta este tamaño. Cada chat puede desactivarla.".into()),
+                        memory_cap,
                         None,
                     )
                     .into_any_element(),

@@ -7,7 +7,7 @@
 //! | Selachi-only | What |
 //! |---|---|
 //! | [`Assets`] | The app's asset source: the library icons + the agent marks + the logos |
-//! | [`AgentMark`] / [`agent_icon`] | Per-agent brand marks (`assets/icons/agents/*.svg`) |
+//! | [`AgentMark`] / [`agent_icon`] | Per-agent brand marks (`assets/icons/agents-color` and `agents-stroke-color`) |
 //! | [`Logo`] | The shark logo, one PNG per theme mode |
 //! | [`Wireframe`] | Layout presets drawn as 1-bit pixel-art blocks (the layout panel) |
 //!

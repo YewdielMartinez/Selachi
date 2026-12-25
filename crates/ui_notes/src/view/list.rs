@@ -55,6 +55,7 @@ impl NotesPanel {
                     let (e_open, p_open) = (entity.clone(), path.clone());
                     let (m_pin, p_pin) = (model.clone(), path.clone());
                     let (e_ren, p_ren) = (entity.clone(), path.clone());
+                    let (m_quetzal, p_quetzal) = (model.clone(), path.clone());
                     let (e_del, p_del) = (entity.clone(), path);
                     vec![
                         MenuItem::action("open", "Abrir")
@@ -76,6 +77,13 @@ impl NotesPanel {
                                 e_ren.update(cx, |v, cx| {
                                     v.open_note(p_ren.clone(), scope, window, cx);
                                     v.start_rename(window, cx);
+                                });
+                            }),
+                        MenuItem::action("quetzal", "Abrir en Quetzal")
+                            .icon(Icon::Link)
+                            .on_select(move |_, cx| {
+                                m_quetzal.update(cx, |m, cx| {
+                                    m.open_in_quetzal(p_quetzal.clone(), scope, cx)
                                 });
                             }),
                         MenuItem::separator(),

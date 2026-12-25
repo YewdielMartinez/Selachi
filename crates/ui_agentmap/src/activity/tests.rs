@@ -111,6 +111,7 @@
             .iter()
             .map(|e| match &e.kind {
                 ActivityKind::Message { .. } => "msg",
+                ActivityKind::Prompt { .. } => "prompt",
                 ActivityKind::Command(_) => "cmd",
                 ActivityKind::File { .. } => "file",
                 ActivityKind::Approval { .. } => "appr",

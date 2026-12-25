@@ -578,6 +578,7 @@ impl ChatView {
             .flex_col()
             .overflow_hidden();
 
+        let task_text = markdown.to_string();
         let status = match approval.as_ref().map(|a| a.1) {
             Some(ApprovalState::Pending) => Some(("Listo para revisar", c.accent)),
             Some(ApprovalState::Allowed | ApprovalState::AlwaysAllowed) => {
@@ -627,14 +628,29 @@ impl ChatView {
                 )
             })
             .when_some(status, |d, (label, color)| {
-                d.child(div().flex_1().min_w_0()).child(
+                d.child(
                     div()
                         .flex_none()
                         .text_size(px(ty.ui_size_sm))
                         .text_color(color)
                         .child(label),
                 )
-            });
+            })
+            .child(div().flex_1().min_w_0())
+            .child(
+                div()
+                    .debug_selector(move || format!("plan-task-{id}"))
+                    .flex_none()
+                    .child(
+                        Button::ghost(format!("plan-task-btn-{id}"), &t, "Crear tarea")
+                            .icon(Icon::Task)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                // The header behind it folds the card.
+                                cx.stop_propagation();
+                                this.create_task(task_text.clone(), cx)
+                            })),
+                    ),
+            );
         card = card.child(head);
 
         if expanded {

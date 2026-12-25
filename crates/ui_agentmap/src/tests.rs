@@ -1935,6 +1935,11 @@ fn the_activity_tab_renders_filters_and_expands_rows(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     // rows: message, 2 commands, file, approval
     assert_eq!(view.read_with(vcx, |v, _| v.act.shown_len()), 5);
+    let feed = testing::bounds_of(vcx, "agentmap-activity-feed").expect("the feed is painted");
+    assert!(
+        f32::from(feed.size.height) > 100.0,
+        "the rows need room to show: {feed:?}"
+    );
 
     view.update(vcx, |v, cx| {
         v.set_activity_filter(ActivityFilter::Commands, cx)
@@ -2056,6 +2061,7 @@ fn external_meta_renames_the_node_shows_the_last_step_and_the_log(cx: &mut TestA
         last_step: Some("bash: cargo test -p proc_svc".into()),
         log_path: Some(PathBuf::from("C:/logs/ex4t.log")),
         parent_title: Some("Orquestador".into()),
+        session_id: None,
     };
     // hidden: nothing is stored
     m.update(cx, |m, cx| {
@@ -2996,4 +3002,124 @@ fn the_subagent_inspector_paints_and_the_prompt_is_collapsible(cx: &mut TestAppC
     });
     vcx.run_until_parked();
     assert!(testing::bounds_of(vcx, "agentmap-subagent-prompt-text").is_some());
+}
+
+fn session_row(started_ms: i64, ended_ms: Option<i64>) -> ExternalProc {
+    ExternalProc {
+        agent: "opencode".into(),
+        pid: 0,
+        cmdline_redacted: String::new(),
+        cwd: Some(PathBuf::from("C:/p")),
+        model: None,
+        effort: None,
+        started_ms,
+        ended_ms,
+        exit_code: None,
+        cpu_pct: None,
+        rss_bytes: 0,
+    }
+}
+
+#[gpui::test]
+fn a_running_session_without_a_process_stays_live_and_cannot_be_stopped(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    let parent = NodeKey::Thread(ThreadId(1));
+    let session = session_row(4_000, None);
+    let proc = make_ext(4242, 5_000, "opencode run x");
+    m.update(cx, |m, cx| {
+        m.set_external_history(parent.clone(), vec![session.clone()], cx);
+        m.set_external_at(parent.clone(), vec![proc.clone()], 5_500, cx);
+        // the next process sample no longer has the process
+        m.set_external_at(parent.clone(), Vec::new(), 6_000, cx);
+    });
+    settle(cx);
+    let node = cx.read_entity(&m, |m, _| {
+        let f = m.forest();
+        f.nodes[f.index_of(&session.key()).expect("on the map")].clone()
+    });
+    assert_eq!(node.status, NodeStatus::Running);
+    let av = available(&node);
+    assert!(!av.stop_external && !av.open_in_processes);
+
+    m.update(cx, |m, cx| m.remove_external(&parent, &proc.key(), cx));
+    settle(cx);
+    cx.read_entity(&m, |m, _| {
+        assert!(m.forest().index_of(&proc.key()).is_none());
+        assert!(m.forest().index_of(&session.key()).is_some());
+    });
+}
+
+#[gpui::test]
+fn the_activity_of_a_session_node_is_what_the_host_read(cx: &mut TestAppContext) {
+    let rig = rig();
+    let m = model(cx, &rig);
+    m.update(cx, |m, cx| m.attach(cx));
+    settle(cx);
+    let session = session_row(4_000, None);
+    let key = session.key();
+    m.update(cx, |m, cx| {
+        m.set_external_history(NodeKey::Thread(ThreadId(1)), vec![session], cx)
+    });
+    settle(cx);
+    let meta = ExternalMeta {
+        title: Some("oc-tarea".into()),
+        session_id: Some("ses_1".into()),
+        ..ExternalMeta::default()
+    };
+    m.update(cx, |m, cx| {
+        m.set_external_meta(key.clone(), meta, cx);
+        m.select(Some(key.clone()), cx);
+    });
+    assert_eq!(
+        cx.read_entity(&m, |m, _| m.watched_session()),
+        None,
+        "only the Activity tab reads the session"
+    );
+    m.update(cx, |m, cx| m.set_inspector_tab(InspectorTab::Activity, cx));
+    assert_eq!(
+        cx.read_entity(&m, |m, _| m.watched_session()),
+        Some((key.clone(), "ses_1".to_string()))
+    );
+    assert!(!cx.read_entity(&m, |m, _| m.activity_loaded(&key)));
+
+    let events = vec![
+        ActivityEvent::new(
+            "p",
+            1,
+            ActivityKind::Prompt {
+                text: "el encargo".into(),
+            },
+        ),
+        ActivityEvent::new(
+            "t",
+            2,
+            ActivityKind::Message {
+                text: "listo".into(),
+                streaming: false,
+            },
+        ),
+    ];
+    m.update(cx, |m, cx| {
+        m.set_external_activity(key.clone(), events.clone(), cx)
+    });
+    let feed = cx
+        .read_entity(&m, |m, _| m.activity_feed(&key))
+        .expect("a feed");
+    assert!(cx.read_entity(&m, |m, _| m.activity_loaded(&key)));
+    assert_eq!(feed.events.len(), 2);
+    assert!(feed.active && !feed.external);
+    assert_eq!(feed.visible(ActivityFilter::Messages).len(), 2);
+
+    // a reload of the forest keeps it
+    m.update(cx, |m, cx| m.refresh(cx));
+    settle(cx);
+    assert_eq!(
+        cx.read_entity(&m, |m, _| m.activity_feed(&key).map(|f| f.events.len())),
+        Some(2)
+    );
+    m.update(cx, |m, cx| m.detach(cx));
+    assert_eq!(cx.read_entity(&m, |m, _| m.watched_session()), None);
 }

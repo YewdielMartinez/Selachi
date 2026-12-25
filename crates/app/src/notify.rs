@@ -5,9 +5,7 @@
 //! and the exit code; clicking it brings the window forward and selects the tab. Toasts are posted
 //! from a short-lived thread, so nothing here costs anything while idle.
 //!
-//! Unpackaged apps cannot register their own toast identity without a Start-menu shortcut, so the
-//! toast is sent under the PowerShell app id (that is what the source line of the toast says)
-//! until the installer (MSIX) registers "Selachi".
+//! Toasts say "Selachi" and carry its icon: see [`crate::toast_identity`].
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,7 +121,7 @@ fn toast(tab: u64, title: String, line1: String, line2: String) {
     let spawned = std::thread::Builder::new()
         .name("selachi-toast".into())
         .spawn(move || {
-            let toast = Toast::new(Toast::POWERSHELL_APP_ID)
+            let toast = Toast::new(crate::toast_identity::app_id())
                 .title(&title)
                 .text1(&line1)
                 .text2(&line2)

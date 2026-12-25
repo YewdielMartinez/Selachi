@@ -43,8 +43,16 @@
 //! `directory`); git branch = `workspace.branch` of the session's workspace when it has one
 //! (OpenCode does not record the branch of ordinary sessions).
 //!
-//! Not read: `session_v2` / `session_part` (the in-development v2 schema keeps per-session
-//! aggregates only), credentials (`account`, `control_account`) and message/part text.
+//! # OpenCode 2.x
+//!
+//! It writes to `session_v2` / `session_message` / `session_part` and leaves the tables above as
+//! they were, after copying their rows with the same ids. An assistant step is a `session_message`
+//! row of type `assistant` (or `compaction`) whose `data` has the same `time`, `cost` and `tokens`,
+//! but no `role` nor `path`, and the model as `{"model": {"id": "..", "providerID": ".."}}`
+//! ([`v2_to_message`]). The tokens of the step that names a session are only in the totals of
+//! `session_v2`, so they are not counted.
+//!
+//! Not read: credentials (`account`, `control_account`) and message/part text.
 
 use crate::model::{Agent, TokenCounts, UsageEvent, UsageExtras};
 use serde_json::Value;
@@ -75,6 +83,21 @@ fn num(v: Option<&Value>) -> u64 {
             .unwrap_or(0),
         None => 0,
     }
+}
+
+/// Gives the `data` of a `session_message` row (an `assistant` or `compaction` one) the shape
+/// [`parse_message`] reads.
+pub fn v2_to_message(mut data: Value) -> Value {
+    if let Some(o) = data.as_object_mut() {
+        let model = o.remove("model").unwrap_or_default();
+        for (from, to) in [("id", "modelID"), ("providerID", "providerID")] {
+            if let Some(v) = model.get(from) {
+                o.insert(to.into(), v.clone());
+            }
+        }
+        o.insert("role".into(), "assistant".into());
+    }
+    data
 }
 
 /// Parse one `message.data` JSON object. `fallback_ts_ms` / `session_dir` / `branch` come from

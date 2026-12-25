@@ -9,7 +9,7 @@ use anyhow::Result;
 use gpui::{AssetSource, SharedString};
 
 macro_rules! asset {
-    ($path:literal, $file:literal) => {
+    ($path:expr, $file:expr) => {
         (
             $path,
             include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/", $file)).as_slice(),
@@ -17,18 +17,58 @@ macro_rules! asset {
     };
 }
 
+/// Both styles of each agent, model and provider mark.
+macro_rules! marks {
+    ($($name:literal)*) => {
+        &[$(
+            asset!(
+                concat!("icons/agents-color/", $name, ".svg"),
+                concat!("icons/agents-color/", $name, ".svg")
+            ),
+            asset!(
+                concat!("icons/agents-stroke-color/", $name, ".svg"),
+                concat!("icons/agents-stroke-color/", $name, ".svg")
+            ),
+        )*]
+    };
+}
+
+const MARKS: &[(&str, &[u8])] = marks!(
+    "claude"
+    "codex"
+    "gemini"
+    "opencode"
+    "cursor"
+    "copilot"
+    "windsurf"
+    "antigravity"
+    "aider"
+    "cline"
+    "roo"
+    "kilo"
+    "goose"
+    "amp"
+    "droid"
+    "crush"
+    "kiro"
+    "openai"
+    "deepseek"
+    "qwen"
+    "minimax"
+    "meta"
+    "kimi"
+    "zai"
+    "mistral"
+    "grok"
+    "openrouter"
+    "higgsfield"
+    "ollama"
+    "huggingface"
+    "groq"
+    "perplexity"
+);
+
 const ASSETS: &[(&str, &[u8])] = &[
-    asset!("icons/agents/claude.svg", "icons/agents/claude.svg"),
-    asset!("icons/agents/codex.svg", "icons/agents/codex.svg"),
-    asset!("icons/agents/gemini.svg", "icons/agents/gemini.svg"),
-    asset!("icons/agents/opencode.svg", "icons/agents/opencode.svg"),
-    asset!("icons/agents/cursor.svg", "icons/agents/cursor.svg"),
-    asset!("icons/agents/copilot.svg", "icons/agents/copilot.svg"),
-    asset!("icons/agents/windsurf.svg", "icons/agents/windsurf.svg"),
-    asset!(
-        "icons/agents/antigravity.svg",
-        "icons/agents/antigravity.svg"
-    ),
     // The logo is multi-tone, so it is drawn as an image (an svg would be flattened to a mask).
     // One file per mode (DESIGN.md "Logo por modo"): light art for dark/OLED, dark art for light.
     asset!(
@@ -46,8 +86,9 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        let own = ASSETS
+        let own = MARKS
             .iter()
+            .chain(ASSETS)
             .find(|(p, _)| *p == path)
             .map(|(_, data)| *data);
         Ok(own
@@ -56,8 +97,9 @@ impl AssetSource for Assets {
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        Ok(ASSETS
+        Ok(MARKS
             .iter()
+            .chain(ASSETS)
             .map(|(p, _)| *p)
             .chain(mk_icons::ASSETS.iter().map(|(p, _)| *p))
             .filter(|p| p.starts_with(path))

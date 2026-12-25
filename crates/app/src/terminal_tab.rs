@@ -226,6 +226,12 @@ impl TerminalTab {
             .update(cx, |v, cx| v.send_text_as(text, enter, origin, cx));
     }
 
+    /// `paths` as words of a command of this terminal's shell.
+    pub fn quote_paths(&self, paths: &[std::path::PathBuf], cx: &App) -> String {
+        let kind = crate::drop::shell_kind(self.view.read(cx).shell_name());
+        crate::drop::quote_paths(kind, paths)
+    }
+
     /// Plain text of the output of the newest block (the command running now, or the last one),
     /// capped at `max_bytes`. `None` before the shell starts or while a full-screen app shows.
     pub fn last_block_output(&self, max_bytes: usize, cx: &App) -> Option<String> {

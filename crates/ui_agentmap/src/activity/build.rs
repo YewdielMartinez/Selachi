@@ -537,6 +537,21 @@ pub fn build_feed(chat: Vec<ActivityEvent>, log: Vec<ActivityEvent>, active: boo
     finish(merged, active, false)
 }
 
+/// The feed of a session the host read (an OpenCode node): capped, redacted and signed like the
+/// others. Once the session is over nothing in it is still running.
+pub fn session_feed(mut events: Vec<ActivityEvent>, active: bool) -> ActivityFeed {
+    if !active {
+        for e in &mut events {
+            if let ActivityKind::Command(c) = &mut e.kind
+                && c.status == CommandStatus::Running
+            {
+                c.status = CommandStatus::Cancelled;
+            }
+        }
+    }
+    finish(events, active, false)
+}
+
 /// Orders, caps, redacts and signs the events.
 pub(super) fn finish(mut events: Vec<ActivityEvent>, active: bool, external: bool) -> ActivityFeed {
     events.sort_by_key(|e| e.t_ms);
@@ -548,6 +563,11 @@ pub(super) fn finish(mut events: Vec<ActivityEvent>, active: bool, external: boo
         match &mut e.kind {
             ActivityKind::Message { text, .. } => {
                 *text = store::redact(&tail_chars(text, MAX_MESSAGE_CHARS)).text;
+            }
+            // an assignment is read from its start
+            ActivityKind::Prompt { text } => {
+                let head: String = text.chars().take(MAX_MESSAGE_CHARS).collect();
+                *text = store::redact(&head).text;
             }
             ActivityKind::Command(c) => {
                 c.command = store::redact(&c.command).text;

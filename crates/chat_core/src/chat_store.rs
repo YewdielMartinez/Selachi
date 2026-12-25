@@ -18,7 +18,7 @@ use crate::model::{
 };
 use crate::plans::{sort_newest_first, thread_plans, PlanSummary};
 use crate::rewind::{fork_title, rewind_point, RewindPoint};
-use crate::runtime::{decode_messages, Shared, ThreadRuntime, ThreadUpdate};
+use crate::runtime::{decode_messages, SessionNote, Shared, ThreadRuntime, ThreadUpdate};
 use crate::state::{Changed, CostPolicy};
 
 /// Configure and open a [`ChatStore`].
@@ -30,6 +30,8 @@ pub struct ChatStoreBuilder {
     pricing: Option<PricingTable>,
     policy: CostPolicy,
     keep_busy: bool,
+    live_save: Option<std::time::Duration>,
+    session_note: Option<SessionNote>,
 }
 
 impl ChatStoreBuilder {
@@ -70,6 +72,21 @@ impl ChatStoreBuilder {
         self
     }
 
+    /// Also save the assistant message while it is being written, at most once per `every`
+    /// (default: only when the turn ends). For the agent harness: the app shows a delegated thread
+    /// from the database, so without this it stays empty until the agent finishes.
+    pub fn live_save(mut self, every: std::time::Duration) -> Self {
+        self.live_save = Some(every);
+        self
+    }
+
+    /// A standing instruction added to the session context of new agent sessions (the tasks note
+    /// of the Quetzal server). Asked once per session, never per message.
+    pub fn session_note(mut self, note: SessionNote) -> Self {
+        self.session_note = Some(note);
+        self
+    }
+
     pub fn open(self) -> Result<ChatStore> {
         let path = match self.path {
             Some(p) => p,
@@ -80,9 +97,18 @@ impl ChatStoreBuilder {
             .factory
             .unwrap_or_else(|| Arc::new(DefaultDriverFactory));
         let pricing = Arc::new(self.pricing.unwrap_or_else(PricingTable::embedded));
+        let mut shared = Shared::new(
+            db,
+            factory,
+            self.hooks,
+            pricing,
+            self.policy,
+            self.live_save,
+        );
+        shared.session_note = self.session_note;
         Ok(ChatStore {
             inner: Arc::new(StoreInner {
-                shared: Arc::new(Shared::new(db, factory, self.hooks, pricing, self.policy)),
+                shared: Arc::new(shared),
                 runtimes: Mutex::new(HashMap::new()),
             }),
         })
@@ -391,6 +417,16 @@ impl ChatStore {
             .get(&id)
             .filter(|rt| !rt.is_closed())
             .cloned()
+    }
+
+    /// Bring an open thread up to date with what another process wrote to the database (see
+    /// [`ThreadRuntime`]). `false` when it is not open, nothing changed or it runs in this process.
+    /// Blocks on the database: call it off the UI thread.
+    pub fn sync_external(&self, id: ThreadId) -> Result<bool> {
+        match self.loaded(id) {
+            Some(rt) => rt.sync_from_db(),
+            None => Ok(false),
+        }
     }
 
     /// Close the runtime of a thread (stops its agent). The thread stays in the database.

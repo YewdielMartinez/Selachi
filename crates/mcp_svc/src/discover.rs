@@ -62,6 +62,9 @@ pub fn discover(paths: &DiscoveryPaths) -> Vec<McpServer> {
     if let Some(dronte) = managed::dronte_server(paths) {
         out.push(dronte);
     }
+    if let Some(quetzal) = managed::quetzal_server(paths) {
+        out.push(quetzal);
+    }
 
     out.sort_by(|a, b| {
         a.source

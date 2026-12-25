@@ -10,6 +10,45 @@ pub const PASTE_DIR: &str = "selachi-paste";
 /// File name prefix of a pasted text (`pasted-text-<ts>-<seq>.txt`).
 pub const PASTED_TEXT_PREFIX: &str = "pasted-text-";
 
+/// Marker after [`PASTED_TEXT_PREFIX`] of the structure of a Dronte mention that was too long to
+/// sit inside the message (`pasted-text-dronte-<token>-<ts>-<seq>.txt`).
+pub const DRONTE_MARK: &str = "dronte-";
+
+/// The `@token` of a Dronte mention attachment (for its chip), or `None` for other files.
+pub fn dronte_token(path: &Path) -> Option<String> {
+    if !is_pasted_text(path) {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let rest = name
+        .strip_prefix(PASTED_TEXT_PREFIX)?
+        .strip_prefix(DRONTE_MARK)?
+        .strip_suffix(".txt")?;
+    // `<token>-<ts>-<seq>`: the token itself may contain `-`.
+    let mut parts = rest.rsplitn(3, '-');
+    let _seq = parts.next()?;
+    let _ts = parts.next()?;
+    let token = parts.next().filter(|t| !t.is_empty())?;
+    Some(format!("@{token}"))
+}
+
+/// File-name safe form of a mention token (`@query:clientes activos` → `query_clientes_activos`).
+pub fn dronte_slug(token: &str) -> String {
+    let slug: String = token
+        .trim_start_matches('@')
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(60)
+        .collect();
+    if slug.is_empty() { "dronte".to_string() } else { slug }
+}
+
 /// Pasted texts larger than this stay as a path in the prompt (the agent reads the file).
 pub const MAX_INLINE_BYTES: u64 = 512 * 1024;
 
@@ -60,6 +99,19 @@ mod tests {
             "C:/proj/pasted-text-1-2.txt"
         )));
         assert!(!is_pasted_text(&tmp.join("notes.txt")));
+    }
+
+    #[test]
+    fn dronte_attachments_name_their_token() {
+        let tmp = std::env::temp_dir().join(PASTE_DIR);
+        let slug = dronte_slug("@query:clientes activos");
+        assert_eq!(slug, "query_clientes_activos");
+        let path = tmp.join(format!("{PASTED_TEXT_PREFIX}{DRONTE_MARK}{slug}-17-3.txt"));
+        assert!(is_pasted_text(&path));
+        assert_eq!(dronte_token(&path).as_deref(), Some("@query_clientes_activos"));
+        let path = tmp.join(format!("{PASTED_TEXT_PREFIX}{DRONTE_MARK}clientes-17-3.txt"));
+        assert_eq!(dronte_token(&path).as_deref(), Some("@clientes"));
+        assert_eq!(dronte_token(&tmp.join("pasted-text-17-3.txt")), None);
     }
 
     #[test]

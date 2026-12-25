@@ -21,6 +21,8 @@ mk_panels = { git = "https://github.com/YewdielMartinez/motion-kit-gpui", branch
 alacritty_terminal = "0.26.0"
 futures = "0.3"
 anyhow = "1"
+# Enlace local con Quetzal y Dronte (crate compartido del repo eco).
+eco_link = { path = "eco/crates/eco_link" }
 thiserror = "2"
 log = "0.4"
 env_logger = "0.11"

@@ -14,6 +14,8 @@
 
 mod discover;
 mod managed;
+#[cfg(test)]
+mod managed_quetzal_tests;
 mod model;
 mod rpc;
 
@@ -22,8 +24,9 @@ mod tests;
 
 pub use discover::discover;
 pub use managed::{
-    DRONTE_DISPLAY_NAME, DRONTE_SERVER_KEY, RegistrationReport, dronte_exe, register_dronte,
-    unregister_dronte,
+    DRONTE_DISPLAY_NAME, DRONTE_SERVER_KEY, QUETZAL_DISPLAY_NAME, QUETZAL_SERVER_KEY,
+    QUETZAL_SESSION_ENV, RegistrationReport, dronte_exe, quetzal_exe, quetzal_registered,
+    register_dronte, register_managed, unregister_dronte, unregister_managed,
 };
 pub use model::{
     Agent, DiscoveryPaths, InspectError, Inspection, ManagedKind, ManagedServer, McpServer,

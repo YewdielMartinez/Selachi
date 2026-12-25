@@ -25,6 +25,9 @@ use crate::view::{AgentMapView, Pending};
 /// Explanation shown in the inspector of an external (non-harness) agent process.
 pub const EXTERNAL_EXPLANATION: &str = "Lanzado fuera de Selachi: sin prompt, límites ni diff. Usa run_agent del MCP selachi para verlos.";
 
+/// The same for a node whose OpenCode session is read.
+const SESSION_EXPLANATION: &str = "Lanzado fuera de Selachi: sin límites ni diff. La pestaña Actividad muestra lo que OpenCode guarda de la sesión.";
+
 /// Agents a retry can be sent to: `(id, label)`.
 pub const RETRY_AGENTS: [(&str, &str); 5] = [
     ("claude", "Claude Code"),
@@ -1158,7 +1161,11 @@ impl AgentMapView {
             .bg(c.surface_1)
             .text_size(px(ty.ui_size_sm))
             .text_color(c.muted)
-            .child(EXTERNAL_EXPLANATION);
+            .child(if meta.session_id.is_some() {
+                SESSION_EXPLANATION
+            } else {
+                EXTERNAL_EXPLANATION
+            });
 
         let facts = section(
             &t,

@@ -21,11 +21,15 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
+use agents_svc::{EntryKind, SessionEntry, SessionSummary, ToolState};
 use proc_svc::{
     CpuSampler, ExternalAgentProc, OwnerReport, ProcInfo, find_external_agents_cfg,
     find_loose_agents,
 };
-use ui_agentmap::{ExternalChild, ExternalMeta, ExternalProc, NodeKey};
+use ui_agentmap::{
+    ActivityEvent, ActivityKind, CommandEntry, CommandStatus, ExternalChild, ExternalMeta,
+    ExternalProc, NodeKey,
+};
 use ui_procs::SharedTracker;
 
 use crate::chat_host::OWNER_BASE;
@@ -318,6 +322,7 @@ pub fn external_metas(
                 last_step: None,
                 log_path: proc_svc::parse_log_redirect(cmd),
                 parent_title: None,
+                session_id: None,
             };
             if !meta.is_empty() {
                 out.push((ext.key(), meta));
@@ -429,6 +434,247 @@ pub fn lookup_usage(
     Some((u.billable_tokens(), u.cost))
 }
 
+// ---------------------------------------------------------------------------------------------
+// OpenCode sessions
+// ---------------------------------------------------------------------------------------------
+
+/// Finished sessions older than this are not shown.
+pub const SESSION_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+/// An unfinished session without a process and without changes for this long is not alive.
+pub const STALE_SESSION_MS: i64 = 30 * 60 * 1000;
+/// Clock slack between a process and what its session wrote.
+const SLACK_MS: i64 = 5_000;
+/// A session is created at most this long after its `opencode run` started.
+const START_WINDOW_MS: i64 = 120_000;
+
+/// Session id -> the process node that shows it.
+pub type Bindings = HashMap<String, NodeKey>;
+
+/// What the OpenCode sessions add to the map.
+#[derive(Default)]
+pub struct SessionRows {
+    /// Nodes of the sessions without a process, per project node.
+    pub history: HashMap<NodeKey, Vec<ExternalProc>>,
+    /// For session and process nodes alike.
+    pub metas: Vec<(NodeKey, ExternalMeta)>,
+    pub usage: Vec<(NodeKey, (u64, Option<f64>))>,
+    /// `(parent, process node)` of processes that were lost while their session goes on: the
+    /// session node replaces them.
+    pub superseded: Vec<(NodeKey, NodeKey)>,
+}
+
+/// Everything a session read depends on: the database file and its write-ahead log.
+pub type DbStamp = [Option<(u64, std::time::SystemTime)>; 2];
+
+/// The project folders and database files a session read was made from.
+pub type SessionsRead = (Vec<PathBuf>, DbStamp);
+
+pub fn db_stamp(db: &std::path::Path) -> DbStamp {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    [db.to_path_buf(), PathBuf::from(wal)].map(|p| {
+        let m = std::fs::metadata(p).ok()?;
+        Some((m.len(), m.modified().ok()?))
+    })
+}
+
+/// OpenCode's database (`opencode.db`, else the one of another channel).
+pub fn opencode_db() -> Option<PathBuf> {
+    let dir = agents_svc::opencode::default_data_dir()?;
+    let main = dir.join("opencode.db");
+    if main.is_file() {
+        return Some(main);
+    }
+    agents_svc::opencode::find_dbs(&dir).into_iter().next()
+}
+
+/// Is `proc` (running) the process of `session`? `None` if not; else how far apart they started
+/// (smaller is better).
+fn process_match(proc: &ExternalProc, session: &SessionSummary) -> Option<i64> {
+    if proc.cmdline_redacted.contains(&session.id) {
+        return Some(-1);
+    }
+    let apart = (session.created_ms - proc.started_ms).abs();
+    if let Some(title) = proc_svc::parse_agent_cli_args(&proc.cmdline_redacted).title {
+        let ok = title == session.title && session.updated_ms >= proc.started_ms - SLACK_MS;
+        return ok.then_some(apart);
+    }
+    let after = session.created_ms - proc.started_ms;
+    let same_folder = proc
+        .cwd
+        .as_deref()
+        .is_none_or(|c| path_within(c, &session.directory) || path_within(&session.directory, c));
+    (session.parent_id.is_none() && (-SLACK_MS..=START_WINDOW_MS).contains(&after) && same_folder)
+        .then_some(apart)
+}
+
+/// Joins the sessions of the open projects with the OpenCode processes on the map (`procs`, as
+/// `(parent, row)`), so each session is exactly one node. Pure; `bound` remembers which process
+/// showed which session.
+pub fn session_rows(
+    sessions: &[SessionSummary],
+    projects: &[(PathBuf, NodeKey)],
+    procs: &[(NodeKey, ExternalProc)],
+    bound: &mut Bindings,
+    now_ms: i64,
+) -> SessionRows {
+    let procs: Vec<&(NodeKey, ExternalProc)> = procs
+        .iter()
+        .filter(|(_, p)| p.agent == "opencode" && p.pid > 0)
+        .collect();
+    bound.retain(|_, key| procs.iter().any(|(_, p)| p.key() == *key));
+    let shown: Vec<(&SessionSummary, &NodeKey)> = sessions
+        .iter()
+        .filter(|s| s.updated_ms >= now_ms - SESSION_WINDOW_MS)
+        .filter_map(|s| {
+            projects
+                .iter()
+                .filter(|(p, _)| path_within(p, &s.directory))
+                .max_by_key(|(p, _)| p.components().count())
+                .map(|(_, key)| (s, key))
+        })
+        .collect();
+
+    let mut running: Vec<&ExternalProc> = procs
+        .iter()
+        .map(|(_, p)| p)
+        .filter(|p| p.ended_ms.is_none() && p.exit_code.is_none())
+        .collect();
+    running.sort_by_key(|p| p.started_ms);
+    for p in running {
+        if bound.values().any(|k| *k == p.key()) {
+            continue;
+        }
+        let best = shown
+            .iter()
+            .filter(|(s, _)| !bound.contains_key(&s.id))
+            .filter_map(|(s, _)| Some((process_match(p, s)?, &s.id)))
+            .min();
+        if let Some((_, id)) = best {
+            bound.insert(id.clone(), p.key());
+        }
+    }
+
+    let titles: HashMap<&str, String> =
+        sessions.iter().map(|s| (s.id.as_str(), s.name())).collect();
+    let mut out = SessionRows::default();
+    for (s, project) in shown {
+        let recent = now_ms - s.updated_ms <= STALE_SESSION_MS;
+        let mut key = None;
+        if let Some(k) = bound.get(&s.id)
+            && let Some((parent, p)) = procs
+                .iter()
+                .find(|(_, p)| p.key() == *k)
+                .map(|x| (&x.0, &x.1))
+        {
+            let lost = p
+                .ended_ms
+                .is_some_and(|end| !s.finished && recent && s.updated_ms > end + SLACK_MS);
+            if lost {
+                out.superseded.push((parent.clone(), k.clone()));
+                bound.remove(&s.id);
+            } else {
+                // its own `--title` names the process node
+                let own = proc_svc::parse_agent_cli_args(&p.cmdline_redacted).title;
+                let title = (own.is_none() && s.title != s.id).then(|| s.name());
+                key = Some((k.clone(), title));
+            }
+        }
+        let (key, title) = key.unwrap_or_else(|| {
+            let row = ExternalProc {
+                agent: "opencode".into(),
+                pid: 0,
+                cmdline_redacted: String::new(),
+                cwd: Some(s.directory.clone()),
+                model: s.model.clone(),
+                effort: None,
+                started_ms: s.created_ms,
+                ended_ms: (s.finished || !recent).then(|| s.updated_ms.max(s.created_ms)),
+                exit_code: None,
+                cpu_pct: None,
+                rss_bytes: 0,
+            };
+            let key = row.key();
+            out.history.entry(project.clone()).or_default().push(row);
+            (key, Some(s.name()))
+        });
+        out.metas.push((
+            key.clone(),
+            ExternalMeta {
+                title,
+                last_step: s.last_step.clone(),
+                log_path: None,
+                parent_title: s
+                    .parent_id
+                    .as_ref()
+                    .and_then(|p| titles.get(p.as_str()))
+                    .cloned(),
+                session_id: Some(s.id.clone()),
+            },
+        ));
+        if s.tokens > 0 || s.cost_usd.is_some() {
+            out.usage.push((key, (s.tokens, s.cost_usd)));
+        }
+    }
+    out
+}
+
+/// What [`agents_svc::session_activity`] read, as rows of the inspector's feed.
+pub fn activity_events(entries: Vec<SessionEntry>) -> Vec<ActivityEvent> {
+    let mut last = 0;
+    entries
+        .into_iter()
+        .map(|e| {
+            // the feed sorts by time: never let it reorder the session
+            last = e.t_ms.max(last);
+            let kind = match e.kind {
+                EntryKind::Prompt(text) => ActivityKind::Prompt { text },
+                EntryKind::Text(text) => ActivityKind::Message {
+                    text,
+                    streaming: false,
+                },
+                EntryKind::Tool {
+                    name,
+                    detail,
+                    state: ToolState::Ok,
+                    ..
+                } if matches!(name.as_str(), "edit" | "write") && !detail.is_empty() => {
+                    ActivityKind::File {
+                        path: detail,
+                        added: None,
+                        removed: None,
+                    }
+                }
+                EntryKind::Tool {
+                    name,
+                    detail,
+                    state,
+                    exit_code,
+                    output,
+                } => ActivityKind::Command(CommandEntry {
+                    command: match (name.as_str(), detail.is_empty()) {
+                        (_, true) => name,
+                        ("shell" | "bash", false) => detail,
+                        (_, false) => format!("{name}: {detail}"),
+                    },
+                    status: match state {
+                        ToolState::Running => CommandStatus::Running,
+                        ToolState::Ok => CommandStatus::Ok,
+                        ToolState::Failed => CommandStatus::Failed,
+                    },
+                    exit_code,
+                    duration_ms: None,
+                    output,
+                    pid: None,
+                    cpu_pct: None,
+                    rss_bytes: None,
+                }),
+            };
+            ActivityEvent::new(e.id, last, kind)
+        })
+        .collect()
+}
+
 /// The sampling loop of the map: alive only while a map view is on screen.
 #[derive(Default)]
 pub struct AgentMapFeed {
@@ -444,9 +690,19 @@ pub struct AgentMapFeed {
     /// What the map last saw of each parent. Kept after the map closes: the chat row and the
     /// sidebar icon only know what the feed found while it ran (nothing else watches for them).
     pub(crate) seen: HashMap<NodeKey, ExternalSeen>,
-    /// The finished OpenCode sessions of the open projects were read already (once per run of the
-    /// feed; they do not need to be re-read every sample).
-    pub(crate) sessions_loaded: bool,
+    /// The OpenCode sessions of the open projects, as last read.
+    pub(crate) sessions: Vec<SessionSummary>,
+    /// What that read depended on (the project folders and the database files): unchanged, it
+    /// is not repeated.
+    pub(crate) sessions_read: Option<SessionsRead>,
+    /// Which process node shows which session. Kept with the map closed, like the nodes.
+    pub(crate) bound: Bindings,
+    /// Project nodes that were given session nodes.
+    pub(crate) session_parents: HashSet<NodeKey>,
+    /// `(session, database files)` of the last activity read of the inspector.
+    pub(crate) activity_read: Option<(String, DbStamp)>,
+    /// An activity read is running.
+    pub(crate) activity_busy: bool,
 }
 
 impl AgentMapFeed {
@@ -458,7 +714,10 @@ impl AgentMapFeed {
     pub fn stop(&mut self) {
         self.task = None;
         self.usage.clear();
-        self.sessions_loaded = false;
+        self.sessions.clear();
+        self.sessions_read = None;
+        self.activity_read = None;
+        self.activity_busy = false;
         self.cpu.lock().unwrap_or_else(|p| p.into_inner()).reset();
     }
 }
@@ -903,5 +1162,179 @@ mod tests {
         feed.stop();
         assert!(!feed.is_running());
         assert_eq!(SAMPLE_INTERVAL, Duration::from_secs(2));
+    }
+
+    fn session(id: &str, title: &str, created: i64, updated: i64) -> SessionSummary {
+        SessionSummary {
+            id: id.into(),
+            parent_id: None,
+            title: title.into(),
+            directory: PathBuf::from("C:/repo"),
+            model: None,
+            tokens: 10,
+            cost_usd: None,
+            last_step: Some("shell: cargo test".into()),
+            finish: None,
+            finished: false,
+            created_ms: created,
+            updated_ms: updated,
+        }
+    }
+
+    const NOW: i64 = 10_000_000;
+
+    fn run(
+        sessions: &[SessionSummary],
+        procs: &[ExternalProc],
+        bound: &mut Bindings,
+    ) -> SessionRows {
+        let projects = [(PathBuf::from("C:/repo"), NodeKey::Tab("1".into()))];
+        let procs: Vec<(NodeKey, ExternalProc)> = procs
+            .iter()
+            .map(|p| (NodeKey::Tab("9".into()), p.clone()))
+            .collect();
+        session_rows(sessions, &projects, &procs, bound, NOW)
+    }
+
+    fn opencode(cmd: &str, started: i64, ended: Option<i64>) -> ExternalProc {
+        ExternalProc {
+            cmdline_redacted: cmd.into(),
+            ..ext_proc("opencode", 7, started, ended)
+        }
+    }
+
+    fn history(rows: &SessionRows) -> Vec<&ExternalProc> {
+        rows.history.values().flatten().collect()
+    }
+
+    #[test]
+    fn a_working_session_without_a_process_is_live_until_it_goes_stale() {
+        let working = session("ses_a", "t", NOW - 5_000, NOW - 1_000);
+        let rows = run(&[working], &[], &mut Bindings::new());
+        let h = history(&rows);
+        assert_eq!((h.len(), h[0].pid, h[0].ended_ms), (1, 0, None));
+        let meta = &rows.metas[0].1;
+        assert_eq!(meta.session_id.as_deref(), Some("ses_a"));
+        assert_eq!(meta.title.as_deref(), Some("t"));
+        assert_eq!(rows.usage[0].1, (10, None));
+
+        let stale = session("ses_a", "t", 1_000, NOW - STALE_SESSION_MS - 1);
+        let rows = run(&[stale], &[], &mut Bindings::new());
+        assert_eq!(history(&rows)[0].ended_ms, Some(NOW - STALE_SESSION_MS - 1));
+
+        let mut done = session("ses_a", "t", NOW - 5_000, NOW - 1_000);
+        done.finished = true;
+        let rows = run(&[done], &[], &mut Bindings::new());
+        assert_eq!(history(&rows)[0].ended_ms, Some(NOW - 1_000));
+    }
+
+    #[test]
+    fn a_session_with_its_process_in_sight_is_one_node() {
+        let s = session("ses_a", "oc-task", NOW - 4_000, NOW - 1_000);
+        for cmd in [
+            "opencode run --title oc-task haz algo",
+            "opencode run haz algo",
+            "opencode run -s ses_a sigue",
+        ] {
+            let proc = opencode(cmd, NOW - 6_000, None);
+            let mut bound = Bindings::new();
+            let rows = run(
+                std::slice::from_ref(&s),
+                std::slice::from_ref(&proc),
+                &mut bound,
+            );
+            assert!(history(&rows).is_empty(), "{cmd}");
+            assert_eq!(rows.metas[0].0, proc.key(), "{cmd}");
+            assert_eq!(bound.get("ses_a"), Some(&proc.key()));
+        }
+        // another title, another folder or a process of long before: not its session
+        let other = opencode("opencode run --title otra x", NOW - 6_000, None);
+        let mut elsewhere = opencode("opencode run x", NOW - 6_000, None);
+        elsewhere.cwd = Some(PathBuf::from("C:/elsewhere"));
+        let old = opencode("opencode run x", NOW - 900_000, None);
+        for proc in [other, elsewhere, old] {
+            let rows = run(std::slice::from_ref(&s), &[proc], &mut Bindings::new());
+            assert_eq!(history(&rows).len(), 1);
+        }
+    }
+
+    #[test]
+    fn when_the_process_ends_the_session_keeps_being_one_node() {
+        let proc = opencode("opencode run x", NOW - 60_000, None);
+        let mut bound = Bindings::new();
+        let mut s = session("ses_a", "t", NOW - 59_000, NOW - 50_000);
+        run(
+            std::slice::from_ref(&s),
+            std::slice::from_ref(&proc),
+            &mut bound,
+        );
+
+        // it ended and the session did not move since: the process node is the finished one
+        let ended = opencode("opencode run x", NOW - 60_000, Some(NOW - 40_000));
+        let rows = run(
+            std::slice::from_ref(&s),
+            std::slice::from_ref(&ended),
+            &mut bound,
+        );
+        assert!(history(&rows).is_empty() && rows.superseded.is_empty());
+        assert_eq!(rows.metas[0].0, ended.key());
+
+        // the session keeps working: the lost process node gives way to a live session node
+        s.updated_ms = NOW - 1_000;
+        let rows = run(
+            std::slice::from_ref(&s),
+            std::slice::from_ref(&ended),
+            &mut bound,
+        );
+        assert_eq!(history(&rows)[0].ended_ms, None);
+        assert_eq!(rows.superseded, [(NodeKey::Tab("9".into()), ended.key())]);
+        assert!(bound.is_empty());
+    }
+
+    #[test]
+    fn sessions_of_other_projects_or_older_than_a_day_are_left_out() {
+        let mut other = session("ses_a", "t", NOW, NOW);
+        other.directory = PathBuf::from("C:/elsewhere");
+        let old = session("ses_b", "t", 0, NOW - SESSION_WINDOW_MS - 1);
+        let rows = run(&[other, old], &[], &mut Bindings::new());
+        assert!(history(&rows).is_empty() && rows.metas.is_empty());
+    }
+
+    #[test]
+    fn the_activity_of_a_session_becomes_feed_events() {
+        let tool = |name: &str, detail: &str, state| EntryKind::Tool {
+            name: name.into(),
+            detail: detail.into(),
+            state,
+            exit_code: Some(0),
+            output: "ok".into(),
+        };
+        let entries: Vec<SessionEntry> = [
+            EntryKind::Prompt("encargo".into()),
+            EntryKind::Text("voy".into()),
+            tool("shell", "cargo test", ToolState::Ok),
+            tool("edit", "src/a.rs", ToolState::Ok),
+            tool("read", "src/b.rs", ToolState::Running),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| SessionEntry {
+            id: i.to_string(),
+            t_ms: 100 - i as i64,
+            kind,
+        })
+        .collect();
+        let events = activity_events(entries);
+        assert!(
+            events.windows(2).all(|w| w[0].t_ms <= w[1].t_ms),
+            "order kept"
+        );
+        assert!(matches!(&events[0].kind, ActivityKind::Prompt { text } if text == "encargo"));
+        assert!(matches!(&events[1].kind, ActivityKind::Message { text, .. } if text == "voy"));
+        assert!(matches!(&events[2].kind, ActivityKind::Command(c)
+            if c.command == "cargo test" && c.status == CommandStatus::Ok && c.output == "ok"));
+        assert!(matches!(&events[3].kind, ActivityKind::File { path, .. } if path == "src/a.rs"));
+        assert!(matches!(&events[4].kind, ActivityKind::Command(c)
+            if c.command == "read: src/b.rs" && c.status == CommandStatus::Running));
     }
 }

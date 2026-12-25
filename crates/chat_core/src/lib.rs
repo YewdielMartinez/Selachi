@@ -68,7 +68,9 @@ pub use model::{
 };
 pub use plans::{PlanStatus, PlanSummary};
 pub use rewind::{fork_title, rewind_point, seed_prompt, RewindPoint};
-pub use runtime::{ThreadHandle, ThreadRuntime, ThreadUpdate, MIN_UPDATE_INTERVAL};
+pub use runtime::{
+    SessionNote, ThreadHandle, ThreadRuntime, ThreadUpdate, MIN_UPDATE_INTERVAL,
+};
 pub use state::{
     classify, AgentInfo, ApprovalRow, ApprovalState, Block, Changed, CheckpointRef, ContextUsage,
     CostPolicy, ExploreCounts, ExploreGroup, Message, MessageCost, MessageUsage, Plan, PlanItem,

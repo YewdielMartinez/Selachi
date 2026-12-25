@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -53,12 +53,21 @@ pub struct ThreadUpdate {
 }
 
 /// Everything runtimes share with the store.
+/// A short standing instruction for the chats of an agent (and Claude account folder, when it is
+/// not the default one): `None` when there is nothing to say. Called off the UI thread.
+pub type SessionNote = Arc<dyn Fn(&AgentKind, Option<&str>) -> Option<String> + Send + Sync>;
+
 pub(crate) struct Shared {
     pub db: ChatDb,
     pub factory: Arc<dyn DriverFactory>,
     pub hooks: Option<Arc<dyn ProcessHooks>>,
     pub pricing: Arc<PricingTable>,
     pub policy: CostPolicy,
+    /// Save the open assistant message at most this often while it streams (`None`: only when the
+    /// turn ends). See [`crate::ChatStoreBuilder::live_save`].
+    pub live_save: Option<Duration>,
+    /// See [`crate::ChatStoreBuilder::session_note`].
+    pub session_note: Option<SessionNote>,
     subs: Mutex<Vec<UnboundedSender<ThreadUpdate>>>,
 }
 
@@ -69,6 +78,7 @@ impl Shared {
         hooks: Option<Arc<dyn ProcessHooks>>,
         pricing: Arc<PricingTable>,
         policy: CostPolicy,
+        live_save: Option<Duration>,
     ) -> Self {
         Self {
             db,
@@ -76,6 +86,8 @@ impl Shared {
             hooks,
             pricing,
             policy,
+            live_save,
+            session_note: None,
             subs: Mutex::new(Vec::new()),
         }
     }
@@ -176,6 +188,41 @@ pub(crate) struct Core {
     /// Hidden context (the user's taste) for the next turn only: it goes in front of the prompt
     /// the agent receives; the conversation never shows it.
     next_context: Mutex<Option<String>>,
+    session_context: Mutex<Option<String>>,
+    /// The user turned the project memory off for this thread (`thread_prefs`).
+    memory_off: AtomicBool,
+    /// What the database said when the state was last loaded (see [`ThreadRuntime::sync_from_db`]).
+    stored: Mutex<StoredStamp>,
+    /// Last mid-turn save of the open message (see [`Shared::live_save`]).
+    last_live_save: Mutex<Option<Instant>>,
+}
+
+/// Cheap fingerprint of a stored thread: every write to its messages or status moves it.
+type StoredStamp = (i64, ThreadStatus, usize);
+
+fn stored_stamp(db: &ChatDb, record: &ThreadRecord) -> Result<StoredStamp> {
+    Ok((
+        record.updated_ms,
+        record.status,
+        db.message_count(record.id)?,
+    ))
+}
+
+/// The state of a thread as the database has it.
+fn load_state(shared: &Shared, record: &ThreadRecord) -> Result<ThreadState> {
+    let messages = decode_messages(shared.db.load_messages(record.id)?);
+    let plan = load_plan(&shared.db, record.id);
+    let mut state = ThreadState::from_stored(
+        record,
+        messages,
+        plan,
+        shared.pricing.clone(),
+        shared.policy,
+    );
+    state.auto_compact_off = shared.db.auto_compact_off(record.id).unwrap_or(false);
+    state.reseed_pending = shared.db.reseed_pending(record.id).unwrap_or(false);
+    state.set_queue(shared.db.load_queue(record.id).unwrap_or_default());
+    Ok(state)
 }
 
 /// Handle to the live thread. Cheap to clone; all clones share the same runtime.
@@ -221,18 +268,10 @@ pub(crate) fn load_plan(db: &ChatDb, id: ThreadId) -> Option<Plan> {
 
 impl ThreadRuntime {
     pub(crate) fn load(shared: Arc<Shared>, record: ThreadRecord) -> Result<ThreadRuntime> {
-        let messages = decode_messages(shared.db.load_messages(record.id)?);
-        let plan = load_plan(&shared.db, record.id);
-        let mut state = ThreadState::from_stored(
-            &record,
-            messages,
-            plan,
-            shared.pricing.clone(),
-            shared.policy,
-        );
-        state.auto_compact_off = shared.db.auto_compact_off(record.id).unwrap_or(false);
-        state.reseed_pending = shared.db.reseed_pending(record.id).unwrap_or(false);
-        state.set_queue(shared.db.load_queue(record.id).unwrap_or_default());
+        // Before the messages: a write in between makes the next sync read them again.
+        let stored = stored_stamp(&shared.db, &record)?;
+        let state = load_state(&shared, &record)?;
+        let memory_off = shared.db.memory_off(record.id).unwrap_or(false);
         Ok(ThreadRuntime {
             core: Arc::new(Core {
                 id: record.id,
@@ -246,8 +285,50 @@ impl ThreadRuntime {
                 always: Mutex::new(HashSet::new()),
                 last_emit: Mutex::new(None),
                 next_context: Mutex::new(None),
+                session_context: Mutex::new(None),
+                memory_off: AtomicBool::new(memory_off),
+                stored: Mutex::new(stored),
+                last_live_save: Mutex::new(None),
             }),
         })
+    }
+
+    /// Re-read a thread that **another process** is writing (a delegated agent runs inside
+    /// `selachi-agent`, which shares `chat.db`). Returns whether the conversation changed; views
+    /// get a [`ThreadUpdate`]. A runtime that already ran something here owns its state and is left
+    /// alone. Reads the database: call it off the UI thread.
+    pub(crate) fn sync_from_db(&self) -> Result<bool> {
+        let core = &self.core;
+        if !matches!(*core.slot.lock(), Slot::NotStarted) {
+            return Ok(false);
+        }
+        core.shared.db.flush()?;
+        let Some(record) = core.shared.db.get_thread(core.id)? else {
+            return Ok(false);
+        };
+        let stamp = stored_stamp(&core.shared.db, &record)?;
+        if *core.stored.lock() == stamp {
+            return Ok(false);
+        }
+        let mut fresh = load_state(&core.shared, &record)?;
+        {
+            // Held while swapping: `dispatch` cannot start a worker on the state being replaced.
+            let slot = core.slot.lock();
+            if !matches!(*slot, Slot::NotStarted) {
+                return Ok(false);
+            }
+            let mut state = core.state.write();
+            fresh.revision = state.revision + 1;
+            *state = fresh;
+            *core.record.lock() = record;
+            *core.stored.lock() = stamp;
+        }
+        core.notify_waiters();
+        core.emit(Changed {
+            messages: true,
+            ..Changed::default()
+        });
+        Ok(true)
     }
 
     pub fn id(&self) -> ThreadId {
@@ -331,6 +412,25 @@ impl ThreadRuntime {
     /// before [`Self::send`]; it is used once.
     pub fn set_next_context(&self, context: impl Into<String>) {
         *self.core.next_context.lock() = Some(context.into());
+    }
+
+    /// Hidden context for every new agent session of this thread (the project memory): it goes
+    /// once, in front of the first prompt of a session that does not resume an earlier one (first
+    /// message, after a rewind, after switching agent). `None` sends nothing.
+    pub fn set_session_context(&self, context: Option<String>) {
+        *self.core.session_context.lock() = context;
+    }
+
+    /// Whether the user turned the project memory off for this thread.
+    pub fn memory_off(&self) -> bool {
+        self.core.memory_off.load(Ordering::Relaxed)
+    }
+
+    /// Turn the project memory off or on for this thread (kept in the database).
+    pub fn set_memory_off(&self, off: bool) -> Result<()> {
+        self.core.shared.db.set_memory_off(self.core.id, off)?;
+        self.core.memory_off.store(off, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Messages waiting for the current turn to finish, in delivery order.
@@ -733,6 +833,8 @@ impl Core {
                         job: None,
                         owner_open: false,
                         pending_force: None,
+                        context_due: false,
+                        note: None,
                     }
                     .run()
                 })?;
@@ -828,6 +930,23 @@ impl Core {
         }
     }
 
+    /// Save the message being written, at most once per [`Shared::live_save`]. Driven by the
+    /// agent's own events: no timer.
+    fn save_open_message(&self) {
+        let Some(every) = self.shared.live_save else {
+            return;
+        };
+        let mut last = self.last_live_save.lock();
+        if last.is_some_and(|t| t.elapsed() < every) {
+            return;
+        }
+        let Some(w) = self.state.read().open_message_write() else {
+            return;
+        };
+        *last = Some(Instant::now());
+        self.persist(&[Persist::Message(w)]);
+    }
+
     /// Time until the next update may be published.
     fn until_next_emit(&self) -> Duration {
         match *self.last_emit.lock() {
@@ -883,6 +1002,9 @@ impl Core {
         };
         let (fx, ()) = self.mutate(|st| (st.apply(ev, now_ms()), ()));
         self.persist(&fx.persist);
+        if fx.changed.messages {
+            self.save_open_message();
+        }
         self.notify_waiters();
         changed.merge(fx.changed);
         if let Some(request_id) = auto {
@@ -953,6 +1075,10 @@ struct Worker {
     /// A message moved to the front by `send_queued_now`: delivered as soon as the turn it
     /// interrupted is over.
     pending_force: Option<(String, Vec<PathBuf>)>,
+    /// The live agent started a new session that has not had its session context yet.
+    context_due: bool,
+    /// [`Shared::session_note`] for the live session, sent with its session context.
+    note: Option<String>,
 }
 
 /// Prompt text plus the attachments: long pastes go inline (verbatim), the rest as paths.
@@ -1091,8 +1217,20 @@ impl Worker {
             cfg.env.push(agents_driver::proc::claude_config_env(dir.as_deref()));
             // `/chrome` is interactive-only; `-p` loads the Claude in Chrome tools only with the
             // flag (verified live, 2.1.x). Chat threads only: delegated agents stay without it.
-            cfg.extra_args.push("--chrome".into());
+            if rec.link.depth == 0 {
+                cfg.extra_args.push("--chrome".into());
+            }
         }
+        self.context_due = cfg.resume_session.is_none();
+        self.note = match &shared.session_note {
+            Some(note) if self.context_due => {
+                let dir = (rec.agent == AgentKind::ClaudeCode)
+                    .then(|| shared.db.thread_config_dir(rec.id).unwrap_or_default())
+                    .flatten();
+                note(&rec.agent, dir.as_deref())
+            }
+            _ => None,
+        };
         let spawned = shared
             .factory
             .spawn(&rec.agent, &cfg, self.job)
@@ -1126,8 +1264,27 @@ impl Worker {
             let Some(d) = self.driver.as_mut() else {
                 return Err("agente no disponible".into());
             };
-            match d.control.send(prompt) {
-                Ok(()) => return Ok(()),
+            // A slash command must stay at the start of the prompt.
+            let context = (self.context_due && !prompt.starts_with('/'))
+                .then(|| {
+                    let memory = self.core.session_context.lock().clone();
+                    match (self.note.clone(), memory) {
+                        (Some(note), Some(memory)) => Some(format!("{note}\n\n{memory}")),
+                        (note, memory) => note.or(memory),
+                    }
+                })
+                .flatten();
+            let sent = match &context {
+                Some(ctx) => d.control.send(&format!("{ctx}\n\n{prompt}")),
+                None => d.control.send(prompt),
+            };
+            match sent {
+                Ok(()) => {
+                    if !prompt.starts_with('/') {
+                        self.context_due = false;
+                    }
+                    return Ok(());
+                }
                 Err(agents_driver::DriverError::Closed) if attempt == 0 => {
                     // The process died between turns: drop it and resume the session once.
                     self.stop_driver();

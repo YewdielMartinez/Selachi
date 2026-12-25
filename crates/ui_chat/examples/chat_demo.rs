@@ -13,7 +13,7 @@
 //!   --side-panel-late                                      add that panel after the compose (stale-width repro)
 //!   --no-sidebar                                           hide the thread list column
 //!   --width-class compact|regular                          class the sidebar list is built for
-//!   --popup model|effort|permission|agent|info|slash        open that composer menu (no clicks needed)
+//!   --popup model|effort|permission|agent|info|schedule|slash  open that composer menu (no clicks needed)
 //!   --skills N                                             with --popup slash: list N synthetic skills (scroll test)
 //!   --sections N                                           with --popup slash: Comandos + N skills + MCP (headers)
 //!   --skill-dialog                                         open the "Agregar skill" dialog

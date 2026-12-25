@@ -19,6 +19,8 @@ mod cli;
 mod draft_agent;
 mod dronte;
 mod drop;
+mod eco;
+mod eco_task;
 mod env_host;
 mod git_monitor;
 mod git_panel;
@@ -35,6 +37,7 @@ mod notify;
 mod palette;
 mod paths;
 mod projects;
+mod quetzal_note;
 mod rail;
 mod repaint;
 mod services;
@@ -53,6 +56,8 @@ mod terminal_tab;
 mod terminal_view;
 mod titlebar;
 mod titlebar_view;
+#[cfg(windows)]
+mod toast_identity;
 mod unified_sidebar;
 mod update_host;
 mod usage_monitor;
@@ -224,12 +229,42 @@ fn main() {
         cli::print_version();
         return;
     }
-    // One Selachi per user: a second launch hands its folder to the first and exits.
+    // One Selachi per user: a second launch hands its folder (or `selachi://` link) to the first
+    // and exits.
+    let link_pipe = eco::pipe_name();
     let _instance =
         match single_instance::acquire(&single_instance::Request::Open(args.cwd.clone())) {
-            single_instance::Instance::Forwarded => return,
+            single_instance::Instance::Forwarded => {
+                if let Some(uri) = &args.uri {
+                    eco::forward_uri(&link_pipe, uri);
+                }
+                return;
+            }
             single_instance::Instance::Primary(guard) => guard,
         };
+    // The link with Quetzal and Dronte. The server lives as long as `main`.
+    let link = match eco::start_server(&link_pipe) {
+        Ok(link) => Some(link),
+        Err(eco_link::LinkError::AlreadyRunning) => {
+            if let Some(uri) = &args.uri
+                && eco::forward_uri(&link_pipe, uri)
+            {
+                return;
+            }
+            log::warn!("another process owns the ecosystem pipe: links are off");
+            None
+        }
+        Err(e) => {
+            log::warn!("the ecosystem link is not available: {e}");
+            None
+        }
+    };
+    let (_link_server, link_requests) = link.unzip();
+    let start_link = args.uri.as_deref().and_then(|uri| {
+        eco::action_of_uri(uri)
+            .map_err(|e| log::warn!("{e}"))
+            .ok()
+    });
     let (requests_tx, requests_rx) = futures::channel::mpsc::unbounded();
     single_instance::listen(requests_tx);
     let start_dir = args.cwd;
@@ -295,6 +330,7 @@ fn main() {
                 Ok(handle) => {
                     cx.activate(true);
                     forward_requests(handle, requests_rx, cx);
+                    forward_links(handle, start_link, link_requests, cx);
                 }
                 Err(e) => {
                     log::error!("failed to open window: {e}");
@@ -322,6 +358,37 @@ fn forward_requests(
             if done.is_err() {
                 break;
             }
+        }
+    })
+    .detach();
+}
+
+/// What the other apps (and `selachi://` links) ask for. The task sleeps on the channel.
+fn forward_links(
+    window: gpui::WindowHandle<AppShell>,
+    start: Option<eco::LinkAction>,
+    requests: Option<async_channel::Receiver<eco_link::Incoming>>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        // The link this process was launched with, once the window is up.
+        if let Some(action) = start {
+            let _ = window.update(cx, |shell, window, cx| {
+                shell.on_link_action(action, window, cx)
+            });
+        }
+        let Some(requests) = requests else {
+            return;
+        };
+        while let Ok(eco_link::Incoming { request, responder }) = requests.recv().await {
+            let done = window.update(cx, |shell, window, cx| match eco::action_of(request) {
+                Ok(action) => shell.on_link_action(action, window, cx),
+                Err(e) => eco_link::Reply::error(e),
+            });
+            let Ok(reply) = done else {
+                break;
+            };
+            responder.reply(reply);
         }
     })
     .detach();

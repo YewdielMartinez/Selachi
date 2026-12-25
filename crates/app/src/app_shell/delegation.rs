@@ -152,6 +152,7 @@ impl AppShell {
             this.update(cx, |shell, cx| {
                 hub.update(cx, |h, cx| {
                     h.set_delegation_runs(runs, cx);
+                    h.sync_delegated(cx);
                     h.refresh(cx);
                 });
                 shell.refresh(cx);

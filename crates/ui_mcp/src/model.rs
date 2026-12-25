@@ -263,6 +263,14 @@ impl McpModel {
                             .filter(|p| !p.is_empty())
                             .map(std::path::PathBuf::from);
                         effective.dronte_enabled = loaded.dronte.mcp_enabled;
+                        effective.quetzal_path = loaded
+                            .quetzal
+                            .path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .map(std::path::PathBuf::from);
+                        effective.quetzal_enabled = loaded.quetzal.mcp_enabled;
                     }
                     let servers = mcp_svc::discover(&effective);
                     (servers, effective)
@@ -275,7 +283,7 @@ impl McpModel {
         }));
     }
 
-    /// Turns a managed server (Dronte) on or off: updates the row, saves `[dronte] mcp_enabled`
+    /// Turns a managed server (Dronte, Quetzal) on or off: updates the row, saves its `mcp_enabled`
     /// and registers/unregisters the server for the agents, off the UI thread.
     pub fn set_managed_enabled(
         &mut self,
@@ -316,16 +324,19 @@ impl McpModel {
                 .spawn(async move {
                     if let Some(cfg_path) = config_path {
                         let mut cfg = store::Config::load_or_default_at(&cfg_path).config;
-                        cfg.dronte.mcp_enabled = enabled;
+                        match kind {
+                            ManagedKind::Dronte => cfg.dronte.mcp_enabled = enabled,
+                            ManagedKind::Quetzal => cfg.quetzal.mcp_enabled = enabled,
+                        }
                         cfg.save_to(&cfg_path).map_err(|e| e.to_string())?;
                     }
                     let Some(home) = paths.home.as_deref() else {
                         return Ok::<(), String>(());
                     };
                     if enabled {
-                        mcp_svc::register_dronte(home, paths.project_root.as_deref(), &exe)?;
+                        mcp_svc::register_managed(kind, home, paths.project_root.as_deref(), &exe)?;
                     } else {
-                        mcp_svc::unregister_dronte(home, paths.project_root.as_deref())?;
+                        mcp_svc::unregister_managed(kind, home, paths.project_root.as_deref())?;
                     }
                     Ok(())
                 })

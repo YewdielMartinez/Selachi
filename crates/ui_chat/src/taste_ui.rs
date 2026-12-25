@@ -80,7 +80,7 @@ impl ChatView {
 
     /// Project the decision belongs to: the draft's folder, or the thread's project root (not its
     /// worktree: a decision is about the project).
-    fn taste_project(&self) -> Option<PathBuf> {
+    pub(crate) fn taste_project(&self) -> Option<PathBuf> {
         match (&self.record, self.draft_spec()) {
             (Some(r), _) => Some(r.project_root.clone()),
             (None, Some(spec)) => spec.project.clone(),

@@ -83,7 +83,8 @@ pub(crate) fn node_menu_items(
                 }),
         );
     }
-    if let Some(ext) = node.external() {
+    // a session without a process has neither a PID nor a command line
+    if let Some(ext) = node.external().filter(|e| e.pid > 0) {
         let (pid, cmd) = (ext.pid, ext.cmdline_redacted.clone());
         let (a, b) = (this.clone(), this.clone());
         items.push(MenuItem::separator());

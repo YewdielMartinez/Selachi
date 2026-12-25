@@ -52,7 +52,7 @@ The installer is not code-signed yet, so Windows SmartScreen warns the first tim
 - **Project search** — text/regex across the project with globs, gitignore and streaming results (`ui_search`).
 - **Diff review & attention queue** — per-line notes on multi-file diffs that go back to the agent, plus the list of agents waiting on you (`ui_review`).
 - **Command palette** — `Ctrl+K` fuzzy search over actions, tabs, projects, history, tasks and presets (`ui_palette`).
-- **Notes** — per-project and global Markdown notes with instant search, `[[links]]` and "send to agent" (`notes_core`, `ui_notes`).
+- **Notes** — per-project and global Markdown notes with instant search, `[[links]]` and "send to agent" (`eco_notes` from the `eco` repo, `ui_notes`).
 - **API Runner** — `.http`/`.rest` requests with environments, formatted responses, curl export and masked history (`http_core`, `ui_http`).
 - **Env & secret scanner** — compare `.env` / `.env.example` / `.env.local` and scan for secrets with redaction (`secrets_core`, `ui_env`).
 - **Command history** — searchable shell history with an "explain error" prompt (`history_core`).
@@ -91,7 +91,7 @@ There are no git submodules to initialise. The patched `gpui` and the `motion-ki
 | `crates/git_svc` | Git service over the real git CLI: status, log, diff and a watcher. |
 | `crates/history_core` | Searchable command history with redacted capture. |
 | `crates/http_core` | `.http`/`.rest` parser, variables, HTTP client and history. |
-| `crates/notes_core` | Per-project and global Markdown notes. |
+| `eco/crates/eco_notes` | Per-project and global Markdown notes; shared with Quetzal and Dronte (Selachi imports it as `notes_core`). |
 | `crates/proc_svc` | Process monitor: Job Objects, ports, attribution and safe termination. |
 | `crates/secrets_core` | `.env` parsing/comparison and the secret scanner. |
 | `crates/store` | Typed hot-reloading config and the SQLite state database. |

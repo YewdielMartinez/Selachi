@@ -135,6 +135,8 @@ ALTER TABLE threads ADD COLUMN reseed_pending INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE threads ADD COLUMN forked_from_thread_id INTEGER REFERENCES threads(id) ON DELETE SET NULL;
 ALTER TABLE threads ADD COLUMN forked_from_seq INTEGER;
 "#,
+    // v9: per-thread switch of the project memory (the user turned it off for this thread).
+    "ALTER TABLE thread_prefs ADD COLUMN memory_off INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Latest schema version this build knows.
@@ -880,6 +882,31 @@ impl ChatDb {
                 "INSERT INTO thread_prefs(thread_id, auto_compact) VALUES (?1, ?2) \
                  ON CONFLICT(thread_id) DO UPDATE SET auto_compact = excluded.auto_compact",
                 params![id.0, i64::from(!off)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether the project memory is off for this thread (no row = on).
+    pub fn memory_off(&self, id: ThreadId) -> Result<bool> {
+        self.read(|c| {
+            let v: Option<i64> = c
+                .query_row(
+                    "SELECT memory_off FROM thread_prefs WHERE thread_id = ?1",
+                    [id.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(v == Some(1))
+        })
+    }
+
+    pub fn set_memory_off(&self, id: ThreadId, off: bool) -> Result<()> {
+        self.exec_sync(move |c| {
+            c.execute(
+                "INSERT INTO thread_prefs(thread_id, memory_off) VALUES (?1, ?2) \
+                 ON CONFLICT(thread_id) DO UPDATE SET memory_off = excluded.memory_off",
+                params![id.0, i64::from(off)],
             )?;
             Ok(())
         })

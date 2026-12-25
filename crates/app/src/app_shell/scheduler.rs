@@ -8,21 +8,28 @@
 //! * Schedules that came due while the app was closed are marked `Expired` at startup and a hint
 //!   offers "Enviar ahora" / "Descartar": they are **never** sent on their own (they spend tokens).
 //!   Terminal destinations do not survive a restart (the shell is gone): they become "sin destino".
+//! * Files go with the message: a chat gets them as attachments, a terminal as quoted paths after the
+//!   text. When one is gone at the time of sending, the message waits for the user instead of
+//!   leaving incomplete.
 //! * A destination that disappeared (thread deleted, tab closed) leaves the schedule as "sin
 //!   destino" in the list: it is never lost silently.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use chat_core::ThreadId;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, SharedString, Subscription, Task, Window, div,
-    prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, Focusable, Hsla, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, SharedString, Subscription, Task,
+    Window, div, prelude::*, px,
 };
 use panel_api::TabModel;
 use store::{Destination, Schedule, ScheduleState};
 use theme::Radius;
-use ui_kit::{Button, Card, CardTone, Icon, TextArea, TextField, TextFieldEvent, icon};
+use ui_chat::{WHEN_PICKER_W, WhenEvent, WhenPicker};
+use ui_kit::{
+    Button, Card, CardTone, Chip, Icon, TextArea, TextFieldEvent, icon, text_field::act as text_act,
+};
 
 use super::AppShell;
 use crate::hint::{Hint, HintAction};
@@ -72,8 +79,9 @@ pub(super) struct ScheduleDialog {
     target: Destination,
     editing: Option<u64>,
     pub(super) text: Entity<TextArea>,
-    pub(super) time: Entity<TextField>,
-    /// A line under the form (message empty, time not understood).
+    pub(super) files: Vec<PathBuf>,
+    pub(super) when: Entity<WhenPicker>,
+    /// A line under the form (message empty). The panel of the time shows its own.
     pub(super) error: Option<&'static str>,
     _subs: Vec<Subscription>,
 }
@@ -83,6 +91,8 @@ enum Delivery {
     Sent,
     /// The destination no longer exists.
     NoDestination,
+    /// Files of the message are gone: the user decides.
+    MissingFiles(String),
 }
 
 impl AppShell {
@@ -161,7 +171,7 @@ impl AppShell {
                 .collect()
         };
         for schedule in due {
-            self.deliver(&schedule, cx);
+            self.deliver(&schedule, false, cx);
         }
         self.arm_scheduler(cx);
     }
@@ -175,52 +185,31 @@ impl AppShell {
         &mut self,
         destination: Destination,
         text: String,
+        attachments: Vec<PathBuf>,
         at_ms: i64,
         cx: &mut Context<Self>,
     ) {
         {
             let mut file = sched_global(cx).lock();
             let id = file.next_id();
-            let _ = file.push(Schedule::new(
-                id,
-                destination,
-                text,
-                at_ms,
-                self.sched_now(),
-            ));
+            let _ = file.push(
+                Schedule::new(id, destination, text, at_ms, self.sched_now())
+                    .with_attachments(attachments),
+            );
         }
         self.schedules_changed(cx);
     }
 
-    /// A chat composer scheduled a message ([`ui_chat::ChatEvent::Schedule`]).
-    pub(super) fn schedule_chat(
+    /// A message scheduled from a chat composer ([`ui_chat::ChatEvent::Schedule`]) or the dialog.
+    pub(super) fn schedule_message(
         &mut self,
-        thread: ThreadId,
+        destination: Destination,
         text: String,
+        attachments: Vec<PathBuf>,
         at_ms: i64,
         cx: &mut Context<Self>,
     ) {
-        self.push_schedule(
-            Destination::Chat {
-                thread_id: thread.0,
-            },
-            text,
-            at_ms,
-            cx,
-        );
-        let when = store::format_when(at_ms, self.sched_now());
-        self.show_hint(Hint::text(format!("Mensaje programado · {when}")), cx);
-    }
-
-    /// A terminal message scheduled from the dialog.
-    pub(super) fn schedule_terminal(
-        &mut self,
-        tab_id: u64,
-        text: String,
-        at_ms: i64,
-        cx: &mut Context<Self>,
-    ) {
-        self.push_schedule(Destination::Terminal { tab_id }, text, at_ms, cx);
+        self.push_schedule(destination, text, attachments, at_ms, cx);
         let when = store::format_when(at_ms, self.sched_now());
         self.show_hint(Hint::text(format!("Mensaje programado · {when}")), cx);
     }
@@ -234,52 +223,86 @@ impl AppShell {
         self.refresh(cx);
     }
 
-    /// Delivers one schedule to its destination and records the outcome.
-    fn deliver(&mut self, schedule: &Schedule, cx: &mut Context<Self>) -> Delivery {
-        let outcome = match &schedule.destination {
-            Destination::Terminal { tab_id } => match self.terminal_tab(*tab_id) {
-                Some(tab) => {
-                    tab.update(cx, |t, cx| {
-                        t.input_as(&schedule.text, true, term_core::CommandOrigin::Agent, cx)
-                    });
-                    Delivery::Sent
+    /// Delivers one schedule to its destination and records the outcome. When some of its files are
+    /// gone it is left for the user, unless `without_missing` (they chose to send it anyway).
+    fn deliver(&mut self, schedule: &Schedule, without_missing: bool, cx: &mut Context<Self>) {
+        let missing = schedule.missing_attachments();
+        let files: Vec<PathBuf> = schedule
+            .attachments
+            .iter()
+            .filter(|p| !missing.contains(&p.as_path()))
+            .cloned()
+            .collect();
+        let nothing_left = schedule.text.trim().is_empty() && files.is_empty();
+        let outcome = if !missing.is_empty() && (nothing_left || !without_missing) {
+            Delivery::MissingFiles(missing_label(schedule))
+        } else {
+            let sent = match &schedule.destination {
+                Destination::Terminal { tab_id } => {
+                    self.type_in_terminal(*tab_id, &schedule.text, &files, cx)
                 }
-                None => Delivery::NoDestination,
-            },
-            Destination::Chat { thread_id } => {
-                if self.send_to_thread(*thread_id, &schedule.text, cx) {
-                    Delivery::Sent
-                } else {
-                    Delivery::NoDestination
+                Destination::Chat { thread_id } => {
+                    self.send_to_thread(*thread_id, &schedule.text, files, cx)
                 }
+            };
+            if sent {
+                Delivery::Sent
+            } else {
+                Delivery::NoDestination
             }
         };
         let state = match outcome {
             Delivery::Sent => ScheduleState::Sent,
             Delivery::NoDestination => ScheduleState::Orphan,
+            Delivery::MissingFiles(_) => ScheduleState::Expired,
         };
         self.set_schedule_state(schedule.id, state, cx);
         let label = self.destination_label(&schedule.destination, cx);
         self.show_hint(
-            Hint::text(match outcome {
-                Delivery::Sent => format!("Mensaje programado enviado a {label}"),
-                Delivery::NoDestination => {
-                    format!("No se envió el mensaje programado: {label} ya no existe")
+            match outcome {
+                Delivery::Sent => Hint::text(format!("Mensaje programado enviado a {label}")),
+                Delivery::NoDestination => Hint::text(format!(
+                    "No se envió el mensaje programado: {label} ya no existe"
+                )),
+                Delivery::MissingFiles(what) => {
+                    Hint::text(format!("No se envió el mensaje programado: {what}"))
+                        .with_action("Revisar", HintAction::OpenSchedules)
                 }
-            }),
+            },
             cx,
         );
         self.schedules_changed(cx);
-        outcome
     }
 
-    fn send_to_thread(&self, thread_id: i64, text: &str, cx: &App) -> bool {
+    /// Types `text`, then the paths of `files`, and runs it.
+    fn type_in_terminal(
+        &self,
+        tab_id: u64,
+        text: &str,
+        files: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.terminal_tab(tab_id) else {
+            return false;
+        };
+        tab.update(cx, |t, cx| {
+            let mut line = text.to_string();
+            if !files.is_empty() {
+                line.push(' ');
+                line.push_str(&t.quote_paths(files, cx));
+            }
+            t.input_as(&line, true, term_core::CommandOrigin::Agent, cx)
+        });
+        true
+    }
+
+    fn send_to_thread(&self, thread_id: i64, text: &str, files: Vec<PathBuf>, cx: &App) -> bool {
         let Some(hub) = self.chat.read(cx).hub() else {
             return false;
         };
         let store = hub.read(cx).store().clone();
         match store.open(ThreadId(thread_id)) {
-            Ok(rt) => rt.send(text, Vec::new()).is_ok(),
+            Ok(rt) => rt.send(text, files).is_ok(),
             Err(_) => false,
         }
     }
@@ -381,7 +404,7 @@ impl AppShell {
             schedule.state,
             ScheduleState::Pending | ScheduleState::Expired
         ) {
-            self.deliver(&schedule, cx);
+            self.deliver(&schedule, true, cx);
         }
     }
 
@@ -437,7 +460,7 @@ impl AppShell {
         self.open_schedule_dialog(target, None, window, cx);
     }
 
-    /// "Editar": the dialog with the message of `id` (its time is asked again).
+    /// "Editar": the dialog with the message, files and time of `id`.
     pub(super) fn edit_schedule(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.schedule_by_id(id, cx) else {
             return;
@@ -460,47 +483,38 @@ impl AppShell {
                 .lines(2, 6)
                 .placeholder("Mensaje a enviar…")
         });
-        let time = cx.new(|cx| {
-            TextField::new(theme, cx)
-                .bare()
-                .placeholder("14:30 · en 30 min · mañana 9:00")
-        });
+        let (now, at) = (self.sched.now, editing.as_ref().map(|s| s.at_ms));
+        let when = cx.new(|cx| WhenPicker::new(theme, now, at, cx));
         if let Some(s) = &editing {
             text.update(cx, |t, cx| t.set_text(&s.text, cx));
         }
         let focus = text.read(cx).focus_handle(cx);
-        fn on_event(
-            this: &mut AppShell,
-            ev: &TextFieldEvent,
-            window: &mut Window,
-            cx: &mut Context<AppShell>,
-        ) {
-            match ev {
-                TextFieldEvent::Submit => this.dialog_submit(None, window, cx),
-                TextFieldEvent::Cancel => this.dialog_close(window, cx),
-                TextFieldEvent::Changed => {
-                    if let Some(d) = &mut this.sched.dialog
-                        && d.error.take().is_some()
-                    {
-                        cx.notify();
-                    }
-                }
-                _ => {}
-            }
-        }
         let subs = vec![
             cx.subscribe_in(&text, window, |this, _, ev: &TextFieldEvent, window, cx| {
-                on_event(this, ev, window, cx)
+                match ev {
+                    TextFieldEvent::Submit => this.dialog_submit(window, cx),
+                    TextFieldEvent::Cancel => this.dialog_close(window, cx),
+                    TextFieldEvent::Changed => {
+                        if let Some(d) = &mut this.sched.dialog
+                            && d.error.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
             }),
-            cx.subscribe_in(&time, window, |this, _, ev: &TextFieldEvent, window, cx| {
-                on_event(this, ev, window, cx)
+            cx.subscribe_in(&when, window, |this, _, ev: &WhenEvent, window, cx| match ev {
+                WhenEvent::Submit => this.dialog_submit(window, cx),
+                WhenEvent::Cancel => this.dialog_close(window, cx),
             }),
         ];
         self.sched.dialog = Some(ScheduleDialog {
             target,
             editing: editing.as_ref().map(|s| s.id),
             text,
-            time,
+            files: editing.map(|s| s.attachments).unwrap_or_default(),
+            when,
             error: None,
             _subs: subs,
         });
@@ -515,40 +529,53 @@ impl AppShell {
         }
     }
 
-    /// Schedules (or re-schedules) the dialog's message. `expr` is a quick time ("en 1 h"); `None`
-    /// reads the time field.
-    pub(super) fn dialog_submit(
-        &mut self,
-        expr: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Adds files to the dialog's message.
+    pub(super) fn dialog_attach(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.sched.dialog else {
+            return;
+        };
+        for p in paths {
+            if !d.files.contains(&p) {
+                d.files.push(p);
+            }
+        }
+        d.error = None;
+        cx.notify();
+    }
+
+    fn dialog_pick_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |s, cx| s.dialog_attach(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Schedules (or re-schedules) the dialog's message.
+    pub(super) fn dialog_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = &self.sched.dialog else { return };
         let text = d.text.read(cx).text().trim().to_string();
-        let typed = expr
-            .map(str::to_string)
-            .unwrap_or_else(|| d.time.read(cx).text().trim().to_string());
-        let (target, editing) = (d.target.clone(), d.editing);
-        let error = if text.is_empty() {
-            Some("Escribe el mensaje que quieres enviar")
-        } else if typed.is_empty() {
-            Some("Indica cuándo: «14:30», «en 30 min» o «mañana 9:00»")
-        } else {
-            None
-        };
-        let at_ms = match (error, store::parse_when(&typed, self.sched_now())) {
-            (None, Some(at)) => at,
-            (None, None) => {
-                self.set_dialog_error(
-                    "Hora no válida: usa «14:30», «en 30 min» o «mañana 9:00»",
-                    cx,
-                );
-                return;
-            }
-            (Some(e), _) => {
-                self.set_dialog_error(e, cx);
-                return;
-            }
+        let files = d.files.clone();
+        let (target, editing, when) = (d.target.clone(), d.editing, d.when.clone());
+        // A terminal runs what it gets: paths alone would be a command.
+        let to_terminal = matches!(target, Destination::Terminal { .. });
+        if text.is_empty() && (files.is_empty() || to_terminal) {
+            self.set_dialog_error("Escribe el mensaje que quieres enviar", cx);
+            return;
+        }
+        if let Some(d) = &mut self.sched.dialog {
+            d.error = None;
+        }
+        let Some(at_ms) = when.update(cx, |w, cx| w.confirm(cx)) else {
+            cx.notify();
+            return;
         };
         match editing {
             Some(id) => {
@@ -556,6 +583,7 @@ impl AppShell {
                     let mut file = sched_global(cx).lock();
                     if let Some(s) = file.schedules_mut().iter_mut().find(|s| s.id == id) {
                         s.text = text;
+                        s.attachments = files;
                         s.at_ms = at_ms;
                         s.state = ScheduleState::Pending;
                     }
@@ -563,12 +591,7 @@ impl AppShell {
                 }
                 self.schedules_changed(cx);
             }
-            None => match target {
-                Destination::Terminal { tab_id } => self.schedule_terminal(tab_id, text, at_ms, cx),
-                Destination::Chat { thread_id } => {
-                    self.schedule_chat(ThreadId(thread_id), text, at_ms, cx)
-                }
-            },
+            None => self.schedule_message(target, text, files, at_ms, cx),
         }
         self.sched.dialog = None;
         self.focus_active(window, cx);
@@ -602,13 +625,6 @@ impl AppShell {
         } else {
             "Programar mensaje"
         };
-        let quick = |expr: &'static str| {
-            Button::tonal(SharedString::from(format!("sched-quick-{expr}")), &t, expr).on_click(
-                cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.dialog_submit(Some(expr), window, cx)
-                }),
-            )
-        };
         let field_box = |field: AnyElement| {
             div()
                 .px(px(10.0))
@@ -620,8 +636,11 @@ impl AppShell {
         let mut form = Card::new(&t)
             .tone(CardTone::High, &t)
             .radius(Radius::MD)
+            // Like the kit's popover: the time field is drawn for this surface.
+            .bg(c.surface_1)
             .p_4()
-            .w(px(440.0))
+            // The panel of the time plus the card's own padding.
+            .w(px(WHEN_PICKER_W + 32.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -641,18 +660,19 @@ impl AppShell {
                     .text_color(c.muted)
                     .child(SharedString::from(format!("Para {target}"))),
             )
-            .child(field_box(d.text.clone().into_any_element()))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(quick("en 30 min"))
-                    .child(quick("en 1 h"))
-                    .child(quick("mañana 9:00")),
+                field_box(d.text.clone().into_any_element()).capture_action(cx.listener(
+                    |this, _: &text_act::Paste, _, cx| {
+                        let files = ui_chat::clipboard_files(cx);
+                        if !files.is_empty() {
+                            this.dialog_attach(files, cx);
+                            cx.stop_propagation();
+                        }
+                    },
+                )),
             )
-            .child(field_box(d.time.clone().into_any_element()));
+            .child(self.dialog_files(d, cx))
+            .child(d.when.clone());
         if let Some(e) = d.error {
             form = form.child(
                 div()
@@ -672,7 +692,7 @@ impl AppShell {
                 ))
                 .child(
                     Button::primary("sched-go", &t, "Programar").on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| this.dialog_submit(None, window, cx),
+                        |this, _: &ClickEvent, window, cx| this.dialog_submit(window, cx),
                     )),
                 ),
         );
@@ -686,8 +706,49 @@ impl AppShell {
                     cx.stop_propagation();
                 }
             },
-            form.into_any_element(),
+            div()
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.dialog_attach(paths.paths().to_vec(), cx);
+                }))
+                .child(form)
+                .into_any_element(),
         )
+    }
+
+    /// "Adjuntar" and the files of the dialog's message.
+    fn dialog_files(&self, d: &ScheduleDialog, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let chips = d.files.iter().enumerate().map(|(i, path)| {
+            let path = path.clone();
+            Chip::input(
+                SharedString::from(format!("sched-file-{i}")),
+                &t,
+                file_label(&path),
+            )
+            .tooltip(path.display().to_string())
+            .on_remove(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(d) = &mut this.sched.dialog {
+                    d.files.retain(|p| p != &path);
+                }
+                cx.notify();
+            }))
+        });
+        div()
+            .id("sched-files")
+            .max_h(px(96.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                Button::tonal("sched-attach", &t, "Adjuntar archivos").on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.dialog_pick_files(cx)),
+                ),
+            )
+            .children(chips)
+            .into_any_element()
     }
 
     /// The "Mensajes programados" list.
@@ -768,7 +829,18 @@ impl AppShell {
         let missing = s.state == ScheduleState::Orphan
             || (s.state == ScheduleState::Pending && !self.destination_exists(&s.destination, cx));
         let label = self.destination_label(&s.destination, cx);
-        let preview = store::first_words(&s.text, 8);
+        let files = match s.attachments.len() {
+            0 => None,
+            1 => Some("1 adjunto".to_string()),
+            n => Some(format!("{n} adjuntos")),
+        };
+        let words = store::first_words(&s.text, 8);
+        let lost = (!s.missing_attachments().is_empty()).then(|| missing_label(s));
+        let preview = [Some(words).filter(|w| !w.is_empty()), files, lost]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
         let when = store::format_when(s.at_ms, self.sched_now());
         let status = if missing {
             "sin destino".to_string()
@@ -842,6 +914,20 @@ impl AppShell {
                 cx.listener(move |this, _: &ClickEvent, _, cx| this.cancel_schedule(id, cx)),
             ))
             .into_any_element()
+    }
+}
+
+fn file_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// `falta informe.pdf`, `faltan 2 archivos`.
+fn missing_label(s: &Schedule) -> String {
+    match s.missing_attachments().as_slice() {
+        [one] => format!("falta {}", file_label(one)),
+        many => format!("faltan {} archivos", many.len()),
     }
 }
 

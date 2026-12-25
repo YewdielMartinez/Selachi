@@ -510,6 +510,8 @@ pub struct MdRender<'a> {
     pub id_base: usize,
     next_id: Cell<usize>,
     next_code: Cell<usize>,
+    /// Order of the next table in the document (keys its resizable column widths).
+    next_table: Cell<usize>,
     in_list: Cell<bool>,
     /// Selection of the message, when the text is selectable.
     group: Option<SelectionGroup>,
@@ -542,6 +544,7 @@ impl<'a> MdRender<'a> {
             id_base,
             next_id: Cell::new(0),
             next_code: Cell::new(0),
+            next_table: Cell::new(0),
             in_list: Cell::new(false),
             group: None,
             segs: RefCell::new(Segments::new()),
@@ -1784,7 +1787,24 @@ fn list_item(ordered: bool, number: u64, item: &MdListItem, r: &MdRender<'_>) ->
 }
 
 fn table(t: &MdTable, r: &MdRender<'_>) -> AnyElement {
+    use crate::md_table_resize::{self as resize, TableKey};
     let c = r.theme.colors;
+    let key = TableKey {
+        row: r.id_base,
+        table: {
+            let i = r.next_table.get();
+            r.next_table.set(i + 1);
+            i
+        },
+    };
+    let n = t
+        .header
+        .len()
+        .max(t.rows.iter().map(Vec::len).max().unwrap_or(0));
+    // Widths the user dragged (fractions of the table); none = equal flexible columns.
+    let fractions = resize::fractions(key, n);
+    // Table width of the last layout, read when a border drag starts.
+    let table_w = Rc::new(Cell::new(0.0f32));
     let cell = |inlines: &[MdInline],
                 align: MdAlign,
                 header: bool,
@@ -1797,10 +1817,12 @@ fn table(t: &MdTable, r: &MdRender<'_>) -> AnyElement {
         } else if row > 0 {
             r.gap.set(Gap::Line);
         }
-        let d = div()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
+        let d = div().min_w_0().overflow_hidden();
+        let d = match fractions.as_ref().and_then(|f| f.get(col)) {
+            Some(&f) => d.flex_none().w(relative(f)),
+            None => d.flex_1(),
+        };
+        let d = d
             .px(px(12.0))
             .py(px(7.0))
             .flex()
@@ -1817,8 +1839,37 @@ fn table(t: &MdTable, r: &MdRender<'_>) -> AnyElement {
         } else {
             (FontWeight::NORMAL, c.muted)
         };
-        d.child(inline_el(inlines, r, weight, color))
-            .into_any_element()
+        let d = d.child(inline_el(inlines, r, weight, color));
+        if !header || col + 1 >= n {
+            return d.into_any_element();
+        }
+        // Border handle between this header cell and the next one.
+        let width = table_w.clone();
+        let handle = div()
+            .id(r.id("md-th-resize"))
+            .debug_selector(move || format!("md-table-resize-{}-{col}", key.table))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(6.0))
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .hover(move |s| s.bg(c.outline_soft))
+            .tooltip(ui_kit::Tooltip::text(
+                &r.theme,
+                "Arrastra para cambiar el ancho · doble clic: anchos iguales",
+            ))
+            .on_mouse_down(gpui::MouseButton::Left, move |e, window, cx| {
+                if e.click_count >= 2 {
+                    resize::end_drag();
+                    resize::reset(key);
+                } else {
+                    resize::start_drag(key, col, f32::from(e.position.x), width.get(), n);
+                }
+                cx.stop_propagation();
+                window.refresh();
+            });
+        d.relative().child(handle).into_any_element()
     };
     let align = |i: usize| t.aligns.get(i).copied().unwrap_or(MdAlign::None);
     let header = div()
@@ -1840,7 +1891,33 @@ fn table(t: &MdTable, r: &MdRender<'_>) -> AnyElement {
                 .map(|(i, h)| cell(h, align(i), false, ri + 1, i)),
         )
     });
+    let measured = table_w.clone();
+    let tracker = canvas(
+        move |bounds: Bounds<Pixels>, _window, _cx| measured.set(f32::from(bounds.size.width)),
+        move |_bounds, (), window, _cx| {
+            // Listen to the mouse only while one of this table's borders is dragged.
+            if !resize::is_dragging(key) {
+                return;
+            }
+            window.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, window, _cx| {
+                if phase == gpui::DispatchPhase::Bubble && resize::drag_to(f32::from(e.position.x))
+                {
+                    window.refresh();
+                }
+            });
+            window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, window, _cx| {
+                if phase == gpui::DispatchPhase::Bubble && resize::end_drag() {
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
     div()
+        .relative()
         .w_full()
         .min_w_0()
         .my(px(6.0))
@@ -1851,6 +1928,7 @@ fn table(t: &MdTable, r: &MdRender<'_>) -> AnyElement {
         .flex_col()
         .child(header)
         .children(rows)
+        .child(tracker)
         .into_any_element()
 }
 

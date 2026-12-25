@@ -18,6 +18,9 @@ use crate::usage::{AgentsSvcProbe, UsageProbe};
 
 use super::Stop;
 
+/// How often a running child's answer is saved, so the app can show it while the agent works.
+const LIVE_SAVE: Duration = Duration::from_secs(2);
+
 /// What to run.
 #[derive(Debug, Clone)]
 pub struct RunRequest {
@@ -314,7 +317,8 @@ impl Harness {
         let mut sb = ChatStore::builder()
             .path(self.data_dir.join("chat.db"))
             .hooks(self.hooks.clone())
-            .keep_busy_status();
+            .keep_busy_status()
+            .live_save(LIVE_SAVE);
         let inner: Arc<dyn DriverFactory> = self
             .factory
             .clone()

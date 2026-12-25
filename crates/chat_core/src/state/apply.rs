@@ -696,6 +696,12 @@ impl ThreadState {
     }
 
     /// Build the (redacted) persistence record of `messages[i]`.
+    /// The assistant message still being written, ready to store (`None` between turns).
+    pub(crate) fn open_message_write(&self) -> Option<MessageWrite> {
+        let i = self.open?;
+        (!self.messages.get(i)?.blocks.is_empty()).then(|| self.write_of(i))
+    }
+
     pub(crate) fn write_of(&self, i: usize) -> MessageWrite {
         message_write(&self.messages[i])
     }

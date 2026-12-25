@@ -17,6 +17,7 @@ pub mod config;
 pub mod db;
 pub mod dirwatch;
 pub mod error;
+pub mod noteswatch;
 pub mod paths;
 pub mod redact;
 pub mod scheduled;
@@ -26,7 +27,7 @@ pub use config::{
     layout_changed, wireframe, AgentModelPrefs, AgentProfiles, BottomBar, BuiltinPreset,
     ChatConfig, ClaudeAccount, Config, ConfigEvent, ConfigLoad, ConfigWatcher, CustomPreset,
     Delegation, Density, DronteConfig, General, GroupBy, IconStyle, LayoutConfig, LayoutOverrides,
-    PanelId, PanelPreset, PanelSpec, Panels, Plugins, PresetId, ProjectLayoutOverride,
+    PanelId, PanelPreset, PanelSpec, Panels, Plugins, PresetId, ProjectLayoutOverride, QuetzalConfig,
     RailVisibility, ResolvedLayout, RetentionConfig, SidebarLayout, SidebarOverrides,
     SidebarSection, SidebarSide, Splits, TabsConfig, TabsPosition, TitlebarLayout,
     TitlebarOverrides, Updates, WireRect, WorktreeLocation, Zone, PANEL_CATALOG,
@@ -38,10 +39,11 @@ pub use db::{
 };
 pub use dirwatch::DirWatcher;
 pub use error::{Result, StoreError};
+pub use noteswatch::NotesWatcher;
 pub use redact::{redact, Redacted};
 pub use scheduled::{
-    due_indexes, first_words, format_hhmm, format_when, next_deadline, parse_hhmm, parse_when,
-    reconcile_on_start, today_or_tomorrow_at, tomorrow_at, Destination, Schedule, ScheduleState,
+    due_indexes, first_words, format_hhmm, format_when, format_when_long, local_ms, local_parts,
+    next_deadline, parse_hhmm, parse_when, reconcile_on_start, today_or_tomorrow_at, tomorrow_at, Destination, Schedule, ScheduleState,
     ScheduledFile, Schedules,
 };
 pub use snippets::{parse_template, render, Param, Quoting};

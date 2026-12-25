@@ -8,7 +8,8 @@
 //! * OpenCode: its SQLite database is opened READ-ONLY and read with a `(time_updated, id)` cursor
 //!   (stored in `ingest_offsets.ctx`; the database+WAL size/mtime fingerprint skips unchanged
 //!   databases), legacy `storage/message/*/*.json` files by `(size, mtime)` per file. Rows are
-//!   deduplicated by message id (last write wins). See [`crate::opencode`].
+//!   deduplicated by message id (last write wins). OpenCode 2.x writes to `session_message` instead
+//!   of `message`; each table has its own cursor. See [`crate::opencode`].
 //! * Antigravity: every `conversations/<uuid>.db` is opened READ-ONLY and its `gen_metadata` rows are
 //!   read from the next generation index (stored in `ingest_offsets.ctx`; the database+WAL size/mtime
 //!   fingerprint skips unchanged ones). See [`crate::antigravity`].
@@ -626,10 +627,10 @@ impl Ingestor {
             db_fingerprint(db).map_err(|e| OcError::Source(format!("stat: {e}")))?;
         let key = db.to_string_lossy().to_string();
         let stored = self.store.get_offset(&key).map_err(OcError::Store)?;
-        let mut cursor = stored
+        let mut saved = stored
             .as_ref()
             .and_then(|s| s.ctx.as_deref())
-            .and_then(|c| serde_json::from_str::<OcCursor>(c).ok())
+            .and_then(|c| serde_json::from_str::<OcSaved>(c).ok())
             .unwrap_or_default();
         if let Some(s) = &stored {
             if s.size == size && s.mtime_ms == mtime_ms {
@@ -637,7 +638,7 @@ impl Ingestor {
                 return Ok(());
             }
             if size < s.size {
-                cursor = OcCursor::default(); // database replaced / vacuumed: start over (idempotent)
+                saved = OcSaved::default(); // database replaced / vacuumed: start over (idempotent)
             }
         }
         rep.files_scanned += 1;
@@ -647,50 +648,14 @@ impl Ingestor {
             .conn
             .unchecked_transaction()
             .map_err(|e| OcError::Store(e.into()))?;
-        // First pass of a scan re-reads the boundary millisecond (idempotent upsert); later
-        // chunks use a strict keyset so every row is read once.
-        let mut strict = false;
-        loop {
-            let rows = reader
-                .next_chunk(&cursor, strict)
-                .map_err(OcError::Source)?;
-            if rows.is_empty() {
-                break;
-            }
-            for r in &rows {
-                rep.lines += 1;
-                rep.bytes_read += r.data.len() as u64;
-                match serde_json::from_str::<serde_json::Value>(&r.data) {
-                    Err(_) => rep.malformed_lines += 1,
-                    Ok(v) => self.store_opencode(
-                        opencode::parse_message(
-                            &r.id,
-                            &r.session_id,
-                            Some(r.time_created),
-                            &v,
-                            r.directory.as_deref(),
-                            r.branch.as_deref(),
-                        ),
-                        rep,
-                    )?,
-                }
-            }
-            if let Some(last) = rows.last() {
-                cursor = OcCursor {
-                    t: last.time_updated,
-                    id: last.id.clone(),
-                };
-            }
-            strict = true;
-            if rows.len() < OcReader::CHUNK {
-                break;
-            }
+        // Only the time is saved: the next scan restarts at the boundary millisecond, whatever id
+        // the strict cursor stopped on.
+        if reader.old {
+            saved.t = self.read_opencode_table(&reader, OcTable::Message, saved.t, rep)?;
         }
-        // Next scan restarts at the boundary millisecond, whatever id the strict cursor stopped on.
-        let saved = OcCursor {
-            t: cursor.t,
-            id: String::new(),
-        };
+        if reader.v2 {
+            saved.v2 = self.read_opencode_table(&reader, OcTable::SessionMessage, saved.v2, rep)?;
+        }
         self.store
             .put_offset(
                 &key,
@@ -706,6 +671,59 @@ impl Ingestor {
             .map_err(OcError::Store)?;
         tx.commit().map_err(|e| OcError::Store(e.into()))?;
         Ok(())
+    }
+
+    /// Reads the rows of `table` updated at or after `since` and returns the new `since`.
+    fn read_opencode_table(
+        &self,
+        reader: &OcReader,
+        table: OcTable,
+        since: i64,
+        rep: &mut ScanReport,
+    ) -> std::result::Result<i64, OcError> {
+        let mut cursor = OcCursor {
+            t: since,
+            id: String::new(),
+        };
+        // First pass of a scan re-reads the boundary millisecond (idempotent upsert); later
+        // chunks use a strict keyset so every row is read once.
+        let mut strict = false;
+        loop {
+            let rows = reader
+                .next_chunk(table, &cursor, strict)
+                .map_err(OcError::Source)?;
+            for r in &rows {
+                rep.lines += 1;
+                rep.bytes_read += r.data.len() as u64;
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&r.data) else {
+                    rep.malformed_lines += 1;
+                    continue;
+                };
+                let v = match table {
+                    OcTable::Message => v,
+                    OcTable::SessionMessage => opencode::v2_to_message(v),
+                };
+                let parsed = opencode::parse_message(
+                    &r.id,
+                    &r.session_id,
+                    Some(r.time_created),
+                    &v,
+                    r.directory.as_deref(),
+                    r.branch.as_deref(),
+                );
+                self.store_opencode(parsed, rep)?;
+            }
+            if let Some(last) = rows.last() {
+                cursor = OcCursor {
+                    t: last.time_updated,
+                    id: last.id.clone(),
+                };
+            }
+            strict = true;
+            if rows.len() < OcReader::CHUNK {
+                return Ok(cursor.t);
+            }
+        }
     }
 
     fn scan_file(&mut self, f: &SourceFile, rep: &mut ScanReport) -> Result<()> {
@@ -896,12 +914,35 @@ enum OcError {
     Source(String),
 }
 
+/// Per-database cursors of OpenCode, as saved in `ingest_offsets.ctx`: the `time_updated` (ms) of
+/// the last row read of each table. Versions before `v2` existed only saved `t`.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
-struct OcCursor {
-    /// `message.time_updated` (ms) of the last row read.
+struct OcSaved {
+    /// `message`.
     t: i64,
-    /// `message.id` of the last row read ("" = start of that millisecond).
+    /// Always empty; older versions need the field to read this cursor.
+    #[serde(default)]
     id: String,
+    /// `session_message`.
+    #[serde(default)]
+    v2: i64,
+}
+
+/// Position inside one table during a scan.
+struct OcCursor {
+    /// `time_updated` (ms) of the last row read.
+    t: i64,
+    /// `id` of the last row read ("" = start of that millisecond).
+    id: String,
+}
+
+/// Where OpenCode keeps its messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OcTable {
+    /// Up to 1.x.
+    Message,
+    /// 2.x. It also holds a copy of every row of `message`, with the same ids.
+    SessionMessage,
 }
 
 /// Per-database cursor of an Antigravity conversation.
@@ -924,11 +965,20 @@ struct OcRow {
 /// Read-only view of an OpenCode SQLite database.
 struct OcReader {
     conn: rusqlite::Connection,
-    joined: bool,
+    /// It has `message`.
+    old: bool,
+    /// It has `session_message` and `session_v2`.
+    v2: bool,
+    has_session: bool,
+    /// It has `workspace` with its `branch`.
+    has_branch: bool,
 }
 
 impl OcReader {
     const CHUNK: usize = 2000;
+    /// A `session_message` row written this long after its creation has no usage: a step takes
+    /// minutes, and what comes later is OpenCode marking an interrupted step.
+    const V2_MAX_STEP_MS: i64 = 24 * 60 * 60 * 1000;
 
     fn open(path: &Path) -> std::result::Result<Self, String> {
         use rusqlite::OpenFlags;
@@ -947,34 +997,33 @@ impl OcReader {
             )
             .is_ok()
         };
-        if !has("message") {
+        let old = has("message");
+        let v2 = has("session_message") && has("session_v2");
+        if !old && !v2 {
             return Err("no `message` table (unsupported OpenCode schema)".into());
         }
-        let joined = has("session") && has("workspace");
-        Ok(Self { conn, joined })
+        let has_session = has("session");
+        // OpenCode 2.x dropped `workspace.branch`.
+        let has_branch = conn.prepare("SELECT branch FROM workspace LIMIT 0").is_ok();
+        Ok(Self {
+            conn,
+            old,
+            v2,
+            has_session,
+            has_branch,
+        })
     }
 
-    fn next_chunk(&self, c: &OcCursor, strict: bool) -> std::result::Result<Vec<OcRow>, String> {
-        let from = if self.joined {
-            "FROM message m LEFT JOIN session s ON s.id = m.session_id \
-             LEFT JOIN workspace w ON w.id = s.workspace_id"
-        } else {
-            "FROM message m"
+    fn next_chunk(
+        &self,
+        table: OcTable,
+        c: &OcCursor,
+        strict: bool,
+    ) -> std::result::Result<Vec<OcRow>, String> {
+        let sql = match table {
+            OcTable::Message => self.message_sql(),
+            OcTable::SessionMessage => self.session_message_sql(),
         };
-        let sel = if self.joined {
-            "s.directory, w.branch"
-        } else {
-            "NULL, NULL"
-        };
-        // Non-strict: `time_updated >= t` (id ignored); strict: keyset after (t, id).
-        let sql = format!(
-            "SELECT m.id, m.session_id, m.time_created, m.time_updated, m.data, {sel} {from} \
-             WHERE json_extract(m.data, '$.role') = 'assistant' \
-               AND ((?3 = 0 AND m.time_updated >= ?1) \
-                 OR (?3 = 1 AND (m.time_updated > ?1 OR (m.time_updated = ?1 AND m.id > ?2)))) \
-             ORDER BY m.time_updated, m.id LIMIT {}",
-            Self::CHUNK
-        );
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(rusqlite::params![c.t, c.id, strict as i64], |r| {
@@ -991,6 +1040,68 @@ impl OcReader {
             .map_err(|e| e.to_string())?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
+    }
+
+    /// Rows after the cursor. Non-strict: `time_updated >= t` (id ignored); strict: keyset after
+    /// `(t, id)`.
+    const AFTER: &str = "((?3 = 0 AND m.time_updated >= ?1) \
+         OR (?3 = 1 AND (m.time_updated > ?1 OR (m.time_updated = ?1 AND m.id > ?2))))";
+
+    /// The time goes before the role, so that only new rows have their JSON parsed.
+    fn message_sql(&self) -> String {
+        let (sel, join) = match (self.has_session, self.has_branch) {
+            (true, true) => (
+                "s.directory, w.branch",
+                "LEFT JOIN session s ON s.id = m.session_id \
+                 LEFT JOIN workspace w ON w.id = s.workspace_id",
+            ),
+            (true, false) => (
+                "s.directory, NULL",
+                "LEFT JOIN session s ON s.id = m.session_id",
+            ),
+            (false, _) => ("NULL, NULL", ""),
+        };
+        format!(
+            "SELECT m.id, m.session_id, m.time_created, m.time_updated, m.data, {sel} \
+             FROM message m {join} \
+             WHERE {} AND json_extract(m.data, '$.role') = 'assistant' \
+             ORDER BY m.time_updated, m.id LIMIT {}",
+            Self::AFTER,
+            Self::CHUNK
+        )
+    }
+
+    /// `time_created` narrows the search because it is the one with an index. The ids are chosen
+    /// first and the JSON comes without the message's content, which can weigh megabytes. Rows that
+    /// are also in `message` are left to that table, which knows the folder of each message.
+    fn session_message_sql(&self) -> String {
+        let (branch, join) = if self.has_branch {
+            ("w.branch", "LEFT JOIN workspace w ON w.id = s.workspace_id")
+        } else {
+            ("NULL", "")
+        };
+        let not_copied = if self.old {
+            "AND NOT EXISTS (SELECT 1 FROM message o WHERE o.id = m.id)"
+        } else {
+            ""
+        };
+        format!(
+            "SELECT m.id, m.session_id, m.time_created, m.time_updated, \
+                    CASE WHEN json_valid(m.data) \
+                         THEN json_remove(m.data, '$.content', '$.snapshot', '$.summary') \
+                         ELSE '' END, \
+                    s.directory, {branch} \
+             FROM (SELECT m.id FROM session_message m \
+                   WHERE m.time_created >= ?1 - {} AND {} \
+                     AND m.type IN ('assistant', 'compaction') {not_copied} \
+                   ORDER BY m.time_updated, m.id LIMIT {}) k \
+             JOIN session_message m ON m.id = k.id \
+             LEFT JOIN session_v2 s ON s.id = m.session_id {join} \
+             ORDER BY m.time_updated, m.id",
+            Self::V2_MAX_STEP_MS,
+            Self::AFTER,
+            Self::CHUNK
+        )
     }
 }
 

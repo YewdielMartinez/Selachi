@@ -11,6 +11,10 @@ agent_harness = { version = "0.1.0", path = "../agent_harness" }
 agents_driver = { version = "0.1.0", path = "../agents_driver" }
 agents_svc = { version = "0.0.1", path = "../agents_svc" }
 anyhow.workspace = true
+async-channel = "2"
+eco_link.workspace = true
+eco_project = { version = "0.1.0", path = "../../eco/crates/eco_project" }
+eco_tasks = { version = "0.1.0", path = "../../eco/crates/eco_tasks" }
 chat_core = { version = "0.1.0", path = "../chat_core" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dronte_link = { version = "0.0.1", path = "../dronte_link" }
@@ -18,10 +22,11 @@ env_logger.workspace = true
 futures.workspace = true
 git_svc = { version = "0.1.0", path = "../git_svc" }
 history_core = { path = "../history_core" }
-notes_core = { version = "0.1.0", path = "../notes_core" }
+notes_core = { package = "eco_notes", version = "0.1.0", path = "../../eco/crates/eco_notes" }
 secrets_core = { path = "../secrets_core" }
 gpui.workspace = true
 log.workspace = true
+mcp_svc = { path = "../mcp_svc" }
 panel_api = { version = "0.1.0", path = "../panel_api" }
 proc_svc = { path = "../proc_svc" }
 serde = { version = "1", features = ["derive"] }
@@ -64,6 +69,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_Threading",
 ] }
 

@@ -1025,6 +1025,7 @@ mod window {
     mod dronte;
     mod dronte_peer;
     mod dronte_rev12;
+    mod eco_tasks;
     mod keys;
     mod panel_drag;
     mod projects;

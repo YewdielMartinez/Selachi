@@ -50,6 +50,19 @@ pub struct Config {
     pub debug: DebugConfig,
     /// Puente con Dronte (`[dronte]`): activado por defecto.
     pub dronte: DronteConfig,
+    /// `[quetzal]`: Quetzal (tareas y notas).
+    pub quetzal: QuetzalConfig,
+}
+
+/// `[quetzal]`: dónde está Quetzal y si su servidor MCP está activado.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuetzalConfig {
+    /// «Ruta de Quetzal»: ruta al ejecutable si no está en la carpeta de instalación habitual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Interruptor de «Quetzal (tareas y notas)» en el panel MCP. Apagado por defecto.
+    pub mcp_enabled: bool,
 }
 
 /// `[dronte]`: conexión con la aplicación Dronte por la tubería local.
@@ -989,6 +1002,9 @@ pub struct Agents {
     pub claude_accounts: Vec<ClaudeAccount>,
     /// Id of the account new Claude chats use; empty (or unknown) = the default `~/.claude`.
     pub active_claude_account: String,
+    /// Size cap in KB of the project memory (`type: memory` notes) sent when a chat session
+    /// starts; 0 turns it off.
+    pub memory_kb: u32,
 }
 
 impl Agents {
@@ -1028,6 +1044,7 @@ impl Default for Agents {
             models: BTreeMap::new(),
             claude_accounts: Vec::new(),
             active_claude_account: String::new(),
+            memory_kb: 8,
         }
     }
 }

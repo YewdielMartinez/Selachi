@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use agents_driver::{AgentEvent, AgentKind, AgentStatus, PermissionMode, TaskState, ToolKind};
 use chat_core::{
-    ApprovalDecision, ApprovalState, Block, ChatDb, ChatError, CostSource, DeleteOptions, Role,
-    ThreadFilter, ThreadGroup, ThreadSpec, ThreadStatus, ToolStatus,
+    ApprovalDecision, ApprovalState, Block, ChatDb, ChatError, ChatStore, CostSource, DeleteOptions,
+    Role, ThreadFilter, ThreadGroup, ThreadSpec, ThreadStatus, ToolStatus,
 };
 use common::*;
 use serde_json::json;
@@ -1633,4 +1633,160 @@ fn switching_account_copies_the_session_and_resumes_under_the_new_folder() {
         .env
         .iter()
         .any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v.as_deref() == Some(&*b.to_string_lossy())));
+}
+
+#[test]
+fn the_memory_switch_of_a_thread_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    drop(ChatDb::open(&path).unwrap());
+    let id = {
+        // A file of the previous version: no column yet, with a row of the older switch.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO threads(title, project_root, agent_kind, created, updated) VALUES ('t', 'C:/p', 'claude', 1, 1);\
+             INSERT INTO thread_prefs(thread_id, auto_compact) VALUES (last_insert_rowid(), 0);\
+             ALTER TABLE thread_prefs DROP COLUMN memory_off;\
+             PRAGMA user_version = 8;",
+        )
+        .unwrap();
+        drop(conn);
+        ChatDb::open(&path).unwrap().list_threads().unwrap()[0].id
+    };
+    {
+        let db = ChatDb::open(&path).unwrap();
+        assert!(!db.memory_off(id).unwrap());
+        db.set_memory_off(id, true).unwrap();
+    }
+    let db = ChatDb::open(&path).unwrap();
+    assert!(db.memory_off(id).unwrap());
+    // the other switch of the row is left alone
+    assert!(db.auto_compact_off(id).unwrap());
+    db.set_memory_off(id, false).unwrap();
+    assert!(!db.memory_off(id).unwrap());
+}
+
+/// The app and `selachi-agent` are two processes over one `chat.db`: two stores here.
+#[test]
+fn a_thread_written_by_another_process_shows_up_while_it_works_and_when_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = FakeFactory::new(|_, _| {
+        vec![
+            AgentEvent::Status(AgentStatus::Working),
+            AgentEvent::Text {
+                text: "leyendo".into(),
+                delta: false,
+            },
+        ]
+    });
+    let runner = ChatStore::builder()
+        .path(dir.path().join("chat.db"))
+        .factory(Arc::new(FactoryHandle(factory.clone())))
+        .keep_busy_status()
+        .live_save(Duration::ZERO)
+        .open()
+        .unwrap();
+    let rec = runner
+        .create_thread(spec(dir.path(), AgentKind::ClaudeCode))
+        .unwrap();
+    runner.flush().unwrap();
+
+    let app = ChatStore::builder()
+        .path(dir.path().join("chat.db"))
+        .factory(Arc::new(FactoryHandle(done_script())))
+        .keep_busy_status()
+        .open()
+        .unwrap();
+    let seen = app.open(rec.id).unwrap();
+    assert_eq!(seen.with_state(|s| s.messages.len()), 0);
+
+    // working: the partial answer is already visible
+    let rt = runner.open(rec.id).unwrap();
+    rt.send("haz los iconos", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| {
+        s.messages.last().is_some_and(|m| m.plain_text() == "leyendo")
+    }));
+    // the save follows the state change on the same pump thread
+    let end = std::time::Instant::now() + T;
+    loop {
+        runner.flush().unwrap();
+        app.sync_external(rec.id).unwrap();
+        if seen.with_state(|s| s.messages.len()) == 2 || std::time::Instant::now() > end {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        seen.with_state(|s| s.messages.last().map(|m| m.plain_text())),
+        Some("leyendo".into())
+    );
+    let revision = seen.revision();
+
+    // finished: the rest arrives, and a second read finds nothing new
+    factory.push(vec![
+        AgentEvent::Text {
+            text: " y listo".into(),
+            delta: true,
+        },
+        AgentEvent::Status(AgentStatus::Done),
+    ]);
+    assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Done));
+    runner.close_thread(rec.id);
+    runner.flush().unwrap();
+    assert!(app.sync_external(rec.id).unwrap());
+    assert!(seen.revision() > revision);
+    assert!(seen.with_state(|s| s
+        .messages
+        .last()
+        .is_some_and(|m| m.plain_text().contains("listo"))));
+    assert!(!app.sync_external(rec.id).unwrap());
+}
+
+/// A thread that runs in this process owns its state: the database never replaces it.
+#[test]
+fn syncing_never_touches_a_thread_running_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_at(dir.path(), &done_script(), None);
+    let rec = store
+        .create_thread(spec(dir.path(), AgentKind::ClaudeCode))
+        .unwrap();
+    assert!(!store.sync_external(rec.id).unwrap(), "not open");
+    let rt = store.open(rec.id).unwrap();
+    rt.send("hola", vec![]).unwrap();
+    assert!(rt.wait_for(T, |s| s.status == ThreadStatus::Done));
+    assert!(!store.sync_external(rec.id).unwrap());
+}
+
+/// The tasks note travels once per new session, ahead of the memory, and only to the agents it
+/// answers for. The conversation keeps what the user typed.
+#[test]
+fn a_session_note_goes_once_to_the_agents_that_have_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = done_script();
+    let store = ChatStore::builder()
+        .path(dir.path().join("chat.db"))
+        .factory(Arc::new(FactoryHandle(factory.clone())))
+        .session_note(Arc::new(|agent: &AgentKind, _: Option<&str>| {
+            (*agent == AgentKind::ClaudeCode).then(|| "NOTA".to_string())
+        }))
+        .open()
+        .unwrap();
+    let open = |agent| {
+        let rec = store.create_thread(spec(dir.path(), agent)).unwrap();
+        store.open(rec.id).unwrap()
+    };
+    let claude = open(AgentKind::ClaudeCode);
+    claude.set_session_context(Some("MEMORIA".into()));
+    claude.send("hola", vec![]).unwrap();
+    factory.wait("first", |r| r.sent.len() == 1);
+    assert!(claude.wait_for(T, |s| s.status == ThreadStatus::Done));
+    claude.send("otra", vec![]).unwrap();
+    factory.wait("second", |r| r.sent.len() == 2);
+    assert_eq!(factory.sent(), ["NOTA\n\nMEMORIA\n\nhola", "otra"]);
+    assert_eq!(claude.with_state(|s| s.messages[0].plain_text()), "hola");
+
+    let codex = open(AgentKind::Codex);
+    codex.send("hola", vec![]).unwrap();
+    factory.wait("codex", |r| r.sent.len() == 3);
+    assert_eq!(factory.sent()[2], "hola");
 }

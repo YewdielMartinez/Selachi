@@ -38,6 +38,8 @@ pub(crate) enum MenuAction {
     /// The in-place title editors: a tab (its title or its thread) and a project (its alias).
     RenameTab(TabId),
     RenameProject(PathBuf),
+    /// The Dronte connections of a project (aliases only).
+    ProjectConnections(PathBuf),
     /// A chat tab becomes the dock (right or bottom).
     DockChat(TabId, DockPlace),
     CloseScoped(TabId, CloseScope),
@@ -106,6 +108,13 @@ pub(crate) fn space_items(root: &Path, full: bool, missing: bool, has_tabs: bool
                 hint: "R · Solo el nombre visible, no la carpeta",
                 key: 'r',
                 action: MenuAction::RenameProject(root.to_path_buf()),
+            });
+            items.push(MenuItem {
+                icon: Icon::Link,
+                title: "Conexiones de Dronte",
+                hint: "D · Las bases asociadas al proyecto",
+                key: 'd',
+                action: MenuAction::ProjectConnections(root.to_path_buf()),
             });
         }
     }

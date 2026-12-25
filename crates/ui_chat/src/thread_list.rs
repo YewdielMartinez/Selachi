@@ -407,6 +407,44 @@ fn thread_menu_items(
                 this.update(cx, |v, cx| v.open_export(id, cx));
             })
     };
+    let quetzal = {
+        let this = this.clone();
+        MenuItem::action("thread-ctx-quetzal", "Guardar en Quetzal")
+            .icon(Icon::Note)
+            .on_select(move |_, cx| {
+                this.update(cx, |v, cx| {
+                    v.hub.update(cx, |h, cx| {
+                        h.emit_event(
+                            ChatEvent::SaveToQuetzal {
+                                thread: id,
+                                message: None,
+                                memory: false,
+                            },
+                            cx,
+                        )
+                    })
+                });
+            })
+    };
+    let memory = {
+        let this = this.clone();
+        MenuItem::action("thread-ctx-memory", "Guardar como memoria")
+            .icon(Icon::Note)
+            .on_select(move |_, cx| {
+                this.update(cx, |v, cx| {
+                    v.hub.update(cx, |h, cx| {
+                        h.emit_event(
+                            ChatEvent::SaveToQuetzal {
+                                thread: id,
+                                message: None,
+                                memory: true,
+                            },
+                            cx,
+                        )
+                    })
+                });
+            })
+    };
     let delete = {
         let this = this.clone();
         MenuItem::action("thread-ctx-delete", "Borrar…")
@@ -422,6 +460,8 @@ fn thread_menu_items(
         beside,
         archive,
         export,
+        quetzal,
+        memory,
         MenuItem::separator(),
         delete,
     ]
@@ -2536,10 +2576,10 @@ mod tests {
     #[test]
     fn subtitles_say_what_matters() {
         let mut t = rec(1, ThreadStatus::Working, "C:\\p\\terminal", 0);
-        assert_eq!(subtitle(&t, false), "Working · Opus 5.5");
-        assert_eq!(subtitle(&t, true), "Working · terminal · Opus 5.5");
+        assert_eq!(subtitle(&t, false), "Working · Opus 5.6");
+        assert_eq!(subtitle(&t, true), "Working · terminal · Opus 5.6");
         t.effort = Some("high".into());
-        assert_eq!(subtitle(&t, false), "Working · Opus 5.5 · Alto");
+        assert_eq!(subtitle(&t, false), "Working · Opus 5.6 · Alto");
         t.effort = None;
         t.status = ThreadStatus::Done;
         t.model = None;

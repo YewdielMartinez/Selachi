@@ -76,6 +76,13 @@ impl SettingsView {
             300.0,
             true,
         );
+        let quetzal_path = self.input(
+            cx,
+            "quetzal_path",
+            r"C:\Programa\Quetzal\quetzal.exe",
+            300.0,
+            true,
+        );
         let updates = self.updates_group(narrow, cx);
         let dronte_group = ui::group(
             &t,
@@ -96,6 +103,15 @@ impl SettingsView {
                     "Ruta de Dronte",
                     Some("Ruta a dronte.exe si no está en la carpeta de instalación habitual. Se usa para la entrada MCP de Dronte.".into()),
                     dronte_path,
+                    None,
+                )
+                .into_any_element(),
+                row(
+                    &t,
+                    narrow,
+                    "Ruta de Quetzal",
+                    Some("Ruta a quetzal.exe si no está en la carpeta de instalación habitual. Se usa para la entrada MCP de Quetzal.".into()),
+                    quetzal_path,
                     None,
                 )
                 .into_any_element(),

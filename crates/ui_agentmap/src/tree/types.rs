@@ -109,6 +109,8 @@ pub struct ExternalMeta {
     pub log_path: Option<PathBuf>,
     /// Title of the OpenCode session that delegated this one (`session.parent_id`), if any.
     pub parent_title: Option<String>,
+    /// OpenCode session the node runs: its Activity tab shows what that session did.
+    pub session_id: Option<String>,
 }
 
 impl ExternalMeta {
@@ -118,6 +120,7 @@ impl ExternalMeta {
             && self.last_step.is_none()
             && self.log_path.is_none()
             && self.parent_title.is_none()
+            && self.session_id.is_none()
     }
 }
 

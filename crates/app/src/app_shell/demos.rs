@@ -16,6 +16,7 @@
 //! | `settings:teams` | Settings -> Agentes -> Equipos with the starter roles and teams written to the (throwaway) data folder and the review team open with its dry run |
 //! | `tabs-many` / `tabs-list` / `tabs-menu` / `tabs-empty` | Three projects with terminals and files (one pinned, one preview) / the searchable list of all tabs open (`SELACHI_DEMO_QUERY` types in its box) / the menu of a tab / every tab closed (the empty state) |
 //! | `whatsnew` | The "Novedades" screen with sample release notes |
+//! | `mcp` / `eco-task` / `eco-connections` | The MCP panel / the "Crear tarea" dialog / the Dronte connections of the project at `SELACHI_DEMO_PROJECT` (`eco-task` needs `SELACHI_CHAT_FAKE=1`) |
 //! | `panels` | The «Paneles» picker open (every registered panel); `SELACHI_DEMO_QUERY` types in its search box |
 //!
 //! The demo threads are written to the data folder like real delegations (chat.db + `agent-runs`),
@@ -427,6 +428,10 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> bool {
         match name {
+            "mcp" | "eco-task" | "eco-connections" => {
+                self.demo_eco(name.to_string(), window, cx);
+                true
+            }
             "panels" => {
                 // The «Paneles» picker over the real shell (`SELACHI_DEMO_QUERY` types in it).
                 self.open_panels_picker(window, cx);
@@ -470,6 +475,13 @@ impl AppShell {
                 {
                     model.update(cx, demo_map_mode);
                 }
+                true
+            }
+            "schedule" => {
+                // "Programar mensaje" for the terminal in front, with two files
+                self.open_schedule_terminal(window, cx);
+                let files = ["informe-de-ventas.pdf", "captura.png"];
+                self.dialog_attach(files.map(std::path::PathBuf::from).to_vec(), cx);
                 true
             }
             "copy" => {
@@ -759,6 +771,46 @@ impl AppShell {
                             cx,
                         );
                     });
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `SELACHI_DEMO=mcp|eco-task|eco-connections`, over the project `SELACHI_DEMO_PROJECT`.
+    fn demo_eco(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = std::env::var_os("SELACHI_DEMO_PROJECT").map(PathBuf::from) else {
+            log::warn!("SELACHI_DEMO={name} needs SELACHI_DEMO_PROJECT");
+            return;
+        };
+        self.add_project(root.clone(), cx);
+        if name == "eco-task" {
+            self.run_chat_intent(
+                crate::chat_host::ChatIntent::NewThread(Some(root.clone())),
+                window,
+                cx,
+            );
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            // demo only: the project and the chat store load in the background
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2000))
+                .await;
+            this.update_in(cx, |s, window, cx| match name.as_str() {
+                "mcp" => s.show_panel(panel_api::PanelId::new("mcp"), window, cx),
+                "eco-connections" => s.open_connections(root, cx),
+                _ => {
+                    let Some(hub) = s.chat.read(cx).hub() else {
+                        return;
+                    };
+                    let spec = ThreadSpec::new(root, AgentKind::ClaudeCode);
+                    let thread = hub.read(cx).store().create_thread(spec);
+                    if let Ok(thread) = thread {
+                        let text = "## Revisar los reportes de ventas\n\nEl total del mes no \
+                                    coincide con la suma por día. Comparar ambas consultas.";
+                        s.open_task_dialog(thread.id, text.to_string(), window, cx);
+                    }
                 }
             })
             .ok();

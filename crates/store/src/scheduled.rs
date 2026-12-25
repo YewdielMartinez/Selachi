@@ -66,6 +66,9 @@ pub struct Schedule {
     pub id: u64,
     pub destination: Destination,
     pub text: String,
+    /// Files that go with the message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PathBuf>,
     /// Unix milliseconds when it should be delivered.
     pub at_ms: i64,
     pub state: ScheduleState,
@@ -85,10 +88,25 @@ impl Schedule {
             id,
             destination,
             text: text.into(),
+            attachments: Vec::new(),
             at_ms,
             state: ScheduleState::Pending,
             created_ms,
         }
+    }
+
+    pub fn with_attachments(mut self, attachments: Vec<PathBuf>) -> Self {
+        self.attachments = attachments;
+        self
+    }
+
+    /// The attached files that are no longer on disk.
+    pub fn missing_attachments(&self) -> Vec<&Path> {
+        self.attachments
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|p| !p.exists())
+            .collect()
     }
 }
 
@@ -152,6 +170,9 @@ pub fn due_indexes(schedules: &[Schedule], now: i64) -> Vec<usize> {
 /// | `en 1 h`, `en 2 horas`, `en 1 hora` | now + N hours |
 /// | `mañana 9:00` / `mañana 09:00` | tomorrow at HH:MM, local time |
 /// | `14:30` | today at HH:MM, or tomorrow when already past |
+/// | `hoy 18:00` | today at HH:MM (`None` when already past) |
+/// | `lunes 9:00`, `el lunes a las 9:00` | the next Monday at HH:MM |
+/// | `24/12 18:00` | that day at HH:MM, this year or the next one |
 ///
 /// Returns `None` when the input is not understood.
 pub fn parse_when(input: &str, now: i64) -> Option<i64> {
@@ -173,7 +194,63 @@ pub fn parse_when(input: &str, now: i64) -> Option<i64> {
     if let Some((h, m)) = parse_hhmm(lower) {
         return today_or_tomorrow_at(h, m, now);
     }
-    None
+    parse_day(lower, now)
+}
+
+const WEEKDAYS: [&str; 7] = [
+    "lunes",
+    "martes",
+    "miércoles",
+    "jueves",
+    "viernes",
+    "sábado",
+    "domingo",
+];
+const MONTHS: [&str; 12] = [
+    "enero",
+    "febrero",
+    "marzo",
+    "abril",
+    "mayo",
+    "junio",
+    "julio",
+    "agosto",
+    "septiembre",
+    "octubre",
+    "noviembre",
+    "diciembre",
+];
+
+/// `hoy 18:00`, `[el] lunes 9:00`, `[el] 24/12 18:00` (lowercase): the first one after `now`.
+fn parse_day(input: &str, now: i64) -> Option<i64> {
+    use chrono::{Datelike, Duration, NaiveDate};
+    let input = input.strip_prefix("el ").unwrap_or(input).trim_start();
+    let (day, time) = input.split_once(' ')?;
+    let time = time.trim_start();
+    let (h, m) = parse_hhmm(time.strip_prefix("a las ").unwrap_or(time))?;
+    let today = chrono::Local
+        .timestamp_millis_opt(now)
+        .single()?
+        .date_naive();
+    let plain = |s: &str| s.replace('á', "a").replace('é', "e");
+    let candidates = if day == "hoy" {
+        vec![today]
+    } else if let Some(n) = WEEKDAYS.iter().position(|w| plain(w) == plain(day)) {
+        let ahead = (n as i64 - i64::from(today.weekday().num_days_from_monday())).rem_euclid(7);
+        let next = today + Duration::days(ahead);
+        vec![next, next + Duration::days(7)]
+    } else {
+        let (d, month) = day.split_once('/')?;
+        let (d, month) = (d.parse().ok()?, month.parse().ok()?);
+        [today.year(), today.year() + 1]
+            .into_iter()
+            .filter_map(|y| NaiveDate::from_ymd_opt(y, month, d))
+            .collect()
+    };
+    candidates
+        .into_iter()
+        .filter_map(|day| local_hhmm_ms(day, h, m))
+        .find(|at| *at > now)
 }
 
 /// `en 30 min` / `en 1 h` / `en 30min` → absolute ms. `None` when not a valid relative form.
@@ -233,6 +310,52 @@ fn local_hhmm_ms(date: chrono::NaiveDate, hour: u32, minute: u32) -> Option<i64>
         .from_local_datetime(&local)
         .earliest()
         .map(|d| d.timestamp_millis())
+}
+
+/// The instant of a local date and time (unix ms); `None` when it does not exist.
+pub fn local_ms(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> Option<i64> {
+    local_hhmm_ms(
+        chrono::NaiveDate::from_ymd_opt(year, month, day)?,
+        hour,
+        minute,
+    )
+}
+
+/// `(year, month, day, hour, minute)` of `ms`, local time.
+pub fn local_parts(ms: i64) -> Option<(i32, u32, u32, u32, u32)> {
+    use chrono::{Datelike, Timelike};
+    let at = chrono::Local.timestamp_millis_opt(ms).single()?;
+    Some((at.year(), at.month(), at.day(), at.hour(), at.minute()))
+}
+
+/// A delivery time inside a sentence: `hoy a las 14:30`, `mañana a las 09:00`, `el lunes 28 de
+/// diciembre a las 09:00` (with the year when it is another one).
+pub fn format_when_long(at_ms: i64, now: i64) -> String {
+    use chrono::Datelike;
+    let (Some(at), Some(today)) = (
+        chrono::Local.timestamp_millis_opt(at_ms).single(),
+        chrono::Local.timestamp_millis_opt(now).single(),
+    ) else {
+        return String::new();
+    };
+    let day = match (at.date_naive() - today.date_naive()).num_days() {
+        0 => "hoy".to_string(),
+        1 => "mañana".to_string(),
+        _ => {
+            let year = if at.year() == today.year() {
+                String::new()
+            } else {
+                format!(" de {}", at.year())
+            };
+            format!(
+                "el {} {} de {}{year}",
+                WEEKDAYS[at.weekday().num_days_from_monday() as usize],
+                at.day(),
+                MONTHS[at.month0() as usize],
+            )
+        }
+    };
+    format!("{day} a las {}", format_hhmm(at_ms))
 }
 
 /// How a delivery time reads in the lists and chips: `14:30` today, `mañana 9:00` the next day,
@@ -484,6 +607,7 @@ mod tests {
             id,
             destination: Destination::Terminal { tab_id: 1 },
             text: "hola".into(),
+            attachments: Vec::new(),
             at_ms: at,
             state,
             created_ms: 0,
@@ -611,6 +735,62 @@ mod tests {
         assert_eq!(format_when(tomorrow, now), "mañana 09:05");
         let l = format_when(later, now);
         assert!(l.contains('/') && l.ends_with(" 08:00"), "{l}");
+    }
+
+    #[test]
+    fn parse_days() {
+        // Thursday.
+        let now = local_ms(2026, 12, 24, 10, 0).unwrap();
+        let at = |m, d, h| local_ms(if m == 12 { 2026 } else { 2027 }, m, d, h, 0);
+        for (text, want) in [
+            ("hoy 18:00", at(12, 24, 18)),
+            ("hoy 9:00", None),
+            ("lunes 9:00", at(12, 28, 9)),
+            ("el lunes a las 9:00", at(12, 28, 9)),
+            ("Sabado 9:00", at(12, 26, 9)),
+            // Today's weekday: today while there is time, else in a week.
+            ("jueves 11:00", at(12, 24, 11)),
+            ("jueves 9:00", at(12, 31, 9)),
+            ("31/12 18:00", at(12, 31, 18)),
+            ("2/1 18:00", at(1, 2, 18)),
+            ("31/2 18:00", None),
+            ("lunes", None),
+            ("luna 9:00", None),
+        ] {
+            assert_eq!(parse_when(text, now), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_long_form_names_the_day() {
+        let now = local_ms(2026, 12, 24, 10, 0).unwrap();
+        let say = |y, m, d| format_when_long(local_ms(y, m, d, 9, 5).unwrap(), now);
+        assert_eq!(say(2026, 12, 24), "hoy a las 09:05");
+        assert_eq!(say(2026, 12, 25), "mañana a las 09:05");
+        assert_eq!(say(2026, 12, 28), "el lunes 28 de diciembre a las 09:05");
+        assert_eq!(say(2027, 1, 5), "el martes 5 de enero de 2027 a las 09:05");
+        assert_eq!(local_parts(now), Some((2026, 12, 24, 10, 0)));
+    }
+
+    #[test]
+    fn attachments_are_saved_and_lists_without_them_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scheduled.json");
+        std::fs::write(
+            &path,
+            r#"[{"id":1,"destination":{"kind":"chat","thread_id":7},"text":"a","at_ms":5,
+                "state":"pending","created_ms":0}]"#,
+        )
+        .unwrap();
+        let mut f = ScheduledFile::open(&path).unwrap();
+        assert!(f.schedules()[0].attachments.is_empty());
+        let gone = dir.path().join("no.pdf");
+        let files = vec![path.clone(), gone.clone()];
+        let s = Schedule::new(2, Destination::Chat { thread_id: 7 }, "b", 6, 0);
+        f.push(s.with_attachments(files.clone())).unwrap();
+        let back = ScheduledFile::open(&path).unwrap();
+        assert_eq!(back.schedules()[1].attachments, files);
+        assert_eq!(back.schedules()[1].missing_attachments(), [gone.as_path()]);
     }
 
     #[test]

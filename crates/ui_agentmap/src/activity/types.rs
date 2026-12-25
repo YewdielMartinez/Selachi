@@ -98,6 +98,10 @@ impl ApprovalOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ActivityKind {
+    /// What the agent was asked to do (sessions read from OpenCode).
+    Prompt {
+        text: String,
+    },
     /// What the agent says. `streaming`: it is still being written.
     Message {
         text: String,
@@ -173,7 +177,10 @@ impl ActivityFilter {
         matches!(
             (self, kind),
             (ActivityFilter::All, _)
-                | (ActivityFilter::Messages, ActivityKind::Message { .. })
+                | (
+                    ActivityFilter::Messages,
+                    ActivityKind::Message { .. } | ActivityKind::Prompt { .. }
+                )
                 | (
                     ActivityFilter::Commands,
                     ActivityKind::Command(_) | ActivityKind::Approval { .. }

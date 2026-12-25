@@ -331,8 +331,8 @@ impl AgentMapView {
             div()
                 .id("agentmap-activity-feed")
                 .debug_selector(|| "agentmap-activity-feed".to_string())
-                .flex_1()
-                .min_h(px(0.0))
+                // its parent is a block box: `flex_1` would leave the list without height
+                .size_full()
                 .child(
                     list(
                         self.act.list.clone(),
@@ -416,6 +416,21 @@ impl AgentMapView {
         let t = self.theme;
         let expanded = self.act.expanded.contains(&ev.id);
         let (mark, body) = match &ev.kind {
+            ActivityKind::Prompt { text } => (
+                icon(Icon::Agents, 14.0, t.colors.accent).into_any_element(),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(t.typography.ui_size_xs))
+                            .text_color(t.colors.accent)
+                            .child("Encargo"),
+                    )
+                    .child(self.message_body(&ev, text, false, expanded, cx))
+                    .into_any_element(),
+            ),
             ActivityKind::Message { text, streaming } => (
                 self.message_mark(),
                 self.message_body(&ev, text, *streaming, expanded, cx),
@@ -475,7 +490,15 @@ impl AgentMapView {
         let c = t.colors;
         let ty = t.typography;
         let collapsible = needs_collapse(text);
-        let (shown, cut) = if collapsible && !expanded {
+        let prompt = matches!(ev.kind, ActivityKind::Prompt { .. });
+        let (shown, cut) = if collapsible && !expanded && prompt {
+            let head: Vec<&str> = text
+                .lines()
+                .take(crate::activity::MESSAGE_COLLAPSED_LINES)
+                .collect();
+            let head: String = head.join("\n").chars().take(360).collect();
+            (format!("{}…", head.trim_end()), false)
+        } else if collapsible && !expanded {
             let (tail, cut) = last_lines(text, crate::activity::MESSAGE_COLLAPSED_LINES);
             (tail, cut)
         } else {

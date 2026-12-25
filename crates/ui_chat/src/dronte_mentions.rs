@@ -232,38 +232,90 @@ pub fn rows_question(card: &MentionCard) -> String {
     }
 }
 
+/// Lines above which a mention's structure travels as an attachment (a chip in the message)
+/// instead of being written into the text (a 105-column table would bury the user's words).
+pub const INLINE_MAX_LINES: usize = 6;
+
+/// Structure (and approved rows) of hit `i` as Markdown, or `None` when its card is missing.
+fn mention_value(
+    hit: &MentionHit,
+    card: Option<&MentionCard>,
+    rows: Option<&Vec<Vec<Option<String>>>>,
+) -> Option<String> {
+    let card = card?;
+    let mut value = structure_markdown(&hit.token, card);
+    if let Some(extra_rows) = rows.filter(|rows| !rows.is_empty()) {
+        let table = rows_markdown(&card.columns, extra_rows);
+        if !table.is_empty() {
+            value.push('\n');
+            value.push_str(&table);
+        }
+    }
+    Some(value)
+}
+
+fn missing_hint(hit: &MentionHit) -> String {
+    format!(
+        "No se pudo consultar Dronte para {}; se dejó tal cual.",
+        hit.token
+    )
+}
+
 /// Expands every Dronte mention of `text` with the structure of its card. `rows[i]` are the rows
 /// the user approved for hit `i` (only after «Incluir»). Returns the rewritten text and one hint
 /// per mention whose card could not be obtained (its token is kept).
+#[cfg(test)]
 pub fn expand_mentions(
     text: &str,
     hits: &[MentionHit],
     cards: &[Option<MentionCard>],
     rows: &[Option<Vec<Vec<Option<String>>>>],
 ) -> (String, Vec<String>) {
+    let (text, blocks, hints) = split_mentions(text, hits, cards, rows, usize::MAX);
+    debug_assert!(blocks.is_empty());
+    (text, hints)
+}
+
+/// One mention structure that leaves the text to travel as an attachment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionBlock {
+    pub token: String,
+    pub markdown: String,
+}
+
+/// Like [`expand_mentions`], but a structure longer than `max_lines` lines stays out of the text:
+/// its token is kept where the user wrote it and the structure comes back as a [`MentionBlock`]
+/// (the composer sends it as an attachment, so the message reads as written). The same token
+/// mentioned twice yields one block.
+pub fn split_mentions(
+    text: &str,
+    hits: &[MentionHit],
+    cards: &[Option<MentionCard>],
+    rows: &[Option<Vec<Vec<Option<String>>>>],
+    max_lines: usize,
+) -> (String, Vec<MentionBlock>, Vec<String>) {
     let mut replacements = Vec::new();
+    let mut blocks: Vec<MentionBlock> = Vec::new();
     let mut hints = Vec::new();
     for (i, hit) in hits.iter().enumerate() {
-        let Some(Some(card)) = cards.get(i) else {
-            hints.push(format!(
-                "No se pudo consultar Dronte para {}; se dejó tal cual.",
-                hit.token
-            ));
+        let card = cards.get(i).and_then(Option::as_ref);
+        let extra = rows.get(i).and_then(Option::as_ref);
+        let Some(value) = mention_value(hit, card, extra) else {
+            hints.push(missing_hint(hit));
             continue;
         };
-        let mut value = structure_markdown(&hit.token, card);
-        if let Some(Some(extra_rows)) = rows.get(i)
-            && !extra_rows.is_empty()
-        {
-            let table = rows_markdown(&card.columns, extra_rows);
-            if !table.is_empty() {
-                value.push('\n');
-                value.push_str(&table);
+        if value.lines().count() > max_lines {
+            if !blocks.iter().any(|b| b.token == hit.token) {
+                blocks.push(MentionBlock {
+                    token: hit.token.clone(),
+                    markdown: value,
+                });
             }
+            continue;
         }
         replacements.push((hit.range.clone(), value));
     }
-    (apply_replacements(text, replacements), hints)
+    (apply_replacements(text, replacements), blocks, hints)
 }
 
 #[cfg(test)]
@@ -376,5 +428,37 @@ mod tests {
         let (kept, hints) = expand_mentions(text, &hits, &[None], &[None]);
         assert_eq!(kept, text);
         assert_eq!(hints.len(), 1);
+    }
+
+    #[test]
+    fn long_structures_leave_the_text_and_short_ones_stay_inline() {
+        let fichas = vec![
+            ("@clientes".to_string(), table()),
+            ("@clientes.nombre".to_string(), column()),
+        ];
+        let text = "En la tabla @clientes obtener precio y revisar @clientes.nombre antes, @clientes";
+        let hits = find_mentions(text, &fichas);
+        assert_eq!(hits.len(), 3);
+        let mut big = card(table(), None);
+        big.detail = Some(
+            std::iter::once("Tabla · 105 columnas".to_string())
+                .chain((0..105).map(|i| format!("col{i} varchar(10) NULL")))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let mut small = card(column(), None);
+        small.title = "clientes.nombre".into();
+        let cards = vec![Some(big.clone()), Some(small), Some(big)];
+        let (out, blocks, hints) =
+            split_mentions(text, &hits, &cards, &[None, None, None], INLINE_MAX_LINES);
+        assert!(hints.is_empty());
+        // The user's sentence is intact: the table token stays, only the column is expanded.
+        assert!(out.starts_with("En la tabla @clientes obtener precio"), "{out}");
+        assert!(out.ends_with(", @clientes"), "{out}");
+        assert!(out.contains("**@clientes.nombre**"));
+        assert!(!out.contains("col7 varchar"));
+        assert_eq!(blocks.len(), 1, "one block per token");
+        assert_eq!(blocks[0].token, "@clientes");
+        assert!(blocks[0].markdown.contains("col104 varchar(10) NULL"));
     }
 }

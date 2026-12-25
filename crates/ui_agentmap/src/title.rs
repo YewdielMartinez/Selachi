@@ -252,6 +252,10 @@ fn strip_task_label(s: &str) -> Option<String> {
 
 /// The first meaningful sentence of a prompt, short; `None` when everything is boilerplate.
 pub fn meaningful_sentence(text: &str) -> Option<String> {
+    // What the harness puts before this mark (its rules, the profile) is not the task.
+    let text = text
+        .split_once("=== TASK ===\n")
+        .map_or(text, |(_, task)| task);
     let mut in_fence = false;
     // Skipping a `=== SELACHI PROFILE … ===` block (until `=== END`) or a `HARD RULES` list (until a
     // blank line).
@@ -279,7 +283,7 @@ pub fn meaningful_sentence(text: &str) -> Option<String> {
             }
             continue;
         }
-        if lower.starts_with("=== selachi profile") || lower.starts_with("=== perfil") {
+        if lower.starts_with("=== selachi") || lower.starts_with("=== perfil") {
             skip_until_end = true;
             continue;
         }
@@ -359,6 +363,23 @@ mod tests {
 
         let prompt = "=== SELACHI PROFILE: Revisor ===\nSolo lectura. Cita archivo y línea.\n=== END SELACHI PROFILE ===\n\n=== TASK ===\nEscribe la migración de sesiones";
         assert_eq!(t(prompt), "Escribe la migración de sesiones");
+    }
+
+    #[test]
+    fn the_rules_selachi_adds_for_an_agent_never_name_the_run() {
+        let rules = "=== SELACHI: REGLAS PARA ESTE AGENTE ===\n- Ejecuta cada comando en primer plano";
+        let whole = format!(
+            "{rules}\n=== FIN DE LAS REGLAS ===\n\n=== PROBLEMAS DEL ENTORNO (opcional) ===\nSi algo te bloqueó, dilo.\n=== FIN PROBLEMAS DEL ENTORNO ===\n\n=== TASK ===\nDibuja los iconos"
+        );
+        assert_eq!(t(&whole), "Dibuja los iconos");
+        // the record cuts long prompts, here before the rules end: the thread's title is next
+        let cut = task_title(&TitleInput {
+            prompt: Some(rules),
+            thread_title: Some("agy: Dibuja los iconos"),
+            agent: "agy",
+            ..TitleInput::default()
+        });
+        assert_eq!(cut, "Dibuja los iconos");
     }
 
     #[test]

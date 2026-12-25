@@ -8,7 +8,8 @@ use std::time::Duration;
 use super::*;
 use crate::dronte::{Mention, MentionCard};
 use crate::dronte_mentions::{
-    MentionHit, expand_mentions, find_mentions, rows_question, structure_markdown,
+    INLINE_MAX_LINES, MentionHit, find_mentions, rows_question, split_mentions,
+    structure_markdown,
 };
 
 mod card;
@@ -182,12 +183,39 @@ impl Composer {
         let Some(pending) = self.pending_dronte.take() else {
             return;
         };
-        let (expanded, hints) =
-            expand_mentions(&pending.text, &pending.hits, &pending.cards, &pending.rows);
+        let mut emit = pending.emit;
+        let (expanded, hints) = match &mut emit {
+            // Long structures (a table with many columns) travel as attachments: the message keeps
+            // the user's words and the chat shows a chip instead of the whole schema.
+            Emit::Send { attachments }
+            | Emit::SendNow { attachments }
+            | Emit::Schedule { attachments, .. } => {
+                let (text, blocks, hints) = split_mentions(
+                    &pending.text,
+                    &pending.hits,
+                    &pending.cards,
+                    &pending.rows,
+                    INLINE_MAX_LINES,
+                );
+                let mut text = text;
+                for block in blocks {
+                    match save_dronte_text(&block.token, &block.markdown) {
+                        Ok(path) => attachments.push(path),
+                        Err(e) => {
+                            log::warn!("composer: failed to save a Dronte mention: {e}");
+                            // Without the file the structure still reaches the agent.
+                            text.push_str("\n\n");
+                            text.push_str(&block.markdown);
+                        }
+                    }
+                }
+                (text, hints)
+            }
+        };
         if let Some(hint) = hints.into_iter().next() {
             self.notice = Some(SharedString::from(hint));
         }
-        self.dispatch(expanded, pending.emit, cx);
+        self.dispatch(expanded, emit, cx);
         cx.notify();
     }
 
@@ -296,6 +324,27 @@ impl Composer {
                 .into_any_element(),
         )
     }
+}
+
+/// Saves the structure of a long Dronte mention as a pasted text named after its token
+/// (`pasted-text-dronte-clientes-<ts>-<seq>.txt`): the runtime inlines it into the prompt and the
+/// message shows it as a «@clientes» chip.
+fn save_dronte_text(token: &str, markdown: &str) -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(chat_core::pasted::PASTE_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let seq = super::PASTE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!(
+        "{}{}{}-{ts}-{seq}.txt",
+        chat_core::pasted::PASTED_TEXT_PREFIX,
+        chat_core::pasted::DRONTE_MARK,
+        chat_core::pasted::dronte_slug(token)
+    );
+    let path = dir.join(name);
+    std::fs::write(&path, markdown)?;
+    Ok(path)
 }
 
 /// Text sent for a single card (used by tests).

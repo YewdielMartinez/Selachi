@@ -1,4 +1,4 @@
-//! The command line: `selachi [--cwd <dir> | <dir>] [--version]`, and `selachi agent ...` / `selachi mcp`
+//! The command line: `selachi [--cwd <dir> | <dir> | selachi://...] [--version]`, and `selachi agent ...` / `selachi mcp`
 //! (forwarded to `selachi-agent.exe`, see [`forwarded_args`]).
 //!
 //! * `--cwd <dir>` (or `--cwd=<dir>`, or a bare `<dir>`): the folder the first tab opens in. The
@@ -20,6 +20,8 @@ pub struct Args {
     pub cwd: Option<PathBuf>,
     /// Print the version and exit.
     pub version: bool,
+    /// A `selachi://` link (what the registered URI scheme runs).
+    pub uri: Option<String>,
 }
 
 /// The folder a launch argument names: the directory itself, the parent of a file, `None` when it
@@ -58,6 +60,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>, base: &Path) -> Args {
                 out.cwd = folder_of(Path::new(v), base).or(out.cwd);
             }
             other if other.starts_with('-') => {}
+            other
+                if other
+                    .get(..10)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("selachi://")) =>
+            {
+                out.uri = Some(other.to_string());
+            }
             _ => out.cwd = folder_of(Path::new(&a), base).or(out.cwd),
         }
     }
@@ -258,6 +267,14 @@ mod tests {
     #[test]
     fn no_arguments_asks_for_nothing() {
         assert_eq!(parse(args(&[]), Path::new(".")), Args::default());
+    }
+
+    #[test]
+    fn a_selachi_link_is_not_a_folder() {
+        let got = parse(args(&["selachi://chat/4"]), Path::new("."));
+        assert_eq!(got.uri.as_deref(), Some("selachi://chat/4"));
+        assert_eq!(got.cwd, None);
+        assert_eq!(parse(args(&["quetzal://note/a"]), Path::new(".")).uri, None);
     }
 
     #[test]

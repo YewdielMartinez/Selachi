@@ -249,7 +249,8 @@ fn send_attachment_reaches_the_draft_never_sends_and_production_asks(cx: &mut Te
             .as_deref(),
         Some("Dronte · 2 filas")
     );
-    // Nothing was sent: the tab is still a draft and no thread exists.
+    // Nothing was sent: the tab is still a draft and no thread exists (the test process shares
+    // one chat database, so the threads the "Crear tarea" tests make do not count).
     let is_draft = vcx.update(|_, cx| {
         let tab = shell
             .read(cx)
@@ -265,7 +266,8 @@ fn send_attachment_reaches_the_draft_never_sends_and_production_asks(cx: &mut Te
                 .unwrap()
                 .read(cx)
                 .threads()
-                .is_empty()
+                .iter()
+                .all(|t| t.project_root.ends_with(super::eco_tasks::THREAD_PROJECT))
     });
     assert!(is_draft, "a Dronte attachment never sends the message");
     assert_eq!(
@@ -399,7 +401,7 @@ fn new_chat_from_dronte_prepares_a_focused_draft_and_never_sends(cx: &mut TestAp
     assert_eq!(text, "Revisa esta consulta");
     let composer = tab_composer(&shell, vcx, tab_id);
     assert_eq!(composer.read_with(vcx, |c, _| c.attachments().len()), 1);
-    // Nothing sent: the hub has no thread and the tab is still a draft.
+    // Nothing sent: the hub has no thread of this project and the tab is still a draft.
     let still_draft = vcx.update(|_, cx| {
         shell
             .read(cx)
@@ -409,7 +411,8 @@ fn new_chat_from_dronte_prepares_a_focused_draft_and_never_sends(cx: &mut TestAp
             .unwrap()
             .read(cx)
             .threads()
-            .is_empty()
+            .iter()
+            .all(|t| !crate::paths::same_path(&t.project_root, &project))
     });
     assert!(still_draft, "new_chat never sends the prompt");
 
@@ -671,10 +674,10 @@ fn dronte_setting_opens_and_closes_the_link_pipe(cx: &mut TestAppContext) {
     });
     vcx.run_until_parked();
     assert!(vcx.update(|_, cx| shell.read(cx).dronte.service().is_none()));
-    assert!(
-        dl::pipe::connect(&server).is_err(),
-        "off closes the pipe: no pipe is left open"
-    );
+    // Gone, not only busy: the connection made above may still be closing.
+    wait_until(vcx, "off closes the pipe: no pipe is left open", |_| {
+        dl::pipe::connect(&server).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    });
     // On again: a fresh pipe with the same name.
     vcx.update(|_, cx| {
         shell.update(cx, |s, cx| {

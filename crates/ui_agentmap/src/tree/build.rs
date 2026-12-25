@@ -58,7 +58,13 @@ pub(crate) fn make_node(
     let delegated = run.is_some() || thread.is_some_and(ThreadRecord::is_delegation);
     let title = match (&key, thread) {
         (NodeKey::Thread(_), t) if delegated => task_title(&TitleInput {
-            prompt: run.and_then(|r| r.prompt.as_deref()),
+            // `prompt` is cut short in the record: the rules in front may leave no task in it
+            prompt: run.and_then(|r| {
+                let whole = r.final_prompt.as_deref();
+                whole
+                    .filter(|p| p.contains("=== TASK ===\n"))
+                    .or(r.prompt.as_deref())
+            }),
             profile: run.and_then(|r| r.profile.as_deref()),
             thread_title: t.map(|t| t.title.as_str()),
             agent: &agent,
@@ -144,8 +150,12 @@ fn make_external_node(ext: &ExternalProc, project_roots: &[PathBuf]) -> MapNode 
         parent: None,
         children: Vec::new(),
         depth: 0,
-        title: crate::title::external_title(&ext.cmdline_redacted)
-            .unwrap_or_else(|| format!("{display} · PID {}", ext.pid)),
+        title: crate::title::external_title(&ext.cmdline_redacted).unwrap_or_else(|| {
+            match ext.pid {
+                0 => display.clone(),
+                pid => format!("{display} · PID {pid}"),
+            }
+        }),
         agent,
         mark,
         model: ext.model.clone(),

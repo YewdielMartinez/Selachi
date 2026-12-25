@@ -827,6 +827,7 @@ fn main() {
                         .as_ref()
                         .and_then(|pid| scan_sessions.iter().find(|x| &x.id == pid))
                         .map(agents_svc::SessionSummary::name),
+                    session_id: None,
                 },
                 s.tokens,
                 s.cost_usd,
@@ -1074,6 +1075,7 @@ fn main() {
                                         parent_title: Some(
                                             "Migrar la autenticación a OAuth".into(),
                                         ),
+                                        session_id: None,
                                     },
                                     cx,
                                 );

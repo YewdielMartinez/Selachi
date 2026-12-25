@@ -137,7 +137,10 @@ pub struct ModelOption {
 /// Claude Code's models: (full id passed to `--model`, name shown, alias the CLI also accepts).
 /// `claude --help`: "--model: an alias for the latest model (e.g. 'fable', 'opus', 'sonnet') or a
 /// model's full name". We pass the full id and show the versioned name.
-const CLAUDE_MODELS: [(&str, &str, &str); 4] = [
+/// Newest first: `pretty_model` maps a bare alias to the first entry of its family.
+const CLAUDE_MODELS: [(&str, &str, &str); 6] = [
+    ("claude-opus-5-6", "Opus 5.6", "opus"),
+    ("claude-sonnet-5-6", "Sonnet 5.6", "sonnet"),
     ("claude-opus-5-5", "Opus 5.5", "opus"),
     ("claude-sonnet-5-5", "Sonnet 5.5", "sonnet"),
     ("claude-haiku-5-5", "Haiku 5.5", "haiku"),
@@ -181,7 +184,7 @@ pub fn models_for(kind: &AgentKind, catalog: &[ModelInfo]) -> Vec<ModelOption> {
     }
 }
 
-/// `claude-opus-5-5` -> `Opus 5.5`; the alias `opus` -> `Opus 5.5` (the catalogue's latest);
+/// `claude-opus-5-5` -> `Opus 5.5`; the alias `opus` -> `Opus 5.6` (the catalogue's latest);
 /// `claude-opus-4-5-20251101` -> `Opus 4.5`; `claude-3-5-sonnet-20241022` -> `Sonnet 3.5`;
 /// anything else is returned as is.
 pub fn pretty_model(id: &str) -> String {
@@ -509,14 +512,14 @@ mod tests {
         assert_eq!(pretty_model("claude-fable-5-2"), "Fable 5.2");
         assert_eq!(
             pretty_model("opus"),
-            "Opus 5.5",
+            "Opus 5.6",
             "aliases show the version they resolve to"
         );
-        assert_eq!(pretty_model("opus[1m]"), "Opus 5.5");
+        assert_eq!(pretty_model("opus[1m]"), "Opus 5.6");
         assert_eq!(pretty_model("claude-haiku-5-5-20260101"), "Haiku 5.5");
         assert_eq!(pretty_model("gpt-5-codex"), "gpt-5-codex");
         assert_eq!(model_label(None), "Modelo");
-        assert_eq!(model_label(Some("sonnet")), "Sonnet 5.5");
+        assert_eq!(model_label(Some("sonnet")), "Sonnet 5.6");
     }
 
     #[test]
@@ -532,9 +535,9 @@ mod tests {
         let claude = models_for(&AgentKind::ClaudeCode, &[]);
         assert_eq!(
             claude.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
-            ["Opus 5.5", "Sonnet 5.5", "Haiku 5.5", "Fable 5.2"]
+            ["Opus 5.6", "Sonnet 5.6", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5", "Fable 5.2"]
         );
-        assert_eq!(claude[0].id, "claude-opus-5-5");
+        assert_eq!(claude[0].id, "claude-opus-5-6");
         assert!(models_for(&AgentKind::Codex, &[]).is_empty());
         let cat = [ModelInfo {
             id: "gpt-5.6".into(),

@@ -647,6 +647,7 @@ fn the_menu_of_a_project_offers_new_terminal_chat_and_remove(cx: &mut TestAppCon
             "Nueva terminal aquí",
             "Nuevo chat aquí",
             "Renombrar proyecto",
+            "Conexiones de Dronte",
             "Quitar de la lista"
         ])
     );

@@ -1,4 +1,6 @@
-//! Servers Selachi manages itself (M1): Dronte's MCP server (`<dronte.exe> --mcp`).
+//! Servers Selachi manages itself (M1): Dronte's and Quetzal's MCP servers (`<app.exe> --mcp`).
+//! Both work the same way; what follows about Dronte holds for Quetzal («Ruta de Quetzal»,
+//! `%LOCALAPPDATA%\Programs\Quetzal\quetzal.exe`, the `quetzal` entry).
 //!
 //! Detection only looks at the configured path («Ruta de Dronte») and Dronte's installer folder
 //! under `%LOCALAPPDATA%\Programs\Dronte\dronte.exe`; nothing is probed or launched. When the
@@ -18,19 +20,63 @@ use crate::model::{
 pub const DRONTE_SERVER_KEY: &str = "dronte";
 /// Label shown in the MCP panel.
 pub const DRONTE_DISPLAY_NAME: &str = "Dronte (bases de datos)";
+/// Name of the `quetzal` entry in the agents' MCP configuration.
+pub const QUETZAL_SERVER_KEY: &str = "quetzal";
+/// Label shown in the MCP panel.
+pub const QUETZAL_DISPLAY_NAME: &str = "Quetzal (tareas y notas)";
+/// Set by Selachi on every chat's agent process: Quetzal signs the agent's claims with it, so two
+/// chats never share an identity.
+pub const QUETZAL_SESSION_ENV: &str = "QUETZAL_SESSION_ID";
+
+impl ManagedKind {
+    /// Name of the entry in the agents' configuration.
+    pub fn server_key(self) -> &'static str {
+        match self {
+            ManagedKind::Dronte => DRONTE_SERVER_KEY,
+            ManagedKind::Quetzal => QUETZAL_SERVER_KEY,
+        }
+    }
+
+    /// Label shown in the MCP panel.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ManagedKind::Dronte => DRONTE_DISPLAY_NAME,
+            ManagedKind::Quetzal => QUETZAL_DISPLAY_NAME,
+        }
+    }
+
+    /// Installer folder under `%LOCALAPPDATA%\Programs` and executable name.
+    fn install(self) -> (&'static str, &'static str) {
+        match self {
+            ManagedKind::Dronte => ("Dronte", "dronte.exe"),
+            ManagedKind::Quetzal => ("Quetzal", "quetzal.exe"),
+        }
+    }
+}
 
 /// The Dronte executable, if it is installed: the «Ruta de Dronte» setting when that file exists,
 /// else `%LOCALAPPDATA%\Programs\Dronte\dronte.exe`.
 pub fn dronte_exe(custom: Option<&Path>, local_app_data: Option<&Path>) -> Option<PathBuf> {
+    managed_exe(ManagedKind::Dronte, custom, local_app_data)
+}
+
+/// [`dronte_exe`] for Quetzal.
+pub fn quetzal_exe(custom: Option<&Path>, local_app_data: Option<&Path>) -> Option<PathBuf> {
+    managed_exe(ManagedKind::Quetzal, custom, local_app_data)
+}
+
+fn managed_exe(
+    kind: ManagedKind,
+    custom: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
     if let Some(path) = custom.filter(|p| !p.as_os_str().is_empty())
         && path.is_file()
     {
         return Some(path.to_path_buf());
     }
-    let default = local_app_data?
-        .join("Programs")
-        .join("Dronte")
-        .join("dronte.exe");
+    let (folder, file) = kind.install();
+    let default = local_app_data?.join("Programs").join(folder).join(file);
     default.is_file().then_some(default)
 }
 
@@ -43,10 +89,23 @@ pub fn dronte_server(paths: &DiscoveryPaths) -> Option<McpServer> {
     Some(server_for(&exe, paths.dronte_enabled))
 }
 
+/// The managed Quetzal server for `paths`, or `None` when Quetzal is not installed.
+pub fn quetzal_server(paths: &DiscoveryPaths) -> Option<McpServer> {
+    let exe = quetzal_exe(
+        paths.quetzal_path.as_deref(),
+        paths.local_app_data.as_deref(),
+    )?;
+    Some(managed_row(ManagedKind::Quetzal, &exe, paths.quetzal_enabled))
+}
+
 /// Model row of the managed Dronte server (`<exe> --mcp`), disabled by default.
 pub fn server_for(exe: &Path, enabled: bool) -> McpServer {
+    managed_row(ManagedKind::Dronte, exe, enabled)
+}
+
+fn managed_row(kind: ManagedKind, exe: &Path, enabled: bool) -> McpServer {
     McpServer {
-        name: DRONTE_DISPLAY_NAME.to_string(),
+        name: kind.display_name().to_string(),
         source: McpSource::new(Agent::Selachi, exe.to_path_buf(), None),
         transport: Transport::Stdio {
             command: exe.display().to_string(),
@@ -55,38 +114,80 @@ pub fn server_for(exe: &Path, enabled: bool) -> McpServer {
         env_keys: Vec::new(),
         header_keys: Vec::new(),
         managed: Some(ManagedServer {
-            kind: ManagedKind::Dronte,
+            kind,
             enabled,
         }),
     }
 }
 
-/// What [`register_dronte`] / [`unregister_dronte`] touched.
+/// What a registration or its removal touched.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegistrationReport {
     /// Config files that were modified.
     pub files: Vec<PathBuf>,
 }
 
-/// Registers the `dronte` MCP server in every existing global config under `home` (and the
+/// Registers the MCP server of `kind` in every existing global config under `home` (and the
 /// project `.mcp.json` when `project_root` has one). Only files that already exist are touched.
+pub fn register_managed(
+    kind: ManagedKind,
+    home: &Path,
+    project_root: Option<&Path>,
+    exe: &Path,
+) -> Result<RegistrationReport, String> {
+    update_configs(kind, home, project_root, Some(exe))
+}
+
+/// Removes the entry of `kind` this module wrote. Other entries stay untouched.
+pub fn unregister_managed(
+    kind: ManagedKind,
+    home: &Path,
+    project_root: Option<&Path>,
+) -> Result<RegistrationReport, String> {
+    update_configs(kind, home, project_root, None)
+}
+
+/// [`register_managed`] for Dronte.
 pub fn register_dronte(
     home: &Path,
     project_root: Option<&Path>,
     exe: &Path,
 ) -> Result<RegistrationReport, String> {
-    update_configs(home, project_root, Some(exe))
+    register_managed(ManagedKind::Dronte, home, project_root, exe)
 }
 
-/// Removes the `dronte` entry this module wrote. Other entries stay untouched.
+/// [`unregister_managed`] for Dronte.
 pub fn unregister_dronte(
     home: &Path,
     project_root: Option<&Path>,
 ) -> Result<RegistrationReport, String> {
-    update_configs(home, project_root, None)
+    unregister_managed(ManagedKind::Dronte, home, project_root)
+}
+
+/// Whether the global configuration `agent` reads under `home` declares Quetzal's server.
+/// `claude_dir` is the account folder of a Claude chat that does not use the default one.
+pub fn quetzal_registered(home: &Path, agent: Agent, claude_dir: Option<&Path>) -> bool {
+    let file = match agent {
+        Agent::ClaudeCode => claude_dir.unwrap_or(home).join(".claude.json"),
+        Agent::Codex => home.join(".codex").join("config.toml"),
+        Agent::Opencode => home.join(".config").join("opencode").join("opencode.json"),
+        Agent::Gemini => home.join(".gemini").join("settings.json"),
+        _ => return false,
+    };
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    if agent == Agent::Codex {
+        let header = format!("[mcp_servers.{QUETZAL_SERVER_KEY}]");
+        return text.lines().any(|l| l.trim() == header);
+    }
+    let table = if agent == Agent::Opencode { "mcp" } else { "mcpServers" };
+    serde_json::from_str::<Value>(&text)
+        .is_ok_and(|root| root[table].get(QUETZAL_SERVER_KEY).is_some())
 }
 
 fn update_configs(
+    kind: ManagedKind,
     home: &Path,
     project_root: Option<&Path>,
     exe: Option<&Path>,
@@ -96,21 +197,21 @@ fn update_configs(
     let claude = home.join(".claude.json");
     if claude.is_file() {
         update_json_file(&claude, |root| {
-            update_json_servers(root, "mcpServers", exe, claude_style)
+            update_json_servers(root, "mcpServers", kind, exe, claude_style)
         })?;
         report.files.push(claude);
     }
 
     let codex = home.join(".codex").join("config.toml");
     if codex.is_file() {
-        update_codex(&codex, exe)?;
+        update_codex(&codex, kind, exe)?;
         report.files.push(codex);
     }
 
     let opencode = home.join(".config").join("opencode").join("opencode.json");
     if opencode.is_file() {
         update_json_file(&opencode, |root| {
-            update_json_servers(root, "mcp", exe, opencode_style)
+            update_json_servers(root, "mcp", kind, exe, opencode_style)
         })?;
         report.files.push(opencode);
     }
@@ -118,7 +219,7 @@ fn update_configs(
     let gemini = home.join(".gemini").join("settings.json");
     if gemini.is_file() {
         update_json_file(&gemini, |root| {
-            update_json_servers(root, "mcpServers", exe, claude_style)
+            update_json_servers(root, "mcpServers", kind, exe, claude_style)
         })?;
         report.files.push(gemini);
     }
@@ -127,7 +228,7 @@ fn update_configs(
         let local = project.join(".mcp.json");
         if local.is_file() {
             update_json_file(&local, |root| {
-                update_json_servers(root, "mcpServers", exe, claude_style)
+                update_json_servers(root, "mcpServers", kind, exe, claude_style)
             })?;
             report.files.push(local);
         }
@@ -160,6 +261,7 @@ fn update_json_file(path: &Path, edit: impl FnOnce(&mut Value)) -> Result<(), St
 fn update_json_servers(
     root: &mut Value,
     table: &str,
+    kind: ManagedKind,
     exe: Option<&Path>,
     style: fn(&Path) -> Value,
 ) {
@@ -168,7 +270,7 @@ fn update_json_servers(
     };
     if exe.is_none() {
         if let Some(servers) = object.get_mut(table).and_then(Value::as_object_mut) {
-            servers.remove(DRONTE_SERVER_KEY);
+            servers.remove(kind.server_key());
         }
         return;
     }
@@ -179,13 +281,19 @@ fn update_json_servers(
         *servers = Value::Object(Map::new());
     }
     if let (Some(map), Some(exe)) = (servers.as_object_mut(), exe) {
-        map.insert(DRONTE_SERVER_KEY.to_string(), style(exe));
+        map.insert(kind.server_key().to_string(), style(exe));
     }
 }
 
-fn codex_section(exe: &Path) -> String {
+fn codex_section(kind: ManagedKind, exe: &Path) -> String {
     let command = toml_string(&exe.display().to_string());
-    format!("[mcp_servers.{DRONTE_SERVER_KEY}]\ncommand = {command}\nargs = [\"--mcp\"]\n")
+    let key = kind.server_key();
+    // Codex hands an MCP server only the variables it is told to forward.
+    let forward = match kind {
+        ManagedKind::Quetzal => format!("env_vars = [\"{QUETZAL_SESSION_ENV}\"]\n"),
+        ManagedKind::Dronte => String::new(),
+    };
+    format!("[mcp_servers.{key}]\ncommand = {command}\nargs = [\"--mcp\"]\n{forward}")
 }
 
 /// A TOML basic string: JSON string escaping is compatible for the characters paths use.
@@ -193,11 +301,11 @@ fn toml_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-fn update_codex(path: &Path, exe: Option<&Path>) -> Result<(), String> {
+fn update_codex(path: &Path, kind: ManagedKind, exe: Option<&Path>) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let header = format!("[mcp_servers.{DRONTE_SERVER_KEY}]");
+    let header = format!("[mcp_servers.{}]", kind.server_key());
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    // Drop an existing `[mcp_servers.dronte]` section (until the next `[` heading).
+    // Drop an existing section of this server (until the next `[` heading).
     if let Some(start) = lines.iter().position(|l| l.trim() == header) {
         let mut end = start + 1;
         while end < lines.len() && !lines[end].trim_start().starts_with('[') {
@@ -222,7 +330,7 @@ fn update_codex(path: &Path, exe: Option<&Path>) -> Result<(), String> {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&codex_section(exe));
+        out.push_str(&codex_section(kind, exe));
     } else if !out.is_empty() {
         out.push('\n');
     }

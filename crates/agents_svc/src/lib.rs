@@ -24,6 +24,7 @@ pub mod live_limits;
 pub mod model;
 pub mod opencode;
 pub mod opencode_session;
+pub mod opencode_v2;
 pub mod pricing;
 pub mod query;
 pub mod range;
@@ -37,6 +38,9 @@ pub use external::{usage_for_external, UsageEstimate};
 pub use ingest::{IngestConfig, Ingestor, ScanReport, SourceKind};
 pub use model::{Agent, FileTouch, RateLimitSnapshot, TokenCounts, UsageEvent, UsageExtras};
 pub use opencode_session::{sessions_in_projects, SessionSummary};
+pub use opencode_v2::{
+    session_activity, EntryKind, SessionEntry, ToolState, MAX_ACTIVITY_ENTRIES, MAX_OUTPUT_CHARS,
+};
 pub use pricing::{ModelPrice, PricingTable, COST_LABEL};
 pub use query::{AgentUsage, BranchUsage, BurnRate, FileTouched, Forecast, ReportedCost};
 pub use range::{Bounds, Range};

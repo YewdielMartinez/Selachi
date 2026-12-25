@@ -1,4 +1,4 @@
-//! `ui_notes`: the notes panel (ECOSISTEMA 5.1) on top of `notes_core`.
+//! `ui_notes`: the notes panel (ECOSISTEMA 5.1) on top of `eco_notes` (imported as `notes_core`).
 //!
 //! * [`NotesModel`]: the notes of the active project (`<proyecto>/.selachi/notes`) and the global
 //!   ones (`%APPDATA%\Selachi\notes`), shared by the panel and the app shell.

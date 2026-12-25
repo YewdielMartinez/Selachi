@@ -75,6 +75,9 @@ claude_statusline_hook = false
 oauth_usage_endpoint = false
 # Cuenta que usan los chats nuevos de Claude ("" = la cuenta por defecto, sin CLAUDE_CONFIG_DIR).
 active_claude_account = ""
+# Tope en KB de la memoria del proyecto (notas «type: memory») que recibe el agente al empezar
+# una sesión de chat. 0 la desactiva.
+memory_kb = 8
 
 # Límites en línea del panel de Uso: se consultan solo mientras el panel está abierto (al abrirlo y
 # cada 5 min; con «Actualizar» al momento). Cerrado el panel no hay peticiones. Sin credenciales de
@@ -376,5 +379,12 @@ enabled = true
 # Ruta de Dronte: ejecutable alternativo si no está en %LOCALAPPDATA%\Programs\Dronte.
 # path = 'C:\Program Files\Dronte\dronte.exe'
 # Dronte (bases de datos) en el panel MCP: activado, registra el servidor MCP `dronte` para los
+# agentes. Apagado por defecto.
+mcp_enabled = false
+
+[quetzal]
+# Ruta de Quetzal: ejecutable alternativo si no está en %LOCALAPPDATA%\Programs\Quetzal.
+# path = 'C:\Program Files\Quetzal\quetzal.exe'
+# Quetzal (tareas y notas) en el panel MCP: activado, registra el servidor MCP `quetzal` para los
 # agentes. Apagado por defecto.
 mcp_enabled = false

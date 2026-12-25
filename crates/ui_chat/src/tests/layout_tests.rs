@@ -747,3 +747,31 @@ fn plans_panel_is_a_drawer_over_a_narrow_chat(cx: &mut TestAppContext) {
         "a drawer does not narrow the chat: {before} -> {after}"
     );
 }
+
+#[gpui::test]
+fn dragging_a_table_border_resizes_the_columns(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, point};
+    let md = "| Clave | Nombre | Ciudad |\n| --- | --- | --- |\n| 1 | Ana | Monterrey |\n| 2 | Luis | Saltillo |\n";
+    let (_e, _view, vcx) = narrow_thread(cx, "tabla", md, 900.0);
+    let sel = "md-table-resize-0-0";
+    let before = ui_kit::testing::bounds_of(vcx, sel).expect("border handle of column 1");
+    assert!(ui_kit::testing::bounds_of(vcx, "md-table-resize-0-2").is_none(), "no handle after the last column");
+    let at = before.center();
+    vcx.simulate_mouse_move(at, None, Modifiers::none());
+    vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    let to = point(at.x + px(80.0), at.y);
+    vcx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    let after = ui_kit::testing::bounds_of(vcx, sel).expect("handle after drag");
+    let moved = f32::from(after.left() - before.left());
+    assert!((moved - 80.0).abs() < 2.0, "border follows the mouse: moved {moved}");
+    // The next border did not move: the width came from the neighbour column.
+    // Moving the mouse after the release does nothing.
+    vcx.simulate_mouse_move(point(to.x + px(60.0), to.y), None, Modifiers::none());
+    vcx.run_until_parked();
+    let still = ui_kit::testing::bounds_of(vcx, sel).unwrap();
+    assert_eq!(still.left(), after.left());
+}

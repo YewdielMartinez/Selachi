@@ -61,7 +61,7 @@ impl SessionSummary {
     }
 }
 
-fn open_read_only(db: &Path) -> Option<Connection> {
+pub(crate) fn open_read_only(db: &Path) -> Option<Connection> {
     if !db.is_file() {
         return None;
     }
@@ -72,7 +72,16 @@ fn open_read_only(db: &Path) -> Option<Connection> {
     .ok()
 }
 
-/// Reads the sessions updated at or after `since_ms` whose directory is inside one of `projects`.
+/// Billable tokens: input + output + reasoning.
+pub(crate) fn billable(input: i64, output: i64, reasoning: i64) -> u64 {
+    [input, output, reasoning]
+        .into_iter()
+        .fold(0, |sum, n| sum.saturating_add(u64::try_from(n).unwrap_or(0)))
+}
+
+/// Reads the sessions updated at or after `since_ms` whose directory is inside one of `projects`,
+/// newest first, from the 2.x tables ([`crate::opencode_v2`]) and the old ones; a session in both
+/// is taken from 2.x.
 ///
 /// `projects` is required: the map only shows sessions of a project open in Selachi. A missing or
 /// unreadable database (or one without the session tables) gives an empty list, never an error.
@@ -83,6 +92,19 @@ pub fn sessions_in_projects(db: &Path, projects: &[PathBuf], since_ms: i64) -> V
     let Some(conn) = open_read_only(db) else {
         return Vec::new();
     };
+    let roots: Vec<String> = projects
+        .iter()
+        .map(|p| normalize_path(&p.to_string_lossy()))
+        .collect();
+    let (mut out, v2_ids) = crate::opencode_v2::summaries(&conn, &roots, since_ms);
+    let old = old_sessions(&conn, &roots, since_ms);
+    out.extend(old.into_iter().filter(|s| !v2_ids.contains(&s.id)));
+    out.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
+    out
+}
+
+/// The sessions of the 1.x tables.
+fn old_sessions(conn: &Connection, roots: &[String], since_ms: i64) -> Vec<SessionSummary> {
     let mut stmt = match conn.prepare(
         "SELECT id, parent_id, directory, title, time_created, time_updated,
                 cost, tokens_input, tokens_output, tokens_reasoning, model
@@ -112,10 +134,6 @@ pub fn sessions_in_projects(db: &Path, projects: &[PathBuf], since_ms: i64) -> V
         return Vec::new();
     };
 
-    let roots: Vec<String> = projects
-        .iter()
-        .map(|p| normalize_path(&p.to_string_lossy()))
-        .collect();
     let mut out = Vec::new();
     for row in rows.flatten() {
         let (
@@ -135,11 +153,8 @@ pub fn sessions_in_projects(db: &Path, projects: &[PathBuf], since_ms: i64) -> V
         if !roots.iter().any(|r| path_within(r, &directory)) {
             continue;
         }
-        let tokens = u64::try_from(input.max(0))
-            .unwrap_or(0)
-            .saturating_add(u64::try_from(output.max(0)).unwrap_or(0))
-            .saturating_add(u64::try_from(reasoning.max(0)).unwrap_or(0));
-        let (finish, last_step) = last_turn(&conn, &id);
+        let tokens = billable(input, output, reasoning);
+        let (finish, last_step) = last_turn(conn, &id);
         let finished = finish
             .as_deref()
             .is_some_and(|f| !f.is_empty() && f != "tool-calls");
@@ -171,7 +186,7 @@ fn name_or_id(title: &str, id: &str) -> String {
 }
 
 /// `providerID/id` from the session's model JSON, else `id`, else `None`.
-fn parse_model(raw: Option<&str>) -> Option<String> {
+pub(crate) fn parse_model(raw: Option<&str>) -> Option<String> {
     let raw = raw?.trim();
     if raw.is_empty() {
         return None;
@@ -259,7 +274,7 @@ fn last_tool_step(conn: &Connection, session_id: &str) -> Option<String> {
     None
 }
 
-fn cap_chars(s: &str, max: usize) -> String {
+pub(crate) fn cap_chars(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
     if s.chars().count() > max {
         out.push('…');
@@ -268,7 +283,7 @@ fn cap_chars(s: &str, max: usize) -> String {
 }
 
 /// Case-insensitive, component-aware containment (`C:\repo` contains `C:\repo\src\a`).
-fn path_within(root: &str, path: &str) -> bool {
+pub(crate) fn path_within(root: &str, path: &str) -> bool {
     let p = normalize_path(path);
     let r = normalize_path(root);
     let r = r.trim_end_matches('/');

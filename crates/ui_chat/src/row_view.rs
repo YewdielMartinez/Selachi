@@ -476,8 +476,23 @@ impl ChatView {
                                                 .map(|n| n.to_string_lossy().to_string())
                                                 .unwrap_or_default();
                                             if chat_core::pasted::is_pasted_text(p) {
-                                                // Sent inline to the agent; the chip opens it.
+                                                // Sent inline to the agent; the chip opens it. A
+                                                // long Dronte mention shows its `@token`.
                                                 let open = p.display().to_string();
+                                                let dronte = chat_core::pasted::dronte_token(p);
+                                                let (chip_icon, chip_label, chip_tip) =
+                                                    match dronte {
+                                                        Some(token) => (
+                                                            Icon::Grid,
+                                                            token,
+                                                            "Estructura de Dronte · enviada completa al agente · clic para abrirla",
+                                                        ),
+                                                        None => (
+                                                            Icon::Note,
+                                                            "Texto pegado".to_string(),
+                                                            "Texto pegado · enviado completo al agente · clic para abrirlo",
+                                                        ),
+                                                    };
                                                 div()
                                                     .id(SharedString::from(format!(
                                                         "msg-paste-{}",
@@ -494,12 +509,9 @@ impl ChatView {
                                                     .text_size(px(ty.ui_size_sm))
                                                     .text_color(c.text)
                                                     .cursor_pointer()
-                                                    .tooltip(Tooltip::text(
-                                                        &t,
-                                                        "Texto pegado · enviado completo al agente · clic para abrirlo",
-                                                    ))
-                                                    .child(icon(Icon::Note, 14.0, c.muted))
-                                                    .child("Texto pegado")
+                                                    .tooltip(Tooltip::text(&t, chip_tip))
+                                                    .child(icon(chip_icon, 14.0, c.muted))
+                                                    .child(SharedString::from(chip_label))
                                                     .on_click(cx.listener(
                                                         move |this, _: &ClickEvent, _, cx| {
                                                             let ev = crate::hub::ChatEvent::OpenPath {

@@ -185,7 +185,7 @@ const OPEN_MAPS: &[&str] = &[
 ];
 
 /// `Option` keys that Settings can clear; absent from the new config means "remove from the file".
-const OPTIONAL_KEYS: &[&str] = &["dronte.path"];
+const OPTIONAL_KEYS: &[&str] = &["dronte.path", "quetzal.path"];
 
 fn merge_table(old: &mut Table, new: &Table, defaults: Option<&Table>, path: &str) {
     for (key, new_item) in new.iter() {

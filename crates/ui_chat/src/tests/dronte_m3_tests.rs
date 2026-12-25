@@ -164,10 +164,21 @@ fn dronte_send_include_requests_rows_and_appends_them(cx: &mut TestAppContext) {
     testing::click_id(vcx, "dronte-rows-include");
     settle(vcx, "send after Incluir", |_| !events.borrow().is_empty());
     assert_eq!(fake.count("rows"), 1);
-    let sent = match events.borrow().first() {
-        Some(ComposerEvent::Send { text, .. }) => text.clone(),
+    let (text, attachments) = match events.borrow().first() {
+        Some(ComposerEvent::Send { text, attachments }) => (text.clone(), attachments.clone()),
         other => panic!("expected Send, got {other:?}"),
     };
+    // Structure plus rows is long: the message keeps the token and the rows travel as a
+    // «@resultado» attachment (inlined into the prompt by the runtime).
+    assert_eq!(text.trim(), "@resultado", "{text}");
+    assert_eq!(attachments.len(), 1, "{attachments:?}");
+    assert_eq!(
+        chat_core::pasted::dronte_token(&attachments[0]).as_deref(),
+        Some("@resultado")
+    );
+    let sent = std::fs::read_to_string(&attachments[0]).unwrap();
+    let _ = std::fs::remove_file(&attachments[0]);
+    assert!(sent.contains("**@resultado**"), "{sent}");
     assert!(sent.contains("Columnas: id, nombre"));
     assert!(sent.contains("| id | nombre |"), "{sent}");
     assert!(sent.contains("| 1 | Ana |"), "{sent}");

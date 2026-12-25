@@ -75,6 +75,8 @@ mod hub;
 pub mod limit_card;
 mod lineage;
 mod md;
+mod md_table_resize;
+mod memory;
 mod mentions;
 mod options;
 mod panel;
@@ -96,6 +98,7 @@ pub mod tint;
 mod util;
 mod viewer;
 mod welcome;
+mod when_picker;
 mod widgets;
 
 mod artifacts;
@@ -107,13 +110,15 @@ mod fake;
 mod tests;
 
 pub use chat_view::{ChatView, ChatViewEvent, DraftSpec, READING_WIDTH_XL, ViewMode, XL_FROM};
+pub use when_picker::{WHEN_PICKER_W, WhenEvent, WhenPicker};
 pub use columns::{ColumnSet, ColumnsView, MAX_COLUMNS};
 pub use compare::{
     CompareOutcome, CompareSpec, CompareView, MIN_AGENTS, RunMetrics, RunSnapshot, RunSummary,
     StartedRun, collect_metrics, load_diff, merge_plan, prepare_runs, summarize,
 };
 pub use composer::{
-    ButtonMode, Composer, ComposerEvent, ComposerState, Popup, Preview, button_mode, is_image_path,
+    ButtonMode, Composer, ComposerEvent, ComposerState, Popup, Preview, button_mode,
+    clipboard_files, is_image_path,
 };
 pub use dronte::{
     DraggedTable, DronteApi, DronteClient, DronteDiagram, DronteIssue, DrontePresence,
@@ -131,6 +136,7 @@ pub use lineage::{
     subagents_summary, task_title_of, visible_rows,
 };
 pub use md::{MdBody, ParsedMd, dronte_sql_block, parse_markdown, render_md, render_md_selectable};
+pub use memory::{DEFAULT_CAP_BYTES as MEMORY_CAP_BYTES, MemorySource};
 pub use mentions::{MentionQuery, filter_files, mention_at, walk_files};
 pub use options::{
     AgentOption, ChatStart, EFFORTS, ModelOption, PERMISSION_ORDER, agent_from_name, agent_mark,

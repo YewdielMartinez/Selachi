@@ -135,6 +135,7 @@ pub enum ChatEvent {
     Schedule {
         thread: ThreadId,
         text: String,
+        attachments: Vec<PathBuf>,
         at_ms: i64,
     },
     /// A file path in a message was clicked: open it in the viewer at `line` when known. `path`
@@ -152,6 +153,18 @@ pub enum ChatEvent {
     /// "Enviar a la terminal": type `text` into the active terminal (the host decides whether
     /// it is typed or run).
     SendToTerminal { text: String },
+    /// "Guardar en Quetzal": `message` is one message of `thread`, `None` the whole conversation.
+    SaveToQuetzal {
+        thread: ThreadId,
+        message: Option<String>,
+        /// "Guardar como memoria": the note is `type: memory`.
+        memory: bool,
+    },
+    /// "Crear tarea" from a message, a selection or a plan of `thread`: the host shows the
+    /// dialog with `text` for the user to edit. Nothing is created from here.
+    CreateTask { thread: ThreadId, text: String },
+    /// "Abrir en Quetzal" on a note of the memory panel.
+    OpenMemoryNote { path: PathBuf, global: bool },
     /// "Nuevo chat igual que este": open a new chat with the agent, model, effort and permission
     /// of `thread` (the host may call [`ChatHub::new_like_tab`]).
     NewLike { thread: ThreadId },
@@ -313,6 +326,12 @@ pub struct ChatHub {
     /// The user's taste files (`~/.selachi`). `None` without a home, and in tests, which give
     /// their own with [`Self::set_taste_store`] (a test never reads the real home).
     taste: Option<chat_core::taste::TasteStore>,
+    /// Where the project memory is read from (see [`crate::memory`]); set by the host.
+    memory_source: Option<crate::memory::MemorySource>,
+    /// Bumped when the notes change: views read them again.
+    memory_epoch: u64,
+    /// Watches the note folders of the memory; started by the first view that reads it.
+    memory_watch: Option<(store::NotesWatcher, Task<()>)>,
     error: Option<String>,
     _pump: Task<()>,
 }
@@ -326,12 +345,17 @@ pub fn compact_key(kind: &AgentKind) -> String {
 }
 
 impl EventEmitter<ChatEvent> for ChatHub {}
+impl EventEmitter<MemoryChanged> for ChatHub {}
 impl EventEmitter<ThreadUpdate> for ChatHub {}
 impl EventEmitter<FilesReady> for ChatHub {}
 impl EventEmitter<OpenFile> for ChatHub {}
 impl EventEmitter<ModelsReady> for ChatHub {}
 impl EventEmitter<SchedulesChanged> for ChatHub {}
 impl EventEmitter<LimitOptionsChanged> for ChatHub {}
+
+/// The notes of the project memory may have changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryChanged;
 
 /// The agents a usage limit of a thread leaves as alternatives: what the host found when the limit
 /// was reported. Only the lookup of `detected_ms` is shown; an older one is ignored.
@@ -362,6 +386,8 @@ pub struct ModelsStatus {
     pub error: Option<String>,
 }
 
+/// Quiet time after the last change of a memory note before it is read again.
+const MEMORY_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
 /// How long the picker trusts the list it shows before asking again (in the background).
 const MODELS_SOFT_TTL: std::time::Duration = agents_driver::catalog::SOFT_TTL;
 /// Longest one ask of the agent may take.
@@ -448,6 +474,9 @@ impl ChatHub {
             } else {
                 chat_core::taste::TasteStore::user()
             },
+            memory_source: None,
+            memory_epoch: 0,
+            memory_watch: None,
             error: None,
             _pump: pump,
         };
@@ -469,6 +498,67 @@ impl ChatHub {
     /// Replaces the taste folder (tests; a host with a different home).
     pub fn set_taste_store(&mut self, store: Option<chat_core::taste::TasteStore>) {
         self.taste = store;
+    }
+
+    pub fn memory_source(&self) -> Option<&crate::memory::MemorySource> {
+        self.memory_source.as_ref()
+    }
+
+    /// Sets where memory comes from (at startup and on a config reload).
+    pub fn set_memory_source(
+        &mut self,
+        source: Option<crate::memory::MemorySource>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = |s: &Option<crate::memory::MemorySource>| {
+            s.as_ref().map(|s| (s.global_dir.clone(), s.cap_bytes))
+        };
+        let changed = key(&self.memory_source) != key(&source);
+        self.memory_source = source;
+        if changed {
+            self.memory_watch = None;
+            self.notes_changed(cx);
+        }
+    }
+
+    /// The notes changed: the chat views read their memory again.
+    pub fn notes_changed(&mut self, cx: &mut Context<Self>) {
+        self.memory_epoch += 1;
+        cx.emit(MemoryChanged);
+    }
+
+    pub(crate) fn memory_epoch(&self) -> u64 {
+        self.memory_epoch
+    }
+
+    /// Watches the global notes and those of `project`, so notes edited outside (Quetzal) are
+    /// read again. Event driven: nothing runs while they do not change.
+    pub(crate) fn watch_memory(&mut self, project: Option<&Path>, cx: &mut Context<Self>) {
+        let Some(source) = self.memory_source.as_ref().filter(|s| s.cap_bytes > 0) else {
+            return;
+        };
+        if self.memory_watch.is_none() {
+            let (watcher, mut changes) = match store::NotesWatcher::start(MEMORY_DEBOUNCE) {
+                Ok(started) => started,
+                Err(e) => {
+                    log::warn!("cannot watch the memory notes: {e}");
+                    return;
+                }
+            };
+            watcher.watch(&source.global_dir, 1);
+            let task = cx.spawn(async move |this, cx| {
+                while changes.next().await.is_some() {
+                    if this.update(cx, |hub, cx| hub.notes_changed(cx)).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.memory_watch = Some((watcher, task));
+        }
+        if let (Some((watcher, _)), Some(root)) = (&self.memory_watch, project) {
+            // Two parents: `<root>/.selachi/notes` may not exist yet.
+            watcher.watch(&notes_core::project_notes_dir(root), 2);
+        }
     }
 
     pub fn theme(&self) -> Theme {
@@ -668,6 +758,29 @@ impl ChatHub {
             self.runs = map;
             cx.notify();
         }
+    }
+
+    /// Re-reads the delegated threads that are open here: another process (`selachi-agent`) writes
+    /// them. The host calls it when the run registry changes; threads nobody opened cost nothing.
+    pub fn sync_delegated(&self, cx: &mut Context<Self>) {
+        let ids: Vec<ThreadId> = self
+            .runs
+            .keys()
+            .copied()
+            .filter(|id| self.store.loaded(*id).is_some())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let store = self.store.clone();
+        cx.background_spawn(async move {
+            for id in ids {
+                if let Err(e) = store.sync_external(id) {
+                    log::warn!("chat_ui: cannot re-read delegated thread {id}: {e}");
+                }
+            }
+        })
+        .detach();
     }
 
     /// Replaces what the host saw of agents launched outside Selachi, per parent thread. Views

@@ -491,6 +491,7 @@ impl AppShell {
             )
             .children(self.project_overlays(window, cx))
             .children(self.dronte_overlays(cx))
+            .children(self.eco_overlays(cx))
             .children(whats_new_el)
             .children(
                 self.sched

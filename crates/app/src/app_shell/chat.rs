@@ -224,6 +224,9 @@ impl AppShell {
                 );
             }
             ChatIntent::Demo => self.run_chat_demo(hub, window, cx),
+            ChatIntent::Link(action) => {
+                self.on_link_action(action, window, cx);
+            }
         }
     }
 
@@ -284,6 +287,15 @@ impl AppShell {
         let auto_compact = self.config.agents.auto_compact.clone();
         // `[agents.models]`: the model picker's pins, default and recents (same hooks).
         let model_prefs = self.config.agents.models.clone();
+        // Project memory: the global notes and `[agents] memory_kb`.
+        let db = self.session.read(cx).db().cloned();
+        let memory = ui_chat::MemorySource {
+            global_dir: ui_notes::global_notes_dir(),
+            cap_bytes: self.config.agents.memory_kb as usize * 1024,
+            project_name: std::sync::Arc::new(move |root| {
+                super::eco::project_label(db.as_ref(), root)
+            }),
+        };
         hub.update(cx, |h, cx| {
             h.set_copy_settings(settings, cx);
             // The whole `[chat]`: the copy toggles and the remembered start configuration.
@@ -291,6 +303,7 @@ impl AppShell {
             h.set_default_permission(permission);
             h.set_auto_compact(&auto_compact);
             h.set_model_prefs(&model_prefs);
+            h.set_memory_source((!cfg!(test)).then_some(memory), cx);
             h.set_claude_accounts(&self.config.agents, cx);
         });
     }
@@ -602,8 +615,17 @@ impl AppShell {
             ChatEvent::Schedule {
                 thread,
                 text,
+                attachments,
                 at_ms,
-            } => self.schedule_chat(thread, text, at_ms, cx),
+            } => self.schedule_message(
+                store::Destination::Chat {
+                    thread_id: thread.0,
+                },
+                text,
+                attachments,
+                at_ms,
+                cx,
+            ),
             ChatEvent::OpenSchedules => self.open_schedule_list(window, cx),
             ChatEvent::OpenTasteSettings => {
                 self.open_settings(window, cx);
@@ -653,6 +675,22 @@ impl AppShell {
             ),
             ChatEvent::SendToTerminal { text } => {
                 self.deliver_text(Deliver::Terminal, &text, None, window, cx)
+            }
+            ChatEvent::SaveToQuetzal {
+                thread,
+                message,
+                memory,
+            } => self.save_to_quetzal(thread, message, memory, cx),
+            ChatEvent::CreateTask { thread, text } => {
+                self.open_task_dialog(thread, text, window, cx)
+            }
+            ChatEvent::OpenMemoryNote { path, global } => {
+                let scope = if global {
+                    ui_notes::NoteScope::Global
+                } else {
+                    ui_notes::NoteScope::Project
+                };
+                self.open_note_in_quetzal(path, scope, cx)
             }
             ChatEvent::NewLike { thread } => {
                 let Some(hub) = self.chat.read(cx).hub() else {
@@ -736,7 +774,7 @@ impl AppShell {
 
     /// The composer of the chat to deliver into: the active tab, else the docked one, else any
     /// open chat tab; with no chat open, a new thread in `root`.
-    fn chat_composer(
+    pub(super) fn chat_composer(
         &mut self,
         root: Option<PathBuf>,
         window: &mut Window,

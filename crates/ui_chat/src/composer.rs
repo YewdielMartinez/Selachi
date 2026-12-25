@@ -35,7 +35,11 @@ use crate::options::{
 };
 use crate::thumb::Thumb;
 use crate::util::{file_name, format_tokens, format_window, tail_path};
+use crate::when_picker::{WHEN_PICKER_W, WhenEvent, WhenPicker};
 use crate::widgets::{file_chip, menu_row, menu_row_with_trail};
+
+/// Padding of the "Programar envío" popover.
+const SCHEDULE_PAD: f32 = 12.0;
 
 /// How many files the `@` picker lists (the list scrolls, so it can be long).
 const MENTION_ROWS: usize = 50;
@@ -180,9 +184,10 @@ pub enum ComposerEvent {
         text: String,
         attachments: Vec<PathBuf>,
     },
-    /// The user scheduled the current text to be sent later (the owner decides the destination).
+    /// The user scheduled the current message to be sent later (the owner decides the destination).
     Schedule {
         text: String,
+        attachments: Vec<PathBuf>,
         at_ms: i64,
     },
     /// An image thumbnail of the composer was clicked: open it in the chat's image viewer.
@@ -220,7 +225,7 @@ pub enum ComposerEvent {
 enum Emit {
     Send { attachments: Vec<PathBuf> },
     SendNow { attachments: Vec<PathBuf> },
-    Schedule { at_ms: i64 },
+    Schedule { attachments: Vec<PathBuf>, at_ms: i64 },
 }
 
 /// The handoff text of a pending agent switch.
@@ -318,6 +323,7 @@ const COMPACT_BELOW: f32 = 480.0;
 mod catalog;
 mod context;
 mod dronte;
+mod external;
 mod info;
 mod skill;
 mod voice;
@@ -337,9 +343,8 @@ pub struct Composer {
     /// The picker just opened: the search field takes the focus on the next render.
     model_focus_pending: bool,
     model_scroll: ScrollHandle,
-    schedule_field: Entity<TextField>,
-    /// The time typed in the "Programar envío" popover was not understood.
-    schedule_error: bool,
+    /// The panel of "Programar envío", while it is open.
+    when: Option<(Entity<WhenPicker>, Subscription)>,
     /// The message was just scheduled: give the focus back to the text area on the next render.
     refocus_field: bool,
     attachments: Vec<PathBuf>,
@@ -352,6 +357,9 @@ pub struct Composer {
     /// Line count of a pasted-text attachment (a temporary file), so its chip can say "N líneas"
     /// without reading the file on every frame.
     pasted: HashMap<PathBuf, usize>,
+    /// Names of the attachments received through the ecosystem link, for their chips (their
+    /// temporary files have generated names).
+    external_names: HashMap<PathBuf, SharedString>,
     /// Dronte mentions inserted as fichas: token (`@clientes`, ...) -> mention to query.
     dronte_fichas: HashMap<String, crate::dronte::Mention>,
     /// One-shot debounce (~120 ms) of the Dronte `@` autocomplete; dropped when typing continues.
@@ -427,6 +435,8 @@ pub struct Composer {
 struct SecretPrompt {
     text: String,
     findings: Vec<secrets_core::Finding>,
+    /// It was being scheduled for this time (unix ms), not sent.
+    at_ms: Option<i64>,
 }
 
 /// The "use a template" form: one field per `{placeholder}` of the chosen template. File
@@ -471,11 +481,6 @@ impl Composer {
             f.set_capture_nav(true);
             f
         });
-        let schedule_field = cx.new(|cx| {
-            TextField::new(theme, cx)
-                .bare()
-                .placeholder("14:30 · en 30 min · mañana 9:00")
-        });
         let skill_name = cx.new(|cx| {
             TextField::new(theme, cx)
                 .bare()
@@ -516,21 +521,6 @@ impl Composer {
                 _ => {}
             }),
         );
-        subs.push(cx.subscribe(
-            &schedule_field,
-            |this, f, ev: &TextFieldEvent, cx| match ev {
-                TextFieldEvent::Submit => {
-                    let value = f.read(cx).text().trim().to_string();
-                    this.schedule_from(&value, cx);
-                }
-                TextFieldEvent::Cancel => this.close_popup(cx),
-                TextFieldEvent::Changed if this.schedule_error => {
-                    this.schedule_error = false;
-                    cx.notify();
-                }
-                _ => {}
-            },
-        ));
         subs.push(
             cx.subscribe(&model_search, |this, _f, ev: &TextFieldEvent, cx| {
                 this.on_model_search(*ev, cx)
@@ -603,13 +593,13 @@ impl Composer {
             model_scroll_pending: false,
             model_focus_pending: false,
             model_scroll: ScrollHandle::new(),
-            schedule_field,
-            schedule_error: false,
+            when: None,
             refocus_field: false,
             attachments: Vec::new(),
             dronte_chips: HashMap::new(),
             dronte_strip: None,
             pasted: HashMap::new(),
+            external_names: HashMap::new(),
             dronte_fichas: HashMap::new(),
             dronte_complete_task: None,
             dronte_seq: 0,
@@ -774,8 +764,9 @@ impl Composer {
         self.theme = theme;
         self.field.update(cx, |f, cx| f.set_theme(theme, cx));
         self.model_field.update(cx, |f, cx| f.set_theme(theme, cx));
-        self.schedule_field
-            .update(cx, |f, cx| f.set_theme(theme, cx));
+        if let Some((when, _)) = &self.when {
+            when.update(cx, |w, cx| w.set_theme(theme, cx));
+        }
         self.skill_name.update(cx, |f, cx| f.set_theme(theme, cx));
         self.skill_desc.update(cx, |f, cx| f.set_theme(theme, cx));
         self.skill_body.update(cx, |f, cx| f.set_theme(theme, cx));
@@ -1209,8 +1200,12 @@ impl Composer {
             "permission" => Popup::Permission,
             "agent" => Popup::Agent,
             "info" => Popup::Info,
+            "schedule" => Popup::Schedule,
             _ => return,
         };
+        if p == Popup::Schedule {
+            self.new_when(cx);
+        }
         if p == Popup::Model {
             self.start_model_picker(cx);
         }
@@ -1225,6 +1220,7 @@ impl Composer {
     }
 
     pub fn close_popup(&mut self, cx: &mut Context<Self>) {
+        self.when = None;
         if self.popup.take().is_some() {
             cx.notify();
         }
@@ -1282,6 +1278,7 @@ impl Composer {
         let highlight = TextHighlight {
             color: accent,
             background: Some(background),
+            ..Default::default()
         };
         let mut highlights: Vec<(std::ops::Range<usize>, TextHighlight)> =
             uses.into_iter().map(|u| (u.range, highlight)).collect();
@@ -1295,6 +1292,7 @@ impl Composer {
             let ficha = TextHighlight {
                 color: accent,
                 background: Some(gpui::Hsla { a: 0.20, ..accent }),
+                ..Default::default()
             };
             for range in crate::dronte_mentions::token_ranges(&text, &tokens) {
                 highlights.push((range, ficha));
@@ -1498,7 +1496,11 @@ impl Composer {
         }
         let findings = scan_message(&text, &self.attachments);
         if !findings.is_empty() {
-            self.secret_prompt = Some(SecretPrompt { text, findings });
+            self.secret_prompt = Some(SecretPrompt {
+                text,
+                findings,
+                at_ms: None,
+            });
             self.popup = None;
             self.mention = None;
             self.slash = None;
@@ -1513,6 +1515,7 @@ impl Composer {
         let text = crate::slash::prepare_message(&text, self.state.project_root.as_deref());
         let attachments = std::mem::take(&mut self.attachments);
         self.pasted.clear();
+        self.external_names.clear();
         self.dronte_chips.clear();
         self.field.update(cx, |f, cx| {
             f.take_text(cx);
@@ -1559,7 +1562,11 @@ impl Composer {
         let event = match emit {
             Emit::Send { attachments } => ComposerEvent::Send { text, attachments },
             Emit::SendNow { attachments } => ComposerEvent::SendNow { text, attachments },
-            Emit::Schedule { at_ms } => ComposerEvent::Schedule { text, at_ms },
+            Emit::Schedule { attachments, at_ms } => ComposerEvent::Schedule {
+                text,
+                attachments,
+                at_ms,
+            },
         };
         cx.emit(event);
     }
@@ -1567,7 +1574,10 @@ impl Composer {
     /// "Enviar igualmente": sends the held message despite the secret warning.
     pub fn send_anyway(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = self.secret_prompt.take() {
-            self.force_send(p.text, cx);
+            match p.at_ms {
+                Some(at_ms) => self.force_schedule(p.text, at_ms, cx),
+                None => self.force_send(p.text, cx),
+            }
         }
     }
 
@@ -1604,7 +1614,11 @@ impl Composer {
         }
         let findings = scan_message(&text, &self.attachments);
         if !findings.is_empty() {
-            self.secret_prompt = Some(SecretPrompt { text, findings });
+            self.secret_prompt = Some(SecretPrompt {
+                text,
+                findings,
+                at_ms: None,
+            });
             self.popup = None;
             self.mention = None;
             self.slash = None;
@@ -1618,6 +1632,7 @@ impl Composer {
         let text = crate::slash::prepare_message(&text, self.state.project_root.as_deref());
         let attachments = std::mem::take(&mut self.attachments);
         self.pasted.clear();
+        self.external_names.clear();
         self.dronte_chips.clear();
         self.field.update(cx, |f, cx| {
             f.take_text(cx);
@@ -1732,6 +1747,7 @@ impl Composer {
         }
         self.attachments.clear();
         self.pasted.clear();
+        self.external_names.clear();
         self.dronte_chips.clear();
         self.field.update(cx, |f, cx| {
             f.take_text(cx);
@@ -1852,37 +1868,70 @@ impl Composer {
             .into_any_element()
     }
 
-    /// Schedules the current text for `at_ms` (a quick shortcut or a parsed expression).
-    fn schedule_at(&mut self, at_ms: i64, cx: &mut Context<Self>) {
-        let text = self.text(cx).trim().to_string();
-        if text.is_empty() {
+    /// Opens or closes "Programar envío". Its panel only exists while it is open.
+    fn toggle_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_popup(Popup::Schedule, cx);
+        self.when = None;
+        if self.popup == Some(Popup::Schedule) {
+            self.new_when(cx).read(cx).focus(window, cx);
+        }
+    }
+
+    fn new_when(&mut self, cx: &mut Context<Self>) -> Entity<WhenPicker> {
+        let theme = self.theme;
+        let when = cx.new(|cx| WhenPicker::new(theme, store::now_ms, None, cx));
+        let sub = cx.subscribe(&when, |this, _, ev: &WhenEvent, cx| match ev {
+            WhenEvent::Submit => this.schedule_picked(cx),
+            WhenEvent::Cancel => this.close_popup(cx),
+        });
+        self.when = Some((when.clone(), sub));
+        when
+    }
+
+    /// "Programar": schedules the message for the time of the panel, which explains what is wrong
+    /// with a time that cannot be used.
+    fn schedule_picked(&mut self, cx: &mut Context<Self>) {
+        if !self.has_content(cx) {
             return;
         }
-        let text = crate::slash::prepare_message(&text, self.state.project_root.as_deref());
-        self.popup = None;
+        let Some((when, _)) = &self.when else { return };
+        let Some(at_ms) = when.update(cx, |w, cx| w.confirm(cx)) else {
+            return;
+        };
+        let text = self.text(cx).trim().to_string();
+        let findings = scan_message(&text, &self.attachments);
+        if findings.is_empty() {
+            self.force_schedule(text, at_ms, cx);
+            return;
+        }
+        self.secret_prompt = Some(SecretPrompt {
+            text,
+            findings,
+            at_ms: Some(at_ms),
+        });
         self.mention = None;
         self.slash = None;
-        self.schedule_error = false;
+        self.close_popup(cx);
+        cx.notify();
+    }
+
+    fn force_schedule(&mut self, text: String, at_ms: i64, cx: &mut Context<Self>) {
+        let text = crate::slash::prepare_message(&text, self.state.project_root.as_deref());
+        let attachments = std::mem::take(&mut self.attachments);
+        self.pasted.clear();
+        self.external_names.clear();
+        self.dronte_chips.clear();
+        self.close_popup(cx);
+        self.mention = None;
+        self.slash = None;
+        self.secret_prompt = None;
         self.refocus_field = true;
         self.field.update(cx, |f, cx| {
             f.take_text(cx);
             f.set_capture_nav(false);
         });
-        self.schedule_field.update(cx, |f, cx| f.set_text("", cx));
         let fichas = std::mem::take(&mut self.dronte_fichas);
-        self.dispatch_dronte(text, Emit::Schedule { at_ms }, fichas, cx);
-    }
-
-    /// Parses a free-form expression ("14:30", "en 30 min", "mañana 9:00") and schedules. An
-    /// expression that is not understood keeps the popover open with an error line.
-    fn schedule_from(&mut self, expr: &str, cx: &mut Context<Self>) {
-        match store::parse_when(expr, store::now_ms()) {
-            Some(at_ms) => self.schedule_at(at_ms, cx),
-            None => {
-                self.schedule_error = true;
-                cx.notify();
-            }
-        }
+        self.dispatch_dronte(text, Emit::Schedule { attachments, at_ms }, fichas, cx);
     }
 
     fn on_field(&mut self, ev: TextFieldEvent, cx: &mut Context<Self>) {
@@ -2857,33 +2906,54 @@ impl Composer {
     /// Returns `true` when at least one image was attached so the caller stops paste propagation
     /// before `TextField::on_paste` runs; returns `false` for plain text so normal paste works.
     fn paste_images_from_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(item) = cx.read_from_clipboard() {
-            let mut saved = Vec::new();
-            for entry in item.entries() {
-                if let ClipboardEntry::Image(image) = entry
-                    && !image.bytes.is_empty()
-                {
-                    let ext = format_ext(image.format);
-                    match save_pasted_image(&image.bytes, ext) {
-                        Ok(path) => saved.push(path),
-                        Err(e) => log::warn!("composer: failed to save pasted image: {e}"),
-                    }
+        let paths = clipboard_images(cx);
+        if paths.is_empty() {
+            return false;
+        }
+        self.add_attachments(paths, cx);
+        true
+    }
+}
+
+/// The images of the clipboard (raw image data or copied image files), as files.
+fn clipboard_images(cx: &App) -> Vec<PathBuf> {
+    if let Some(item) = cx.read_from_clipboard() {
+        let mut saved = Vec::new();
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(image) = entry
+                && !image.bytes.is_empty()
+            {
+                let ext = format_ext(image.format);
+                match save_pasted_image(&image.bytes, ext) {
+                    Ok(path) => saved.push(path),
+                    Err(e) => log::warn!("composer: failed to save pasted image: {e}"),
                 }
             }
-            if !saved.is_empty() {
-                self.add_attachments(saved, cx);
-                return true;
-            }
         }
-        #[cfg(all(windows, not(test)))]
-        if let Some(paths) = read_windows_clipboard_images()
-            && !paths.is_empty()
-        {
-            self.add_attachments(paths, cx);
-            return true;
+        if !saved.is_empty() {
+            return saved;
         }
-        false
     }
+    #[cfg(all(windows, not(test)))]
+    if let Some(paths) = read_windows_clipboard_images() {
+        return paths;
+    }
+    Vec::new()
+}
+
+/// What a paste attaches instead of typing, like the composer does: images, or a very long text
+/// saved as a file. Empty for a normal paste.
+pub fn clipboard_files(cx: &App) -> Vec<PathBuf> {
+    let images = clipboard_images(cx);
+    if !images.is_empty() {
+        return images;
+    }
+    cx.read_from_clipboard()
+        .and_then(|item| item.text())
+        .filter(|text| is_large_paste(text))
+        .and_then(|text| save_pasted_text(&text).ok())
+        .into_iter()
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2979,10 +3049,14 @@ pub fn is_large_paste(text: &str) -> bool {
 
 /// Chip text of a pasted-text attachment.
 pub fn pasted_text_label(lines: usize) -> String {
+    format!("Texto pegado · {}", pasted_lines(lines))
+}
+
+fn pasted_lines(lines: usize) -> String {
     if lines == 1 {
-        "Texto pegado · 1 línea".to_string()
+        "1 línea".to_string()
     } else {
-        format!("Texto pegado · {lines} líneas")
+        format!("{lines} líneas")
     }
 }
 
@@ -4126,6 +4200,7 @@ impl Composer {
         let ix = key.1;
         let id = row.id.clone();
         let select_id = id.clone();
+        let mark = id.as_deref().map(ui_kit::AgentMark::from_model);
         let text = div()
             .id((key.0, ix + 1_000_000))
             .flex_1()
@@ -4209,6 +4284,7 @@ impl Composer {
             .text_size(px(ty.ui_size_md))
             .when(row.cursor, |d| d.bg(c.surface_3))
             .when(!row.cursor, |d| d.hover(move |s| s.bg(c.surface_2)))
+            .when_some(mark, |d, m| d.child(ui_kit::agent_icon(m, 16.0, c.muted)))
             .child(text)
             .children(check)
             .children(star)
@@ -4832,89 +4908,53 @@ impl Composer {
             .into_any_element()
     }
 
-    /// The "Programar envío" clock button and its popover (quick times + a free-form time).
+    /// The "Programar envío" clock button and its popover (see [`WhenPicker`]).
     fn schedule_popover(&self, open: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
         let this = cx.entity();
-        let has_text = !self.field.read(cx).is_blank();
         let btn = IconButton::new("cmp-schedule", &t, Icon::History)
             .size(32.0)
             .emphasize_on_hover(true)
             .tooltip("Programar envío")
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.toggle_popup(Popup::Schedule, cx);
-                if matches!(this.popup, Some(Popup::Schedule)) {
-                    this.schedule_error = false;
-                    this.schedule_field.read(cx).focus(window);
-                }
+                this.toggle_schedule(window, cx)
             }));
-        let shortcut = |label: &'static str| {
-            menu_row(
-                SharedString::from(format!("sched-{label}")),
-                &t,
-                Some(icon(Icon::History, 16.0, c.muted).into_any_element()),
-                label,
-                None,
-                false,
-                has_text,
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.schedule_from(label, cx)),
-            )
-            .into_any_element()
-        };
-        let header = if has_text {
-            "Enviar este mensaje más tarde"
-        } else {
-            "Escribe antes el mensaje que quieres programar"
-        };
-        Popover::new("cmp-schedule-pop", &t)
+        let popover = Popover::new("cmp-schedule-pop", &t)
             .open(open)
             .placement(Placement::TopStart)
-            .width(280.0)
-            .padding(8.0)
+            .width(WHEN_PICKER_W + 2.0 * SCHEDULE_PAD)
+            .padding(SCHEDULE_PAD)
             .on_dismiss(move |_, cx| this.update(cx, |c, cx| c.close_popup(cx)))
-            .trigger(btn)
+            .trigger(btn);
+        let Some((when, _)) = self.when.as_ref().filter(|_| open) else {
+            return popover.into_any_element();
+        };
+        let ready = self.has_content(cx);
+        let header = match (ready, self.attachments.len()) {
+            (false, _) => "Escribe antes el mensaje que quieres programar".to_string(),
+            (true, 0) => "Enviar este mensaje más tarde".to_string(),
+            (true, 1) => "Enviar este mensaje más tarde, con su adjunto".to_string(),
+            (true, n) => format!("Enviar este mensaje más tarde, con sus {n} adjuntos"),
+        };
+        popover
             .child(
                 div()
-                    .px(px(6.0))
-                    .pt(px(2.0))
-                    .pb(px(6.0))
+                    .px(px(4.0))
+                    .pb(px(8.0))
                     .text_size(px(ty.ui_size_sm))
                     .text_color(c.muted)
-                    .child(header),
+                    .child(SharedString::from(header)),
             )
-            .child(shortcut("en 30 min"))
-            .child(shortcut("en 1 h"))
-            .child(shortcut("mañana 9:00"))
+            .child(when.clone())
             .child(
-                div()
-                    .mt(px(6.0))
-                    .mx(px(4.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(Radius::PILL))
-                    .bg(c.surface_3)
-                    .child(self.schedule_field.clone()),
-            )
-            .when(self.schedule_error, |d| {
-                d.child(
-                    div()
-                        .mt(px(4.0))
-                        .px(px(10.0))
-                        .text_size(px(ty.ui_size_sm))
-                        .text_color(c.error)
-                        .child("Hora no válida: prueba «14:30», «en 30 min» o «mañana 9:00»"),
-                )
-            })
-            .child(
-                div().mt(px(8.0)).flex().flex_row().justify_end().child(
+                div().mt(px(10.0)).flex().flex_row().justify_end().child(
                     Button::primary("sched-ok", &t, "Programar")
-                        .disabled(!has_text)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            let value = this.schedule_field.read(cx).text().trim().to_string();
-                            this.schedule_from(&value, cx);
-                        })),
+                        .disabled(!ready)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.schedule_picked(cx)),
+                        ),
                 ),
             )
             .into_any_element()
@@ -5149,7 +5189,10 @@ impl Render for Composer {
                                 "Texto pegado como adjunto · clic para editar en el campo",
                             ))
                             .child(icon(Icon::Note, 14.0, c.muted))
-                            .child(SharedString::from(pasted_text_label(lines)))
+                            .child(SharedString::from(match self.external_names.get(p) {
+                                Some(name) => format!("{name} · {}", pasted_lines(lines)),
+                                None => pasted_text_label(lines),
+                            }))
                             .child(close)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.expand_pasted(&path, cx)
@@ -6542,43 +6585,60 @@ mod tests {
 
     // ----- scheduled send --------------------------------------------------------------------
 
-    fn scheduled_events(events: &Rc<RefCell<Vec<ComposerEvent>>>) -> Vec<(String, i64)> {
+    fn scheduled_events(
+        events: &Rc<RefCell<Vec<ComposerEvent>>>,
+    ) -> Vec<(String, Vec<PathBuf>, i64)> {
         events
             .borrow()
             .iter()
             .filter_map(|e| match e {
-                ComposerEvent::Schedule { text, at_ms } => Some((text.clone(), *at_ms)),
+                ComposerEvent::Schedule {
+                    text,
+                    attachments,
+                    at_ms,
+                } => Some((text.clone(), attachments.clone(), *at_ms)),
                 _ => None,
             })
             .collect()
     }
 
+    /// Opens "Programar envío", writes `expr` and presses "Programar".
+    fn schedule(c: &Entity<Composer>, vcx: &mut gpui::VisualTestContext, expr: &str) {
+        vcx.update(|window, cx| {
+            c.update(cx, |c, cx| {
+                c.toggle_schedule(window, cx);
+                let when = c.when.as_ref().unwrap().0.clone();
+                when.update(cx, |w, cx| w.set_expr(expr, cx));
+                c.schedule_picked(cx);
+            })
+        });
+        vcx.run_until_parked();
+    }
+
     #[gpui::test]
-    fn scheduling_emits_the_text_and_the_time_and_clears_the_composer(cx: &mut TestAppContext) {
-        let (_dir, c, vcx, events) = setup_composer(cx);
+    fn scheduling_emits_the_message_and_the_time_and_clears_the_composer(cx: &mut TestAppContext) {
+        let (dir, c, vcx, events) = setup_composer(cx);
+        let file = dir.path().join("informe.pdf");
         c.update(vcx, |c, cx| {
             c.set_text("  revisa el PR  ", cx);
-            c.toggle_popup(Popup::Schedule, cx);
+            c.add_attachments([file.clone()], cx);
         });
         let before = store::now_ms();
-        c.update(vcx, |c, cx| c.schedule_from("en 30 min", cx));
+        schedule(&c, vcx, "en 30 min");
         let sent = scheduled_events(&events);
         assert_eq!(sent.len(), 1, "one Schedule event");
         assert_eq!(sent[0].0, "revisa el PR");
-        let wait = sent[0].1 - before;
+        assert_eq!(sent[0].1, [file]);
+        let wait = sent[0].2 - before;
         assert!(
             (1_800_000..1_800_000 + 5_000).contains(&wait),
             "about 30 minutes ahead, got {wait} ms"
         );
-        assert_eq!(
-            c.read_with(vcx, |c, cx| c.text(cx)),
-            "",
-            "the text left the box"
-        );
-        assert!(
-            c.read_with(vcx, |c, _| c.popup.is_none()),
-            "the popover closed"
-        );
+        c.read_with(vcx, |c, cx| {
+            assert_eq!(c.text(cx), "", "the text left the box");
+            assert!(c.attachments().is_empty(), "and the files");
+            assert!(c.popup.is_none() && c.when.is_none(), "the popover closed");
+        });
         assert!(
             !events
                 .borrow()
@@ -6589,23 +6649,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn files_alone_can_be_scheduled(cx: &mut TestAppContext) {
+        let (dir, c, vcx, events) = setup_composer(cx);
+        let file = dir.path().join("captura.png");
+        c.update(vcx, |c, cx| c.add_attachments([file.clone()], cx));
+        schedule(&c, vcx, "en 1 h");
+        let sent = scheduled_events(&events);
+        assert_eq!((sent[0].0.as_str(), &sent[0].1), ("", &vec![file]));
+    }
+
+    #[gpui::test]
+    fn a_scheduled_message_with_a_secret_asks_first(cx: &mut TestAppContext) {
+        let (dir, c, vcx, events) = setup_composer(cx);
+        let file = dir.path().join("claves.env");
+        std::fs::write(&file, "AWS=AKIAIOSFODNN7EXAMPLA\n").unwrap();
+        c.update(vcx, |c, cx| {
+            c.set_text("usa esto", cx);
+            c.add_attachments([file.clone()], cx);
+        });
+        schedule(&c, vcx, "en 1 h");
+        assert!(scheduled_events(&events).is_empty());
+        assert!(c.read_with(vcx, |c, _| c.secret_rule().is_some()));
+        c.update(vcx, |c, cx| c.send_anyway(cx));
+        let sent = scheduled_events(&events);
+        assert_eq!(sent.len(), 1, "scheduled, not sent");
+        assert_eq!(sent[0].1, [file]);
+    }
+
+    #[gpui::test]
     fn a_time_that_is_not_understood_keeps_the_text_and_flags_the_error(cx: &mut TestAppContext) {
         let (_dir, c, vcx, events) = setup_composer(cx);
-        c.update(vcx, |c, cx| {
-            c.set_text("hola", cx);
-            c.toggle_popup(Popup::Schedule, cx);
-            c.schedule_from("cuando quieras", cx);
-        });
+        c.update(vcx, |c, cx| c.set_text("hola", cx));
+        schedule(&c, vcx, "cuando quieras");
         assert!(scheduled_events(&events).is_empty());
-        assert_eq!(c.read_with(vcx, |c, cx| c.text(cx)), "hola");
-        assert!(c.read_with(vcx, |c, _| c.schedule_error));
-        assert!(c.read_with(vcx, |c, _| matches!(c.popup, Some(Popup::Schedule))));
+        c.read_with(vcx, |c, cx| {
+            assert_eq!(c.text(cx), "hola");
+            assert!(c.when.as_ref().unwrap().0.read(cx).error(cx).is_some());
+            assert_eq!(c.popup, Some(Popup::Schedule));
+        });
     }
 
     #[gpui::test]
     fn scheduling_an_empty_composer_does_nothing(cx: &mut TestAppContext) {
         let (_dir, c, vcx, events) = setup_composer(cx);
-        c.update(vcx, |c, cx| c.schedule_from("en 1 h", cx));
+        schedule(&c, vcx, "en 1 h");
         assert!(scheduled_events(&events).is_empty());
     }
 

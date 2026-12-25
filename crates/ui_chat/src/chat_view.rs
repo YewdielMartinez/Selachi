@@ -230,6 +230,8 @@ pub struct ChatView {
     pub(crate) thread_more: crate::widgets::MoreMenu,
     /// Taste: the consent card, what was sent, saved preferences (see `taste_ui`).
     pub(crate) taste: crate::taste_ui::TasteUi,
+    /// Project memory: what was read and its switch (see `memory`).
+    pub(crate) memory: crate::memory::MemoryUi,
     pub(crate) toast: Option<crate::copy_ui::Toast>,
     pub(crate) toast_task: Option<Task<()>>,
     /// The message queue card above the composer is expanded (the collapse is a view preference).
@@ -312,6 +314,8 @@ impl ChatView {
                 this.cstate_dirty = true;
                 cx.notify();
             }),
+            // the next render reads the project memory again
+            cx.subscribe(&hub, |_, _h, _: &crate::hub::MemoryChanged, cx| cx.notify()),
             cx.subscribe(&hub, |this, _h, _: &crate::hub::LimitOptionsChanged, cx| {
                 this.dirty = true;
                 cx.notify();
@@ -371,6 +375,7 @@ impl ChatView {
             msg_menus: HashMap::new(),
             thread_more: Default::default(),
             taste: Default::default(),
+            memory: Default::default(),
             toast: None,
             toast_task: None,
             queue_open: true,
@@ -740,6 +745,7 @@ impl ChatView {
         self.taste_on_bind(rt.with_state(|st| st.messages.len()));
         self.record = Some(rt.record());
         self.thread_account = rt.config_dir();
+        self.memory_on_bind(&rt);
         self.runtime = Some(rt);
         self.mode = ViewMode::Thread;
         self.cache = RowCache::default();
@@ -1258,6 +1264,8 @@ impl ChatView {
             if let Some(block) = taste {
                 rt.set_next_context(block);
             }
+            self.memory_before_send(cx);
+            self.memory_apply(&rt);
             match rt.send(text, attachments) {
                 Ok(()) => self.taste_sent(with_taste),
                 Err(e) => self.set_notice(format!("No se pudo enviar: {e}"), cx),
@@ -1266,6 +1274,7 @@ impl ChatView {
             return;
         }
         // Decided now (the draft is about to become a thread), delivered once the thread exists.
+        self.memory_before_send(cx);
         let taste = self.taste_for_first_message(cx);
         let ViewMode::Draft {
             spec,
@@ -1315,6 +1324,7 @@ impl ChatView {
                     if let Some(block) = taste {
                         rt.set_next_context(block);
                     }
+                    this.memory_apply(&rt);
                     let sent = rt.send(text.clone(), attachments);
                     this.snap_bottom = true;
                     this.taste_sent(with_taste && sent.is_ok());
@@ -1439,13 +1449,18 @@ impl ChatView {
                     );
                 });
             }
-            ComposerEvent::Schedule { text, at_ms } => {
+            ComposerEvent::Schedule {
+                text,
+                attachments,
+                at_ms,
+            } => {
                 if let Some(thread) = self.thread_id() {
                     self.hub.update(cx, |h, cx| {
                         h.emit_event(
                             crate::hub::ChatEvent::Schedule {
                                 thread,
                                 text,
+                                attachments,
                                 at_ms,
                             },
                             cx,
@@ -1963,10 +1978,11 @@ impl ChatView {
                     .iter()
                     .rev()
                     .find(|m| m.role == chat_core::Role::User)
-                    .map(|m| m.plain_text()),
+                    .map(|m| (m.plain_text(), m.attachments.clone())),
             )
         });
-        let (Some(at), Some(prompt)) = (at, prompt.filter(|p| !p.trim().is_empty())) else {
+        let prompt = prompt.filter(|(text, files)| !text.trim().is_empty() || !files.is_empty());
+        let (Some(at), Some((text, attachments))) = (at, prompt) else {
             return;
         };
         let thread = rt.id();
@@ -1975,7 +1991,8 @@ impl ChatView {
             h.emit_event(
                 ChatEvent::Schedule {
                     thread,
-                    text: prompt,
+                    text,
+                    attachments,
                     at_ms: at,
                 },
                 cx,
@@ -2403,6 +2420,7 @@ impl ChatView {
         };
         let compact_hint = self.compact_suggestion(cx);
         let taste_card = self.taste_card(cx);
+        let memory_chip = self.memory_chip(cx);
         let dronte_report = self.dronte_report_card(cx);
         let dronte_diagram = self.dronte_diagram_card(cx);
         let composer = div().w_full().flex_none().pt(px(8.0)).pb(px(14.0)).child(
@@ -2422,6 +2440,7 @@ impl ChatView {
                     .children(dronte_report)
                     .children(dronte_diagram)
                     .children(taste_card)
+                    .children(memory_chip)
                     .child(self.composer.clone()),
             ),
         );
@@ -3245,6 +3264,7 @@ impl ChatView {
                     .children(self.dronte_report_card(cx))
                     .children(self.dronte_diagram_card(cx))
                     .children(self.taste_card(cx))
+                    .children(self.memory_chip(cx))
                     .child(self.composer.clone())
                     .child(
                         div()

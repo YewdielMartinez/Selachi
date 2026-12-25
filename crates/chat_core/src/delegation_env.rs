@@ -17,6 +17,8 @@ pub const ENV_DELEGATION_DEPTH: &str = "SELACHI_DELEGATION_DEPTH";
 pub const ENV_PARENT_TAB: &str = "SELACHI_PARENT_TAB";
 /// How the harness was reached (`cli` | `mcp`); a chat's agent decides that itself.
 pub const ENV_CHANNEL: &str = "SELACHI_CHANNEL";
+/// Identity the Quetzal MCP server signs with: one per chat, so two never share a claim.
+pub const ENV_QUETZAL_SESSION: &str = "QUETZAL_SESSION_ID";
 
 /// What a delegation may inherit from a session with `mode`: `full` is never delegable, so it
 /// travels as `accept-edits` (the harness still caps it with `[delegation] max_permission`).
@@ -44,6 +46,7 @@ pub fn delegation_env(
         (ENV_DELEGATION_DEPTH.into(), Some(depth.to_string())),
         (ENV_PARENT_TAB.into(), None),
         (ENV_CHANNEL.into(), None),
+        (ENV_QUETZAL_SESSION.into(), Some(thread_id.to_string())),
     ]
 }
 
@@ -63,6 +66,7 @@ mod tests {
         assert_eq!(get(ENV_DELEGATION_DEPTH), Some(Some("0".into())));
         assert_eq!(get(ENV_PARENT_TAB), Some(None));
         assert_eq!(get(ENV_CHANNEL), Some(None));
+        assert_eq!(get(ENV_QUETZAL_SESSION), Some(Some("7".into())));
         for (mode, want) in [
             (PermissionMode::ReadOnly, "read-only"),
             (PermissionMode::Ask, "ask"),

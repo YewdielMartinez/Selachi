@@ -20,8 +20,8 @@ use gpui::{Context, EventEmitter, Task};
 use store::DirWatcher;
 
 use crate::activity::{
-    ActivityFeed, ExternalChild, LiveHint, LiveTrack, MAX_EXTERNAL_CHILDREN, build_feed,
-    external_feed, external_live_line, live_line, log_events,
+    ActivityEvent, ActivityFeed, ExternalChild, LiveHint, LiveTrack, MAX_EXTERNAL_CHILDREN,
+    build_feed, external_feed, external_live_line, live_line, log_events, session_feed,
 };
 use crate::events::AgentMapEvent;
 use crate::events_log::{LogBatch, LogEvent, LogReader};
@@ -193,6 +193,8 @@ pub struct AgentMapModel {
     live: HashMap<NodeKey, String>,
     /// Incremental readers of the events log of every running node (for the status line).
     tails: HashMap<NodeKey, Tail>,
+    /// The last read of the watched OpenCode session.
+    ext_activity: Option<(NodeKey, Vec<ActivityEvent>)>,
     /// The feed of the node whose inspector shows the Activity tab (and nothing else).
     activity: Option<ActivityWatch>,
     pass_task: Option<Task<()>>,
@@ -384,6 +386,7 @@ impl AgentMapModel {
             live: HashMap::new(),
             tails: HashMap::new(),
             activity: None,
+            ext_activity: None,
             pass_task: None,
             pass_loading: false,
             pass_again: false,
@@ -897,6 +900,45 @@ impl AgentMapModel {
         }
     }
 
+    /// Drops one external node of `parent` (a process row another node of the same session
+    /// replaces).
+    pub fn remove_external(&mut self, parent: &NodeKey, key: &NodeKey, cx: &mut Context<Self>) {
+        let Some(list) = self.external.get_mut(parent) else {
+            return;
+        };
+        let before = list.len();
+        list.retain(|p| &p.key() != key);
+        if list.len() != before {
+            self.refresh(cx);
+        }
+    }
+
+    /// The node whose OpenCode session the Activity tab is showing, with the session id: the only
+    /// session the host has to read. `None` while hidden.
+    pub fn watched_session(&self) -> Option<(NodeKey, String)> {
+        let key = &self.activity.as_ref()?.key;
+        let session = self.ext_meta.get(key)?.session_id.clone()?;
+        Some((key.clone(), session))
+    }
+
+    /// What the host read of the watched session. Ignored for any other node.
+    pub fn set_external_activity(
+        &mut self,
+        key: NodeKey,
+        events: Vec<ActivityEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.watched_session().is_none_or(|(k, _)| k != key) {
+            return;
+        }
+        let before = self.activity.as_ref().map(|a| (a.loaded, a.feed.clone()));
+        self.ext_activity = Some((key.clone(), events));
+        self.refresh_external_feed(&key, store::now_ms());
+        if before != self.activity.as_ref().map(|a| (a.loaded, a.feed.clone())) {
+            cx.notify();
+        }
+    }
+
     /// Drops all retained external agent processes for `parent` (call when a tab/session closes).
     pub fn clear_external(&mut self, parent: &NodeKey, cx: &mut Context<Self>) {
         if self.external.remove(parent).is_some() {
@@ -1115,6 +1157,9 @@ impl AgentMapModel {
         if meta.parent_title.is_some() {
             merged.parent_title = meta.parent_title;
         }
+        if meta.session_id.is_some() {
+            merged.session_id = meta.session_id;
+        }
         let changed = if merged.is_empty() {
             self.ext_meta.remove(&key).is_some()
         } else if self.ext_meta.get(&key) == Some(&merged) {
@@ -1197,8 +1242,20 @@ impl AgentMapModel {
                 .index_of(key)
                 .map(|i| self.forest.nodes[i].status.is_active())
                 .unwrap_or(true);
-            a.feed = Arc::new(external_feed(&kids, now_ms, active));
-            a.loaded = true;
+            let session = self
+                .ext_meta
+                .get(key)
+                .is_some_and(|m| m.session_id.is_some());
+            if !session {
+                a.feed = Arc::new(external_feed(&kids, now_ms, active));
+                a.loaded = true;
+            } else if let Some((_, events)) = self.ext_activity.as_ref().filter(|(k, _)| k == key) {
+                a.feed = Arc::new(session_feed(events.clone(), active));
+                a.loaded = true;
+            } else {
+                a.feed = Arc::new(ActivityFeed::default());
+                a.loaded = false;
+            }
         }
     }
 
@@ -1261,6 +1318,7 @@ impl AgentMapModel {
         self.ext_usage.clear();
         self.ext_meta.clear();
         self.activity = None;
+        self.ext_activity = None;
         self.plans = Arc::new(Vec::new());
         self.plans_loaded = false;
         self.reg_sig = None;
@@ -1470,6 +1528,12 @@ impl AgentMapModel {
             self.refresh_external_feed(&k, now);
         }
         self.sync_activity(cx);
+        // a session may have just ended: its feed follows the node
+        if let Some(k) = self.activity.as_ref().map(|a| a.key.clone())
+            && matches!(k, NodeKey::External { .. })
+        {
+            self.refresh_external_feed(&k, now);
+        }
         self.run_pass(cx);
         self.schedule_cleanup(cx);
         self.schedule_live_tick(cx);
@@ -1511,6 +1575,7 @@ impl AgentMapModel {
             return false;
         }
         self.activity = None;
+        self.ext_activity = None;
         let Some(key) = wanted else {
             return false;
         };
@@ -1529,9 +1594,6 @@ impl AgentMapModel {
             NodeKey::External { .. } | NodeKey::Team(_) | NodeKey::SubAgent { .. }
         ) {
             self.refresh_external_feed(&key, store::now_ms());
-            if let Some(a) = self.activity.as_mut() {
-                a.loaded = true;
-            }
             return false;
         }
         true
@@ -1750,7 +1812,9 @@ fn merge_external(
 
     let mut changed = false;
     for e in existing.iter_mut() {
-        if !incoming_keys.contains(&(e.pid, e.started_ms))
+        // pid 0: a session without a process, only `set_external_history` updates it
+        if e.pid != 0
+            && !incoming_keys.contains(&(e.pid, e.started_ms))
             && e.ended_ms.is_none()
             && e.exit_code.is_none()
         {

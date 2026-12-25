@@ -121,7 +121,9 @@ pub fn fake_requested() -> bool {
 
 /// Opens `chat.db` with the real CLIs, or with the scripted agent when it was asked for.
 pub fn open_store(hooks: Arc<ProcHooks>) -> chat_core::Result<ChatStore> {
-    let mut b = ChatStore::builder().hooks(hooks);
+    let mut b = ChatStore::builder()
+        .hooks(hooks)
+        .session_note(crate::quetzal_note::session_note());
     if fake_requested() {
         log::warn!(
             "SELACHI_CHAT_FAKE=1: chat threads use a scripted agent (no processes, no model calls)"
@@ -320,6 +322,8 @@ pub enum ChatIntent {
     },
     /// `SELACHI_DEMO=chat`.
     Demo,
+    /// A request of the ecosystem link that arrived before the hub was ready.
+    Link(crate::eco::LinkAction),
 }
 
 /// Where the hub is: `chat.db` is opened off the UI thread, so there is a loading state.
